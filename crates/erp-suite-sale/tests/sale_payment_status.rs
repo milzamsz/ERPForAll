@@ -10,7 +10,6 @@
 #[test]
 fn payment_status_fields_are_declared_on_the_sales_order() {
     let registry = erp_sdk::RegistryBuilder::new([
-
         &erp_addon_base::ADDON,
         &erp_addon_barcodes::ADDON,
         &erp_addon_barcodes_gs1_nomenclature::ADDON,
@@ -34,7 +33,6 @@ fn payment_status_fields_are_declared_on_the_sales_order() {
         &erp_addon_purchase::ADDON,
         &erp_addon_purchase_mail::ADDON,
         &erp_addon_purchase_stock::ADDON,
-        
     ])
     .build()
     .expect("real linked registry");
