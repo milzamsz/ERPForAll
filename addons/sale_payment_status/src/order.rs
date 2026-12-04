@@ -112,7 +112,9 @@ fn text(cell: &Cell) -> Result<String> {
     match cell {
         Cell::Str(value) => Ok(value.to_string()),
         Cell::Null => Ok(String::new()),
-        _ => Err(Error::invariant("a payment status field holds an unexpected value")),
+        _ => Err(Error::invariant(
+            "a payment status field holds an unexpected value",
+        )),
     }
 }
 
@@ -120,7 +122,9 @@ fn amount(cell: &Cell) -> Result<Decimal> {
     match cell {
         Cell::Decimal(value) => Ok(*value),
         Cell::Null => Ok(Decimal::ZERO),
-        _ => Err(Error::invariant("a payment amount holds an unexpected value")),
+        _ => Err(Error::invariant(
+            "a payment amount holds an unexpected value",
+        )),
     }
 }
 
@@ -198,9 +202,8 @@ impl OrderPaymentStatus {
         let mut today_by_company: BTreeMap<i64, Date> = BTreeMap::new();
         for (index, order) in orders.iter().enumerate() {
             let order_id = *order;
-            let company = optional_id(&order_company[index])?.ok_or_else(|| {
-                Error::invariant("a sales order has no company")
-            })?;
+            let company = optional_id(&order_company[index])?
+                .ok_or_else(|| Error::invariant("a sales order has no company"))?;
             let currency = optional_id(&order_currency[index])?;
             let mut documents = Vec::new();
             for linked in found.get(&order_id).map(Vec::as_slice).unwrap_or_default() {
@@ -239,8 +242,16 @@ impl OrderPaymentStatus {
             out.set(index, OrderPaymentStatus::AMOUNT_PAID, summary.paid)?;
             out.set(index, OrderPaymentStatus::AMOUNT_DUE, summary.due)?;
             out.set(index, OrderPaymentStatus::HAS_OVERDUE, summary.has_overdue)?;
-            out.set(index, OrderPaymentStatus::OLDEST_DUE_DATE, summary.oldest_due)?;
-            out.set(index, OrderPaymentStatus::DAYS_OVERDUE, summary.days_overdue)?;
+            out.set(
+                index,
+                OrderPaymentStatus::OLDEST_DUE_DATE,
+                summary.oldest_due,
+            )?;
+            out.set(
+                index,
+                OrderPaymentStatus::DAYS_OVERDUE,
+                summary.days_overdue,
+            )?;
         }
         Ok(())
     }

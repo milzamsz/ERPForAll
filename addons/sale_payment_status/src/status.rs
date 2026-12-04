@@ -144,7 +144,10 @@ fn classify(documents: &[Document], due: Decimal, paid: Decimal) -> Status {
             .iter()
             .filter(|document| document.kind == Kind::Invoice)
     };
-    if due.is_zero() && invoices().next().is_some() && invoices().all(|d| d.payment_state == "reversed") {
+    if due.is_zero()
+        && invoices().next().is_some()
+        && invoices().all(|d| d.payment_state == "reversed")
+    {
         return Status::Reversed;
     }
     if documents.iter().any(|d| d.payment_state == "blocked") {
@@ -248,7 +251,10 @@ mod tests {
     #[test]
     fn invoice_cancelled_by_credit_note_is_reversed() {
         let summary = summarize(
-            &[invoice(100, 0, "reversed", None), refund(100, 0, "reversed")],
+            &[
+                invoice(100, 0, "reversed", None),
+                refund(100, 0, "reversed"),
+            ],
             today(),
         );
         assert_eq!(summary.status, Status::Reversed);
