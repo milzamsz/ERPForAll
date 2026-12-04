@@ -1,0 +1,16 @@
+[package]
+name = "erp-addon-sale-payment-status"
+description = "Payment status of sales orders from their posted customer invoices and credit notes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+erp-sdk.workspace = true
+erp-addon-sale.workspace = true
+erp-addon-account.workspace = true
+erp-addon-base.workspace = true
+
+[lints]
+workspace = true

@@ -2089,6 +2089,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp-addon-sale-payment-status"
+version = "0.1.0"
+dependencies = [
+ "erp-addon-account",
+ "erp-addon-base",
+ "erp-addon-sale",
+ "erp-sdk",
+]
+
+[[package]]
 name = "erp-addon-sale-timesheet"
 version = "0.1.0"
 dependencies = [
@@ -2592,6 +2602,7 @@ dependencies = [
  "erp-addon-reporting",
  "erp-addon-sale",
  "erp-addon-sale-expense",
+ "erp-addon-sale-payment-status",
  "erp-addon-sale-timesheet",
  "erp-addon-sale_crm",
  "erp-addon-sale_stock",
@@ -3434,6 +3445,7 @@ dependencies = [
  "erp-addon-purchase_stock",
  "erp-addon-reporting",
  "erp-addon-sale",
+ "erp-addon-sale-payment-status",
  "erp-addon-sale_crm",
  "erp-addon-sale_stock",
  "erp-addon-sales_team",

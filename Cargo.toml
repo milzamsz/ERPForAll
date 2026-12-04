@@ -66,6 +66,7 @@ members = [
     "addons/hr_expense",
     "addons/documents_expense",
     "addons/sale_expense",
+    "addons/sale_payment_status",
     "addons/hr_timesheet",
     "addons/helpdesk_timesheet",
     "addons/sale_timesheet",
@@ -223,6 +224,7 @@ erp-addon-l10n-id-hr-payroll-bank = { path = "addons/l10n_id_hr_payroll_bank" }
 erp-addon-hr-expense = { path = "addons/hr_expense" }
 erp-addon-documents-expense = { path = "addons/documents_expense" }
 erp-addon-sale-expense = { path = "addons/sale_expense" }
+erp-addon-sale-payment-status = { path = "addons/sale_payment_status" }
 erp-addon-hr-timesheet = { path = "addons/hr_timesheet" }
 erp-addon-helpdesk-timesheet = { path = "addons/helpdesk_timesheet" }
 erp-addon-sale-timesheet = { path = "addons/sale_timesheet" }

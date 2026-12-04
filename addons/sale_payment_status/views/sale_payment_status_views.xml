@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="sale_order_payment_status_form" model="ir.ui.view">
+    <field name="name">sale.order.form.payment_status</field>
+    <field name="model">sale.order</field>
+    <field name="inherit_id" ref="sale.view_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//sheet" position="inside">
+        <group string="Payment" name="payment_status">
+          <field name="payment_status" widget="badge"/>
+          <field name="amount_invoiced"/>
+          <field name="amount_paid"/>
+          <field name="amount_due"/>
+          <field name="has_overdue"/>
+          <field name="oldest_due_date" invisible="not has_overdue"/>
+          <field name="days_overdue" invisible="not has_overdue"/>
+        </group>
+      </xpath>
+    </field>
+  </record>
+</erp>
