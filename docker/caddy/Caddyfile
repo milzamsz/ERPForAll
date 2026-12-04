@@ -1,0 +1,11 @@
+# TLS terminating proxy for the ERPForAll container. `{$ERP_DOMAIN}` is `localhost` by default (Caddy's
+# internal CA) or a public name (automatic Let's Encrypt). The token and header rules are what the server's
+# proxy_mode = 'authenticated' requires; see docs/deployment.md.
+{$ERP_DOMAIN:localhost} {
+	reverse_proxy erp:8069 {
+		header_up -Forwarded
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+		header_up X-Erp-Proxy-Token {$ERP_PROXY_TOKEN}
+	}
+}

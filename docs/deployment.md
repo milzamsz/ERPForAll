@@ -471,28 +471,27 @@ The `erp` user needs read access to `/srv/erp` and must be the owner of the mode
 
 ### Docker
 
-An example Dockerfile and command (written for this guide; **not built or run**). The image only needs the binary,
-the addons and the assets; PostgreSQL runs outside:
-
-```dockerfile
-FROM debian:stable-slim
-RUN useradd --system --home /srv/erp erp
-COPY erp /usr/local/bin/erp
-COPY addons /srv/erp/addons
-COPY assets /srv/erp/assets
-USER erp
-ENTRYPOINT ["erp", "server", "--config", "/run/erp/server.toml"]
-```
+`docker-compose.yml` runs PostgreSQL 18, the server and a Caddy proxy on one host. The server accepts requests only
+through an authenticated proxy with an `https` origin (see below), so the proxy is part of the stack. (Written for
+this guide; the static checks in `scripts/check-docker.sh` are run, a full build and first start were **not run**
+unless the pull request says otherwise.)
 
 ```sh
-docker run -d --name erp --restart on-failure \
-  -v /srv/erp/private:/run/erp:ro -p 127.0.0.1:8069:8069 erp:local
+cp .env.example .env        # fill the passwords, ERP_ADMIN_PASSWORD and ERP_PROXY_TOKEN (openssl rand -hex 32)
+docker compose up -d --build
 ```
 
-The `erp` binary must be built for the image's libc (for example in a matching builder image). Inside a container
-`bind` has to be a non-loopback address, which requires `proxy_mode = 'authenticated'` and `trusted_proxies` naming
-the address the container sees the proxy as; the container's memory limit is not read by the server, whose startup
-memory check looks at the host's RAM, so set the limits in `[startup_limits]` explicitly if the container is small.
+The `erp` container writes `server.toml` and the mode 600 secret files under `/var/lib/erp/private` from the
+environment, and on the first start runs `erp db init`, installs `ERP_MODULES`, and publishes the grants, exactly as
+in the [installation guide](install.md). Later starts skip that and run the server. A first start that stopped half
+way is refused rather than resumed; remove the volumes with `docker compose down -v` and start again.
+Open `https://localhost/erp` (or your `ERP_DOMAIN`) and sign in as `admin`. With `localhost` Caddy uses its internal
+CA, so the browser warns until you trust it; a public name gets a Let's Encrypt certificate. The server accepts
+exact proxy addresses only, so the compose network gives the proxy the fixed address `172.28.0.10`.
+
+Backup: `docker compose exec db pg_dump -U erp_owner -Fc erp > erp.dump` (also keep the `erp-data` volume, which
+holds attachments). The container's memory limit is not read by the server; set `ERP_MEMORY_SOFT_BYTES` on a
+small host. Upgrade: pull, `docker compose up -d --build`, then run `erp module upgrade` as described in Upgrades.
 
 ## HTTPS behind a reverse proxy
 
