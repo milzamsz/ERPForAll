@@ -282,9 +282,25 @@ mod tests {
         );
         assert_eq!(summary.invoiced, d(350));
         assert_eq!(summary.due, d(150));
-        assert_eq!(summary.status, Status::NotPaid);
+        // 200 of the 350 is settled, so something was paid and something is due: partial.
+        assert_eq!(summary.paid, d(200));
+        assert_eq!(summary.status, Status::Partial);
         assert_eq!(summary.oldest_due, older);
         assert_eq!(summary.days_overdue, 75);
+    }
+
+    #[test]
+    fn open_invoices_with_nothing_paid_are_not_paid() {
+        let older = Date::from_ymd(2026, 4, 1);
+        let summary = summarize(
+            &[
+                invoice(100, 100, "not_paid", older),
+                invoice(50, 50, "not_paid", None),
+            ],
+            today(),
+        );
+        assert_eq!(summary.paid, Decimal::ZERO);
+        assert_eq!(summary.status, Status::NotPaid);
     }
 
     #[test]

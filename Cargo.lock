@@ -3445,6 +3445,7 @@ dependencies = [
  "erp-addon-purchase_stock",
  "erp-addon-reporting",
  "erp-addon-sale",
+ "erp-addon-sale-payment-status",
  "erp-addon-sale_crm",
  "erp-addon-sale_stock",
  "erp-addon-sales_team",

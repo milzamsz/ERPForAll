@@ -26,6 +26,7 @@ erp-addon-crm.workspace = true
 erp-addon-sale_crm.workspace = true
 erp-addon-trade_history_migration.workspace = true
 erp-addon-sale = { workspace = true }
+erp-addon-sale-payment-status.workspace = true
 erp-addon-sale_stock = { workspace = true }
 erp-addon-sales_team = { workspace = true }
 erp-addon-stock = { workspace = true }
