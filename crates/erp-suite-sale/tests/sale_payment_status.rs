@@ -34,6 +34,12 @@ fn payment_status_fields_are_declared_on_the_sales_order() {
         &erp_addon_purchase_mail::ADDON,
         &erp_addon_purchase_stock::ADDON,
     ])
+    .require_sql_objects([
+        &erp_addon_account::reconcile::history_guard::MANIFEST,
+        &erp_addon_stock::schema_guards::MANIFEST,
+        &erp_addon_stock_account::history_guards::MANIFEST,
+        &erp_addon_valuation::MANIFEST,
+    ])
     .build()
     .expect("real linked registry");
     let order = registry.model("sale.order").expect("sale.order is linked");
