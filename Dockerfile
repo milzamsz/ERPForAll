@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Single-node ERPForAll server image. Secrets and server.toml are never baked in: the operator
-# mounts them at /etc/erp (see docs/deployment.md). Build with: docker build -t erpforall:local .
+# Single-node ERPForAll server image. Secrets and server.toml are never baked in: they come from the
+# environment at run time (see docker-compose.yml and docs/deployment.md). Build with: docker build -t erpforall:local .
 
 # 1. Rust: the erp server and the UI compiler that the web build calls.
 FROM rust:1.98.1-bookworm AS rust
@@ -33,10 +33,15 @@ COPY --from=rust /src/addons /srv/erp/addons
 COPY --from=web /src/web/dist/human-ui /srv/erp/assets
 RUN find /srv/erp/addons -name node_modules -prune -exec rm -rf {} + \
  && find /srv/erp/addons -name target -prune -exec rm -rf {} +
+COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 # Writable by the runtime user only: the configuration directory and the state of one-time setup.
 RUN install -d -o erp -g erp -m 0700 /etc/erp /var/lib/erp
+VOLUME /var/lib/erp
 USER erp
 WORKDIR /srv/erp
 EXPOSE 8069
-# The config path is fixed; the file itself comes from a volume.
-CMD ["erp", "server", "--config", "/etc/erp/server.toml"]
+# The entrypoint writes /var/lib/erp/private/server.toml from the environment (docker-compose.yml, .env.example),
+# initialises the database on the first start and then runs `erp server`. To use your own server.toml instead,
+# override the entrypoint: `erp server --config /etc/erp/server.toml`.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
