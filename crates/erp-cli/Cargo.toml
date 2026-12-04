@@ -90,6 +90,7 @@ erp-addon-l10n-id-hr-payroll-bank.workspace = true
 erp-addon-hr-expense.workspace = true
 erp-addon-documents-expense.workspace = true
 erp-addon-sale-expense.workspace = true
+erp-addon-sale-payment-status.workspace = true
 erp-addon-hr-timesheet.workspace = true
 erp-addon-helpdesk-timesheet.workspace = true
 erp-addon-sale-timesheet.workspace = true

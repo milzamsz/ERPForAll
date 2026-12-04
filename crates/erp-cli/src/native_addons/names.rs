@@ -69,6 +69,7 @@ pub const LINKED: &[&str] = &[
     "hr_expense",
     "documents_expense",
     "sale_expense",
+    "sale_payment_status",
     "hr_timesheet",
     "helpdesk_timesheet",
     "sale_timesheet",

@@ -79,6 +79,7 @@ pub static DESCRIPTORS: &[&AddonDescriptor] = &[
     &erp_addon_hr_expense::ADDON,
     &erp_addon_documents_expense::ADDON,
     &erp_addon_sale_expense::ADDON,
+    &erp_addon_sale_payment_status::ADDON,
     &erp_addon_hr_timesheet::ADDON,
     &erp_addon_helpdesk_timesheet::ADDON,
     &erp_addon_sale_timesheet::ADDON,

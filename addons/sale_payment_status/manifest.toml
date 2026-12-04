@@ -1,0 +1,9 @@
+name = "Sales Payment Status"
+summary = "Payment status and amounts due of each sales order, from its customer invoices and credit notes"
+description = "Shows on the sales order whether its invoices are unpaid, partly paid, paid, overdue or reversed. Every value is derived from the posted customer documents linked to the order; accounting stays the source of truth."
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+author = "ERPForAll"
+category = "Sales/Sales"
+depends = ["base", "web", "sale", "account"]
+data = ["views/sale_payment_status_views.xml"]
