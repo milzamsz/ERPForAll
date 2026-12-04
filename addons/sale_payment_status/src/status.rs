@@ -111,10 +111,11 @@ pub fn summarize(documents: &[Document], today: Date) -> Summary {
             document.residual
         };
         due += sign * residual;
-        if document.kind == Kind::Invoice && residual > Decimal::ZERO {
-            if let Some(date) = document.due.filter(|date| date.days() < today.days()) {
-                oldest_due = Some(oldest_due.map_or(date, |known| known.min(date)));
-            }
+        if document.kind == Kind::Invoice
+            && residual > Decimal::ZERO
+            && let Some(date) = document.due.filter(|date| date.days() < today.days())
+        {
+            oldest_due = Some(oldest_due.map_or(date, |known| known.min(date)));
         }
     }
     let paid = invoiced - due;
