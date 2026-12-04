@@ -33,6 +33,8 @@ COPY --from=rust /src/addons /srv/erp/addons
 COPY --from=web /src/web/dist/human-ui /srv/erp/assets
 RUN find /srv/erp/addons -name node_modules -prune -exec rm -rf {} + \
  && find /srv/erp/addons -name target -prune -exec rm -rf {} +
+# Writable by the runtime user only: the configuration directory and the state of one-time setup.
+RUN install -d -o erp -g erp -m 0700 /etc/erp /var/lib/erp
 USER erp
 WORKDIR /srv/erp
 EXPOSE 8069
