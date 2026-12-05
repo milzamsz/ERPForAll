@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Stock Card"
+summary = "Opening balance, every move in and out and the running balance of a product"
+category = "Inventory"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+version = "1.0.0"
+depends = ["base", "stock", "reporting"]
+data = [
+    "security/ir.access.csv",
+    "data/stock_card_report.xml",
+    "views/stock_card_wizard_views.xml",
+    "views/product_views.xml",
+    "views/menus.xml",
+]

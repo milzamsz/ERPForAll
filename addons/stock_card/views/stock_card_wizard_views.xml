@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+    <record id="view_stock_card_wizard_form" model="ir.ui.view">
+        <field name="name">stock.card.wizard.form</field>
+        <field name="model">stock.card.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Stock Card">
+                <group>
+                    <group name="period" string="Period">
+                        <field name="date_from"/>
+                        <field name="date_to"/>
+                        <field name="company_id"/>
+                    </group>
+                    <group name="scope" string="Scope">
+                        <field name="warehouse_id" invisible="location_id"/>
+                        <field name="location_id" invisible="warehouse_id"/>
+                        <field name="include_children" invisible="not location_id"/>
+                    </group>
+                </group>
+                <group name="filters" string="Filters">
+                    <field name="product_ids" widget="many2many_tags"/>
+                    <field name="categ_ids" widget="many2many_tags"/>
+                    <field name="lot_ids" widget="many2many_tags"/>
+                    <field name="show_no_moves"/>
+                </group>
+                <footer>
+                    <button name="action_open_report" type="object" string="Open" class="btn-primary"/>
+                    <button special="cancel" string="Cancel" class="btn-secondary"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_stock_card_wizard" model="ir.actions.act_window">
+        <field name="name">Stock Card</field>
+        <field name="res_model">stock.card.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+</erp>

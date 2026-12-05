@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!--
+The Stock Card report: a native provider (`stock_card.stock_card`) answers its lines, so only the
+columns are declared here. An addon that values the card adds its own columns to this report.
+-->
+<erp noupdate="1">
+    <record id="report_stock_card" model="reporting.report">
+        <field name="name">Stock Card</field>
+        <field name="provider">stock_card.stock_card</field>
+        <field name="date_mode">range</field>
+        <field name="date_default">this_month</field>
+        <field name="comparison" eval="False"/>
+        <field name="multi_company" eval="False"/>
+        <field name="search_bar" eval="True"/>
+        <field name="hide_zero">optional</field>
+        <field name="totals_below" eval="False"/>
+    </record>
+    <record id="report_stock_card_col_date" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">10</field>
+        <field name="name">Date</field>
+        <field name="label">date</field>
+        <field name="kind">date</field>
+    </record>
+    <record id="report_stock_card_col_reference" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">20</field>
+        <field name="name">Reference</field>
+        <field name="label">reference</field>
+        <field name="kind">text</field>
+    </record>
+    <record id="report_stock_card_col_origin" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">30</field>
+        <field name="name">Origin</field>
+        <field name="label">origin</field>
+        <field name="kind">text</field>
+    </record>
+    <record id="report_stock_card_col_partner" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">40</field>
+        <field name="name">Partner</field>
+        <field name="label">partner</field>
+        <field name="kind">text</field>
+    </record>
+    <record id="report_stock_card_col_lot" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">50</field>
+        <field name="name">Lot/Serial</field>
+        <field name="label">lot</field>
+        <field name="kind">text</field>
+    </record>
+    <record id="report_stock_card_col_from" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">60</field>
+        <field name="name">From</field>
+        <field name="label">from</field>
+        <field name="kind">text</field>
+    </record>
+    <record id="report_stock_card_col_to" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">70</field>
+        <field name="name">To</field>
+        <field name="label">to</field>
+        <field name="kind">text</field>
+    </record>
+    <record id="report_stock_card_col_opening" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">80</field>
+        <field name="name">Opening</field>
+        <field name="label">opening</field>
+        <field name="kind">decimal</field>
+    </record>
+    <record id="report_stock_card_col_qty_in" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">90</field>
+        <field name="name">In</field>
+        <field name="label">qty_in</field>
+        <field name="kind">decimal</field>
+    </record>
+    <record id="report_stock_card_col_qty_out" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">100</field>
+        <field name="name">Out</field>
+        <field name="label">qty_out</field>
+        <field name="kind">decimal</field>
+    </record>
+    <record id="report_stock_card_col_balance" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">110</field>
+        <field name="name">Balance</field>
+        <field name="label">balance</field>
+        <field name="kind">decimal</field>
+    </record>
+    <record id="report_stock_card_col_uom" model="reporting.report.column">
+        <field name="report_id" ref="report_stock_card"/>
+        <field name="sequence">120</field>
+        <field name="name">Unit</field>
+        <field name="label">uom</field>
+        <field name="kind">text</field>
+    </record>
+</erp>

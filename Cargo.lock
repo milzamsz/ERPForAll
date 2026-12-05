@@ -2204,6 +2204,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp-addon-stock-card"
+version = "0.1.0"
+dependencies = [
+ "erp-addon-base",
+ "erp-addon-product",
+ "erp-addon-reporting",
+ "erp-addon-stock",
+ "erp-sdk",
+]
+
+[[package]]
 name = "erp-addon-stock-mail"
 version = "0.1.0"
 dependencies = [
@@ -2610,6 +2621,7 @@ dependencies = [
  "erp-addon-sample_library_wasm",
  "erp-addon-sign",
  "erp-addon-stock",
+ "erp-addon-stock-card",
  "erp-addon-stock-mail",
  "erp-addon-stock_account",
  "erp-addon-stock_barcode",
@@ -3494,6 +3506,31 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "erp-suite-stock"
+version = "0.1.0"
+dependencies = [
+ "erp-addon-barcodes",
+ "erp-addon-barcodes_gs1_nomenclature",
+ "erp-addon-base",
+ "erp-addon-product",
+ "erp-addon-reporting",
+ "erp-addon-stock",
+ "erp-addon-stock-card",
+ "erp-addon-uom",
+ "erp-addon-web",
+ "erp-data",
+ "erp-fields",
+ "erp-modules",
+ "erp-orm",
+ "erp-sdk",
+ "erp-security",
+ "erp-testkit",
+ "erp-views",
+ "serde_json",
  "tokio",
 ]
 

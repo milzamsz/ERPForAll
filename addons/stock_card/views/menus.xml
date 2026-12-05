@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+    <menuitem id="menu_stock_card" name="Stock Card" parent="stock.menu_stock_reporting"
+              action="action_stock_card_wizard" groups="stock.group_stock_user" sequence="25"/>
+    <record id="menu_stock_card" model="ir.ui.menu"><field name="web_icon">lucide:book-open</field></record>
+</erp>

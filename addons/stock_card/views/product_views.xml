@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+    <record id="product_template_form_stock_card" model="ir.ui.view">
+        <field name="name">product.template.form.stock.card</field>
+        <field name="model">product.template</field>
+        <field name="inherit_id" ref="product.product_template_form_view"/>
+        <field name="arch" type="xml">
+            <xpath expr="//div[@name='button_box']" position="inside">
+                <button name="action_open_stock_card" type="object" string="Stock Card" class="oe_stat_button"
+                        icon="lucide:book-open" groups="stock.group_stock_user" invisible="not is_storable"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="product_product_form_stock_card" model="ir.ui.view">
+        <field name="name">product.product.form.stock.card</field>
+        <field name="model">product.product</field>
+        <field name="inherit_id" ref="product.product_normal_form_view"/>
+        <field name="arch" type="xml">
+            <xpath expr="//div[@class='oe_title']" position="before">
+                <div class="oe_button_box" name="button_box">
+                    <button name="action_open_stock_card" type="object" string="Stock Card" class="oe_stat_button"
+                            icon="lucide:book-open" groups="stock.group_stock_user"/>
+                </div>
+            </xpath>
+        </field>
+    </record>
+</erp>

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "erp-addon-stock-card"
+description = "ERPForAll addon stock_card: per-product stock card with opening, moves, running balance and closing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+erp-sdk = { workspace = true }
+erp-addon-base = { workspace = true }
+erp-addon-product = { workspace = true }
+erp-addon-reporting = { workspace = true }
+erp-addon-stock = { workspace = true }
+
+[lints]
+workspace = true

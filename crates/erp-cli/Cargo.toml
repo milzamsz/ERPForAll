@@ -59,6 +59,7 @@ erp-addon-account-mail.workspace = true
 erp-addon-purchase-mail.workspace = true
 erp-addon-purchase-three-way-match.workspace = true
 erp-addon-stock-mail.workspace = true
+erp-addon-stock-card.workspace = true
 # sales: the teams and the Sales groups every sales addon builds on
 erp-addon-sales_team.workspace = true
 # sales: quotations and sales orders
