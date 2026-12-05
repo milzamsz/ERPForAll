@@ -88,6 +88,26 @@ checks can remain in their run logs.
   maintainers' hosts for a `main` revision before `stable` moves to it, so a change reaches `stable` some time after
   its merge. `stable` appears with the first full run that passes.
 
+## Branches
+
+- Only `main` and `stable` are long-lived in the project. Everything else is a short-lived topic branch. A fork may
+  also keep one long-lived `develop` branch for its own work; it is not part of the project.
+- Name a topic branch `<type>/<short-slug>`: lower-case words joined by hyphens, with a type of `feat`, `fix`,
+  `docs`, `test`, `deps`, `chore` or `ci` (for example `feat/sale-payment-status` or
+  `fix/product-default-variant-archive`). When there is a ticket, put its id first in the slug
+  (`feat/m4-settings-module-toggle`). A name says what the branch changes, so tool-generated names such as
+  `claude/adoring-faraday-6deyjp` are renamed before the first push.
+- Start from the current `main`, not from another topic branch. One topic per branch, matching one pull request.
+  A branch for a pull request to the upstream project starts from the upstream `main`, never from a fork's `develop`,
+  so that no fork-only commit goes along.
+- Before review, bring the branch up to date with `main` and run the checks above. Rebase a branch that is only
+  yours; do not rewrite one that others have pulled.
+- Delete the branch after its pull request is merged or closed. A fork should turn on "Automatically delete head
+  branches" in its GitHub settings.
+- In a fork, `main` follows the upstream `main`: bring it up to date by merging the upstream `main`, and do the
+  fork's own work on topic branches and `develop`, not directly on `main`.
+- Only maintainers move `stable`, and only after the full test suite passed for that `main` revision.
+
 ## Names
 
 The names "ERPForAll" and "Elang" are not covered by the licence. A modified version you distribute must use a

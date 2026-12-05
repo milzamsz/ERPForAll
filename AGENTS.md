@@ -68,3 +68,13 @@ subcommand help list what exists.
   addons to `erp-test-models` or domain tests to `erp-cli`).
 
 Tools, static linters, and skills for coding agents live in https://github.com/IndoERP/erpforall-agent-kit.
+
+## Local reference
+
+Local copies of related projects are in `/home/milzam/Workspace/reference/erpforall`. Read them for guidance; do not
+edit them from this repository.
+
+- `erpforall-agent-kit/`: the agent kit above (skills, tools, templates). Start with its `README.md` and `skills/`
+  when writing or reviewing an addon.
+- `migration-tools/`: the Python CLI and MCP server for migrating data from Odoo, SAP, Oracle Fusion and Dynamics
+  into ERPForAll. Start with its `README.md`.
