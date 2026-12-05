@@ -2310,7 +2310,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "updates redeemed points/usage counters on a validated loyalty card inside a savepoint after checking caller write access on the sales order and read access on the loyalty program/card; ordinary sales users cannot write loyalty cards directly",
     ),
     (
-        "sale/team_dashboard.rs::_compute_sale_dashboard_card",
+        "sale/team_dashboard.rs::compute_dashboard_cards",
         1,
         "reads only `currency_id` of the companies of sales teams the caller can read, so each dashboard card formats amounts in the team company's currency without returning company records",
     ),

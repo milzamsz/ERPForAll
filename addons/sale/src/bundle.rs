@@ -564,6 +564,18 @@ pub(crate) fn pending_packages(data: &Snapshot, quantities: &[Decimal]) -> Resul
     })
 }
 
+/// Billable commercial quantity per component, before deducting invoices or refunds.
+pub(crate) async fn earned_quantities(
+    tx: &mut Transaction,
+    line: &Records,
+    policy: &str,
+    ordered: Decimal,
+    data: &Snapshot,
+) -> Result<Vec<Decimal>> {
+    let stock: BTreeMap<i64, (Decimal, Decimal)> = line.call(tx, "_bundle_shipping", ()).await?;
+    remaining(policy, ordered, data, &stock, &BTreeMap::new())
+}
+
 pub(crate) struct Balance {
     pub outstanding: Vec<Decimal>,
     pub billed: BTreeMap<i64, Decimal>,

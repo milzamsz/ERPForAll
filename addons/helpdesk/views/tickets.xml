@@ -55,6 +55,18 @@
       </kanban>
     </field>
   </record>
+  <record id="view_ticket_contact_list" model="ir.ui.view">
+    <field name="name">helpdesk.portal.ticket.grant.list</field><field name="model">helpdesk.portal.ticket.grant</field>
+    <field name="arch" type="xml"><list>
+      <field name="contact_id"/><field name="listed"/><field name="can_reply"/><field name="can_reopen"/><field name="can_rate"/>
+    </list></field>
+  </record>
+  <record id="view_ticket_contact_form" model="ir.ui.view">
+    <field name="name">helpdesk.portal.ticket.grant.form</field><field name="model">helpdesk.portal.ticket.grant</field>
+    <field name="arch" type="xml"><form string="Named ticket contact"><sheet><group>
+      <field name="contact_id"/><field name="listed"/><field name="can_reply"/><field name="can_reopen"/><field name="can_rate"/>
+    </group></sheet></form></field>
+  </record>
   <record id="view_ticket_form" model="ir.ui.view">
     <field name="name">helpdesk.ticket.form</field><field name="model">helpdesk.ticket</field>
     <field name="arch" type="xml">
@@ -82,9 +94,8 @@
             </page>
             <page name="portal_contacts" string="Portal access" groups="helpdesk.group_helpdesk_manager">
               <field name="portal_named_only"/>
-              <field name="portal_contact_ids" invisible="not portal_named_only">
-                <list editable="bottom"><field name="contact_id"/><field name="listed"/><field name="can_reply"/><field name="can_reopen"/><field name="can_rate"/></list>
-              </field>
+              <field name="portal_contact_ids" invisible="not portal_named_only"
+                     context="{'list_view_ref':'helpdesk.view_ticket_contact_list','form_view_ref':'helpdesk.view_ticket_contact_form'}"/>
             </page>
             <page name="service" string="Service commitments">
               <group>

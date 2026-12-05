@@ -118,7 +118,7 @@ impl From<WireMajor> for u8 {
     }
 }
 object!(/// Signed anonymous login-page data, embedded as escaped JSON.
-    LoginPage { csrf: String, database: String, redirect: String, #[serde(deserialize_with="required_nullable")] error: Option<String>,
+    LoginPage { csrf: String, redirect: String, #[serde(deserialize_with="required_nullable")] error: Option<String>,
         #[serde(default, deserialize_with="present_optional", skip_serializing_if = "Option::is_none")] #[cfg_attr(feature="schema-gen", ts(optional))] external_label: Option<String>,
         #[serde(default, deserialize_with="present_optional", skip_serializing_if = "Option::is_none")] #[cfg_attr(feature="schema-gen", ts(optional))] can_link_external: Option<bool> });
 object!(/// Authenticated, authorized no-store shell bootstrap.
@@ -1830,10 +1830,9 @@ where
 
 impl LoginPage {
     /// Construct the server-authoritative login document; redirect is normalized by transport.
-    pub fn new(csrf: String, database: String, redirect: String, error: Option<String>) -> Self {
+    pub fn new(csrf: String, redirect: String, error: Option<String>) -> Self {
         Self {
             csrf,
-            database,
             redirect,
             error,
             external_label: None,

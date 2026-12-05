@@ -184,6 +184,7 @@ async fn login_http_verifies_proxy_and_form_csrf() {
             .unwrap();
         assert_eq!(reply.status(), StatusCode::OK);
         assert_eq!(reply.headers()["cache-control"], cache);
+        assert!(!reply.headers().contains_key("x-robots-tag"));
         assert_eq!(reply.headers()["content-encoding"], "gzip");
         assert_eq!(reply.headers()["vary"], "Accept-Encoding");
         let tag = reply.headers()["etag"].to_str().unwrap().to_owned();
@@ -294,7 +295,7 @@ async fn login_http_verifies_proxy_and_form_csrf() {
         .unwrap();
     let dto: serde_json::Value = serde_json::from_str(json).unwrap();
     assert!(dto["csrf"].as_str().unwrap().len() > 64);
-    assert_eq!(dto["database"], "test");
+    assert!(dto.get("database").is_none());
     let refused = router
         .oneshot(
             Request::builder()
@@ -534,10 +535,16 @@ async fn logout_and_login_pages_send_their_header_classes() {
     app.set_login_available(true);
     let router = app.router("127.0.0.1".parse().unwrap());
 
-    // Login page: login class, the shell CSP with this response's nonce, a fresh nonce each time.
+    // An anonymous workspace request can only reach the login document.
+    let (status, headers, _) = send(&router, get("/erp", None)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let destination = headers["location"].to_str().unwrap();
+    assert_eq!(destination, "/erp/login?redirect=%2Ferp");
+
+    // Both direct and redirected login pages have a fresh nonce and the login class headers.
     let mut pages = Vec::new();
-    for _ in 0..2 {
-        let (status, headers, html) = send(&router, get("/erp/login", None)).await;
+    for address in ["/erp/login", destination] {
+        let (status, headers, html) = send(&router, get(address, None)).await;
         assert_eq!(status, StatusCode::OK);
         let nonce = import_map_nonce(&html);
         assert_eq!(
@@ -545,6 +552,7 @@ async fn logout_and_login_pages_send_their_header_classes() {
             shell_csp(&origin, &nonce).as_str()
         );
         assert_eq!(headers["x-frame-options"], "DENY");
+        assert_eq!(headers["x-robots-tag"], "noindex");
         // The page hosts the login form: under `no-referrer` a browser sends `Origin: null` on the
         // form's POST, which the same-origin check refuses (nobody could sign in, 2026-11-12).
         assert_eq!(headers["referrer-policy"], "same-origin");
@@ -597,6 +605,7 @@ async fn logout_and_login_pages_send_their_header_classes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["content-type"], "text/html; charset=utf-8");
     assert!(html.contains("Login successful."), "{html}");
+    assert_eq!(headers["x-robots-tag"], "noindex");
     assert_eq!(
         headers["content-security-policy"],
         shell_csp(&origin, &import_map_nonce(&html)).as_str()
@@ -926,7 +935,7 @@ async fn composed_login_rotates_logs_out_and_revokes_on_membership_change_over_h
             .header("cookie", prefs.as_str())
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "db=test&login=alias%3Ahttp-alias&password=correct&csrf_token={token}"
+                "login=alias%3Ahttp-alias&password=correct&csrf_token={token}"
             )))
             .unwrap()
     };
@@ -1195,7 +1204,7 @@ async fn login_redirect_vectors_on_served_post() {
     let auth = Arc::new(world.auth);
     let router = published_app(&fixture, &auth);
     let (prefs, token) = login_page_prefs(&router).await;
-    let post = |redirect: &str| {
+    let post = |database: &str, redirect: &str| {
         Request::builder()
             .method("POST")
             .uri("/erp/login")
@@ -1203,13 +1212,17 @@ async fn login_redirect_vectors_on_served_post() {
             .header("cookie", prefs.as_str())
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "db=test&login=bob&password=bob-pw&redirect={}&csrf_token={token}",
+                "db={database}&login=bob&password=bob-pw&redirect={}&csrf_token={token}",
                 form_value(redirect)
             )))
             .unwrap()
     };
+    let (status, headers, body) = send(&router, post("other", "/erp")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, "Database not found.");
+    assert!(!headers.contains_key("set-cookie"));
     for vector in UNSAFE_REDIRECTS {
-        let (status, headers, body) = send(&router, post(vector)).await;
+        let (status, headers, body) = send(&router, post("test", vector)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{vector}");
         assert_eq!(body, "unsafe redirect", "{vector}");
         assert!(!headers.contains_key("location"), "{vector}");
@@ -1221,7 +1234,7 @@ async fn login_redirect_vectors_on_served_post() {
     // An internal user is sent to the validated destination (a non-internal one would go to the
     // login-success page whatever the redirect).
     for (input, expected) in ACCEPTED_REDIRECTS {
-        let (status, headers, _) = send(&router, post(input)).await;
+        let (status, headers, _) = send(&router, post("test", input)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{input}");
         assert_eq!(headers["location"], expected, "{input}");
         assert!(
@@ -2062,9 +2075,10 @@ async fn portal_user_with_a_portal_action_gets_the_portal_shell_and_nothing_else
         with_company.as_str(),
         with_record.as_str(),
     ] {
-        let (status, _, html) =
+        let (status, headers, html) =
             send(&router, get_accepting(address, html_accept, Some(&pat))).await;
         assert_eq!(status, StatusCode::OK, "{address}: {html}");
+        assert_eq!(headers["x-robots-tag"], "noindex");
         let bootstrap = bootstrap_of(&html);
         assert!(bootstrap.is_some(), "{address}: {html}");
         let bootstrap = bootstrap.unwrap();
@@ -2195,7 +2209,7 @@ async fn internal_user_bootstrap_is_unchanged_by_portal_actions() {
         "{prefs}; session_id=test.{}",
         login.session().secret().to_cookie().as_str()
     );
-    let (status, _, html) = send(
+    let (status, headers, html) = send(
         &router,
         get_accepting(
             "/erp",
@@ -2205,6 +2219,7 @@ async fn internal_user_bootstrap_is_unchanged_by_portal_actions() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(headers["x-robots-tag"], "noindex");
     let bootstrap = bootstrap_of(&html);
     assert!(bootstrap.is_some(), "{html}");
     let bootstrap = bootstrap.unwrap();

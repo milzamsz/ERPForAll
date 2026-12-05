@@ -418,13 +418,11 @@
     "element_id": "erp-login",
     "value": {
       "csrf": "FIXTURE-NOT-A-TOKEN",
-      "database": "FIXTURE-DATABASE",
       "redirect": "/erp",
       "error": null
     },
     "form_fields": [
       "csrf_token",
-      "db",
       "login",
       "password",
       "redirect"

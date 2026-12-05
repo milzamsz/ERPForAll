@@ -66,6 +66,9 @@ impl WebApp {
         let mut reply = if parts.method == Method::GET && matches!(suffix, "" | "/client.js") {
             let script = suffix == "/client.js";
             let mut result = Response::new(Body::from(api.asset(portal, script)));
+            if !script {
+                prevent_indexing(result.headers_mut());
+            }
             result.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(if script {

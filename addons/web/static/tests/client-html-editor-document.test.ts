@@ -19,10 +19,14 @@ test("document admits structural vocabulary and canonicalizes bold and italic", 
 });
 test("empty, Unicode, CRLF, escaping and malformed supported HTML are deterministic", () => {
   expect(admitHtml(document, "", limits, "initial").html).toBe("");
+  expect(admitHtml(document, '<span style="font-weight:700"><br></span>', limits, "initial").html).toBe("");
   expect(admitHtml(document, "<p>é🙂\r\nx &amp; y", limits, "initial").html).toBe("<p>é🙂\nx &amp; y</p>");
   expect(exportHtml(plainHtml(document, "<img>\r\né🙂\n&", limits), limits)).toBe("&lt;img&gt;<br>é🙂<br>&amp;");
 });
 test("initial content refuses unsupported tags, attributes, comments and nonstrings", () => {
+  for (const source of ['<span style="position:absolute">x</span>', '<span style="font-size:11pt" title="extra">x</span>', '<span style="color:#333" style="color:#444">x</span>', '<span style="font-size:11pt"']) {
+    expect(() => admitHtml(document, source, limits, "initial")).toThrow("unsupported markup");
+  }
   for (const source of ["<img src=x>", "<p onclick='x'>a</p>", "<p style='color:red'>a</p>", "<a href='javascript:x'>a</a>", "<svg><text>x</text></svg>", "<x-widget>x</x-widget>", "<!--x-->"])
     refuses(() => admitHtml(document, source, limits, "initial"), "unsupported", "HTML editor initial content contains unsupported markup.");
   for (const source of [null, 3, {}, { html: "ok" }])

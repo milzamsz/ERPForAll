@@ -537,6 +537,23 @@ HTTP 400. The health route answers without the token, so a supervisor can probe 
 throttles and hands it to model methods as the request's client address (`env.request()`), so a proxy that passes
 on a client-supplied value would let clients choose the address business rules see.
 
+### Search indexing
+
+ERP sign-in, authenticated workspaces, report previews, document-sharing and signing pages, and
+ERP error pages carry `X-Robots-Tag: noindex`.
+Public website routes on the same host can set their own indexing policy.
+
+Check the final response of an anonymous visit through the public proxy and the direct sign-in URL:
+
+```sh
+curl -sSL -D - -o /dev/null https://erp.example.com/erp
+curl -sS  -D - -o /dev/null https://erp.example.com/erp/login
+```
+
+Both should end in HTTP 200 with `X-Robots-Tag: noindex`. For a URL already in search results,
+allow the crawler to fetch it so it sees the header. Use URL Inspection in Search Console to
+request a recrawl and check the indexing status. [Google's noindex guide](https://developers.google.com/search/docs/crawling-indexing/block-indexing)
+
 ## Health
 
 `GET /erp/health/ready` answers HTTP 200 when the node is ready and 503 while it settles, cannot renew its lease, or

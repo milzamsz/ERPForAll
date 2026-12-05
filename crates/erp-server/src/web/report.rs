@@ -199,6 +199,7 @@ impl WebApp {
             HeaderValue::from_static("nosniff"),
         );
         if format == ReportFormat::Html {
+            prevent_indexing(out);
             // the preview is our own escaped markup with a fixed stylesheet: no script runs in it
             out.insert(
                 header::CONTENT_SECURITY_POLICY,

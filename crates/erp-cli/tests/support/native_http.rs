@@ -195,12 +195,10 @@ pub fn embedded(reply: &Reply, id: &str) -> serde_json::Value {
 
 /// Obtain the login document before the fixture sends credentials.
 pub fn fixture_login_page(port: u16, database: &str) -> Result<Reply, &'static str> {
-    let page = request(port, "GET", "/erp/login", &[], "");
+    let path = format!("/erp/login?db={}", encoded(database.as_bytes()));
+    let page = request(port, "GET", &path, &[], "");
     if page.status != 200 {
-        return Err("fixture login page was unavailable");
-    }
-    if embedded(&page, "erp-login")["database"].as_str() != Some(database) {
-        return Err("ready listener belongs to a different fixture database");
+        return Err("fixture database login page was unavailable");
     }
     Ok(page)
 }

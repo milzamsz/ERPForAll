@@ -500,7 +500,7 @@ pub(crate) async fn reprice(
 
 /// The taxes of `ids` as the tax computation takes them; a group of taxes and a reverse-charge tax
 /// are refused by name.
-async fn load_taxes(
+pub(crate) async fn load_taxes(
     tx: &mut Transaction,
     env: &Env,
     ids: &BTreeSet<i64>,

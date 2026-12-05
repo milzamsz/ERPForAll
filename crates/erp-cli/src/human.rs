@@ -2744,7 +2744,7 @@ fn catalog<'a>(
                         "ir.module.module.application is null for addon {name}"
                     ))
                 })?;
-            entries.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "label": column(1)?,
                 "version": column(2)?,
                 "state": state,
@@ -2759,7 +2759,11 @@ fn catalog<'a>(
                     .try_get::<_, Vec<String>>(10)
                     .map_err(|error| erp_fields::Error::db(error.to_string()).with_source(error))?,
                 "name": name,
-            }));
+            });
+            if let Some(icon) = catalog.package_icons.get(name.as_str()) {
+                entry["icon"] = icon.as_str().into();
+            }
+            entries.push(entry);
         }
         let value = serde_json::json!({"wire_major":1,"registry_version":env.registry().generation().to_string(),"addons":entries});
         let document: erp_views::wire::AddonCatalog =

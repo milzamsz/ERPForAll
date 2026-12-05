@@ -150,6 +150,20 @@ function stubRangeGeometry(): {set: (top: number) => void} {
   disposers.push(() => { if (before) proto.getBoundingClientRect = before; else delete proto.getBoundingClientRect; rects.clear(); });
   return {set: value => { top = value; }};
 }
+test("the format toolbar stays over selected text inside a scrolled fixed containing block", () => {
+  stubRangeGeometry();
+  const {editor} = setup(), toolbar = toolbarOf(editor.node);
+  const text = editor.editable.querySelector("p")!.firstChild!;
+  select(editor.editable, text, 0, text, 5);
+  const viewportLeft = parseFloat(toolbar.style.left), viewportTop = parseFloat(toolbar.style.top);
+  Object.defineProperty(toolbar, "offsetParent", {value: editor.node});
+  vi.spyOn(editor.node, "getBoundingClientRect").mockReturnValue(new DOMRect(25, -300, 500, 1000));
+  editor.node.scrollTop = 20;
+  window.dispatchEvent(new Event("scroll"));
+  expect(parseFloat(toolbar.style.left)).toBe(viewportLeft - 25);
+  expect(parseFloat(toolbar.style.top)).toBe(viewportTop + 320);
+});
+
 test("MUST 1: the toolbar comes back when the selection scrolls out of view and back", () => {
   const geometry = stubRangeGeometry(), {editor} = setup(), root = editor.editable, text = root.firstChild!.firstChild!, toolbar = toolbarOf(editor.node);
   select(root, text, 0, text, 5); expect(toolbar.hidden).toBe(false);

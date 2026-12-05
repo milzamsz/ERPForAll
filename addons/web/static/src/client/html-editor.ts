@@ -199,7 +199,15 @@ export function createHtmlEditor(options: HtmlEditorOptions): HtmlEditorHandle {
     surface.hidden = false;
     const spot = placeFloating(anchor, {width: surface.offsetWidth, height: surface.offsetHeight}, viewport());
     if (!spot) { surface.hidden = true; return; }
-    surface.style.left = `${spot.left}px`; surface.style.top = `${spot.top}px`; surface.dataset["side"] = spot.side;
+    // Filtered or transformed form sheets position fixed descendants relative to the sheet.
+    let {left, top} = spot;
+    const parent = surface.offsetParent;
+    if (parent instanceof HTMLElement) {
+      const bounds = parent.getBoundingClientRect();
+      left -= bounds.left + parent.clientLeft - parent.scrollLeft;
+      top -= bounds.top + parent.clientTop - parent.scrollTop;
+    }
+    surface.style.left = `${left}px`; surface.style.top = `${top}px`; surface.dataset["side"] = spot.side;
   };
   const closeSlash = (): void => {
     if (!slashOpen) return;

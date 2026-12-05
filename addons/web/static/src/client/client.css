@@ -120,7 +120,7 @@
   --highlight-text: #fff0c4;
   --toggle-thumb: #ffffff;
   --glass-bg: rgb(28 28 30 / 76%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass bar) */
-  --glass-bg-elevated: rgb(34 34 38 / 82%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass overlay) */
+  --glass-bg-elevated: rgb(34 34 38 / 94%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass overlay) */
   --glass-bg-subtle: rgb(22 22 24 / 76%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass secondary) */
   --glass-border: rgb(255 255 255 / 14%); /* ui-lint: allow raw-colour (iOS 26 dark glass rim) */
   --glass-hairline: rgb(255 255 255 / 9%); /* ui-lint: allow raw-colour (iOS 26 dark hairline divider) */
@@ -180,7 +180,7 @@
     --highlight-text: #fff0c4;
     --toggle-thumb: #ffffff;
     --glass-bg: rgb(28 28 30 / 76%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass bar) */
-    --glass-bg-elevated: rgb(34 34 38 / 82%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass overlay) */
+    --glass-bg-elevated: rgb(34 34 38 / 94%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass overlay) */
     --glass-bg-subtle: rgb(22 22 24 / 76%); /* ui-lint: allow raw-colour (iOS 26 soft dark glass secondary) */
     --glass-border: rgb(255 255 255 / 14%); /* ui-lint: allow raw-colour (iOS 26 dark glass rim) */
     --glass-hairline: rgb(255 255 255 / 9%); /* ui-lint: allow raw-colour (iOS 26 dark hairline divider) */
@@ -3387,7 +3387,7 @@ dialog, .client-block-feedback { box-shadow: var(--shadow-dialog); }
 .record-form:not(.settings-form) .field-label > span { color: var(--label); font-weight: 500; }
 @media (min-width: 641px) {
   .record-form:not(.settings-form) .form-group-grid:not(:has(> .form-group)) { grid-template-columns: repeat(var(--form-columns, 1), fit-content(var(--form-label-cap)) minmax(0, 1fr)); column-gap: 12px; }
-  .record-form:not(.settings-form) .form-group-grid:not(:has(> .form-group)) > .field-label:not(:has(textarea), .html-editor, .code-field, .form-title-field, .form-title-heading *) { grid-column: span 2; grid-template-columns: subgrid; column-gap: 12px; }
+  .record-form:not(.settings-form) .form-group-grid:not(:has(> .form-group)) > .field-label:not(:has(textarea), .html-field, .code-field, .form-title-field, .form-title-heading *) { grid-column: span 2; grid-template-columns: subgrid; column-gap: 12px; }
   /*
     A widget that keeps a wrapper around its row (async preference widgets until choices arrive, the monetary field for its
    currency) owns the same label/value tracks.
@@ -3622,7 +3622,7 @@ button.statusbar-step.is-passed:hover, button.statusbar-step:not(.is-current):ho
 /* The record menu keeps its 24px target; the negative block margin keeps it from making the name's row taller. */
 @media (min-width: 769px) { .control-panel-form:has(> .form-record-smart) .form-record-menus { margin-block: -3px; } }
 /* The HTML editor is one block across its group or tab: toolbar, content, status. It never takes the label and value columns. */
-.record-form:not(.settings-form) .html-editor.field-label { display: block; grid-column: 1 / -1; }
+.record-form:not(.settings-form) .html-field.field-label { display: block; grid-column: 1 / -1; }
 
 
 /*
@@ -9668,7 +9668,7 @@ select.styled-select::picker-icon { display: none; }
   }
   :root[data-theme="dark"][data-wallpaper]:not([data-office-theme]) {
     --glass-bg: rgb(28 28 30 / 72%); /* ui-lint: allow raw-colour (iOS 26 dark glass bar over wallpaper) */
-    --glass-bg-elevated: rgb(34 34 38 / 78%); /* ui-lint: allow raw-colour (iOS 26 dark glass panel over wallpaper) */
+    --glass-bg-elevated: rgb(34 34 38 / 94%); /* ui-lint: allow raw-colour (iOS 26 dark glass panel over wallpaper) */
     --glass-bg-subtle: rgb(22 22 24 / 70%); /* ui-lint: allow raw-colour (iOS 26 dark glass track over wallpaper) */
     --wallpaper-drawer-bg: rgb(28 28 30 / 72%); /* ui-lint: allow raw-colour (iOS 26 dark drawer frost) */
     --wallpaper-sheet-bg: rgb(28 28 30 / 86%); /* ui-lint: allow raw-colour (iOS 26 dark sheet frost) */
@@ -10790,7 +10790,7 @@ select.styled-select::picker-icon { display: none; }
   :root:not([data-office-theme]) main.login-screen > .login-card {
     max-width: 416px;
     padding: 36px 34px 32px;
-    background: rgb(255 255 255 / 72%); /* ui-lint: allow raw-colour (Apple Liquid Glass login card) */
+    background: var(--glass-bg-elevated);
     -webkit-backdrop-filter: blur(34px) saturate(195%);
     backdrop-filter: blur(34px) saturate(195%);
     border: 1px solid rgb(255 255 255 / 86%); /* ui-lint: allow raw-colour (Apple Liquid Glass login rim) */
@@ -10895,7 +10895,7 @@ select.styled-select::picker-icon { display: none; }
     box-shadow: 0 2px 10px rgb(0 0 0 / 4%), inset 0 1px 0 rgb(255 255 255 / 92%); /* ui-lint: allow raw-colour (iOS 26 capsule sheen) */
   }
   :root[data-theme="dark"]:not([data-office-theme]) :is(.search-form, .erp-search-view) {
-    background: rgb(38 38 42 / 74%); /* ui-lint: allow raw-colour (iOS 26 dark capsule search glass) */
+    background: var(--glass-bg-elevated);
     border-color: rgb(255 255 255 / 11%); /* ui-lint: allow raw-colour (iOS 26 dark capsule border) */
     box-shadow: 0 2px 12px rgb(0 0 0 / 28%), inset 0 1px 0 rgb(255 255 255 / 14%); /* ui-lint: allow raw-colour (iOS 26 dark capsule sheen) */
   }

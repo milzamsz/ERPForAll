@@ -1122,6 +1122,44 @@ impl SaleOrderLine {
         crate::invoice_lineage::quantities(this, tx).await
     }
 
+    /// Net posted customer invoice subtotals, including signed credits, in each sales line's
+    /// order currency. Addons can contribute external billing evidence at this same grain.
+    #[method]
+    async fn _prepare_untaxed_amount_invoiced(
+        this: &RecordSet<SaleOrderLine>,
+        tx: &mut Transaction,
+    ) -> Result<BTreeMap<RecId, Decimal>> {
+        this.as_records()
+            .check_access(tx, erp_sdk::Operation::Read)
+            .await?;
+        let rows = tx.query(
+            "SELECT k.sale_line_id::int8, COALESCE(SUM(CASE m.move_type WHEN 'out_refund' THEN -i.price_subtotal ELSE i.price_subtotal END), 0),
+                    BOOL_OR(i.price_subtotal IS NULL AND i.amount_currency IS DISTINCT FROM 0)
+               FROM sale_invoice_item k JOIN account_move_line i ON i.id=k.invoice_item_id
+               JOIN account_move m ON m.id=i.move_id
+              WHERE k.sale_line_id=ANY($1) AND i.display_type='product' AND m.state='posted' AND m.move_type IN ('out_invoice','out_refund')
+              GROUP BY k.sale_line_id", &[&this.ids()]
+        ).await?;
+        let mut amounts = BTreeMap::new();
+        for row in rows {
+            let id: i64 = row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+            if row
+                .try_get::<_, bool>(2)
+                .map_err(|e| Error::db(e.to_string()))?
+            {
+                return Err(Error::invariant(format!(
+                    "A posted invoice item of sales line {id} has no untaxed amount."
+                )));
+            }
+            let amount: Decimal = row.try_get(1).map_err(|e| Error::db(e.to_string()))?;
+            amounts.insert(
+                RecId::from_real(id).ok_or_else(|| Error::invariant("Invalid sales line id."))?,
+                amount,
+            );
+        }
+        Ok(amounts)
+    }
+
     /// The lines that may be invoiced without the others: all of
     /// them in `sale`; the discount, delivery and reward addons take theirs out.
     #[method]

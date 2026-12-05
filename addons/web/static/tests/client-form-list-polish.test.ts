@@ -16,6 +16,15 @@ const rulesFor = (selector: string, required = true): string[] => {
 };
 const last = (selector: string): string => lastRule(clientCss, selector, { media: "any" }).body;
 
+test("rich text fields span their group and keep the editor out of the label column", () => {
+  const group = ".record-form:not(.settings-form) .form-group-grid:not(:has(> .form-group))";
+  const ordinaryField = ".field-label:not(:has(textarea), .html-field, .code-field, .form-title-field, .form-title-heading *)";
+  expect(last(`${group} > ${ordinaryField}`)).toContain("grid-template-columns: subgrid");
+  const richTextField = last(".record-form:not(.settings-form) .html-field.field-label");
+  expect(richTextField).toContain("display: block");
+  expect(richTextField).toContain("grid-column: 1 / -1");
+});
+
 test("a read-only boolean toggle keeps a visible track, off and on", () => {
   expect(last(".field-readonly input[type=checkbox].boolean-toggle")).toMatch(/background:\s*var\(--input-line\)\s*!important/);
   expect(last(".field-readonly input[type=checkbox].boolean-toggle:checked")).toMatch(/background:\s*var\(--accent\)\s*!important/);

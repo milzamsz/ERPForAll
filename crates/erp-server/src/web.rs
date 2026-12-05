@@ -1558,7 +1558,10 @@ impl WebApp {
                 .await?;
                 self.verify_csrf(headers, required(&fields, "csrf_token")?)
                     .await?;
-                if required(&fields, "db")? != self.config.database() {
+                if fields
+                    .get("db")
+                    .is_some_and(|db| db != self.config.database())
+                {
                     return Err(bad("Database not found."));
                 }
                 let destination = self.redirect(fields.get("redirect").map(String::as_str))?;
@@ -2492,7 +2495,6 @@ impl WebApp {
         };
         let mut dto = LoginPage::new(
             signer.csrf(&prefs, now()?).map_err(|_| internal())?,
-            self.config.database().to_owned(),
             destination,
             error,
         );
@@ -2774,6 +2776,11 @@ impl PageClass {
     }
 }
 
+/// Exclude private ERP documents from crawler indexes.
+fn prevent_indexing(headers: &mut HeaderMap) {
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+}
+
 /// The `shell`/`login` class headers of a served document (threat model §13) with policy `csp`.
 fn class_headers(mut result: Response, csp: &str, class: PageClass) -> HttpResult<Response> {
     let headers = result.headers_mut();
@@ -2782,6 +2789,7 @@ fn class_headers(mut result: Response, csp: &str, class: PageClass) -> HttpResul
         HeaderValue::from_str(csp).map_err(|_| internal())?,
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    prevent_indexing(headers);
     headers.insert(header::REFERRER_POLICY, class.referrer_policy());
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(result)
@@ -2915,6 +2923,7 @@ fn finish_response(
         result
             .headers_mut()
             .insert(header::CONTENT_SECURITY_POLICY, ERROR_CSP.clone());
+        prevent_indexing(result.headers_mut());
         if let Some(reference) = reference {
             result.extensions_mut().insert(ErrorReference(reference));
         }
@@ -3950,6 +3959,7 @@ mod tests {
         let page = finish_response(raw, true, PageBrand::default);
         assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(page.headers()[header::RETRY_AFTER], "5");
+        assert_eq!(page.headers()["x-robots-tag"], "noindex");
         assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
         assert!(
             page.headers()[header::CONTENT_TYPE]
@@ -3977,6 +3987,7 @@ mod tests {
         );
         assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(api.headers()[header::CONTENT_TYPE], "application/json");
+        assert!(!api.headers().contains_key("x-robots-tag"));
         assert_eq!(
             to_bytes(api.into_body(), 4096).await.unwrap().as_ref(),
             b"{\"error\":\"expired\"}"

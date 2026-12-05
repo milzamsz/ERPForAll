@@ -4194,7 +4194,7 @@ test("a list-only action has no open cell, no New button and no row navigation",
   expect(root.querySelector(".notification-danger, .client-notification[data-level=danger]")).toBeNull();
 });
 
-test("a sidebar menu pointing to a target=new window action opens its wizard dialog without leaving the current page", async () => {
+test("a menu wizard stays above the list until its button opens the result record", async () => {
   history.replaceState(null, "", "/erp/action-20?menu=11");
   const wizardDescription = {
     ...description,
@@ -4207,8 +4207,10 @@ test("a sidebar menu pointing to a target=new window action opens its wizard dia
       renderer: "web.form",
       root: 0,
       nodes: [
-        { kind: "form", record_mode: "record", children: [1] },
-        { kind: "field", force_save: false, field: { model: "test.wizard", name: "name" }, widget: "char", options: {}, modifiers: { readonly: null, required: null, invisible: null }, label: "Name" }
+        { kind: "form", record_mode: "record", children: [1, 2] },
+        { kind: "field", force_save: false, field: { model: "test.wizard", name: "name" }, widget: "char", options: {}, modifiers: { readonly: null, required: null, invisible: null }, label: "Name" },
+        { kind: "footer", children: [3] },
+        { kind: "button", button_type: "object", name: "submit", label: "Submit", variant: "primary", confirm: null, modifiers: { readonly: null, required: null, invisible: null } }
       ]
     }],
   };
@@ -4227,10 +4229,16 @@ test("a sidebar menu pointing to a target=new window action opens its wizard dia
         ? (Array.isArray(body["ids"]) && body["ids"][0] === 25
             ? actionMetadata(path, { wire_major: 1, id: 25, name: "Submit Lead", model: "test.wizard", target: "new", views: [{ id: 1, type: "form" }], domain: null, context: null }, wizardDescription)
             : actionMetadata(path, { wire_major: 1, id: 20, name: "Leads", model: "test.note", target: "current", views: [{ id: 2, type: "list" }, { id: 1, type: "form" }], domain: null, context: null }, description))
-      : path.endsWith("get_views") ? wizardDescription
+      : path.endsWith("get_views") ? (path.includes("test.wizard/") ? wizardDescription : description)
+      : path.endsWith("erp_normalize_action_result") && body["result"] === "submitted"
+        ? { wire_major: 1, result: { kind: "current_window", name: "Submitted lead", model: "test.note", res_id: 51, views: [{ id: 1, type: "form" }], domain: [["id", "=", 51]], context: {} } }
       : path.endsWith("erp_normalize_action_result")
         ? { wire_major: 1, result: { kind: "window", name: "Submit Lead", model: "test.wizard", res_id: null, views: [{ id: 1, type: "form" }], context: {} } }
-      : path.endsWith("default_get") ? { name: "" }
+      : path.endsWith("default_get") ? { name: "New lead" }
+      : path.endsWith("onchange") ? { value: {} }
+      : path.endsWith("web_save") ? [{ id: 40, name: "New lead" }]
+      : path.endsWith("/submit") ? "submitted"
+      : path.endsWith("web_read") ? [{ id: 51, name: "Submitted lead" }]
       : path.endsWith("web_search_read") ? { length: 1, records: [{ id: 5, name: "Existing Lead" }] }
       : [];
     return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
@@ -4242,12 +4250,19 @@ test("a sidebar menu pointing to a target=new window action opens its wizard dia
   const submitItem = [...root.querySelectorAll<HTMLElement>("button, a")].find(node => node.textContent?.trim() === "Submit Lead");
   expect(submitItem).toBeDefined();
   submitItem!.click();
-  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Submit Lead");
+  const submit = await vi.waitFor(() => {
+    const button = document.querySelector<HTMLButtonElement>('.wizard-dialog [data-focus-key="button:submit"]');
+    expect(button).not.toBeNull();
+    return button!;
+  });
+  expect(document.querySelector(".wizard-dialog")?.textContent).toContain("Submit Lead");
   expect(entryUrl().pathname).toBe("/erp/action-20");
   expect(root.querySelector("table[aria-label=Records] tbody tr")?.textContent).toContain("Existing Lead");
   expect(root.querySelector(".notification-danger, .client-notification[data-level=danger]")).toBeNull();
-  await new Promise(resolve => setTimeout(resolve, 20));
+  submit.click();
+  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.value).toBe("Submitted lead"));
+  expect(document.querySelector(".wizard-dialog")).toBeNull();
+  expect(entryUrl().searchParams.get("method_action")).not.toBeNull();
 });
 
 test("Control+C on Mac opens New from the list and dirty form shortcuts are anchored to their buttons", async () => {

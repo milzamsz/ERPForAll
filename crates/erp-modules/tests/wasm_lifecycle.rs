@@ -1734,7 +1734,7 @@ async fn a_dev_folder_with_a_wasm_section_is_never_installed_natively_and_the_pa
     let (w, addons) = world().await;
     addons.add(
         "wlife",
-        "name = 'WLife'\ndepends = ['nat']\n[wasm]\nsdk_version = '1.0'\n",
+        "name = 'WLife'\nicon = 'lucide:book'\ndepends = ['nat']\n[wasm]\nsdk_version = '1.0'\n",
     );
     w.system.with_index(|index| index.invalidate_cache());
 
@@ -1750,6 +1750,7 @@ async fn a_dev_folder_with_a_wasm_section_is_never_installed_natively_and_the_pa
     );
     let catalog = w.system.human_catalog().await.unwrap();
     assert!(catalog.offered.iter().all(|m| m.name().as_str() != "wlife"));
+    assert!(!catalog.package_icons.contains_key("wlife"));
     let refused = catalog
         .refused
         .iter()
@@ -1772,12 +1773,25 @@ async fn a_dev_folder_with_a_wasm_section_is_never_installed_natively_and_the_pa
     );
 
     // the package of the same name installs normally and is what runs
+    let mut writer = ErpAddonPackageWriter::new();
+    let manifest = manifest_text("wlife", "1.0.0", &["nat"], &[]);
+    writer.add_file(
+        "manifest.toml",
+        format!("icon = 'lucide:library'\n{manifest}"),
+    );
+    writer.add_file(
+        "wasm/wlife.wasm",
+        describe("wlife", &["nat"], MODEL, &["note"], &["shout"]),
+    );
     let outcome = w
         .life
-        .install(&su(&w.orm), consent(&wlife("1.0.0", &["note"])))
+        .install(&su(&w.orm), consent(&writer.build_zip().unwrap()))
         .await
         .unwrap();
     committed_ref(&outcome);
+    let catalog = w.system.human_catalog().await.unwrap();
+    assert_eq!(catalog.package_icons[&n("wlife")], "lucide:library");
+    assert!(catalog.offered.iter().all(|m| m.name().as_str() != "wlife"));
     assert_eq!(
         shout(&outcome.orm, "hi").await.unwrap(),
         expected_shout("hi")

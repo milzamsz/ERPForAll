@@ -191,14 +191,29 @@ export async function loadDatabaseTheme(
   }
 }
 
-/**
- *  attribute); `light` and `dark` set the explicit `data-theme` that client.css already honours.
- *  `false` is a row that holds no value (also `system`). Any other value is a server fault and fails loudly.
- */
-export function applyColorScheme(value: unknown): void {
-  if (value === "system" || value === false) delete document.documentElement.dataset["theme"];
-  else if (value === "light" || value === "dark") document.documentElement.dataset["theme"] = value;
-  else throw new ClientError("server", "Invalid colour scheme.");
+let stopWatchingDevice: (() => void) | undefined;
+
+/** Apply the effective scheme to every surface, including those styled by data-theme selectors. */
+export function applyColorScheme(value: unknown, doc: Document = document): void {
+  if (value !== "system" && value !== false && value !== "light" && value !== "dark") {
+    throw new ClientError("server", "Invalid colour scheme.");
+  }
+  stopWatchingDevice?.();
+  stopWatchingDevice = undefined;
+  const root = doc.documentElement;
+  if (value === "light" || value === "dark") {
+    root.dataset["theme"] = value;
+    return;
+  }
+  const device = doc.defaultView?.matchMedia?.("(prefers-color-scheme: dark)");
+  if (!device) {
+    delete root.dataset["theme"];
+    return;
+  }
+  const sync = (): void => { root.dataset["theme"] = device.matches ? "dark" : "light"; };
+  sync();
+  device.addEventListener("change", sync);
+  stopWatchingDevice = () => device.removeEventListener("change", sync);
 }
 
 /** Read the signed-in user's own `res.users.color_scheme` and apply it. */

@@ -885,3 +885,6 @@ mod invoiced_history;
 mod completed_receipts;
 #[path = "invoice_salesperson/received_purchase.rs"]
 mod received_purchase;
+
+#[path = "invoice_salesperson/sales_dashboard.rs"]
+mod sales_dashboard;

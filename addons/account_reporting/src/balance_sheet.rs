@@ -23,14 +23,14 @@ async fn admit(cx: &mut ReportCx<'_>, options: &Options) -> Result<()> {
             ["date", "<=", format!("{y:04}-{m:02}-{d:02}")],
             ["account_id", "!=", false]
         ]);
-        let off = Domain::from_json(&source)?
-            & Domain::from_json(&json!([["account_id.account_type", "=", "off_balance"]]))?;
-        // Both sides are searches under the reader's ACLs/record rules. Never use any!
-        // (the bypassing operator), nor SQL over globally visible counterpart rows.
+        let ordinary = Domain::from_json(&source)?
+            & Domain::from_json(&json!([["account_id.account_type", "!=", "off_balance"]]))?;
+        // Start with the off-balance leg. Ordinary entries then need no counterpart lookup.
+        // Both legs and their common move remain subject to the reader's record rules.
         let mixed = Domain::from_json(&source)?
             & Domain::from_json(&json!([
-                ["account_id.account_type", "!=", "off_balance"],
-                ["move_id", "any", [["line_ids", "any", off.to_json()?]]]
+                ["account_id.account_type", "=", "off_balance"],
+                ["move_id", "any", [["line_ids", "any", ordinary.to_json()?]]]
             ]))?;
         if items.search_count(cx.tx(), &mixed, Some(1)).await? != 0 {
             return Err(Error::validation(

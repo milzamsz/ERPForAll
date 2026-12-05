@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { loadDatabaseTheme, officeShell, type ThemeEntry } from "../src/client/theme.js";
 import { RpcClient } from "../src/client/transport.js";
+import { contrastOnLayers } from "../../../../web/scripts/browser-office-measurements.mjs";
 import { hasRule, lastRule, rulesOf } from "./support/stylesheet.js";
 
 function defaultTheme(state: "active" | "installed" = "installed"): ThemeEntry {
@@ -295,6 +296,21 @@ test("default theme defines complete Apple Glass tokens in light, dark and syste
   }
   expect(rootBodies).toMatch(/--glass-blur:/);
   expect(rootBodies).toMatch(/--glass-blur-heavy:/);
+});
+
+test("dark search and filter text stays readable over the brightest wallpaper", () => {
+  const dark = ':root[data-theme="dark"]';
+  const palette = lastRule(clientCss, dark).body;
+  const muted = /--muted:\s*([^;]+);/.exec(palette)![1]!;
+  const wallpaper = lastRule(clientCss, dark + '[data-wallpaper]:not([data-office-theme])', { media: "any" });
+  const search = lastRule(clientCss, dark + ':not([data-office-theme]) :is(.search-form, .erp-search-view)', { media: "any" });
+  expect(search.body).toMatch(/background:\s*var\(--glass-bg-elevated\)/);
+  for (const declarations of [palette, wallpaper.body]) {
+    const surface = /--glass-bg-elevated:\s*([^;]+);/.exec(declarations)![1]!;
+    const sample = document.createElement("div");
+    sample.style.backgroundColor = surface;
+    expect(contrastOnLayers(muted, [sample.style.backgroundColor, "#ffffff"]).ratio).toBeGreaterThanOrEqual(4.5);
+  }
 });
 
 test("Apple Glass chrome is scoped to the default theme and keeps fixed overlays untrapped", () => {

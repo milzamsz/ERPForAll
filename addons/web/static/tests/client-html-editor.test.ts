@@ -33,6 +33,17 @@ function failure(job: () => unknown, message: string, kind: ClientError["kind"] 
 // visibility and coarse-pointer presentation are supplemental root-run browser evidence:
 // These jsdom events exercise command routing; they do not emulate browser arrow-key defaults.
 /// (partial: jsdom command routing with synthetic events; native selection, rendering and pointer proof is the Chromium driver's)
+test.each([["bold", "font-weight:700"], ["italic", "font-style:italic"]])("toggles imported %s on selected text while preserving other typography", (mark, declaration) => {
+  const style = `font-size:11pt;${declaration}`;
+  const {editor} = setup(`<p><span style="${style}">ABC</span></p>`);
+  const text = editor.editable.querySelector("span")!.firstChild!;
+  select(editor.editable, text, 1, text, 2);
+  const button = command(editor.node, mark);
+  expect(button.getAttribute("aria-pressed")).toBe("true");
+  button.click();
+  expect(editor.exportHtml()).toBe(`<p><span style="${style}">A</span><span style="font-size:11pt">B</span><span style="${style}">C</span></p>`);
+});
+
 test("HTML editing journey inserts text and formats only the active pointer or keyboard selection", () => {
   const {editor,change}=setup(),root=editor.editable,text=root.firstChild!.firstChild! as Text;
   select(root,text,text.length);root.dispatchEvent(new InputEvent("beforeinput",{bubbles:true,cancelable:true,inputType:"insertText",data:"!"}));

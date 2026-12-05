@@ -44,7 +44,7 @@ function headings(root: ParentNode = document): string[] { return [...root.query
 const targetRules = new Set(["landmark-main-is-top-level", "landmark-no-duplicate-main", "landmark-unique", "empty-table-header", "page-has-heading-one", "heading-order"]);
 
 test("boot normalizes the server mount before login; one top-level main and one h1 remain", async () => {
-  page("erp-login", { csrf: "fixture", database: "fixture", redirect: "/erp", error: null });
+  page("erp-login", { csrf: "fixture", redirect: "/erp", error: null });
   await boot();
   const host = document.getElementById("erp-root")!; mountedHost = host;
   expect(host.tagName).toBe("DIV"); expect(host.dataset["retained"]).toBe("yes");
@@ -55,7 +55,7 @@ test("boot normalizes the server mount before login; one top-level main and one 
   expect(report.violations.filter(v => targetRules.has(v.id))).toEqual([]);
 });
 test("boot keeps a neutral mount and renders a semantic error page for invalid data", async () => {
-  const root = page("erp-login", { csrf: "fixture", database: "fixture", redirect: "//invalid", error: null });
+  const root = page("erp-login", { csrf: "fixture", redirect: "//invalid", error: null });
   const neutral = document.createElement("div"); neutral.id = root.id; root.replaceWith(neutral);
   await boot();
   expect(document.getElementById("erp-root")).toBe(neutral);
@@ -63,7 +63,7 @@ test("boot keeps a neutral mount and renders a semantic error page for invalid d
   expect(document.querySelector('[role="alert"]')?.textContent).toBe("Invalid sign-in redirect.");
 });
 test("the configured external provider offers a normal browser sign-in and an explicit account link", async () => {
-  page("erp-login", { csrf: "fixture", database: "fixture", redirect: "/erp", error: null,
+  page("erp-login", { csrf: "fixture", redirect: "/erp", error: null,
     external_label: "Company Identity", can_link_external: true });
   const fetch = vi.fn(async (_url: string, _options: RequestInit) => new Response(null, { status: 403 }));
   vi.stubGlobal("fetch", fetch);

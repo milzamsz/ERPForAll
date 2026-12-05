@@ -14,6 +14,25 @@ function record(file: string, id: string): Element {
   return node;
 }
 
+test("the ticket form edits named portal contacts through the grant model's views", () => {
+  const file = "helpdesk/views/tickets.xml";
+  const page = record(file, "view_ticket_form").querySelector('page[name="portal_contacts"]')!;
+  expect(page.getAttribute("groups")).toBe("helpdesk.group_helpdesk_manager");
+  const field = page.querySelector('field[name="portal_contact_ids"]')!;
+  expect(field.children).toHaveLength(0);
+  expect(field.getAttribute("invisible")).toBe("not portal_named_only");
+  for (const kind of ["list", "form"]) {
+    const id = `view_ticket_contact_${kind}`;
+    expect(field.getAttribute("context")).toContain(`'${kind}_view_ref':'helpdesk.${id}'`);
+    const view = record(file, id);
+    expect(view.querySelector('field[name="model"]')?.textContent).toBe("helpdesk.portal.ticket.grant");
+    expect(view.querySelector(kind)?.hasAttribute("editable")).toBe(false);
+    expect(Array.from(view.querySelectorAll(`${kind} field`), node => node.getAttribute("name"))).toEqual([
+      "contact_id", "listed", "can_reply", "can_reopen", "can_rate",
+    ]);
+  }
+});
+
 test("transfers, stock moves and journal entries expose their linked documents only to Accounting", () => {
   const file = "valuation/views/ledger_views.xml";
   for (const [view, parent, action, field, label] of [
@@ -111,12 +130,20 @@ test("Employees lands on the workforce dashboard and keeps legacy window actions
   }
 });
 
-test("Sales Overview leaves its team card passive and delegates navigation to the dashboard controls", () => {
+test("Sales Overview opens this month first and offers an all-periods card with its own drill-down", () => {
   const file = "sale/views/sale_analysis_views.xml";
-  const viewId = record(file, "action_sale_teams_dashboard").querySelector('[name="view_id"]')!.getAttribute("ref")!;
-  const board = record(file, viewId).querySelector("kanban")!;
-  expect(board.getAttribute("can_open")).toBe("0");
-  expect(board.querySelector('field[name="sale_dashboard_card"][widget="dashboard_card"]')).not.toBeNull();
+  const menus = new DOMParser().parseFromString(readFileSync(join(addons, "sale/views/sale_menus.xml"), "utf8"), "application/xml");
+  const choices = [...menus.querySelectorAll("#menu_sale_teams_dashboard > menuitem")];
+  expect(choices.map(choice => choice.getAttribute("name"))).toEqual(["This Month", "All Periods"]);
+  for (const [index, choice] of choices.entries()) {
+    const action = record(file, choice.getAttribute("action")!);
+    expect(action.querySelector('[name="name"]')!.textContent).toContain(choice.getAttribute("name"));
+    const viewId = action.querySelector('[name="view_id"]')!.getAttribute("ref")!;
+    const board = record(file, viewId).querySelector("kanban")!;
+    expect(board.getAttribute("can_open")).toBe("0");
+    const field = index === 0 ? "sale_dashboard_card" : "sale_dashboard_all_periods_card";
+    expect(board.querySelector(`field[name="${field}"][widget="dashboard_card"]`)).not.toBeNull();
+  }
 });
 
 test("Sales and Purchase worklists use visible search defaults that leave every state accessible when cleared", () => {

@@ -32,7 +32,7 @@ export function htmlEditorLimits(overrides?: Partial<HtmlEditorLimits>): Readonl
   return Object.freeze(result);
 }
 
-const vocabulary = new Set(["p", "div", "br", "strong", "b", "em", "i", "u", "s", "blockquote", "pre", "code", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6"]);
+const vocabulary = new Set(["p", "div", "br", "strong", "b", "em", "i", "u", "s", "blockquote", "pre", "code", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "span"]);
 const active = new Set(["script", "style", "iframe", "frame", "frameset", "object", "embed", "applet", "template", "title", "noscript", "form", "input", "button", "select", "textarea", "option", "link", "meta", "base", "img", "audio", "video", "source", "track", "canvas"]);
 const placeholders = new WeakSet<Node>();
 const transient = new WeakSet<Node>();
@@ -44,6 +44,17 @@ export function markHtmlEditorPlaceholder(node: Node): void { placeholders.add(n
 export function markHtmlEditorTransient(node: Node): void { transient.add(node); }
 
 const tableTags = new Set(["table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td"]);
+
+// Stored notes may carry inline typography. Only literal text-formatting values may go live.
+const textStyles = [
+  /^font-size\s*:\s*\d{1,3}(?:\.\d{1,2})?(?:pt|px|em|rem|%)$/i,
+  /^font-weight\s*:\s*(?:bold|[6-9]00)$/i,
+  /^font-style\s*:\s*italic$/i,
+  /^(?:background-color|color)\s*:\s*(?:transparent|#[\da-f]{3}|#[\da-f]{6})$/i,
+];
+function isTextStyle(value: string): boolean {
+  return value.length <= 512 && value.split(";").map(part => part.trim()).every(part => !part || textStyles.some(rule => rule.test(part)));
+}
 
 type Mode = "initial" | "paste" | "export" | "preview";
 function unsupported(mode: Mode): never {
@@ -89,7 +100,8 @@ function reconstruct(document: Document, source: Node, limits: HtmlEditorLimits,
     }
     const element = node as Element;
     const name = element.localName;
-    const known = vocabulary.has(name) || (mode === "preview" && tableTags.has(name));
+    const inlineSpan = strict && name === "span";
+    const known = (name === "span" ? inlineSpan : vocabulary.has(name)) || (mode === "preview" && tableTags.has(name));
     if (element.namespaceURI !== "http://www.w3.org/1999/xhtml" || !known) {
       if (strict) unsupported(mode);
       simplified = true;
@@ -99,8 +111,13 @@ function reconstruct(document: Document, source: Node, limits: HtmlEditorLimits,
       }
       continue;
     }
+    let style: string | undefined;
     for (const attribute of element.attributes) {
       if (mode === "export" && transient.has(node) && transientAttributes.has(attribute.name) && attribute.namespaceURI === null) continue;
+      if (inlineSpan && attribute.namespaceURI === null && attribute.name === "style" && isTextStyle(attribute.value)) {
+        style = attribute.value;
+        continue;
+      }
       if (strict) unsupported(mode);
       simplified = true;
     }
@@ -108,6 +125,10 @@ function reconstruct(document: Document, source: Node, limits: HtmlEditorLimits,
     const canonical = name === "b" ? "strong" : name === "i" ? "em" : name;
     charge(canonical === "br" ? "<br>" : `<${canonical}></${canonical}>`);
     const copy = document.createElement(canonical);
+    if (style !== undefined) {
+      charge(` style="${style}"`);
+      copy.setAttribute("style", style);
+    }
     parent.appendChild(copy);
     if (node.firstChild !== null) stack.push({ node: node.firstChild, parent: copy, depth: depth + 1 });
   }
@@ -129,9 +150,10 @@ function serialize(fragment: DocumentFragment): string {
     }
     const element = node as Element;
     const name = element.localName;
-    if (!["p", "div", "br"].includes(name)) scaffolding = false;
+    if (!["p", "div", "br", "span"].includes(name)) scaffolding = false;
     if (close) { chunks.push(`</${name}>`); continue; }
-    chunks.push(`<${name}>`);
+    const style = element.getAttribute("style"); // Only validated typography on a reconstructed span.
+    chunks.push(style === null ? `<${name}>` : `<${name} style="${style}">`);
     if (name === "br") continue;
     // The HTML parser drops one line feed right after <pre>; write it back so reading is stable.
     if (name === "pre" && node.firstChild?.nodeType === 3 && node.firstChild.nodeValue?.startsWith("\n")) chunks.push("\n");
@@ -172,10 +194,17 @@ export function admitHtml(document: Document, source: unknown, limits: HtmlEdito
   // Fragment parsing can discard document wrappers, declarations and unmatched closing tags.
   // Record unsupported raw tokens before parsing so initial admission cannot silently lose them.
   let omittedMarkup = /<!doctype\b/i.test(source);
+  const spanStyleAttribute = /[\t\n\f\r ]+style[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"<>]*"|'[^'<>]*')[\t\n\f\r ]*>/iy;
   // EOF terminates a token too: each suffix is consumed once, including malformed unfinished tags.
   for (const token of source.matchAll(/<\/?([a-zA-Z][^\t\n\f\r />]*)(?=[\t\n\f\r />]|$)/g)) {
-    if (!vocabulary.has(token[1]!.toLowerCase())) omittedMarkup = true;
+    const name = token[1]!.toLowerCase();
+    const inlineSpan = mode === "initial" && name === "span";
+    if (!vocabulary.has(name) || (name === "span" && !inlineSpan)) omittedMarkup = true;
     let cursor = token.index + token[0].length;
+    if (inlineSpan && !token[0].startsWith("</")) {
+      spanStyleAttribute.lastIndex = cursor;
+      if (spanStyleAttribute.test(source)) continue;
+    }
     while (cursor < source.length && /[\t\n\f\r /]/.test(source[cursor]!)) cursor++;
     if (cursor < source.length && source[cursor] !== ">") omittedMarkup = true;
   }

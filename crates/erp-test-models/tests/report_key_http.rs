@@ -448,6 +448,7 @@ async fn the_html_preview_stays_with_the_browser_session() {
     );
     let (response, body) = f.send(f.get(&html, 2).header("cookie", &f.session)).await;
     assert_eq!(response.status(), StatusCode::OK, "{body}");
+    assert_eq!(response.headers()["x-robots-tag"], "noindex");
     assert_eq!(body, format!("%PDF Html uid={}", f.owner_uid));
     // without either credential the route asks for a session, as before
     let (response, _) = f.send(f.get(&f.card(f.visible), 3)).await;

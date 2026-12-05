@@ -18,6 +18,7 @@ import type { LoginPage as Login } from "../generated/human-ui.js";
 import { prepareClientMount } from "./mount-point.js";
 import { productName } from "./product-name.js";
 import { isPortalBootstrap, PortalApp } from "./portal-shell.js";
+import { applyColorScheme } from "./theme.js";
 import { initWorkspaceWallpaper } from "./wallpaper.js";
 class LoginPage extends Component<{ page: Login; productName: string }> {
   static override template = "web.HumanLogin";
@@ -70,6 +71,7 @@ class Shell extends Component<{ host: HTMLElement; bootstrap: unknown }> {
   }
 }
 export async function boot(documentRoot: Document = document): Promise<void> {
+  if (!documentRoot.documentElement.hasAttribute("data-theme")) applyColorScheme("system", documentRoot);
   initWorkspaceWallpaper(documentRoot.documentElement);
   configureClientTemplates(templates);
   const host = prepareClientMount(documentRoot);
@@ -84,7 +86,7 @@ export async function boot(documentRoot: Document = document): Promise<void> {
       if (!redirect.startsWith("/") || redirect.startsWith("//")) throw new Error("Invalid sign-in redirect.");
       const target = new URL(redirect, window.location.origin);
       if (target.origin !== window.location.origin) throw new Error("Invalid sign-in redirect origin.");
-      const page: Login = { csrf: text(data["csrf"], "CSRF token"), database: text(data["database"], "database"), redirect, error: data["error"] === null ? null : text(data["error"], "login error") };
+      const page: Login = { csrf: text(data["csrf"], "CSRF token"), redirect, error: data["error"] === null ? null : text(data["error"], "login error") };
       const externalLabel = data["external_label"], canLink = data["can_link_external"];
       if (externalLabel !== undefined) page.external_label = text(externalLabel, "external sign-in provider");
       if (canLink !== undefined) {

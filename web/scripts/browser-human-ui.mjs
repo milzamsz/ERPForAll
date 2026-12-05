@@ -416,7 +416,7 @@ const writes = [], calls = [], searchDomains = [], pageReads = [], groupDomains 
 const kanbanRecords = () => pivotRecords.map((record, index) => ({ id: index + 1, name: index === 4 ? note : ["Harbour survey", "River log", "Night market", "Tide tables", "", "Lighthouse keeper", "Salt flats"][index], ...record }));
 let rejectNextCount = false;
 function html(login) {
-  const data = login ? { csrf: "fixture-not-a-real-token", database: "fixture", redirect: "/erp", error: "<img src=x onerror=alert(1)>" } : bootstrap;
+  const data = login ? { csrf: "fixture-not-a-real-token", redirect: "/erp", error: "<img src=x onerror=alert(1)>" } : bootstrap;
   return `<!doctype html><html lang="en"${theme.startsWith("auto-") ? "" : ` data-theme="${theme}"`}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/erp/assets/${css.path}"><title>Compiled client rendering fixture</title></head><body><div id="erp-root"></div><script type="application/json" id="${login ? "erp-login" : "erp-bootstrap"}">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script><script type="module" src="/erp/assets/${js.path}"></script></body></html>`;
 }
 const server = createServer(async (request, response) => {
@@ -1835,6 +1835,7 @@ try {
   assert.equal(await evaluate('document.querySelector("input[name=csrf_token]").value'), "fixture-not-a-real-token");
   // Native autofocus runs after input connection; retain the exact expected-focus assertion.
   await wait('document.activeElement.id === "login-name"');
+  assert.equal(await evaluate('document.querySelector("input[name=db]")'), null);
   assert.equal(await evaluate('document.activeElement.id'),"login-name","the login error view keeps keyboard focus on the login input");
   assert.equal(await evaluate('document.querySelector(".login-error")?.getAttribute("role")'),"alert","login failure is announced");
   await shot("fixture-login-desktop", 1440, 900); await shot("fixture-login-mobile", 390, 844);

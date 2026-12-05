@@ -1,7 +1,7 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { renderFormLayout } from "../src/client/form-layout.js";
 import type { Node } from "../src/client/metadata.js";
 import { applyColorScheme, loadUserColorScheme } from "../src/client/theme.js";
@@ -49,13 +49,34 @@ test("without the profile rule the title block has no avatar and no row icons", 
 });
 
 /// (partial: the client applies the saved scheme to the document)
-test("system leaves the document to the device, light and dark set data-theme, anything else is refused", () => {
-  applyColorScheme("dark"); expect(document.documentElement.dataset["theme"]).toBe("dark");
-  applyColorScheme("light"); expect(document.documentElement.dataset["theme"]).toBe("light");
-  applyColorScheme("system"); expect(document.documentElement.dataset["theme"]).toBeUndefined();
-  expect(() => applyColorScheme("sepia")).toThrow("Invalid colour scheme.");
-  applyColorScheme("dark"); applyColorScheme(false); expect(document.documentElement.dataset["theme"]).toBeUndefined();
-  expect(() => applyColorScheme(null)).toThrow("Invalid colour scheme.");
+test("system follows live device changes until an explicit scheme is selected", () => {
+  const device = Object.assign(new EventTarget(), { matches: true });
+  const matchMedia = vi.fn(() => device);
+  vi.stubGlobal("matchMedia", matchMedia);
+  try {
+    applyColorScheme("system");
+    expect(matchMedia).toHaveBeenCalledWith("(prefers-color-scheme: dark)");
+    expect(document.documentElement.dataset["theme"]).toBe("dark");
+    device.matches = false;
+    device.dispatchEvent(new Event("change"));
+    expect(document.documentElement.dataset["theme"]).toBe("light");
+
+    applyColorScheme("dark");
+    device.dispatchEvent(new Event("change"));
+    expect(document.documentElement.dataset["theme"]).toBe("dark");
+    applyColorScheme(false);
+    expect(document.documentElement.dataset["theme"]).toBe("light");
+    expect(() => applyColorScheme("sepia")).toThrow("Invalid colour scheme.");
+    expect(() => applyColorScheme(null)).toThrow("Invalid colour scheme.");
+    device.matches = true;
+    device.dispatchEvent(new Event("change"));
+    expect(document.documentElement.dataset["theme"]).toBe("dark");
+    applyColorScheme("light");
+    device.dispatchEvent(new Event("change"));
+    expect(document.documentElement.dataset["theme"]).toBe("light");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 /// (partial: reads the signed-in user's own row)

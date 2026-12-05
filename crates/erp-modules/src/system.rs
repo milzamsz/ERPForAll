@@ -2834,8 +2834,14 @@ impl ModuleSystem {
         let entries = self.discover().await?;
         let mut offered = Vec::new();
         let mut refused = Vec::new();
+        let mut package_icons = BTreeMap::new();
         for entry in entries.values() {
             let name = entry.name();
+            if matches!(entry.source_kind(), AddonSourceKind::Package { .. })
+                && let Some(icon) = entry.manifest().app_icon()
+            {
+                package_icons.insert(name.clone(), icon.to_owned());
+            }
             if self.parts.code.contains_key(name.as_str()) {
                 offered.push(Arc::clone(entry.manifest()));
             } else {
@@ -2849,7 +2855,11 @@ impl ModuleSystem {
             }
         }
         offered.sort_by(|a, b| a.name().cmp(b.name()));
-        Ok(HumanCatalog { offered, refused })
+        Ok(HumanCatalog {
+            offered,
+            refused,
+            package_icons,
+        })
     }
 
     /// A native addon must be linked; a data-only addon must be installable from the addon
@@ -8589,6 +8599,8 @@ pub struct HumanCatalog {
     pub offered: Vec<Arc<Manifest>>,
     /// Addons of the directory that are not offered, with the reason.
     pub refused: Vec<(ModuleName, String)>,
+    /// Declared glyphs from admitted package manifests, for installed catalogue rows.
+    pub package_icons: BTreeMap<ModuleName, String>,
 }
 
 /// Most entries read while checking an addon folder, and its deepest nesting: a hostile

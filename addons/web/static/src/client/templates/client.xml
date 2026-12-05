@@ -23,7 +23,6 @@
         <p role="alert" class="login-error" t-if="this.props.page.error" t-out="this.props.page.error"/>
         <form action="/erp/login" method="post" t-on-submit="this.onSubmit">
           <input type="hidden" name="csrf_token" t-att-value="this.props.page.csrf"/>
-          <input type="hidden" name="db" t-att-value="this.props.page.database"/>
           <input type="hidden" name="redirect" t-att-value="this.props.page.redirect"/>
           <div class="login-field">
             <label for="login-name">Email or login</label>
@@ -58,7 +57,6 @@
           <button type="submit" class="login-submit">Disconnect <span t-out="this.props.page.external_label"/></button>
         </form>
       </section>
-      <p class="login-footer">Database <span t-out="this.props.page.database"/></p>
     </main>
   </t>
   <t t-name="web.HumanControlPanel">

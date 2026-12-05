@@ -5844,12 +5844,12 @@ export class HumanApp {
       await refresh(); return;
     }
     if (result.kind === "current_window") {
-      // From a dialog: the dialog closes first (as a link inside it does), then the result opens on the main page, on
-      // top of the page under the dialog. A dialog that stays open (it may not be left) opens nothing.
+      // The destination replaces the page under the dialog. Refreshing that page first
+      // would invalidate the navigation binding of a wizard opened from a menu.
       if (source) {
-        if (!await source.canLeave(true)) return;
-        await source.close(true);
-        if (this.wizard === source || !this.live(binding)) return;
+        if (!await source.canLeave(true) || this.wizard !== source || !this.live(binding)) return;
+        this.wizard = undefined;
+        source.dispose(true);
       }
       const invocation = source ? undefined : this.pendingInvocation;
       if (!source && (!invocation || invocation.caller !== caller || invocation.generation !== binding)) throw new ClientError("validation", "The action's source is no longer available for navigation.");
@@ -5869,9 +5869,8 @@ export class HumanApp {
           false, false, invocation, result.res_id === undefined ? undefined : { stack: true });
       } catch (error) {
         this.methodActions.remove(id);
-        // The method has already completed. Reload its known result without repeating it,
-        // then report destination failure while retaining the mounted source. A closed dialog refreshed its page already.
-        if (!source) await refresh();
+        // The method already completed. Refresh the originating page without repeating it.
+        if (this.live(binding)) await refresh();
         throw error;
       }
       if (source && this.current.method_action !== id) this.methodActions.remove(id);

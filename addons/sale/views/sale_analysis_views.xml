@@ -107,10 +107,36 @@
   </record>
 
   <record id="action_sale_teams_dashboard" model="ir.actions.act_window">
-    <field name="name">Sales Overview</field>
+    <field name="name">Sales Overview · This Month</field>
     <field name="res_model">crm.team</field>
     <field name="view_mode">kanban,list,form</field>
     <field name="view_id" ref="crm_team_view_kanban_sale"/>
+    <field name="search_view_id" ref="sales_team.crm_team_view_search"/>
+  </record>
+  <record id="crm_team_view_kanban_sale_all" model="ir.ui.view">
+    <field name="name">crm.team.kanban.sale.all</field>
+    <field name="priority" eval="99"/>
+    <field name="model">crm.team</field>
+    <field name="arch" type="xml">
+      <kanban string="Sales Teams" can_open="0">
+        <templates>
+          <t t-name="card">
+            <main>
+              <field name="name"/>
+              <field name="user_id"/>
+              <field name="sale_dashboard_all_periods_card" widget="dashboard_card"/>
+            </main>
+          </t>
+        </templates>
+      </kanban>
+    </field>
+  </record>
+
+  <record id="action_sale_teams_dashboard_all" model="ir.actions.act_window">
+    <field name="name">Sales Overview · All Periods</field>
+    <field name="res_model">crm.team</field>
+    <field name="view_mode">kanban,list,form</field>
+    <field name="view_id" ref="crm_team_view_kanban_sale_all"/>
     <field name="search_view_id" ref="sales_team.crm_team_view_search"/>
   </record>
   <record id="action_sale_teams_dashboard_kanban" model="ir.actions.act_window.view">

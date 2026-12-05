@@ -161,6 +161,17 @@ test("HTML field save without blur commits draft before write, and discard drops
   expect(resetEditable.innerHTML).toBe("<p>Edited content</p>");
 });
 
+test("notes with inline typography open in the rich editor and retain their formatting on save", async () => {
+  const original = '<ul><li><span style="font-size:11pt;background-color:transparent;font-weight:700">Terms</span></li></ul>';
+  const f = await fixture({}, undefined, undefined, original);
+  expect(f.editable.getAttribute("contenteditable")).toBe("true");
+  expect(f.state.dirty).toBe(false);
+  f.editable.querySelector("span")!.append(" updated");
+  f.editable.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  await f.state.save();
+  expect(f.calls.find(c => c.method === "web_save")?.args["vals"]).toEqual({ description: original.replace("Terms", "Terms updated") });
+});
+
 test("legacy formatted HTML keeps readable tables and the exact stored value when a sibling is saved", async () => {
   const original = '<h1 class="report">Status</h1><table style="color:blue"><tr><th>Week</th><td><span>Five</span></td></tr></table>';
   const title: Field = { ...htmlField(), kind: "char", name: "title", label: "Title" };
@@ -184,7 +195,7 @@ test("legacy formatted HTML keeps readable tables and the exact stored value whe
 
 test("server replacements switch between a read-only document and an editable value without staging", async () => {
   const f = await fixture();
-  f.state.change("description", "<p><span>Archived</span></p>");
+  f.state.change("description", '<p><span class="archive">Archived</span></p>');
   f.surface.render();
   expect(f.form.querySelector(".html-field-preview")?.textContent).toBe("Archived");
   expect(f.form.querySelector("[contenteditable=true]")).toBeNull();

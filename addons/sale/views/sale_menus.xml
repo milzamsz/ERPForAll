@@ -5,8 +5,11 @@ The Sales application menu. The root ships inactive: the application addon
 sale_management switches it on.
 -->
 <erp>
-  <menuitem id="sale_menu_root" name="Sales" active="False" groups="sales_team.group_sale_salesman" sequence="35" web_icon="base,static/description/icons/sale.svg">
-    <menuitem id="menu_sale_teams_dashboard" name="Overview" action="action_sale_teams_dashboard" sequence="1"/>
+  <menuitem id="sale_menu_root" name="Sales" action="action_sale_teams_dashboard" active="False" groups="sales_team.group_sale_salesman" sequence="35" web_icon="base,static/description/icons/sale.svg">
+    <menuitem id="menu_sale_teams_dashboard" name="Overview" sequence="1">
+      <menuitem id="menu_sale_dashboard_month" name="This Month" action="action_sale_teams_dashboard" sequence="1"/>
+      <menuitem id="menu_sale_dashboard_all" name="All Periods" action="action_sale_teams_dashboard_all" sequence="2"/>
+    </menuitem>
     <menuitem id="sale_order_menu" name="Orders" sequence="10">
       <menuitem id="menu_sale_quotations" name="Quotations" action="action_quotations" sequence="10"/>
       <menuitem id="menu_sale_order" name="Orders" action="action_orders" sequence="20"/>
@@ -33,7 +36,9 @@ sale_management switches it on.
   <record id="sale_order_menu" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-list</field></record>
   <record id="menu_sale_quotations" model="ir.ui.menu"><field name="web_icon">lucide:file-text</field></record>
   <record id="menu_sale_order" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-list</field></record>
-  <record id="menu_sale_teams_dashboard" model="ir.ui.menu"><field name="web_icon">lucide:panels-top-left</field></record>
+  <record id="menu_sale_dashboard_month" model="ir.ui.menu"><field name="web_icon">lucide:calendar</field></record>
+  <record id="menu_sale_dashboard_all" model="ir.ui.menu"><field name="web_icon">lucide:calendar-days</field></record>
+  <record id="menu_sale_teams_dashboard" model="ir.ui.menu"><field name="action" eval="None"/><field name="web_icon">lucide:panels-top-left</field></record>
   <record id="res_partner_menu" model="ir.ui.menu"><field name="web_icon">lucide:contact</field></record>
   <record id="product_menu_catalog" model="ir.ui.menu"><field name="web_icon">lucide:package</field></record>
   <record id="menu_product_template_action" model="ir.ui.menu"><field name="web_icon">lucide:package</field></record>

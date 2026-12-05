@@ -27,6 +27,7 @@ pub mod discount;
 pub mod downpayment;
 mod invoice_buttons;
 pub use invoice_buttons::{counts, flat, readable_links, window};
+mod dashboard_billing;
 mod invoice_lineage;
 pub mod line;
 pub mod loyalty;

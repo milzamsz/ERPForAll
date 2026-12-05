@@ -9,10 +9,6 @@ export type LoginPage = {
  */
 csrf: string,
 /**
- *Wire member `database`.
- */
-database: string,
-/**
  *Wire member `redirect`.
  */
 redirect: string,

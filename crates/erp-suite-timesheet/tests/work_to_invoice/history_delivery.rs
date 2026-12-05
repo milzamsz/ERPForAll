@@ -9,6 +9,53 @@ async fn collateral(tx: &mut Transaction) -> Vec<i64> {
 }
 
 #[test]
+fn sales_and_hr_manager_can_open_order_line_delivery_history() {
+    support::run(|| async {
+        let (db, installed) = support::installed(&["sale_timesheet"], false).await;
+        let mut setup = installed.begin(SUPERUSER_ID).await.unwrap();
+        let company = xid(&mut setup, "base", "main_company").await;
+        support::ensure_admin(&mut setup, company).await;
+        let sales = xid(&mut setup, "sales_team", "group_sale_salesman").await;
+        let hr = xid(&mut setup, "hr", "group_hr_manager").await;
+        let project = xid(&mut setup, "project", "group_project_user").await;
+        let manager = user(
+            &mut setup,
+            company,
+            "delivery-manager",
+            &[sales, hr, project],
+        )
+        .await;
+        setup.commit().await.unwrap();
+
+        let orm = support::policy_orm(&db, &installed).await;
+        let mut tx = orm
+            .begin(erp_orm::UserId::new(manager).unwrap())
+            .await
+            .unwrap();
+        form(
+            &mut tx,
+            "sale.order.line",
+            Value::False,
+            "form",
+            "historical_delivery_ids",
+        )
+        .await;
+        for kind in ["list", "form"] {
+            form(
+                &mut tx,
+                "sale.timesheet.history.delivery",
+                Value::False,
+                kind,
+                "quantity",
+            )
+            .await;
+        }
+        tx.rollback().await.unwrap();
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
 fn original_time_in_hours_restores_days_once_without_creating_billable_work() {
     support::run(|| async {
         let (db, orm) = support::installed(&["sale_timesheet"], true).await;

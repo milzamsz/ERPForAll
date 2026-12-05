@@ -393,7 +393,7 @@ The same addon can name the product and theme the sign-in pages:
   (`--login-bg`, `--login-card`, `--login-fg`, `--login-line`, `--login-input-*`, `--login-link`, ...) and the
   colour tokens (`--accent`, `--canvas`, `--surface`, ...) on `:root` or `.login-screen`, and style the
   `.login-screen`, `.login-brand`, `.login-logo`, `.login-card`, `.login-field`, `.login-submit`,
-  `.login-error`, `.login-hint` and `.login-footer` classes. Other selectors are not a supported surface and may
+  `.login-error` and `.login-hint` classes. Other selectors are not a supported surface and may
   change. The page policy is unchanged: the stylesheet is same-origin (`style-src-elem 'self'`), and the images
   and fonts it uses must be same-origin assets of the addon. The error page keeps its own built-in style.
 
