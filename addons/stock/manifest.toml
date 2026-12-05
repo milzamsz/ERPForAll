@@ -3,7 +3,7 @@ summary = "Manage stock and logistics activities"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.20.10"
+version = "1.20.11"
 depends = ["base", "product", "barcodes_gs1_nomenclature", "reporting"]
 data = [
     "security/stock_security.xml",

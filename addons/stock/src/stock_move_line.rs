@@ -135,10 +135,17 @@ fn now(_ctx: &DefaultContext) -> Value {
         "An open move line with the same move, product, locations, lot, packages, owner, unit and picked flag already exists."
     )],
     // the reservation truth (5,.1); benefit unmeasured (DEFERRED_PERFORMANCE)
-    indexes = [(
-        "_reservation",
-        "(company_id, product_id, location_id, lot_id, package_id, owner_id) WHERE membership = 'open' AND active"
-    )],
+    indexes = [
+        (
+            "_reservation",
+            "(company_id, product_id, location_id, lot_id, package_id, owner_id) WHERE membership = 'open' AND active"
+        ),
+        // period reads of the done ledger by product (the stock card)
+        (
+            "_done_at",
+            "(company_id, product_id, done_at) WHERE membership = 'done' AND active"
+        ),
+    ],
 )]
 pub struct StockMoveLine {
     /// Move of the line; every line has one (1).

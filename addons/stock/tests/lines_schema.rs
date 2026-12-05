@@ -535,6 +535,18 @@ async fn line_columns_defaults_and_indexes() {
         index_definition(&mut tx, "stock_move_line_reservation").await,
         probe_reservation
     );
+    let probe_done_at = probe_definition(
+        &mut tx,
+        "stock_move_line",
+        "(company_id, product_id, done_at) WHERE membership = 'done' AND active",
+        false,
+    )
+    .await;
+    assert_eq!(
+        index_definition(&mut tx, "stock_move_line_done_at").await,
+        probe_done_at,
+        "period reads of the done ledger are indexed by company, product and time"
+    );
     let spec_cols = [
         ("move_id", "bigint", false),
         ("picking_id", "bigint", true),
