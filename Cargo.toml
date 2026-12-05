@@ -26,6 +26,7 @@ members = [
     "addons/stock_fleet",
     "addons/stock_mail",
     "addons/stock_card",
+    "addons/stock_card_account",
     "addons/delivery",
     "addons/stock_delivery",
     "addons/product_expiry",
@@ -189,6 +190,7 @@ erp-addon-quality_control = { path = "addons/quality_control" }
 erp-addon-stock_fleet = { path = "addons/stock_fleet" }
 erp-addon-stock-mail = { path = "addons/stock_mail" }
 erp-addon-stock-card = { path = "addons/stock_card" }
+erp-addon-stock-card-account = { path = "addons/stock_card_account" }
 erp-addon-delivery = { path = "addons/delivery" }
 erp-addon-stock_delivery = { path = "addons/stock_delivery" }
 erp-addon-product_expiry = { path = "addons/product_expiry" }

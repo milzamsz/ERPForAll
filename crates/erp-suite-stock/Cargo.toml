@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
+erp-addon-account = { workspace = true }
+erp-addon-analytic = { workspace = true }
 erp-addon-barcodes = { workspace = true }
 erp-addon-barcodes_gs1_nomenclature = { workspace = true }
 erp-addon-base = { workspace = true }
@@ -16,6 +18,8 @@ erp-addon-product = { workspace = true }
 erp-addon-reporting = { workspace = true }
 erp-addon-stock = { workspace = true }
 erp-addon-stock-card = { workspace = true }
+erp-addon-stock-card-account = { workspace = true }
+erp-addon-stock_account = { workspace = true }
 erp-addon-uom = { workspace = true }
 erp-addon-web = { workspace = true, features = ["test-support"] }
 erp-data = { workspace = true }
