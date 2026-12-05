@@ -32,7 +32,7 @@ Crate terlama (clean `local`): `erp-orm` 1063 s, `base` 986 s, `account` 851 s, 
 Kesimpulan:
 1. **Penyebab terbesar = profil release di `install.sh`.** Ubah sedikit di core → 32 mnt vs 1 mnt 51 s dengan `local`. Satu baris perubahan default menghemat ~95%.
 2. **Clean build 23 mnt** terjadi di worktree baru, `cargo clean`, ganti profil/fitur, dan Docker/CI tanpa cache → wajib cache (sccache untuk worktree, cargo-chef/cache mount untuk Docker).
-3. **OpenSSL vendored** (`crates/erp-sign-worker`, `features = ["vendored"]`) = 12 mnt C-compile di tiap clean build. Opsi: OpenSSL sistem untuk dev, vendored hanya untuk binary rilis.
+3. **OpenSSL vendored** (`crates/erp-sign-worker`, `features = ["vendored"]`) disengaja (image runtime ramping). `openssl-sys` memakan 716 s CPU di clean build, tetapi berjalan paralel dengan crate lain dan **tidak ada di jalur kritis**, jadi penghematan waktu tembok tidak terukur (klaim lama "hemat 12 mnt" salah). `OPENSSL_NO_VENDOR=1` (hanya dev) lebih menghemat CPU daripada waktu tunggu.
 4. Rebuild addon dengan `local` sudah cepat; Fase 3 (pecah ORM, fitur addon) tidak mendesak untuk addon, hanya untuk perubahan core.
 
 ## 2. Pembanding
