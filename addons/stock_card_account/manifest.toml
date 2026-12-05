@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Stock Card Values"
+summary = "Unit cost, value in, value out and running value on the Stock Card, for stock managers"
+category = "Inventory"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+version = "1.0.0"
+depends = ["base", "stock_card", "stock_account"]
+auto_install = true
+data = ["data/stock_card_value_columns.xml"]

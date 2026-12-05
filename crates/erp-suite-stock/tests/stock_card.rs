@@ -19,7 +19,8 @@ use erp_orm::{Command, Context, Orm, RawVals, SUPERUSER_ID, Transaction, UserId}
 use erp_testkit::{TemplateDb, TestDb};
 use serde_json::{Value as Json, json};
 
-fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
+/// `full` adds the accounting stack and the value bridge.
+fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool, full: bool) -> ModuleSystem {
     let mut index = AddonIndex::new(true);
     index.add_dev_path(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -40,7 +41,7 @@ fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
             (name, snapshot.digest().to_owned())
         })
         .collect();
-    ModuleSystem::builder(pool, index)
+    let mut builder = ModuleSystem::builder(pool, index)
         .native_artifact_identities(identities)
         .view_types(erp_addon_web::view_type_contributions())
         .require_core_tables(erp_security::auth::core_tables())
@@ -56,9 +57,25 @@ fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
             &erp_addon_reporting::ADDON,
             &erp_addon_stock::ADDON,
             &erp_addon_stock_card::ADDON,
-        ])
-        .build()
-        .unwrap()
+        ]);
+    if full {
+        builder = builder
+            .require_sql_objects([
+                &erp_addon_account::reconcile::history_guard::MANIFEST,
+                &erp_addon_stock_account::history_guards::MANIFEST,
+            ])
+            .require_sql_uninstall_guards([
+                &erp_addon_account::reconcile::history_guard::UNINSTALL,
+                &erp_addon_stock_account::uninstall_guard::MANIFEST,
+            ])
+            .code([
+                &erp_addon_analytic::ADDON,
+                &erp_addon_account::ADDON,
+                &erp_addon_stock_account::ADDON,
+                &erp_addon_stock_card_account::ADDON,
+            ]);
+    }
+    builder.build().unwrap()
 }
 
 /// A large stack: a full install chain exceeds the default one.
@@ -78,16 +95,26 @@ fn run(body: impl std::future::Future<Output = ()> + Send + 'static) {
         .unwrap();
 }
 
-async fn installed() -> (TestDb, Orm) {
-    let db = TemplateDb::clone_or_init("erp-suite-stock:stock-card:v1", |pool| async move {
-        let system = system_for_pool(pool);
+async fn installed(full: bool) -> (TestDb, Orm) {
+    let key = if full {
+        "erp-suite-stock:stock-card:full:v1"
+    } else {
+        "erp-suite-stock:stock-card:v1"
+    };
+    let db = TemplateDb::clone_or_init(key, move |pool| async move {
+        let system = system_for_pool(pool, full);
         let initialized = Box::pin(system.initialize(InitOptions::new()))
             .await
             .map_err(|e| e.to_string())?;
         if !initialized.post_commit.is_clean() {
             return Err(format!("initialize: {:?}", initialized.post_commit));
         }
-        let modules = [ModuleName::new("stock_card").unwrap()];
+        let modules = [ModuleName::new(if full {
+            "stock_card_account"
+        } else {
+            "stock_card"
+        })
+        .unwrap()];
         let done =
             Box::pin(system.button_immediate_install(&system.system_env(Context::new()), &modules))
                 .await
@@ -99,7 +126,7 @@ async fn installed() -> (TestDb, Orm) {
     })
     .await
     .unwrap();
-    let loaded = Box::pin(system_for_pool(db.pool().clone()).load())
+    let loaded = Box::pin(system_for_pool(db.pool().clone(), full).load())
         .await
         .unwrap();
     (db, loaded.orm)
@@ -169,8 +196,13 @@ async fn create(tx: &mut Transaction, company: i64, model: &str, vals: RawVals) 
         .ids()[0]
 }
 
-async fn user(tx: &mut Transaction, company: i64, companies: &[i64], login: &str, tz: &str) -> i64 {
-    let group = xmlid(tx, "stock", "group_stock_user").await;
+async fn user(
+    tx: &mut Transaction,
+    company: i64,
+    companies: &[i64],
+    (login, tz, group): (&str, &str, &str),
+) -> i64 {
+    let group = xmlid(tx, "stock", group).await;
     let partner = create(
         tx,
         company,
@@ -259,6 +291,8 @@ struct Fixture {
     other_company: i64,
     /// A stock user of the main company (Jakarta time) and one of the other company.
     clerk: i64,
+    /// A stock manager (Jakarta time) of the main company.
+    manager: i64,
     outsider: i64,
     report: i64,
     wh1: i64,
@@ -384,7 +418,11 @@ async fn picking_type(tx: &mut Transaction, warehouse: i64, code: &str) -> i64 {
 }
 
 async fn setup() -> Fixture {
-    let (db, installed) = installed().await;
+    setup_with(false).await
+}
+
+async fn setup_with(full: bool) -> Fixture {
+    let (db, installed) = installed(full).await;
     let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
     let company = xmlid(&mut tx, "base", "main_company").await;
     let currency: i64 = tx
@@ -624,16 +662,21 @@ async fn setup() -> Fixture {
         &mut tx,
         company,
         &[company, other_company],
-        "card-clerk",
-        "Asia/Jakarta",
+        ("card-clerk", "Asia/Jakarta", "group_stock_user"),
+    )
+    .await;
+    let manager = user(
+        &mut tx,
+        company,
+        &[company],
+        ("card-manager", "Asia/Jakarta", "group_stock_manager"),
     )
     .await;
     let outsider = user(
         &mut tx,
         other_company,
         &[other_company],
-        "card-outsider",
-        "UTC",
+        ("card-outsider", "UTC", "group_stock_user"),
     )
     .await;
     let report = xmlid(&mut tx, "stock_card", "report_stock_card").await;
@@ -645,6 +688,7 @@ async fn setup() -> Fixture {
         company,
         other_company,
         clerk,
+        manager,
         outsider,
         report,
         wh1,
@@ -704,6 +748,14 @@ fn column(options: &Json, label: &str) -> usize {
         .iter()
         .position(|c| c["label"] == label)
         .unwrap_or_else(|| panic!("no column {label}"))
+}
+
+fn has_column(options: &Json, label: &str) -> bool {
+    options["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["label"] == label)
 }
 
 fn number(line: &Json, options: &Json, label: &str) -> Decimal {
@@ -784,6 +836,8 @@ fn a_receipt_and_a_delivery_give_opening_in_out_and_closing() {
             .await
             .unwrap();
         assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
+        // without an addon that values the card there are no value columns, and nothing reads a valuation
+        assert!(!has_column(&opts, "balance_value"));
         let rows = rows_of(&lines, f.q);
         let brief: Vec<_> = lines
             .iter()
@@ -1110,5 +1164,206 @@ fn the_wizard_refuses_a_backwards_period_and_the_product_button_prefills_product
         assert_eq!(opened["res_model"], "stock.card.wizard");
         let defaults = &opened["context"]["default_product_ids"];
         assert!(defaults.to_string().contains(&f.p.to_string()));
+    });
+}
+
+/// Journal rows for Q: a receipt of 100 worth 1000, a delivery of 30 worth 300 and a landed cost of 50
+/// on the receipt on 20 March. Nothing writes these outside tests yet, so the test writes them.
+async fn seed_value(f: &Fixture) {
+    let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+    let currency: i64 = tx
+        .query(
+            "SELECT currency_id::int8 FROM res_company WHERE id = $1",
+            &[&f.company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let categ: i64 = f.categ;
+    let line = |dest: bool| {
+        format!(
+            "SELECT id::int8 FROM stock_move_line WHERE product_id = {} AND {} = {} ORDER BY id LIMIT 1",
+            f.q,
+            if dest {
+                "location_dest_id"
+            } else {
+                "location_id"
+            },
+            f.wh1_stock
+        )
+    };
+    let receipt_line: i64 = tx.query(&line(true), &[]).await.unwrap()[0].get(0);
+    let delivery_line: i64 = tx.query(&line(false), &[]).await.unwrap()[0].get(0);
+    let mut ids = Vec::new();
+    for (move_line, qty, at) in [
+        (receipt_line, "100", "2026-03-05 09:00:00"),
+        (delivery_line, "30", "2026-03-10 09:00:00"),
+    ] {
+        let source: i64 = tx
+            .query(
+                &format!(
+                    "INSERT INTO stk_value_source(company_id,product_id,origin_model,origin_id,component,source_revision,kind,cost_partition,effective_time,affected_from_time,method,policy,schema_version,semantic_version,request_canonical,request_digest)
+                     VALUES({c},{p},'stock.move.line',{move_line},'c',0,'Movement','','{at}','{at}','average','cost_scale_v1',1,1,'{{}}','d{move_line}') RETURNING id",
+                    c = f.company,
+                    p = f.q
+                ),
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        tx.execute(
+            &format!(
+                "INSERT INTO stk_value_source_alloc(source_id,ordinal,company_id,product_id,move_line_id,side,quantity,recorded_at)
+                 VALUES({source},0,{c},{p},{move_line},'original',{qty},'{at}')",
+                c = f.company,
+                p = f.q
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+        ids.push(source);
+    }
+    let journal = |source: i64,
+                   seq: i32,
+                   role: &str,
+                   qty: &str,
+                   booked: &str,
+                   at: &str,
+                   cause: &str| {
+        format!(
+            "INSERT INTO stk_value_journal(source_id,company_id,product_id,seq,role,quantity_delta,grid_delta,booked_delta,currency_id,currency_increment,rounding_mode,method,policy,category_id,effective_time,recognition_date,generation,recorded_at{cause_cols})
+             VALUES({source},{c},{p},{seq},'{role}',{qty},{booked},{booked},{currency},0.01,'half_away_from_zero','average','cost_scale_v1',{categ},'{at}','{at}',0,'{at}'{cause}) RETURNING id",
+            c = f.company,
+            p = f.q,
+            cause_cols = if cause.is_empty() { "" } else { ",cause_journal_id,cause_source_id" },
+        )
+    };
+    let receipt_journal: i64 = tx
+        .query(
+            &journal(
+                ids[0],
+                0,
+                "initial",
+                "100",
+                "1000",
+                "2026-03-05 09:00:00",
+                "",
+            ),
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.query(
+        &journal(
+            ids[1],
+            0,
+            "initial",
+            "-30",
+            "-300",
+            "2026-03-10 09:00:00",
+            "",
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.query(
+        &journal(
+            ids[0],
+            1,
+            "adjustment",
+            "0",
+            "50",
+            "2026-03-20 09:00:00",
+            &format!(",{receipt_journal},{}", ids[0]),
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[test]
+fn a_manager_sees_values_that_reconcile_with_a_revaluation_row() {
+    run(async {
+        let f = setup_with(true).await;
+        seed_value(&f).await;
+        let (opts, lines) = card(
+            &f,
+            f.manager,
+            f.company,
+            MARCH,
+            json!({"product_ids": [f.q]}),
+        )
+        .await
+        .unwrap();
+        let line = product_line(&lines, f.q);
+        let [value_in, value_out, closing] =
+            ["value_in", "value_out", "balance_value"].map(|l| number(&line, &opts, l));
+        assert_eq!(
+            (value_in, value_out, closing),
+            (dec("1000"), dec("300"), dec("750"))
+        );
+        // opening 0 + in 1000 - out 300 + revaluation 50 = closing 750
+        assert_eq!(dec("0") + value_in - value_out + dec("50"), closing);
+        let rows = rows_of(&lines, f.q);
+        let balances: Vec<Decimal> = rows
+            .iter()
+            .map(|r| number(r, &opts, "balance_value"))
+            .collect();
+        assert_eq!(balances, [dec("1000"), dec("700"), dec("750")], "{rows:#?}");
+        // the quantities are unchanged by the values
+        assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
+        // the next month opens with the closing worth and moves nothing
+        let (opts, lines) = card(
+            &f,
+            f.manager,
+            f.company,
+            ("2026-04-01", "2026-04-30"),
+            json!({"product_ids": [f.q], "show_no_moves": true}),
+        )
+        .await
+        .unwrap();
+        let line = product_line(&lines, f.q);
+        assert_eq!(number(&line, &opts, "balance_value"), dec("750"));
+        assert_eq!(number(&line, &opts, "value_in"), dec("0"));
+    });
+}
+
+#[test]
+fn a_stock_user_who_is_not_a_manager_gets_no_values_and_no_error() {
+    run(async {
+        let f = setup_with(true).await;
+        seed_value(&f).await;
+        let (opts, lines) = card(&f, f.clerk, f.company, MARCH, json!({"product_ids": [f.q]}))
+            .await
+            .unwrap();
+        for label in ["unit_cost", "value_in", "value_out", "balance_value"] {
+            assert!(
+                !has_column(&opts, label),
+                "{label} is shown to a non-manager"
+            );
+        }
+        assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
+    });
+}
+
+#[test]
+fn values_by_location_are_refused_for_a_manager_and_quantities_stay_for_a_clerk() {
+    run(async {
+        let f = setup_with(true).await;
+        seed_value(&f).await;
+        let scope = json!({"product_ids": [f.q], "location_id": f.wh1_stock});
+        assert!(
+            card(&f, f.manager, f.company, MARCH, scope.clone())
+                .await
+                .is_err()
+        );
+        let (opts, lines) = card(&f, f.clerk, f.company, MARCH, scope).await.unwrap();
+        assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
     });
 }
