@@ -14,8 +14,11 @@ scripts/install.sh --reset --yes   # remove only what it created
 
 Three flags help while you work on the checkout:
 
-- `--fast` builds with Cargo's incremental `local` profile instead of `release`: faster rebuilds and a smaller cache,
-  a slower server. Use it on every run of one installation, since the binary path depends on the profile.
+- `--fast` builds with Cargo's incremental `local` profile: faster rebuilds and a smaller cache, a slower server. A new
+  installation uses it by default. `--release` builds with the optimized `release` profile instead, for benchmarks
+  (a rebuild after a change in a core crate takes many times longer). The state directory records the profile, so
+  later runs keep it until one of the two flags is given; an installation made before the profile was recorded keeps
+  `release`. Switch an installation with `--rebuild --fast` or `--rebuild --release`.
 - `--rebuild` on an installed state directory rebuilds the changed Rust and web code, copies `addons/` again into the
   state directory and restarts the server; the database stays. It upgrades no module: a changed view, menu or data
   file reaches the database only through `erp module upgrade` (see [deployment](deployment.md), "Upgrades"), which
