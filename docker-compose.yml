@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# ERPForAll on one host: PostgreSQL 18, the server, and a TLS proxy (the server only accepts requests that
+# come through an authenticated proxy). Copy .env.example to .env, fill the secrets, then `docker compose up -d --build`.
+# See docs/deployment.md#docker.
+name: erpforall
+
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      ERP_OWNER_PASSWORD: ${ERP_OWNER_PASSWORD:?set ERP_OWNER_PASSWORD in .env}
+      ERP_WEB_PASSWORD: ${ERP_WEB_PASSWORD:?set ERP_WEB_PASSWORD in .env}
+      ERP_NODE_PASSWORD: ${ERP_NODE_PASSWORD:?set ERP_NODE_PASSWORD in .env}
+    volumes:
+      - erp-pgdata:/var/lib/postgresql
+      - ./docker/postgres/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
+    healthcheck:
+      # TCP, not the socket: the temporary server of the first-run init does not listen on TCP.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d erp"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [erp]
+
+  erp:
+    build: .
+    image: erpforall:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ERP_OWNER_PASSWORD: ${ERP_OWNER_PASSWORD:?set ERP_OWNER_PASSWORD in .env}
+      ERP_WEB_PASSWORD: ${ERP_WEB_PASSWORD:?set ERP_WEB_PASSWORD in .env}
+      ERP_NODE_PASSWORD: ${ERP_NODE_PASSWORD:?set ERP_NODE_PASSWORD in .env}
+      ERP_ADMIN_PASSWORD: ${ERP_ADMIN_PASSWORD:?set ERP_ADMIN_PASSWORD in .env}
+      ERP_PROXY_TOKEN: ${ERP_PROXY_TOKEN:?set ERP_PROXY_TOKEN in .env}
+      ERP_PUBLIC_ORIGIN: ${ERP_PUBLIC_ORIGIN:-https://localhost}
+      ERP_MODULES: ${ERP_MODULES:-}
+      ERP_WITH_DEMO: ${ERP_WITH_DEMO:-false}
+      ERP_MEMORY_SOFT_BYTES: ${ERP_MEMORY_SOFT_BYTES:-}
+      ERP_TRUSTED_PROXY: 172.28.0.10 # the proxy's fixed address below; the server accepts exact addresses only
+    volumes:
+      - erp-data:/var/lib/erp
+    networks: [erp]
+
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [erp]
+    environment:
+      ERP_DOMAIN: ${ERP_DOMAIN:-localhost}
+      ERP_PROXY_TOKEN: ${ERP_PROXY_TOKEN:?set ERP_PROXY_TOKEN in .env}
+    ports:
+      - "${ERP_HTTP_PORT:-80}:80"
+      - "${ERP_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks:
+      erp:
+        ipv4_address: 172.28.0.10
+
+networks:
+  erp:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  erp-pgdata:
+  erp-data:
+  caddy-data:

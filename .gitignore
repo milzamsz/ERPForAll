@@ -25,3 +25,4 @@ node_modules/
 
 # Documentation site build output (scripts/build-doc-site.sh)
 .kg/
+.env
