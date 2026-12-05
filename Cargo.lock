@@ -2021,6 +2021,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp-addon-purchase-payment-status"
+version = "0.1.0"
+dependencies = [
+ "erp-addon-account",
+ "erp-addon-base",
+ "erp-addon-purchase",
+ "erp-sdk",
+]
+
+[[package]]
 name = "erp-addon-purchase-three-way-match"
 version = "0.1.0"
 dependencies = [
@@ -2586,6 +2596,7 @@ dependencies = [
  "erp-addon-promotion",
  "erp-addon-purchase",
  "erp-addon-purchase-mail",
+ "erp-addon-purchase-payment-status",
  "erp-addon-purchase-three-way-match",
  "erp-addon-purchase_stock",
  "erp-addon-quality_control",
@@ -3431,6 +3442,7 @@ dependencies = [
  "erp-addon-product-mail",
  "erp-addon-purchase",
  "erp-addon-purchase-mail",
+ "erp-addon-purchase-payment-status",
  "erp-addon-purchase_stock",
  "erp-addon-reporting",
  "erp-addon-sale",

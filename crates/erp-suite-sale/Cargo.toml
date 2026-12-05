@@ -20,6 +20,7 @@ erp-addon-product = { workspace = true }
 erp-addon-product-mail = { workspace = true }
 erp-addon-purchase = { workspace = true }
 erp-addon-purchase-mail = { workspace = true }
+erp-addon-purchase-payment-status = { workspace = true }
 erp-addon-purchase_stock = { workspace = true }
 erp-addon-reporting = { workspace = true }
 erp-addon-crm.workspace = true

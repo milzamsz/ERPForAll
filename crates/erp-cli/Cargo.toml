@@ -57,6 +57,7 @@ erp-addon-stock_sms.workspace = true
 # message thread and chatter on entries, purchase orders and transfers (bridges, auto-installed with mail)
 erp-addon-account-mail.workspace = true
 erp-addon-purchase-mail.workspace = true
+erp-addon-purchase-payment-status.workspace = true
 erp-addon-purchase-three-way-match.workspace = true
 erp-addon-stock-mail.workspace = true
 # sales: the teams and the Sales groups every sales addon builds on

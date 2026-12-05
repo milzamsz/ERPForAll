@@ -1,0 +1,9 @@
+name = "Purchase Payment Status"
+summary = "Payment status and amounts due of each purchase order, from its vendor bills and credit notes"
+description = "Shows on the purchase order whether its vendor bills are unpaid, partly paid, paid, overdue, blocked or reversed. Every value is derived from the posted vendor documents linked to the order that the user may read; accounting stays the source of truth."
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+author = "ERPForAll"
+category = "Supply Chain/Purchase"
+depends = ["base", "web", "purchase", "account"]
+data = ["views/purchase_payment_status_views.xml"]
