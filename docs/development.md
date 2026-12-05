@@ -67,6 +67,38 @@ cached. Active builds and retained libraries can exceed the budget. To limit com
 intermediates as well, set `incremental = false` under `[profile.dev]` and `[profile.test]`
 in this checkout's `.cargo/config.toml`.
 
+### Local development workflow
+
+Build times, measured once on a 16-core machine (`cargo build -p erp-cli --bin erp --timings`; the two rebuild times
+only touched a file, so a real edit takes longer):
+
+| Build | Time |
+|---|---|
+| `local` profile, clean | about 23 minutes |
+| `local` profile, after a change in one addon | about 13 seconds |
+| `local` profile, after a change in `erp-orm` | under 2 minutes |
+| `release` profile, after a change in `erp-orm` | about 32 minutes |
+
+Rules that follow from it:
+
+- Use the `local` profile while you work. `scripts/install.sh` builds with it for a new installation and records the
+  profile in the state directory; `--release` asks for the optimized build, which you need only for benchmarks.
+- Avoid clean builds: they come from `cargo clean`, a new worktree (each has its own `target/`) or a changed profile
+  or feature set. Build one package with `cargo build --profile local -p erp-cli --bin erp`.
+- Install once with `scripts/install.sh`, then `scripts/install.sh --rebuild`. A rebuild upgrades no module: a changed
+  view, menu or data file reaches the database through `erp module upgrade` (see [deployment](deployment.md),
+  "Upgrades").
+- Keep several installations apart by giving each its own `--state-dir`, `--port`, `--db-name` and `--pg-container`.
+  When Docker is installed as a snap it cannot read `/tmp` or hidden folders in `$HOME`; use a non-hidden
+  state directory such as `~/erpforall-dev`.
+- Do not switch branches while a build or an install runs: it compiles the files in the working tree.
+
+`erp-sign-worker` vendors OpenSSL so the binary runs in slim runtime images. In the clean `local` build above, its
+build script ran for about 12 minutes of CPU time next to other crates and finished well before the build did, so
+dropping it saves CPU more than waiting time. For local builds only, `export OPENSSL_NO_VENDOR=1` makes `openssl-sys`
+use the system OpenSSL (the development headers must be installed, for example `libssl-dev`). Do not set it for
+release or Docker builds. The effect of this variable on total build time was not measured.
+
 ## Writing an addon
 
 An addon is a directory with a `manifest.toml`. Scaffold one:
