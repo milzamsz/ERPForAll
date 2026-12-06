@@ -71,6 +71,36 @@ pub(super) async fn exercise(orm: &Orm, company: i64, product: i64) {
             .set_cell("journal_id", Cell::Id(journal)),
     )
     .await;
+    // Before publication a cost adjustment is refused. A separate transaction keeps the refused
+    // draft out of this one, which publishes the book next.
+    let mut early = orm.begin(SUPERUSER_ID).await.unwrap();
+    let early_env = early.env().with_company(company).unwrap();
+    let draft = early_env
+        .records("stock.cost.adjustment")
+        .unwrap()
+        .create(
+            &mut early,
+            vec![
+                RawVals::new()
+                    .set_cell("name", Cell::Str("Unconfigured costing".into()))
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_cell("product_id", Cell::Id(product))
+                    .set_cell("kind", Cell::Str("period_close".into()))
+                    .set_cell("date", Cell::Date(today))
+                    .set_cell(
+                        "reason",
+                        Cell::Str("Direct API request before publication".into()),
+                    ),
+            ],
+        )
+        .await;
+    assert!(
+        draft
+            .unwrap_err()
+            .to_string()
+            .contains("Publish a primary inventory posting book")
+    );
+    early.rollback().await.unwrap();
     env.records("stock.posting.book")
         .unwrap()
         .browse([b])
