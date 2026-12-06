@@ -1167,6 +1167,76 @@ fn the_wizard_refuses_a_backwards_period_and_the_product_button_prefills_product
     });
 }
 
+#[test]
+fn a_serial_line_shows_one_row_per_serial_child() {
+    run(async {
+        let f = setup().await;
+        let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+        let receipts = (f.company, picking_type(&mut tx, f.wh1, "incoming").await);
+        let serial = product(&mut tx, f.company, "Card Serial", None).await;
+        let mut lots = Vec::new();
+        for name in ["SN-1", "SN-2", "SN-3"] {
+            lots.push(
+                create(
+                    &mut tx,
+                    f.company,
+                    "stock.lot",
+                    RawVals::new()
+                        .set_cell("name", text(name))
+                        .set_cell("product_id", Cell::Id(serial))
+                        .set_cell("company_id", Cell::Id(f.company)),
+                )
+                .await,
+            );
+        }
+        tx.commit().await.unwrap();
+        let mv = done_move(
+            &f.orm,
+            &receipts,
+            serial,
+            (f.vendor, f.wh1_stock),
+            "3",
+            "2026-03-12 10:00:00",
+            None,
+        )
+        .await;
+        // no engine path turns a done line into a serial line yet, so the test does it in SQL
+        let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+        tx.execute(
+            "UPDATE stock_move_line SET child_mode = true WHERE move_id = $1",
+            &[&mv],
+        )
+        .await
+        .unwrap();
+        for lot in &lots {
+            tx.execute(
+                "INSERT INTO stock_move_line_serial(line_id, move_id, lot_id, active)
+                 SELECT id, move_id, $2, true FROM stock_move_line WHERE move_id = $1",
+                &[&mv, lot],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let (opts, lines) = card(
+            &f,
+            f.clerk,
+            f.company,
+            MARCH,
+            json!({"product_ids": [serial]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(figures(&lines, &opts, serial), d(["0", "3", "0", "3"]));
+        let rows = rows_of(&lines, serial);
+        assert_eq!(rows.len(), 3);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(number(row, &opts, "qty_in"), dec("1"));
+            assert_eq!(number(row, &opts, "balance"), Decimal::from(i as i64 + 1));
+        }
+    });
+}
+
 /// Journal rows for Q: a receipt of 100 worth 1000, a delivery of 30 worth 300 and a landed cost of 50
 /// on the receipt on 20 March. Nothing writes these outside tests yet, so the test writes them.
 async fn seed_value(f: &Fixture) {
