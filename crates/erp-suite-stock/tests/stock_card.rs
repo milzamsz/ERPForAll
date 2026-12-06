@@ -1237,6 +1237,55 @@ fn a_serial_line_shows_one_row_per_serial_child() {
     });
 }
 
+#[test]
+fn a_corrected_done_line_is_shown_as_it_stands_on_its_done_date() {
+    run(async {
+        let f = setup().await;
+        let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+        let receipts = (f.company, picking_type(&mut tx, f.wh1, "incoming").await);
+        let corrected = product(&mut tx, f.company, "Card Corrected", None).await;
+        tx.commit().await.unwrap();
+        let mv = done_move(
+            &f.orm,
+            &receipts,
+            corrected,
+            (f.vendor, f.wh1_stock),
+            "5",
+            "2026-03-12 10:00:00",
+            None,
+        )
+        .await;
+        // no engine path corrects a done line yet, so the test records the correction in SQL: the
+        // line is edited to 4 and carries one correction row (D5: shown as it stands, dated done_at)
+        let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+        tx.execute(
+            "INSERT INTO stock_move_line_correction(company_id, product_id, move_line_id, seq, kind, effective_at, recorded_at)
+             SELECT company_id, product_id, id, 1, 'edit', now(), now() FROM stock_move_line WHERE move_id = $1",
+            &[&mv],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE stock_move_line SET correction_seq = 1 WHERE move_id = $1",
+            &[&mv],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let (opts, lines) = card(
+            &f,
+            f.clerk,
+            f.company,
+            MARCH,
+            json!({"product_ids": [corrected]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(figures(&lines, &opts, corrected), d(["0", "5", "0", "5"]));
+        assert_eq!(rows_of(&lines, corrected).len(), 1);
+    });
+}
+
 /// Journal rows for Q: a receipt of 100 worth 1000, a delivery of 30 worth 300 and a landed cost of 50
 /// on the receipt on 20 March. Nothing writes these outside tests yet, so the test writes them.
 async fn seed_value(f: &Fixture) {
