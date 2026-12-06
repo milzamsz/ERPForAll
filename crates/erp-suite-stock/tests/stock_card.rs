@@ -1353,17 +1353,43 @@ fn a_stock_user_who_is_not_a_manager_gets_no_values_and_no_error() {
 }
 
 #[test]
-fn values_by_location_are_refused_for_a_manager_and_quantities_stay_for_a_clerk() {
+fn a_location_card_values_by_quantity_at_the_company_unit_cost_and_agrees_with_the_company_card() {
     run(async {
         let f = setup_with(true).await;
         seed_value(&f).await;
+        // every move of Q crosses wh1's stock location, so the location card holds what the company does
         let scope = json!({"product_ids": [f.q], "location_id": f.wh1_stock});
+        let (opts, lines) = card(&f, f.manager, f.company, MARCH, scope.clone())
+            .await
+            .unwrap();
+        let line = product_line(&lines, f.q);
+        let [value_in, value_out, closing] =
+            ["value_in", "value_out", "balance_value"].map(|l| number(&line, &opts, l));
+        assert_eq!(
+            (value_in, value_out, closing),
+            (dec("1000"), dec("300"), dec("750"))
+        );
+        // the unit cost moves from 10 to 750/70 on 20 March: a revaluation row of 50 after the moves
+        let rows = rows_of(&lines, f.q);
+        let balances: Vec<Decimal> = rows
+            .iter()
+            .map(|r| number(r, &opts, "balance_value"))
+            .collect();
+        assert_eq!(balances, [dec("1000"), dec("700"), dec("750")], "{rows:#?}");
+        assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
+        // a clerk keeps the quantities and gets no values
+        let (opts, lines) = card(&f, f.clerk, f.company, MARCH, scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
+        assert!(!has_column(&opts, "balance_value"));
+        // a lot filter on a valued scope is refused, not guessed
+        let mut with_lots = scope;
+        with_lots["lot_ids"] = json!([f.lot_a]);
         assert!(
-            card(&f, f.manager, f.company, MARCH, scope.clone())
+            card(&f, f.manager, f.company, MARCH, with_lots)
                 .await
                 .is_err()
         );
-        let (opts, lines) = card(&f, f.clerk, f.company, MARCH, scope).await.unwrap();
-        assert_eq!(figures(&lines, &opts, f.q), d(["0", "100", "30", "70"]));
     });
 }

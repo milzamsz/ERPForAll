@@ -71,9 +71,24 @@ pub struct MoveRef {
     pub quantity: Decimal,
 }
 
+/// The quantities of one product in the card's scope, for a hook that values a scope by quantity (a
+/// card of a warehouse or location). The card fills it only when the scope is not the whole company.
+#[derive(Debug, Clone, Default)]
+pub struct Flow {
+    /// Quantity in the scope at the start of the period.
+    pub opening: Decimal,
+    /// Quantity in the scope at the end of the period.
+    pub closing: Decimal,
+    /// Every done line of the period that crosses the scope, in card order.
+    pub moves: Vec<MoveRef>,
+}
+
 /// One page of one product's rows.
 #[derive(Debug, Clone)]
 pub struct PageRequest {
+    /// Quantity in the scope right before the first row of the page, the lines of `ties_before`
+    /// included (the opening quantity on the first page).
+    pub quantity_before: Decimal,
     /// The lines of the page, in card order.
     pub moves: Vec<MoveRef>,
     /// The lines of the card that share the first line's time and come before it in card order.
@@ -112,11 +127,13 @@ pub struct PageValues {
 /// The values of one call.
 pub trait ValueSession: Send + Sync {
     /// The worth of each product at the edges of the period; a product missing from the answer is
-    /// worth nothing.
+    /// worth nothing. `flows` has the scope's quantities of each product when the scope is not the
+    /// whole company, and is empty otherwise.
     fn products<'a>(
         &'a self,
         cx: &'a mut ReportCx<'_>,
         products: &'a [i64],
+        flows: &'a BTreeMap<i64, Flow>,
     ) -> BoxFuture<'a, Result<BTreeMap<i64, ProductValue>>>;
 
     /// The worth rows of one page of one product.
