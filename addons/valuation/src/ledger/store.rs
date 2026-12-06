@@ -243,10 +243,13 @@ impl Posting<'_> {
             .await?;
         tx.execute("INSERT INTO stock_cost_pool(company_id,book_id,product_id,cost_site_id,quantity,value,last_date,method,asset_account_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (company_id,book_id,product_id,cost_site_id) DO UPDATE SET quantity=excluded.quantity,value=excluded.value,last_date=excluded.last_date,method=excluded.method,asset_account_id=excluded.asset_account_id",
            &[&u.company,&u.book,&u.product,&u.site,&qty,&value,&self.date,&self.method,&self.asset]).await?;
-        row.first()
+        let id: i64 = row
+            .first()
             .ok_or_else(|| Error::invariant("Inventory posting has no source ID."))?
             .try_get(0)
-            .map_err(decode)
+            .map_err(decode)?;
+        crate::journal::project(tx, id).await?;
+        Ok(id)
     }
     pub async fn allocation(
         &self,
