@@ -27,7 +27,8 @@ use crate::scope::{
     CardOptions, Direction, Window, classify, direction_items, either_direction, location_domain,
 };
 use crate::values::{
-    self, MoveRef, PageRequest, ProductValue, Revaluation, VALUE_LABELS, ValueScope, ValueSession,
+    self, Flow, MoveRef, PageRequest, ProductValue, Revaluation, VALUE_LABELS, ValueScope,
+    ValueSession,
 };
 
 pub(crate) struct StockCard;
@@ -875,8 +876,18 @@ async fn top_lines(
     let ids: Vec<i64> = sums.keys().copied().collect();
     let info = product_info(cx, &ids).await?;
     let session = open_values(cx, report, &card).await?;
+    let flows = match &session {
+        Some(_) if !card.opts.whole_company() => {
+            let mut flows = BTreeMap::new();
+            for (pid, s) in &sums {
+                flows.insert(*pid, scope_flow(cx, &card, *pid, s).await?);
+            }
+            flows
+        }
+        _ => BTreeMap::new(),
+    };
     let product_values = match &session {
-        Some(session) => session.products(cx, &ids).await?,
+        Some(session) => session.products(cx, &ids, &flows).await?,
         None => BTreeMap::new(),
     };
 
@@ -985,6 +996,74 @@ fn merge(moves: &[(DateTime, i64)], revaluations: &[(DateTime, i64)]) -> Vec<Ite
     out
 }
 
+/// The quantities of one product in a scope that is not the whole company: opening, closing and every
+/// done line of the period that crosses the scope. For a hook that values the scope by quantity.
+async fn scope_flow(cx: &mut ReportCx<'_>, card: &Card, product: i64, sums: &Sums) -> Result<Flow> {
+    if !card.opts.lots.is_empty() {
+        return Err(invalid(
+            "The Stock Card values a warehouse or location without a lot filter only.",
+        ));
+    }
+    let period = Window {
+        from: Some(card.from),
+        to: Some(card.to),
+        before: None,
+    };
+    let bound = cx.bounds().max_filter_source_rows;
+    let env = cx.env().clone();
+    let found = env
+        .records(MOVE_LINE)?
+        .search_with(
+            cx.tx(),
+            &domain(card.card_lines(Some(product), &period))?,
+            &SearchOptions::new()
+                .order("done_at, id")
+                .limit(bound as u64 + 1),
+        )
+        .await?;
+    if found.ids().len() > bound {
+        return Err(invalid(format!(
+            "Too many move lines to value the scope ({BOUND_SETTING})."
+        )));
+    }
+    let rows = found
+        .read_rows(
+            cx.tx(),
+            &[
+                "id",
+                "move_id",
+                "quantity_product_uom",
+                "location_id",
+                "location_dest_id",
+                "done_at",
+            ],
+            Load::Raw,
+        )
+        .await?;
+    let mut moves = Vec::new();
+    for row in rows.iter().map(Value::Row) {
+        let direction = classify(
+            card.location_set.contains(&int_field(&row, "location_id")?),
+            card.location_set
+                .contains(&int_field(&row, "location_dest_id")?),
+        )
+        .ok_or_else(|| Error::internal("A Stock Card line does not cross the scope."))?;
+        let q = dec_field(&row, "quantity_product_uom")?;
+        moves.push(MoveRef {
+            line_id: int_field(&row, "id")?,
+            move_id: int_field(&row, "move_id")?,
+            lot_id: None,
+            at: datetime_field(&row, "done_at")?,
+            quantity: if direction == Direction::In { q } else { -q },
+        });
+    }
+    Ok(Flow {
+        opening: sums.opening,
+        closing: sums.closing(),
+        moves,
+    })
+}
+
 async fn expand_product(
     cx: &mut ReportCx<'_>,
     report: &ReportDef,
@@ -1015,9 +1094,15 @@ async fn expand_product(
     let info = product_info(cx, &[pid]).await?;
     let uom = info.get(&pid).map_or("", |p| p.uom.as_str()).to_owned();
     let session = open_values(cx, report, &card).await?;
+    let flows = match &session {
+        Some(_) if !card.opts.whole_company() => {
+            BTreeMap::from([(pid, scope_flow(cx, &card, pid, &sums).await?)])
+        }
+        _ => BTreeMap::new(),
+    };
     let pv = match &session {
         Some(session) => session
-            .products(cx, &[pid])
+            .products(cx, &[pid], &flows)
             .await?
             .remove(&pid)
             .unwrap_or_default(),
@@ -1322,6 +1407,7 @@ async fn expand_product(
             _ => Vec::new(),
         };
         let request = PageRequest {
+            quantity_before: qty_balance,
             moves: refs(&rows),
             ties_before: ties,
             window_start: if page.offset == 0 { None } else { first_key },
