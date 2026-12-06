@@ -269,3 +269,32 @@ impl ReceiptLine {
         crate::ledger::complete(records, tx).await
     }
 }
+
+#[extend(StockMoveLine, addon = "valuation")]
+struct ValuedLine {}
+
+#[methods(StockMoveLine, addon = "valuation")]
+impl ValuedLine {
+    /// The ledger rows of a valued line are not re-pointed by a correction yet: refused by name.
+    #[method(override)]
+    async fn _check_done_line_correction(
+        this: &RecordSet<StockMoveLine>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let () = sup.call(tx, records, ()).await?;
+        let valued = tx
+            .query(
+                "SELECT 1 FROM stock_cost_distribution WHERE move_line_id = ANY($1) LIMIT 1",
+                &[&records.ids()],
+            )
+            .await?;
+        if valued.is_empty() {
+            return Ok(());
+        }
+        Err(Error::user(
+            "A done line that is already valued cannot be corrected yet.",
+        ))
+    }
+}

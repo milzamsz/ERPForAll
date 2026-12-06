@@ -131,6 +131,7 @@ mod confirm;
 // Validation of transfers: the done transition of moves and lines, and done work kept fixed.
 mod backorder;
 mod backorder_choice;
+mod correction;
 mod done;
 /// What a done or cancelled move or transfer may still change; the forms keep every other field
 /// read-only in those states.

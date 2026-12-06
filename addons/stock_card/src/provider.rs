@@ -7,6 +7,12 @@
 //! minus what moved since the period start (so only recent lines are read, whatever the history). A
 //! page of lines starts from the opening balance plus one aggregate over the lines before its first
 //! line; earlier pages are never loaded.
+//!
+//! **Corrected lines (D5, decided).** A done line corrected through `correct_done_line` is changed
+//! in place, so the card shows it as it now stands (quantity, locations, lot), dated at its
+//! original `done_at`, and the opening balances stay equal to the quants. A period closed earlier
+//! therefore changes when a line of it is corrected; the history of the change is in
+//! `stock.move.line.correction`, which the card does not read.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
