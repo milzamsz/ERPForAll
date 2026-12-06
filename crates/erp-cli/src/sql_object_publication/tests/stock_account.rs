@@ -202,6 +202,14 @@ async fn observe_admission(
     .await
     .unwrap();
     assert!(installed.post_commit.is_clean());
+    // The value bridge of the Stock Card reads the journal that the postings below write.
+    let installed = Box::pin(modules.button_immediate_install(
+        &installed.orm.env(SUPERUSER_ID, Context::new()),
+        &[ModuleName::new("stock_card_account").unwrap()],
+    ))
+    .await
+    .unwrap();
+    assert!(installed.post_commit.is_clean());
     // The earlier v16 binary and its addon tree lack valuation. The publisher must refuse
     // an incomplete installed graph before it can calculate or write ordinary grants.
     let mut previous_index = AddonIndex::new(true);
@@ -448,7 +456,7 @@ async fn observe_admission(
         .unlink_hook(erp_data::model_data::UNLINK_HOOK)
         .build()
         .unwrap();
-    movement_ledger::exercise(&runtime, company, product).await;
+    movement_ledger::exercise(&runtime, company, product, UserId::new(manager).unwrap()).await;
     let manager = UserId::new(manager).unwrap();
     let mut tx = runtime.begin_caller(manager).await.unwrap();
     assert_eq!(

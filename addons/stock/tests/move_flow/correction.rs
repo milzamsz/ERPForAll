@@ -28,7 +28,10 @@ impl Fixture {
 
 fn fixed(error: &Error) {
     assert_eq!(error.kind(), ErrorKind::Validation, "{error:?}");
-    assert!(error.to_string().contains("cannot change what it moved"), "{error}");
+    assert!(
+        error.to_string().contains("cannot change what it moved"),
+        "{error}"
+    );
 }
 
 async fn on_hand_at(tx: &mut Transaction, product: i64, location: i64) -> Option<Decimal> {
@@ -204,12 +207,24 @@ async fn a_correction_that_changes_nothing_or_is_not_valid_is_refused_and_writes
     };
     for (id, change, needle) in [
         (line, NONE, "changes nothing"),
-        (line, (Some("5".to_owned()), Some(f.vendor), Some(f.l), None), "changes nothing"),
+        (
+            line,
+            (Some("5".to_owned()), Some(f.vendor), Some(f.l), None),
+            "changes nothing",
+        ),
         (line, (Some("0".to_owned()), None, None, None), "above zero"),
-        (line, (Some("-1".to_owned()), None, None, None), "above zero"),
+        (
+            line,
+            (Some("-1".to_owned()), None, None, None),
+            "above zero",
+        ),
         (line, (None, None, Some(f.vendor), None), "same"),
         (line, (None, None, None, Some(1)), "not tracked by lot"),
-        (open, (Some("1".to_owned()), None, None, None), "done move line"),
+        (
+            open,
+            (Some("1".to_owned()), None, None, None),
+            "done move line",
+        ),
     ] {
         let error = f.correct(&mut tx, id, change).await.unwrap_err();
         user_error(&error, needle);
@@ -246,9 +261,15 @@ async fn a_correction_that_drives_stock_below_zero_is_refused_where_that_is_forb
         .correct(&mut tx, line, (Some("3".to_owned()), None, None, None))
         .await
         .unwrap_err();
-    assert!(error.to_string().to_lowercase().contains("negative"), "{error}");
+    assert!(
+        error.to_string().to_lowercase().contains("negative"),
+        "{error}"
+    );
     let seq: i32 = tx
-        .query("SELECT correction_seq FROM stock_move_line WHERE id = $1", &[&line])
+        .query(
+            "SELECT correction_seq FROM stock_move_line WHERE id = $1",
+            &[&line],
+        )
         .await
         .unwrap()[0]
         .get(0);

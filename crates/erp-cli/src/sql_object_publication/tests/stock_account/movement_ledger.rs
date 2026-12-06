@@ -3,7 +3,7 @@
 //! fixture also verifies that installing the addon alone leaves stock movements operational.
 use super::*;
 
-pub(super) async fn exercise(orm: &Orm, company: i64, product: i64) {
+pub(super) async fn exercise(orm: &Orm, company: i64, product: i64, manager: erp_orm::UserId) {
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
     let env = tx.env().with_company(company).unwrap();
     let account = |code: &str, kind: &str| {
@@ -231,6 +231,41 @@ pub(super) async fn exercise(orm: &Orm, company: i64, product: i64) {
         .call::<_, ()>(&mut tx, "_check_subledger_close", ())
         .await
         .unwrap();
+    let card_env = env.with_user(manager);
+    // The Stock Card reads those journal rows: 100 in, 75 out, 25 left for 4 received and 3 delivered.
+    let report: i64 = tx
+        .query(
+            "SELECT res_id::int8 FROM ir_model_data WHERE module='stock_card' AND name='report_stock_card'",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let input = serde_json::json!({"report": report, "companies": [company], "unfold_all": true,
+        "date": {"preset": "custom", "from": "2000-01-01", "to": "2100-01-01"},
+        "provider": {"product_ids": [product]}});
+    let opts = erp_addon_reporting::runtime::report_options(&card_env, &mut tx, report, &input)
+        .await
+        .unwrap()["options"]
+        .clone();
+    let answer = erp_addon_reporting::runtime::report_lines(&card_env, &mut tx, &opts)
+        .await
+        .unwrap();
+    let cell = |line: &serde_json::Value, label: &str| -> Decimal {
+        let at = opts["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c["label"] == label)
+            .unwrap_or_else(|| panic!("no column {label}"));
+        line["cells"][at]["value"]
+            .as_str()
+            .map_or(Decimal::ZERO, |v| v.parse().unwrap())
+    };
+    let top = &answer["lines"].as_array().unwrap()[0];
+    for (label, want) in [("value_in", 100), ("value_out", 75), ("balance_value", 25)] {
+        assert_eq!(cell(top, label), Decimal::from(want), "{label}: {top}");
+    }
     // This fixture later exercises the legacy admission path with the same product.
     tx.rollback().await.unwrap();
 }

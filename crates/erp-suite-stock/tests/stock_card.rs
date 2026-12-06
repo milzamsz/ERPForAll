@@ -1258,7 +1258,10 @@ fn a_corrected_done_line_is_shown_as_it_stands_on_its_done_date() {
         // the real correction (D5: the card shows the line as it stands, dated at its done_at)
         let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
         let line: i64 = tx
-            .query("SELECT id::int8 FROM stock_move_line WHERE move_id = $1", &[&mv])
+            .query(
+                "SELECT id::int8 FROM stock_move_line WHERE move_id = $1",
+                &[&mv],
+            )
             .await
             .unwrap()[0]
             .get(0);
