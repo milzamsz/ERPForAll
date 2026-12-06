@@ -1286,6 +1286,183 @@ fn a_corrected_done_line_is_shown_as_it_stands_on_its_done_date() {
     });
 }
 
+/// One valued receipt: the source, its allocation and its journal row, as the valuation would write them.
+async fn value_receipt(
+    tx: &mut Transaction,
+    f: &Fixture,
+    product: i64,
+    move_line: i64,
+    booked: &str,
+    at: &str,
+) -> (i64, i64) {
+    let currency: i64 = tx
+        .query(
+            "SELECT currency_id::int8 FROM res_company WHERE id = $1",
+            &[&f.company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let c = f.company;
+    let source: i64 = tx
+        .query(
+            &format!(
+                "INSERT INTO stk_value_source(company_id,product_id,origin_model,origin_id,component,source_revision,kind,cost_partition,effective_time,affected_from_time,method,policy,schema_version,semantic_version,request_canonical,request_digest)
+                 VALUES({c},{product},'stock.move.line',{move_line},'c',0,'Movement','','{at}','{at}','average','cost_scale_v1',1,1,'{{}}','d{move_line}') RETURNING id"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.execute(
+        &format!(
+            "INSERT INTO stk_value_source_alloc(source_id,ordinal,company_id,product_id,move_line_id,side,quantity,recorded_at)
+             VALUES({source},0,{c},{product},{move_line},'original',1,'{at}')"
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    let journal: i64 = tx
+        .query(
+            &format!(
+                "INSERT INTO stk_value_journal(source_id,company_id,product_id,seq,role,quantity_delta,grid_delta,booked_delta,currency_id,currency_increment,rounding_mode,method,policy,category_id,effective_time,recognition_date,generation,recorded_at)
+                 VALUES({source},{c},{product},0,'initial',1,{booked},{booked},{currency},0.01,'half_away_from_zero','average','cost_scale_v1',{categ},'{at}','{at}',0,'{at}') RETURNING id",
+                categ = f.categ
+            ),
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    (source, journal)
+}
+
+/// Every detail row of a product's card, page by page, as a manager.
+async fn paged_rows(f: &Fixture, product: i64, provider: Json) -> (Json, Vec<Json>) {
+    let mut tx = f.orm.begin(UserId::new(f.manager).unwrap()).await.unwrap();
+    let env = tx.env().with_company(f.company).unwrap();
+    let input = json!({"report": f.report, "companies": [f.company],
+        "date": {"preset": "custom", "from": "2026-06-01", "to": "2026-06-30"}, "provider": provider});
+    let opts = runtime::report_options(&env, &mut tx, f.report, &input)
+        .await
+        .unwrap()["options"]
+        .clone();
+    let top = runtime::report_lines(&env, &mut tx, &opts).await.unwrap();
+    let top = top["lines"].as_array().unwrap().clone();
+    let id = product_line(&top, product)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = runtime::report_expand(&env, &mut tx, &opts, &id, offset)
+            .await
+            .unwrap();
+        let page = page["lines"].as_array().unwrap().clone();
+        rows.extend(page.iter().filter(|l| l["kind"] == "detail").cloned());
+        match page.last().filter(|l| l["kind"] == "more") {
+            Some(more) => offset = more["next_offset"].as_i64().unwrap(),
+            None => break,
+        }
+    }
+    (opts, rows)
+}
+
+#[test]
+fn a_paged_location_card_carries_its_values_across_pages_like_the_company_card() {
+    run(async {
+        let f = setup_with(true).await;
+        let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+        let receipts = (f.company, picking_type(&mut tx, f.wh1, "incoming").await);
+        let paged = product(&mut tx, f.company, "Card Paged", None).await;
+        tx.execute("UPDATE reporting_report SET load_more_limit = 10", &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // twelve receipts of one unit, worth 10 each for four days, then 20 each; a page holds ten lines
+        let mut first = None;
+        for n in 1..=12 {
+            let at = format!("2026-06-{n:02} 09:00:00");
+            let mv = done_move(
+                &f.orm,
+                &receipts,
+                paged,
+                (f.vendor, f.wh1_stock),
+                "1",
+                &at,
+                None,
+            )
+            .await;
+            let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+            let line: i64 = tx
+                .query(
+                    "SELECT id::int8 FROM stock_move_line WHERE move_id = $1",
+                    &[&mv],
+                )
+                .await
+                .unwrap()[0]
+                .get(0);
+            let worth = if n <= 4 { "10" } else { "20" };
+            let ids = value_receipt(&mut tx, &f, paged, line, worth, &at).await;
+            first.get_or_insert(ids);
+            if n == 11 {
+                // a landed cost of 25 on the first receipt, taking effect at noon on the 11th, on the second page
+                let (source, journal) = first.unwrap();
+                let currency: i64 = tx
+                    .query(
+                        "SELECT currency_id::int8 FROM res_company WHERE id = $1",
+                        &[&f.company],
+                    )
+                    .await
+                    .unwrap()[0]
+                    .get(0);
+                tx.execute(
+                    &format!(
+                        "INSERT INTO stk_value_journal(source_id,company_id,product_id,seq,role,quantity_delta,grid_delta,booked_delta,currency_id,currency_increment,rounding_mode,method,policy,category_id,effective_time,recognition_date,generation,recorded_at,cause_journal_id,cause_source_id)
+                         VALUES({source},{c},{paged},1,'adjustment',0,25,25,{currency},0.01,'half_away_from_zero','average','cost_scale_v1',{categ},'2026-06-11 12:00:00','2026-06-11 12:00:00',0,'2026-06-11 12:00:00',{journal},{source})",
+                        c = f.company,
+                        categ = f.categ
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        // the company card books each receipt at its own cost
+        let expected = [
+            "10", "20", "30", "40", "60", "80", "100", "120", "140", "160", "180", "205", "225",
+        ]
+        .map(dec);
+        let balances = |opts: &Json, rows: &[Json]| -> Vec<Decimal> {
+            rows.iter()
+                .map(|r| number(r, opts, "balance_value"))
+                .collect()
+        };
+        let (opts, rows) = paged_rows(&f, paged, json!({"product_ids": [paged]})).await;
+        assert_eq!(balances(&opts, &rows), expected);
+        // a location card values the held units at each instant's unit cost, so every receipt that moves
+        // the unit cost is followed by a revaluation row of the units held before it; the balances end
+        // where the company card ends, and the pages carry exactly what one page would
+        let scope = json!({"product_ids": [paged], "location_id": f.wh1_stock});
+        let (opts, rows) = paged_rows(&f, paged, scope.clone()).await;
+        let paged_balances = balances(&opts, &rows);
+        assert_eq!(paged_balances.last(), Some(&dec("225")));
+        assert!(rows.iter().any(|r| r["name"] == "Revaluation"));
+        let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+        tx.execute("UPDATE reporting_report SET load_more_limit = 200", &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (opts, rows) = paged_rows(&f, paged, scope).await;
+        assert_eq!(balances(&opts, &rows), paged_balances);
+    });
+}
+
 /// Journal rows for Q: a receipt of 100 worth 1000, a delivery of 30 worth 300 and a landed cost of 50
 /// on the receipt on 20 March. Nothing writes these outside tests yet, so the test writes them.
 async fn seed_value(f: &Fixture) {
