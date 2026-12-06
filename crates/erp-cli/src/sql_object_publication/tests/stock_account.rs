@@ -497,7 +497,7 @@ async fn observe_admission(
         assert_eq!(error.kind(), ErrorKind::Access);
         assert_eq!(
             error.message(),
-            "Only stock managers may admit a valued stock receipt."
+            "Only stock managers may admit a valued receipt or bundle operation."
         );
         validate_picking(&mut clerk, company, nonvalued)
             .await
@@ -746,7 +746,7 @@ async fn observe_admission(
             assert_eq!(denied.kind(), ErrorKind::Access);
             assert_eq!(
                 denied.message(),
-                "Only stock managers may admit a valued stock receipt."
+                "Only stock managers may admit a valued receipt or bundle operation."
             );
             clerk.commit().await.unwrap();
             drop(clerk);

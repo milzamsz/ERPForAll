@@ -69,15 +69,15 @@ RETURNING id";
 
 const ALLOCATION: &str = "
 INSERT INTO stk_value_source_alloc(source_id, ordinal, company_id, product_id, lot_id, move_line_id,
-    serial_child_id, side, quantity)
-VALUES($1, 0, $2, $3, $4, $5, $6, 'original', $7)";
+    serial_child_id, side, quantity, recorded_at)
+VALUES($1, 0, $2, $3, $4, $5, $6, 'original', $7, now() AT TIME ZONE 'utc')";
 
 const JOURNAL: &str = "
 INSERT INTO stk_value_journal(source_id, company_id, product_id, lot_id, seq, role, quantity_delta, grid_delta,
     booked_delta, currency_id, currency_increment, rounding_mode, method, policy, category_id, effective_time,
-    recognition_date, cause_journal_id, cause_source_id, generation)
+    recognition_date, cause_journal_id, cause_source_id, generation, recorded_at)
 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, 'half_away_from_zero', $11, 'cost_scale_v1', $12, $13, $14,
-    $15, $16, 0)";
+    $15, $16, 0, now() AT TIME ZONE 'utc')";
 
 /// Write the journal rows of one cost distribution; a posting of a shadow or simulation book is ignored.
 pub(crate) async fn project(tx: &mut Transaction, distribution: i64) -> Result<()> {
@@ -97,11 +97,16 @@ pub(crate) async fn project(tx: &mut Transaction, distribution: i64) -> Result<(
     let date: Date = r.try_get(9).map_err(decode)?;
     let currency: i64 = r.try_get(10).map_err(decode)?;
     let increment: Decimal = r.try_get(11).map_err(decode)?;
-    let category: i64 = r.try_get(12).map_err(decode)?;
+    let category: Option<i64> = r.try_get(12).map_err(decode)?;
     let at: DateTime = r.try_get(13).map_err(decode)?;
     let receipt: Option<i64> = r.try_get(14).map_err(decode)?;
-    let (Some(method), Some(shape)) = (journal_method(&method), shape(&event, line.is_some()))
-    else {
+    // shortcut: the journal requires a product category and the product model does not; an uncategorised
+    // product gets no journal rows, until the journal accepts a missing category or the product requires one.
+    let (Some(method), Some(shape), Some(category)) = (
+        journal_method(&method),
+        shape(&event, line.is_some()),
+        category,
+    ) else {
         return Ok(());
     };
     match shape {
