@@ -204,24 +204,40 @@ impl CompletedReceiptLine {
     ) -> Result<()> {
         let records = this.as_records();
         let () = sup.call(tx, records, ()).await?;
-        let rows = tx.query(
-            "SELECT DISTINCT ml.purchase_line_id FROM stock_move_line s
-             JOIN stock_move m ON m.id=s.move_id AND m.company_id=s.company_id
-             JOIN purchase_stock_receipt_move_link ml ON ml.move_id=COALESCE(m.backorder_root_move_id,m.id) AND ml.company_id=s.company_id
-             WHERE s.id=ANY($1) AND s.membership='done' ORDER BY ml.purchase_line_id",
-            &[&records.ids()],
-        ).await?;
-        let ids: Vec<i64> = rows
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<std::result::Result<_, _>>()
-            .map_err(decode)?;
-        refresh(
-            tx,
-            &records.env().records("purchase.order.line")?.browse(ids)?,
-        )
-        .await
+        refresh_completed(records, tx).await
     }
+
+    /// A corrected done line changes what was received.
+    #[method(override)]
+    async fn _after_done_line_correction(
+        this: &RecordSet<StockMoveLine>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let () = sup.call(tx, records, ()).await?;
+        refresh_completed(records, tx).await
+    }
+}
+
+async fn refresh_completed(records: &Records, tx: &mut Transaction) -> Result<()> {
+    let rows = tx.query(
+        "SELECT DISTINCT ml.purchase_line_id FROM stock_move_line s
+         JOIN stock_move m ON m.id=s.move_id AND m.company_id=s.company_id
+         JOIN purchase_stock_receipt_move_link ml ON ml.move_id=COALESCE(m.backorder_root_move_id,m.id) AND ml.company_id=s.company_id
+         WHERE s.id=ANY($1) AND s.membership='done' ORDER BY ml.purchase_line_id",
+        &[&records.ids()],
+    ).await?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(decode)?;
+    refresh(
+        tx,
+        &records.env().records("purchase.order.line")?.browse(ids)?,
+    )
+    .await
 }
 
 #[erp_sdk::migration(addon="purchase_stock",version="1.2",stage=post)]

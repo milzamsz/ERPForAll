@@ -1255,22 +1255,27 @@ fn a_corrected_done_line_is_shown_as_it_stands_on_its_done_date() {
             None,
         )
         .await;
-        // no engine path corrects a done line yet, so the test records the correction in SQL: the
-        // line is edited to 4 and carries one correction row (D5: shown as it stands, dated done_at)
+        // the real correction (D5: the card shows the line as it stands, dated at its done_at)
         let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
-        tx.execute(
-            "INSERT INTO stock_move_line_correction(company_id, product_id, move_line_id, seq, kind, effective_at, recorded_at)
-             SELECT company_id, product_id, id, 1, 'edit', now(), now() FROM stock_move_line WHERE move_id = $1",
-            &[&mv],
-        )
-        .await
-        .unwrap();
-        tx.execute(
-            "UPDATE stock_move_line SET correction_seq = 1 WHERE move_id = $1",
-            &[&mv],
-        )
-        .await
-        .unwrap();
+        let line: i64 = tx
+            .query("SELECT id::int8 FROM stock_move_line WHERE move_id = $1", &[&mv])
+            .await
+            .unwrap()[0]
+            .get(0);
+        tx.env()
+            .with_company(f.company)
+            .unwrap()
+            .records("stock.move.line")
+            .unwrap()
+            .browse([line])
+            .unwrap()
+            .call::<(Option<String>, Option<i64>, Option<i64>, Option<i64>), i64>(
+                &mut tx,
+                "correct_done_line",
+                (Some("4".to_owned()), None, None, None),
+            )
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         let (opts, lines) = card(
             &f,
@@ -1281,7 +1286,7 @@ fn a_corrected_done_line_is_shown_as_it_stands_on_its_done_date() {
         )
         .await
         .unwrap();
-        assert_eq!(figures(&lines, &opts, corrected), d(["0", "5", "0", "5"]));
+        assert_eq!(figures(&lines, &opts, corrected), d(["0", "4", "0", "4"]));
         assert_eq!(rows_of(&lines, corrected).len(), 1);
     });
 }

@@ -131,24 +131,42 @@ BEGIN
         IF EXISTS (
             SELECT 1 FROM old_rows o JOIN new_rows n ON n.id = o.id
             WHERE o.done_at IS NOT NULL AND o.state = 'done'
-              AND (n.state IS DISTINCT FROM o.state OR n.quantity IS DISTINCT FROM o.quantity
-                OR n.product_uom_qty IS DISTINCT FROM o.product_uom_qty)
+              AND (n.state IS DISTINCT FROM o.state OR n.product_uom_qty IS DISTINCT FROM o.product_uom_qty
+                -- the quantity of a move is derived from its lines: it follows a corrected line, nothing else
+                OR (n.quantity IS DISTINCT FROM o.quantity AND n.quantity IS DISTINCT FROM (
+                      SELECT round(COALESCE(sum(l.quantity * l.uom_factor / n.uom_factor), 0), n.product_unit_digits)
+                      FROM stock_move_line l WHERE l.move_id = n.id AND l.active)))
         ) THEN
             RAISE EXCEPTION 'fixed done row'
                 USING ERRCODE = 'ERP05', CONSTRAINT = 'stock_done_row_fixed';
         END IF;
-    ELSIF EXISTS (
+    ELSE
+      IF EXISTS (
         SELECT 1 FROM old_rows o JOIN new_rows n ON n.id = o.id
         WHERE o.done_at IS NOT NULL AND o.membership = 'done'
-          AND (n.membership IS DISTINCT FROM o.membership OR n.quantity IS DISTINCT FROM o.quantity
-            OR (n.move_id, n.product_id, n.location_id, n.location_dest_id, n.lot_id, n.lot_name,
-                n.package_id, n.result_package_id, n.owner_id, n.uom_id, n.picked)
+          AND (n.membership IS DISTINCT FROM o.membership
+            OR (n.move_id, n.product_id, n.lot_name, n.package_id, n.result_package_id, n.owner_id,
+                n.uom_id, n.picked)
               IS DISTINCT FROM
-               (o.move_id, o.product_id, o.location_id, o.location_dest_id, o.lot_id, o.lot_name,
-                o.package_id, o.result_package_id, o.owner_id, o.uom_id, o.picked))
-    ) THEN
+               (o.move_id, o.product_id, o.lot_name, o.package_id, o.result_package_id, o.owner_id,
+                o.uom_id, o.picked))
+      ) THEN
         RAISE EXCEPTION 'fixed done row'
             USING ERRCODE = 'ERP05', CONSTRAINT = 'stock_done_row_fixed';
+      END IF;
+      -- quantity, locations and lot change only with the line's next correction row
+      IF EXISTS (
+        SELECT 1 FROM old_rows o JOIN new_rows n ON n.id = o.id
+        WHERE o.done_at IS NOT NULL AND o.membership = 'done'
+          AND (n.quantity, n.location_id, n.location_dest_id, n.lot_id)
+              IS DISTINCT FROM (o.quantity, o.location_id, o.location_dest_id, o.lot_id)
+          AND NOT (n.correction_seq = o.correction_seq + 1 AND EXISTS (
+                SELECT 1 FROM stock_move_line_correction c
+                WHERE c.move_line_id = n.id AND c.seq = n.correction_seq))
+      ) THEN
+        RAISE EXCEPTION 'fixed done row'
+            USING ERRCODE = 'ERP05', CONSTRAINT = 'stock_done_row_fixed';
+      END IF;
     END IF;
     RETURN NULL;
 END

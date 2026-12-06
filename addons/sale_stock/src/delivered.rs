@@ -300,23 +300,39 @@ impl OutboundCompletion {
     ) -> Result<()> {
         let records = this.as_records();
         let () = sup.call(tx, records, ()).await?;
-        let rows = tx
-            .query(
-                "SELECT DISTINCT link.sale_line_id FROM stock_move_line item
-             JOIN stock_move m ON m.id=item.move_id AND m.company_id=item.company_id
-             LEFT JOIN stock_move returned ON returned.id=m.origin_returned_move_id AND returned.company_id=m.company_id
-             JOIN sale_stock_delivery_move_link link ON link.company_id=m.company_id
-                 AND link.move_id=COALESCE(returned.backorder_root_move_id,returned.id,m.backorder_root_move_id,m.id)
-             WHERE item.id=ANY($1) AND item.membership='done' ORDER BY link.sale_line_id",
-                &[&records.ids()],
-            )
-            .await?;
-        let ids = rows
-            .iter()
-            .map(|row| row.try_get(0).map_err(decode))
-            .collect::<Result<Vec<i64>>>()?;
-        refresh(tx, &records.env().records("sale.order.line")?.browse(ids)?).await
+        refresh_completed(records, tx).await
     }
+
+    /// A corrected done line changes what was delivered.
+    #[method(override)]
+    async fn _after_done_line_correction(
+        this: &RecordSet<StockMoveLine>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let () = sup.call(tx, records, ()).await?;
+        refresh_completed(records, tx).await
+    }
+}
+
+async fn refresh_completed(records: &Records, tx: &mut Transaction) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT DISTINCT link.sale_line_id FROM stock_move_line item
+         JOIN stock_move m ON m.id=item.move_id AND m.company_id=item.company_id
+         LEFT JOIN stock_move returned ON returned.id=m.origin_returned_move_id AND returned.company_id=m.company_id
+         JOIN sale_stock_delivery_move_link link ON link.company_id=m.company_id
+             AND link.move_id=COALESCE(returned.backorder_root_move_id,returned.id,m.backorder_root_move_id,m.id)
+         WHERE item.id=ANY($1) AND item.membership='done' ORDER BY link.sale_line_id",
+            &[&records.ids()],
+        )
+        .await?;
+    let ids = rows
+        .iter()
+        .map(|row| row.try_get(0).map_err(decode))
+        .collect::<Result<Vec<i64>>>()?;
+    refresh(tx, &records.env().records("sale.order.line")?.browse(ids)?).await
 }
 
 #[erp_sdk::migration(addon="sale_stock",version="1.1",stage=post)]

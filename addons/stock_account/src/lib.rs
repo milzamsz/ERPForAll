@@ -11,6 +11,7 @@ erp_sdk::addon!(
     depends = ["base", "stock", "account", "reporting"]
 );
 
+mod correction_guard;
 pub mod history_guards;
 pub mod uninstall_guard;
 
