@@ -4,11 +4,11 @@
 > Status: Preliminary gap assessment dan usulan kontribusi untuk diskusi. Ini bukan roadmap upstream yang sudah disetujui. Semua skor adalah estimasi.  
 > Audience: ERPForAll maintainers dan kontributor.
 
-## Original discussion request
+## Pertanyaan yang dibahas
 
-> https://github.com/IndoERP/ERPForAll  
-> https://github.com/IndoERP/erpforall-agent-kit  
-> saya salah satu kontributor ini, kira2 agar menjadi ERP yang baik seperti odoo enterprise fitur apa lagi yang bisa kita sarankan untuk buat dan contribut, urutkan berdasarkan priortas dan added value/business impact
+Repository: [IndoERP/ERPForAll](https://github.com/IndoERP/ERPForAll) dan [IndoERP/erpforall-agent-kit](https://github.com/IndoERP/erpforall-agent-kit).
+
+Fitur apa saja yang layak diusulkan dan dikontribusikan agar ERPForAll berkembang menjadi ERP yang matang setara kemampuan Odoo Enterprise, diurutkan berdasarkan prioritas dan added value/business impact?
 
 ## Executive summary
 
@@ -617,7 +617,7 @@ Tidak ada satu contributor atau perusahaan yang perlu mengerjakan semuanya. Pili
 
 ### Contribution priority simulator — static Markdown version
 
-Komponen interaktif pada chat asli dikonversi menjadi tabel dan rumus agar dapat direproduksi di GitHub.
+Komponen interaktif dikonversi menjadi tabel dan rumus agar dapat direproduksi di GitHub.
 
 Rating: 1–5; default business impact 50%, feasibility 30%, strategic value 20%.
 
