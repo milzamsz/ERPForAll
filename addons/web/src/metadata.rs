@@ -3390,23 +3390,35 @@ async fn get_views(
             .field(&name)
             .ok_or_else(|| fail(format!("View references unknown field '{model}.{name}'.")))?;
         let (kind, selection, relation, relation_field) = field_kind(model, field)?;
+        let readonly = match field_access
+            .get(&name)
+            .and_then(|description| description.get("readonly"))
+        {
+            Some(Value::Bool(value)) => *value,
+            _ => {
+                return Err(Error::invariant(
+                    "fields_get omitted the readonly access mask",
+                ));
+            }
+        };
+        // fields_get marks every field read-only when the model's write is denied. A caller who may
+        // create but not write still fills the new-record form; the view root's `edit="0"` keeps a
+        // saved record read-only, so only the field's own and field-group limits are described here.
+        let readonly = if readonly && rights.create && !rights.write {
+            field.readonly
+                || !tx
+                    .has_field_access(env, model, &name, erp_sdk::FieldOp::Write)
+                    .await?
+        } else {
+            readonly
+        };
         field_descriptions.insert(
             name.clone(),
             wire::FieldDescription::new(
                 kind,
                 field.string.clone(),
                 field.required,
-                match field_access
-                    .get(&name)
-                    .and_then(|description| description.get("readonly"))
-                {
-                    Some(Value::Bool(value)) => *value,
-                    _ => {
-                        return Err(Error::invariant(
-                            "fields_get omitted the readonly access mask",
-                        ));
-                    }
-                },
+                readonly,
                 selection.map(<[(String, String)]>::to_vec),
                 relation.map(str::to_owned),
                 relation_field.map(str::to_owned),

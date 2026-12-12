@@ -76,7 +76,7 @@ fn system(pool: Pool) -> ModuleSystem {
 /// service accounts. This test template needs that same invariant without fixture credentials.
 async fn create_bootstrap_administrator(orm: &Orm) -> Result<(), Box<dyn std::error::Error>> {
     use erp_sdk::script::{XmlId, env_ref};
-    let mut tx = orm.begin(SUPERUSER_ID).await?;
+    let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID).await?;
     let env = tx.env();
     let company = env_ref(&mut tx, &env, &XmlId::parse("base.main_company")?, true)
         .await?

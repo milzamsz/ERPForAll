@@ -244,7 +244,7 @@ export class RecordForm {
     if (this.dead) throw new ClientError("validation", "The record form is disposed.");
     const { form, state, view } = this.env;
     const canEdit = this.env.canEdit ?? view.canEdit !== false;
-    const isReadOnly = (!canEdit || this.readMode) && state.id !== undefined;
+    const isReadOnly = (!canEdit || this.readMode) && (state.id !== undefined || view.canCreate === false);
     if (this.draftVersion !== state.draftVersion) this.currencies.clear();
     // Capture editor-local text drafts of ordinary controls before the layout is cleared.
     const drafts = new Map<string, { value: string; message: string }>();

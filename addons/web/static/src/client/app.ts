@@ -6233,6 +6233,8 @@ export class HumanApp {
 
     const canEdit = view.canEdit !== false && !isFalsy(context["edit"]);
     const readFirst = view.editMode === "read" && canEdit;
+    // A new record needs the create right; a saved one needs the write right.
+    const mayCreate = view.canCreate !== false && !isFalsy(context["create"]);
     if (!canEdit) this.lockedRecords.add(state);
     const hasLocalEdit = (): boolean => surface?.hasLocalEdits() === true;
     const updateStatus = (): void => {
@@ -6241,7 +6243,7 @@ export class HumanApp {
       if (surface?.mode === "read") {
         statusBadge.hidden = true;
         statusActions.style.display = "none";
-      } else if ((dirty || !state.id) && (canEdit || !state.id)) {
+      } else if ((dirty || !state.id) && (canEdit || (!state.id && mayCreate))) {
         statusBadge.className = "status-badge dirty";
         statusBadge.textContent = dirty ? "Unsaved changes" : "New";
         statusBadge.hidden = !dirty;
@@ -6450,7 +6452,7 @@ export class HumanApp {
 
     // Resolves true once saved; false when browser validation stopped it. Server errors propagate.
     const trySave = async (): Promise<boolean> => {
-      if (!canEdit && state.id) return false;
+      if (!canEdit && (state.id || !mayCreate)) return false;
       if (this.uncertainMethod) throw new ClientError("ambiguous", uncertainMethodMessage);
       if (this.busy) return false;
       const binding = this.generation;
@@ -6841,7 +6843,7 @@ export class HumanApp {
             // E edits a read-first record; typing in a field (the chatter composer, a search box) is never taken.
             { kind: "callback", chord: "e", target: editBtn, hint: "e", run: () => runFormAction(edit) },
           ];
-          if (!canEdit && state.id) return [];
+          if (!canEdit && (state.id || !mayCreate)) return [];
           // An editor can restore its draft with a non-bubbling input event during a render.
           if (statusActions.style.display === "none" && hasLocalEdit()) updateStatus();
           const modifier = actionHotkeyModifier(document);

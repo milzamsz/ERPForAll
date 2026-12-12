@@ -515,7 +515,9 @@ async fn event_reader_access(
     let company = support::xid(db, "membership", "demo_operator").await;
     let group = support::xid(db, "point_of_sale", "group_event_reader").await;
     let other = support::xid(db, "point_of_sale", "demo_register_partner").await;
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let env = tx.env().with_company(company).unwrap();
     let partner = env
         .records("res.partner")
@@ -556,7 +558,9 @@ async fn event_reader_access(
     tx.commit().await.unwrap();
     drop(tx);
     for bound in [false, true, false] {
-        let mut admin = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut admin = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let allowed = if bound { vec![user_record] } else { vec![] };
         admin
             .env()
