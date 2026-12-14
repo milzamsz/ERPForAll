@@ -3563,6 +3563,7 @@ dependencies = [
  "erp-addon-purchase",
  "erp-addon-purchase-mail",
  "erp-addon-purchase-payment-status",
+ "erp-addon-purchase-three-way-match",
  "erp-addon-purchase_stock",
  "erp-addon-reporting",
  "erp-addon-sale",
