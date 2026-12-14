@@ -1439,7 +1439,7 @@ draggable: boolean,
 /**
  * Optional plural noun for child count pills (e.g. `"people"`).
  */
-label?: string, } | { "kind": "grid", row: FieldRef, period: FieldRef, measure: FieldRef, edit: boolean, scope?: FieldRef, unit?: FieldRef, available?: FieldRef, interval?: string, lines?: Array<FieldRef>, } | { "kind": "gantt", date_start: FieldRef, date_stop: FieldRef, group_by?: FieldRef, label_field?: FieldRef, color?: FieldRef, label?: string, default_scale: GanttScale, expand_groups: boolean, create: boolean, } | { "kind": "map", latitude: FieldRef, longitude: FieldRef, } | { "kind": "activity",
+label?: string, } | { "kind": "grid", row: FieldRef, period: FieldRef, measure: FieldRef, edit: boolean, scope?: FieldRef, unit?: FieldRef, available?: FieldRef, interval?: string, lines?: Array<FieldRef>, } | { "kind": "gantt", date_start: FieldRef, date_stop: FieldRef, group_by?: FieldRef, label_field?: FieldRef, color?: FieldRef, label?: string, default_scale: GanttScale, expand_groups: boolean, create: boolean, } | { "kind": "map", latitude: FieldRef, longitude: FieldRef, located?: FieldRef, } | { "kind": "activity",
 /**
  * Child arena indexes (record summary `field` nodes).
  */

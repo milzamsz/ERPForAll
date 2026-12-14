@@ -605,7 +605,9 @@ async fn install_and_upgrade_more_than_512_access_rows_with_audit_enabled() {
         .button_immediate_upgrade(&su(&installed.orm), &modules)
         .await
         .unwrap();
-    let mut tx = upgraded.orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(&upgraded.orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let rows = tx
         .query("SELECT id FROM ir_access WHERE name='Fixture rule'", &[])
         .await

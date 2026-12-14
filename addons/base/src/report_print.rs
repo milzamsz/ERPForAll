@@ -382,14 +382,14 @@ pub async fn prepare_for_language(
         }
     };
     let locale = locale(tx, report, language).await?;
-    let program = compile(tx, report, &report.report_name, None, &locale.language).await?;
+    let program = compile_document(tx, report, company, &locale.language).await?;
     let (_, document) = evaluate_run(tx, report, program, &locale, company, ids, None).await?;
     Ok(document)
 }
 
 /// One document per run of records of one company in `ids` (already checked with
 /// [`check_records`]), in order, each with its company's letterhead and paper format
-/// ([`company_runs`]). The template is compiled once and the companies are read once.
+/// ([`company_runs`]). Each run uses the template of its document company.
 ///
 /// # Errors
 ///
@@ -432,12 +432,16 @@ async fn prepare_runs_with(
 ) -> Result<Vec<DocTree>> {
     let runs = company_runs(tx, report, ids).await?;
     let locale = locale(tx, report, None).await?;
-    let mut program = compile(tx, report, &report.report_name, None, &locale.language).await?;
     let mut documents = Vec::with_capacity(runs.len());
+    let mut programs = std::collections::BTreeMap::new();
     for (company, run) in runs {
+        let program = match programs.remove(&company) {
+            Some(program) => program,
+            None => compile_document(tx, report, company, &locale.language).await?,
+        };
         let (compiled, document) =
             evaluate_run(tx, report, program, &locale, company, &run, mcp_models).await?;
-        program = compiled;
+        programs.insert(company, compiled);
         documents.push(document);
     }
     Ok(documents)
@@ -585,18 +589,80 @@ async fn locale(
     })
 }
 
-/// Compile `root` from the database templates, or from `inline` (key, arch) when given.
+/// Resolved QWeb sources of a report returned by [find], including inherited
+/// views and called templates. Keep source code inside the server.
+///
+/// # Errors
+/// Returns the print profile or catalogue failure of the installed report.
+pub async fn template_sources(
+    tx: &mut Transaction,
+    report: &PrintReport,
+) -> Result<Vec<(String, String)>> {
+    report_templates::template_sources(tx, &report.name, &report.report_name).await
+}
+
+async fn compile_document(
+    tx: &mut Transaction,
+    report: &PrintReport,
+    company: Option<i64>,
+    language: &Language,
+) -> Result<ReportProgram> {
+    let custom: Value = tx
+        .env()
+        .records("report.job")?
+        .call(
+            tx,
+            "_print_template_sources",
+            (report.id, company.unwrap_or_default()),
+        )
+        .await?;
+    let sources = match custom {
+        Value::Json(data) if data.is_null() => template_sources(tx, report).await?,
+        Value::Json(data) => erp_sdk::serde_json::from_value(Arc::unwrap_or_clone(data))
+            .map_err(|_| Error::invariant("Invalid print template overrides."))?,
+        _ => return Err(Error::invariant("Invalid print template overrides.")),
+    };
+    compile(tx, report, &report.report_name, sources, language, true).await
+}
+
+/// Preview a trusted addon's in-memory changes to an installed report. This is
+/// internal to the server. Callers must never accept arbitrary template source.
+///
+/// # Errors
+/// Checks the selected record and company, template, field access and print profile.
+pub async fn preview_template(
+    tx: &mut Transaction,
+    report: &PrintReport,
+    id: i64,
+    sources: Vec<(String, String)>,
+) -> Result<DocTree> {
+    check_records(tx, report, None, &[id]).await?;
+    let company = tx.env().company_id()?;
+    if company_runs(tx, report, &[id]).await?.first().map(|r| r.0) != Some(company) {
+        return Err(Error::access("Preview a record of the active company."));
+    }
+    let locale = locale(tx, report, None).await?;
+    let program = compile(
+        tx,
+        report,
+        &report.report_name,
+        sources,
+        &locale.language,
+        true,
+    )
+    .await?;
+    let (_, document) = evaluate_run(tx, report, program, &locale, company, &[id], None).await?;
+    Ok(document)
+}
+
 async fn compile(
     tx: &mut Transaction,
     report: &PrintReport,
     root: &str,
-    inline: Option<(&str, &str)>,
+    sources: Vec<(String, String)>,
     language: &Language,
+    translate: bool,
 ) -> Result<ReportProgram> {
-    let sources = match inline {
-        Some((key, arch)) => vec![(key.to_owned(), arch.to_owned())],
-        None => report_templates::template_sources(tx, &report.name, root).await?,
-    };
     let refs: Vec<_> = sources
         .iter()
         .map(|(key, arch)| TemplateSource::new(key, arch))
@@ -610,7 +676,7 @@ async fn compile(
         groups.insert(condition, allowed);
     }
     let mut language = language.clone();
-    if inline.is_none() {
+    if translate {
         let keys: Vec<_> = sources.iter().map(|(key, _)| key.as_str()).collect();
         let rows = tx
             .query(
@@ -721,10 +787,10 @@ pub async fn file_name(
                 "<t t-name=\"report.file_name\"><span t-out=\"{}\"/></t>",
                 escape_attribute(expr)
             );
-            let inline = Some(("report.file_name", arch.as_str()));
+            let inline = vec![("report.file_name".to_owned(), arch)];
             // the name is an expression over the record: it has no text to translate
             let language = Language::new("en_US").map_err(|e| report_error(report, &e))?;
-            let program = compile(tx, report, "report.file_name", inline, &language).await?;
+            let program = compile(tx, report, "report.file_name", inline, &language, false).await?;
             let store = load(tx, report, &program, ids, &[], &["object"], None).await?;
             let context = EvalContext::standard()
                 .with_var("docs", store.recordset(&report.model, ids))

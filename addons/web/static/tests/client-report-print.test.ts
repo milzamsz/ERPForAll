@@ -224,3 +224,14 @@ test("a finished background print opens in the document viewer; a preview makes 
   open.click();
   expect(view).toHaveBeenCalledWith({ name: "Order.pdf", kind: "pdf", url: "/erp/content/88", downloadUrl: "/erp/content/88?download=true" });
 });
+
+test("a browser layout receives the selected record order without submitting a server print job", async () => {
+  const { rpc, calls } = fakeRpc(() => { throw new Error("Unexpected print job"); });
+  const render = vi.fn(async () => {});
+  const layout = { report: "custom.layout", name: "Local order", render };
+  await printRecords({ rpc, dialogs }, layout, "sale.order", [3, 2]);
+  expect(render).toHaveBeenCalledWith([3, 2]);
+  await expect(printRecords({ rpc, dialogs }, layout, "sale.order", [])).rejects.toThrow("Select at least one");
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(calls).toEqual([]);
+});

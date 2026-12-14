@@ -4,9 +4,11 @@ This guide covers a single-node deployment on Linux: a release build, the databa
 reverse proxy, upgrades, backups and rollback. Read the [installation guide](install.md) first; this one assumes
 its steps and only adds what a long-running server needs.
 
-ERPForAll is in early development and has no stable release yet. Treat every deployment as a test installation,
+Evaluate each release in an isolated environment first,
 keep backups, and rehearse each upgrade on a copy of the database. Each command below was checked against the `erp`
 source and `erp --help`; the places where a step was **run** on a test machine or **not run** are marked.
+
+For a local evaluation, choose [Guided setup](install.md#guided-setup-and-database-manager), the [native bundle](install.md#native-binary) or the [published Docker image](docker-image.md). Keep the setup manager on loopback. It manages only its own Docker workspaces. Use the [server backup procedure](#backups-and-rollback) for a shared deployment.
 
 ## Build a release
 
@@ -32,7 +34,7 @@ role, and a `NOLOGIN` maintenance role. Notes for a real deployment:
 
 - Use long random passwords and keep each URL in its own file (mode 600, outside any repository).
 - The three login roles must connect to the same database at the same host and port.
-- PostgreSQL 18, session pooling only. Set `max_connections` high enough for the pools of every server process.
+- PostgreSQL 18 or later, session pooling only. New managed installations default to 18. A move to 19 requires a planned database upgrade and recovery rehearsal. Set `max_connections` high enough for the pools of every server process.
 - Ordinary module operations and `erp db ...` commands use the owner role through `DATABASE_URL`; the running server
   uses the request and node roles and, for lifecycle work, the owner connection named in `server.toml`.
 
@@ -217,6 +219,8 @@ Account Security to invalidate subsequent requests.
 After upgrading the server and client assets, upgrade the installed `ai_base` addon
 using the module upgrade procedure below. In **Settings → Technical → AI**,
 configure the provider, company route and budget before sending the first question.
+
+Choosing **AI Assistant** during setup installs `ai_base`. Configure the provider credential on the server separately. Verify the route using a synthetic question in the intended company. A local `/` search does not contact a provider, so it cannot verify the route. For a screen suggestion, follow the [Map and Period Grid walkthrough](workspace.md#work-with-the-assistant) and check the result after the user activates the button.
 
 In **AI Providers**, enter the name, protocol and endpoint registered on the server. Choose the permitted model IDs from **Allowed models** and save. The server requests the provider's model list with its configured credential. **AI Routes** and **Assistant Budgets** offer the selected provider's available, permitted models in a dropdown. **Refresh models** reloads the list after the provider changes. The existing selection remains visible if the provider is temporarily unavailable.
 
@@ -558,28 +562,11 @@ The `erp` user needs read access to `/srv/erp` and must be the owner of the mode
 
 ### Docker
 
-An example Dockerfile and command (written for this guide; **not built or run**). The image only needs the binary,
-the addons and the assets; PostgreSQL runs outside:
+Use the [published Linux amd64 image](docker-image.md#pin-the-image-and-postgresql-version) or build the [repository Dockerfile](../Dockerfile) from tracked source. Keep the server, native addons and web assets at the same revision. For a shared deployment, record the immutable digest and preserve the previous release for rollback.
 
-```dockerfile
-FROM debian:stable-slim
-RUN useradd --system --home /srv/erp erp
-COPY erp /usr/local/bin/erp
-COPY addons /srv/erp/addons
-COPY assets /srv/erp/assets
-USER erp
-ENTRYPOINT ["erp", "server", "--config", "/run/erp/server.toml"]
-```
+The image runs as `erp` and reads `/etc/erp/server.toml` by default. Mount the private configuration read-only with permissions that allow the container user to read it. Persist the attachment store and PostgreSQL data separately. The image ships addons at `/srv/erp/addons` and the asset manifest at `/srv/erp/assets/manifest.json`.
 
-```sh
-docker run -d --name erp --restart on-failure \
-  -v /srv/erp/private:/run/erp:ro -p 127.0.0.1:8069:8069 erp:local
-```
-
-The `erp` binary must be built for the image's libc (for example in a matching builder image). Inside a container
-`bind` has to be a non-loopback address, which requires `proxy_mode = 'authenticated'` and `trusted_proxies` naming
-the address the container sees the proxy as; the container's memory limit is not read by the server, whose startup
-memory check looks at the host's RAM, so set the limits in `[startup_limits]` explicitly if the container is small.
+The [local installer](docker-image.md#state-credentials-and-restart) keeps the ERP listener on loopback inside the container and shares its network namespace with a TCP relay. For a separate reverse proxy using a non-loopback listener, set `proxy_mode = 'authenticated'` and restrict `trusted_proxies` to the actual proxy addresses. Review [HTTPS configuration](#https-behind-a-reverse-proxy) before enabling access. Set `[startup_limits]` explicitly when the container memory limit is lower than host RAM.
 
 ## Installing the workspace in a browser
 
@@ -697,16 +684,16 @@ If the schema of an existing deployment needs the login helper step after an upg
 
 ## Backups and rollback
 
-Back up the database with a `pg_dump` of **version 18** (a client from an older PostgreSQL refuses to dump a 18
-server):
+For a workspace created in the setup wizard, see [local backups and restore as new](install.md#local-backup-duplication-and-removal). The following procedure covers a separately managed server.
+
+Use `pg_dump` and `pg_restore` from the server's PostgreSQL major version. For a PostgreSQL 19 server, select the version 19 tools before running these commands. Coordinate the database snapshot with a backup of any separate attachment stores. Keep those stores, the server configuration and protected secrets available for the same recovery point.
 
 ```sh
 pg_dump -h db.example.com -U erp_owner -Fc erp -f erp-$(date +%F).dump
 pg_restore --list erp-$(date +%F).dump | head      # check that the archive is readable
 ```
 
-Both commands were run (with the `pg_dump` shipped in the PostgreSQL 18 container). The dump holds users, settings and
-the stored client assets. Also keep copies of `server.toml` and the secret files, stored separately and protected.
+The example was run with the tools shipped in the PostgreSQL 18 container. Listing the archive checks its table of contents. Rehearse a restore on an isolated host and verify that a sample attachment opens before relying on the backup.
 
 To roll back an upgrade: stop the server, restore the pre-upgrade dump into a new database (`createdb`, then
 `pg_restore -d <new database> <file>`; this restore was **not run** for this guide), put the previous binary, addons
@@ -717,19 +704,25 @@ A database restored or cloned into a new database (`pg_restore`, `erp db restore
 records the attachment ownership identity of the database it came from. Until that is corrected, attachment
 maintenance refuses with `Attachment ownership database identity changed`, staged uploads are never released and
 uploads end at the `staging_max_bytes` limit. On the copy that must own its attachment stores from now on, with the
-database it came from stopped or the copy on its own store:
+database it came from stopped or the copy on its own store, inspect the target first. For a test copy, run `erp db neutralize` before `rebase`. Confirm the database identity, store and namespace in the inspection result before claiming ownership.
 
 ```sh
 erp audit maintain --config /etc/erp/server.toml             # only when the audit store is not ready
 erp attachments rebase --config /etc/erp/server.toml --force
 erp attachments inspect --config /etc/erp/server.toml --store main
-erp attachments claim --config /etc/erp/server.toml --store main --force --reason restore-primary --confirm <token>
+```
+
+For a restored primary, set `CLAIM_TOKEN` to the confirmation token printed by that inspection in the current shell. Repeat the inspection if ownership changes. Keep the value out of shell history.
+
+```sh
+erp attachments claim --config /etc/erp/server.toml --store main --force \
+  --reason restore-primary --confirm "${CLAIM_TOKEN:?Inspect the restored store first}"
+unset CLAIM_TOKEN
 ```
 
 `rebase` only records the new identity; nothing is admitted until each store is claimed. Restart the server after the
 last claim (a node with `attachment_maintenance_run_in_app = true` schedules the owner heartbeat at start); cleanup is
-admitted again about eleven minutes after its first successful heartbeat. Run `erp db neutralize` on a test copy
-before `rebase`: afterwards it refuses the database as not being a copy. The integration tests cover these steps with
+admitted again about eleven minutes after its first successful heartbeat. After `rebase`, neutralization refuses the database because it no longer identifies as a copy. The integration tests cover these steps with
 the in-memory store; they were **not run** against a restored production database for this guide.
 
 ## Hardening checklist

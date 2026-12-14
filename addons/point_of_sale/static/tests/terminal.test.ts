@@ -166,7 +166,7 @@ async function openTestShift(options: {
     expect(sessionState).toBe("open");
   }
 
-  return { host, findBtn, flush, bridge, handle, storage, openMenuAction, fetcher,
+  return { host, findBtn, flush, bridge, handle, storage, openAction: env.openAction, openMenuAction, fetcher,
     get submitCalls() { return submitCalls; },
     get lastSubmitKey() { return lastSubmitKey; },
     get closeCalled() { return closeCalled; },
@@ -183,12 +183,16 @@ async function tenderJakartaSale(shift: Awaited<ReturnType<typeof openTestShift>
   expect(host.textContent).toContain("Kelas Seduh Kopi");
   expect(host.textContent).toContain("Rp90,000");
 
+  expect(host.querySelector<HTMLInputElement>(".pos-latest-line .pos-qty-input")?.value).toBe("2");
+  expect(host.querySelectorAll(".pos-cart-extras details[open]")).toHaveLength(0);
+  host.querySelectorAll<HTMLElement>(".pos-cart-extras summary")[1]!.click();
   // 3. Apply promo code DEMO10 & attach member SAHABAT-0001
   const promoInput = host.querySelector<HTMLInputElement>('input[placeholder="Promo code"]')!;
   promoInput.value = "DEMO10";
   findBtn("Apply").click();
   await flush();
 
+  host.querySelector<HTMLElement>(".pos-cart-extras summary")!.click();
   const memberInput = host.querySelector<HTMLInputElement>('input[placeholder*="member"]')!;
   memberInput.value = "SAHABAT-0001";
   findBtn("Member").click();
@@ -419,6 +423,59 @@ test.each([false, true])("register discovery scopes to the selected company; a f
   }
 });
 
+test("managers can plan the next shift with the current register prefilled even during service", async () => {
+  const shift = await openTestShift({ select: false, alreadyOpen: true });
+  try {
+    expect(shift.host.textContent).toContain("Resume Shift");
+    const register = { domain: [["config_id", "=", 7]], context: { default_config_id: 7 } };
+    shift.findBtn("Schedule Shift").click();
+    expect(shift.openAction).toHaveBeenCalledWith({ xmlId: "point_of_sale.session_window", viewMode: "form", ...register });
+    shift.findBtn("Manage Shifts").click();
+    expect(shift.openAction).toHaveBeenCalledWith({ xmlId: "point_of_sale.session_board_window", viewMode: "list", ...register });
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("multiple schedules require an explicit choice and one tap opens only that shift", async () => {
+  const shift = await openTestShift({ select: false, otherCashier: "scheduled" });
+  try {
+    const open = shift.findBtn("Open Shift");
+    expect(open.disabled).toBe(true);
+    const picker = shift.host.querySelector<HTMLSelectElement>('select[aria-label="Choose a shift for Gerai Jakarta"]')!;
+    expect(picker.options).toHaveLength(3);
+    picker.value = "31";
+    picker.dispatchEvent(new Event("change"));
+    const details = shift.host.querySelector(".pos-card-meta")!;
+    expect(details.textContent).toContain("JKT-01 Shift Pagi");
+    expect(details.textContent).toContain("Rina Wijaya");
+    // The end crosses midnight in the cashier's time zone.
+    expect(details.textContent).toContain("Nov 30");
+    expect(open.disabled).toBe(false);
+    open.click();
+    open.click();
+    await shift.flush();
+    const requests = shift.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/pos.session/action_open"));
+    expect(requests).toHaveLength(1);
+    expect(JSON.parse(String(requests[0]![1]?.body)).ids).toEqual([31]);
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("cashiers cannot schedule shifts and opening requires a connection", async () => {
+  const shift = await openTestShift({ select: false, manager: false });
+  try {
+    expect(shift.host.textContent).not.toContain("Schedule Shift");
+    window.dispatchEvent(new Event("offline"));
+    expect(shift.findBtn("Open Shift").disabled).toBe(true);
+    window.dispatchEvent(new Event("online"));
+    expect(shift.findBtn("Open Shift").disabled).toBe(false);
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
 test("Returns can read another shift but cannot open or resume it, including restored navigation", async () => {
   for (const otherCashier of ["open", "scheduled"] as const) {
     const shift = await openTestShift({ manager: false, select: false, otherCashier, ownVisible: false, restoredSession: 89 });
@@ -492,5 +549,30 @@ test("scanning a configurable bundle preserves distinct selections in the draft"
     expect(draft!.lines.map(line => line.unitPrice)).toEqual(["310", "300"]);
   } finally {
     shift.handle.dispose();
+  }
+});
+
+test("retail stepper keeps rapid taps and compact navigation exposes its state", async () => {
+  const { host, handle, bridge, flush } = await openTestShift({ alreadyOpen: true });
+  try {
+    const menu = host.querySelector<HTMLButtonElement>(".pos-nav-toggle")!;
+    menu.click();
+    expect(menu.getAttribute("aria-expanded")).toBe("true");
+    menu.click();
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+    bridge.emitScan({ device_id: "usb-1", scan_event_id: "tap1", value: "8990000000018" });
+    await flush();
+    const up = host.querySelector<HTMLButtonElement>(".pos-cart-row .pos-qty-group button:last-child")!;
+    up.click();
+    up.click();
+    const pay = () => host.querySelector<HTMLButtonElement>(".pos-pay-now")!;
+    expect(pay().disabled).toBe(true);
+    expect(pay().textContent).toContain("Updating prices");
+    await flush();
+    expect(pay().disabled).toBe(false);
+    expect(host.querySelector<HTMLInputElement>(".pos-qty-input")!.value).toBe("3");
+    expect(host.querySelector(".pos-pane-cart h2")?.textContent).toBe("Cart (3)");
+  } finally {
+    handle.dispose();
   }
 });

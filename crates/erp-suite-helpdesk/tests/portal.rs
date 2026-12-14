@@ -114,7 +114,9 @@ async fn start(orm: &Orm, uid: i64) -> Transaction {
 fn reporter_can_reply_and_download_while_pic_can_monitor_until_revoked() {
     common::run(|| async {
         let (db, installed) = common::installed(&["helpdesk"], false).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut tx, "base", "main_company").await;
         let team = xid(&mut tx, "helpdesk", "team_support").await;
         let group = xid(&mut tx, "base", "group_portal").await;
@@ -385,7 +387,9 @@ fn reporter_can_reply_and_download_while_pic_can_monitor_until_revoked() {
 fn a_manager_restores_closed_evidence_without_live_service_effects() {
     common::run(|| async {
         let (db, installed) = common::installed(&["helpdesk"], false).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut tx, "base", "main_company").await;
         common::ensure_admin(&mut tx, company).await;
         let team = xid(&mut tx, "helpdesk", "team_support").await;

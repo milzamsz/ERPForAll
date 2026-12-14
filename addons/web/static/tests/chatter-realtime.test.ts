@@ -26,3 +26,13 @@ test("an authenticated thread resynchronizes on initial subscription and after a
     stop();
   } finally { vi.useRealTimers(); }
 });
+
+test("a subscription names every company the page reads with, the active one first", () => {
+  const sent: string[] = [];
+  const socket = Object.assign(new EventTarget(), { send: (text: string) => sent.push(text), close: vi.fn() });
+  const stop = watchChatterThread({ model: "project.task", id: 7 }, { company: 2, companies: [2, 1, 3], csrf: "fixture", retry: [500, 30000] },
+    vi.fn(async () => {}), vi.fn(), () => socket as unknown as WebSocket);
+  socket.dispatchEvent(new Event("open"));
+  expect(JSON.parse(sent[0]!)).toEqual({ type: "subscribe", model: "project.task", id: 7, company: 2, companies: [2, 1, 3], csrf: "fixture" });
+  stop();
+});

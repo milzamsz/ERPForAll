@@ -44,6 +44,7 @@ export class WizardDialog {
   private readonly prior = document.activeElement;
   constructor(private readonly env: {
     /** The My Preferences presentation of the title block (avatar initial, row icons). */
+    editLayout?: () => void;
     actorName?: string; profileTitle?: boolean; messages?: MessageServices; editorLocale?: EditorLocale; numericLocale?: import("./numeric-values.js").NumericLocale;debug?:boolean;uid?:number;action?(id:number,context:Record<string,unknown>):Promise<void>;url?(href:string):Promise<void>; name: string; state: RecordState; view: View; rpc: RpcClient; context: Record<string, unknown>;
     report(error: unknown): void; notice(message: string): void;
     openRecord(model: string, id: number): Promise<void>;
@@ -58,7 +59,13 @@ export class WizardDialog {
     const close = dialogCloseButton(() => this.run(async () => { if (await this.canLeave(true)) await this.close(); }), "wizard-close");
     const reload = actionButton("Reload", () => this.reload(), "wizard-reload");
     reload.setAttribute("aria-label", "Reload wizard");
-    const head = el("div", undefined, "wizard-heading"); head.append(heading, close);
+    const head = el("div", undefined, "wizard-heading"); head.append(heading);
+    if (env.editLayout && !passwordModels.has(env.state.model)) {
+      const edit = actionButton("Edit layout", env.editLayout, "edit-layout-btn");
+      edit.style.marginInlineStart = "auto";
+      head.append(edit);
+    }
+    head.append(close);
     const sheet = el("div", undefined, "content-sheet"); sheet.append(this.form);
     if (passwordModels.has(env.state.model)) {
       this.dialog.classList.add("password-dialog");

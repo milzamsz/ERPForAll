@@ -64,6 +64,7 @@ pub(super) async fn compute_and_queue_again(
     assert!(!result.is_new());
     let job = result.job().uuid();
     tx.commit().await.unwrap();
+    drop(begun);
     let entry = client
         .query_one(
             "SELECT expires_at,octet_length(envelope) FROM erp_vault_job_ticket WHERE job_uuid=$1",
@@ -86,6 +87,7 @@ pub(super) async fn compute_and_queue_again(
             .is_err()
     );
     duplicate.tx.rollback().await.unwrap();
+    drop(duplicate);
     assert_eq!(
         client
             .query_one(
@@ -139,6 +141,7 @@ pub(super) async fn compute_and_queue_again(
     let posting = batch.related(&mut finance.tx, "posting_ids").await.unwrap();
     assert_eq!(posting.len(), 1);
     finance.tx.commit().await.unwrap();
+    drop(finance);
 
     let mut again = auth
         .begin_session(member, CredentialOptions::new())

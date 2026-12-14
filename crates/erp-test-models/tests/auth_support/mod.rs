@@ -58,7 +58,7 @@ pub fn builder() -> HarnessBuilder {
 /// Run the `init()` hooks the module system runs for `base`, and create the user type groups and
 /// an administrator.
 pub async fn prepare(h: &Harness) -> i64 {
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     call_init(&mut tx, "ir.config_parameter").await.unwrap();
     call_init(&mut tx, "res.users").await.unwrap();
     let t = user_types_and_admin(&mut tx).await;
@@ -91,7 +91,7 @@ pub async fn world() -> World {
 
 /// A user `login` with `password` (created by the system), returns its id.
 pub async fn user_with_password(h: &Harness, login: &str, password: &str) -> i64 {
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     let id = create(
         &mut tx,
         "res.users",

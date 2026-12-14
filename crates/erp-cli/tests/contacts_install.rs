@@ -17,10 +17,12 @@ use erp_modules::{
     AddonIndex, ModuleName,
     system::{InitOptions, ModuleSystem},
 };
-use erp_orm::rpc::{Exposure, RpcArgs};
+#[path = "support/installed_views.rs"]
+mod installed_views;
 use erp_orm::{Command, Orm, RawVals, SUPERUSER_ID};
 use erp_security::{resolver::Resolver, source::PolicySource};
 use erp_testkit::TestDb;
+use installed_views::get_views;
 
 fn repo_addons() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -201,40 +203,6 @@ async fn strings(orm: &Orm, sql: &str) -> Vec<String> {
     let rows = tx.query(sql, &[]).await.unwrap();
     tx.rollback().await.unwrap();
     rows.iter().map(|row| row.get::<_, String>(0)).collect()
-}
-
-async fn get_views(orm: &Orm, model: &str, types: &[&str]) -> serde_json::Value {
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
-    let records = tx.env().records(model).unwrap();
-    let Exposure::Exposed(method) = tx
-        .exposure()
-        .get(records.model_id(), "get_views")
-        .unwrap()
-        .clone()
-    else {
-        panic!("get_views is exposed on {model}")
-    };
-    let views = types
-        .iter()
-        .map(|t| Value::List(vec![Value::False, Value::str(*t)].into()))
-        .collect::<Vec<_>>();
-    let args = erp_fields::ValueMap::from_iter([
-        ("views".into(), Value::List(views.into())),
-        ("wire_major".into(), Value::Int(1)),
-        (
-            "options".into(),
-            Value::Map(Arc::new(erp_fields::ValueMap::from_iter([(
-                "mobile".into(),
-                Value::Bool(false),
-            )]))),
-        ),
-    ]);
-    let value = method
-        .call(&mut tx, records, RpcArgs::new(args))
-        .await
-        .unwrap_or_else(|e| panic!("{model} get_views: {e:?}"));
-    tx.rollback().await.unwrap();
-    erp_fields::convert::value_to_json(&value).unwrap()
 }
 
 fn field_names(view: &serde_json::Value) -> Vec<String> {
@@ -426,18 +394,20 @@ fn partner_views_validate_and_serve_the_documented_fields() {
                 "form lacks {field}: {form:?}"
             );
         }
-        // parent_id carries invisible="is_company" modifier in form view
+        // An organization may itself have a parent. Classification is explicit and editable.
         let parent_id_node = views[2]["nodes"]
             .as_array()
             .unwrap()
             .iter()
             .find(|n| n["field"]["name"] == "parent_id")
             .expect("form view has parent_id field");
-        assert_eq!(parent_id_node["modifiers"]["invisible"]["schema"], 1);
         assert_eq!(
-            parent_id_node["modifiers"]["invisible"]["nodes"][0]["name"],
-            "is_company"
+            parent_id_node["modifiers"].get("invisible"),
+            Some(&serde_json::Value::Null)
         );
+        let company = &served["fields"]["res.partner"]["is_company"];
+        assert_eq!(company["type"], "boolean");
+        assert_eq!(company["readonly"], false);
 
         let search = field_names(&views[3]);
         for field in [
@@ -939,6 +909,17 @@ fn stored_coordinate_map_installs_in_contacts_and_serves_checked_fields() {
         let map = get_views(&orm, "res.partner", &["map", "form"]).await;
         let root = &map["views"][0]["nodes"][0];
         assert_eq!(root["kind"], "map");
+        assert_eq!(root["located"]["name"], "map_located");
+        assert_eq!(
+            map["fields"]["res.partner"]["map_located"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            strings(&orm, "SELECT v.view_mode FROM ir_act_window_view v
+                JOIN ir_model_data d ON d.model = 'ir.actions.act_window' AND d.res_id = v.act_window_id
+                WHERE d.module = 'contacts' AND d.name = 'action_contacts' ORDER BY v.sequence").await,
+            ["list", "kanban", "form", "map"]
+        );
         for (attr, field) in [("latitude", "map_latitude"), ("longitude", "map_longitude")] {
             assert_eq!(root[attr]["name"], field);
             assert_eq!(map["fields"]["res.partner"][field]["type"], "float");

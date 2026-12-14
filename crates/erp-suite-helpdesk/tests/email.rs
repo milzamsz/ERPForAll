@@ -10,7 +10,9 @@ use serde_json::json;
 fn incoming_mail_is_scoped_deduplicated_and_threaded_to_its_recipient() {
     common::run(|| async {
         let (db, orm) = common::installed(&["helpdesk"], false).await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let row = tx
             .query(
                 "SELECT t.id::bigint,t.company_id::bigint FROM helpdesk_team t ORDER BY id LIMIT 1",

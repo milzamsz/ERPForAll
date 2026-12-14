@@ -8,6 +8,8 @@
 //! Engines: `aggregate` is one `read_group` over the expression's model, domain, period and
 //! companies; unfolding a line groups by the next field of its group-by chain with the parent keys
 //! in the domain. `formula` evaluates over the values of the same period ([`crate::formula`]).
+pub(crate) mod rollup;
+
 use std::collections::BTreeMap;
 
 use erp_sdk::prelude::*;
@@ -1419,6 +1421,10 @@ async fn top_values(
         for (g, values) in per_group.iter_mut().enumerate() {
             let mut row = Values::new();
             for (label, agg) in aggs(line) {
+                if let Some(node) = cx.rollups.get(&l) {
+                    row.insert(label.to_owned(), Some(node.sum));
+                    continue;
+                }
                 let args = ReadGroup::new(scope(&env, agg, options, g)?).aggregates([spec(agg)]);
                 match env.records(&agg.model)?._read_group(cx.tx(), args).await {
                     Ok(groups) => {
@@ -1535,6 +1541,7 @@ fn definition_lines(
 
 async fn top_lines(cx: &mut ReportCx<'_>, def: &ReportDef, options: &Options) -> Result<Expansion> {
     let money = money(cx, def, options).await?;
+    cx.rollups = rollup::prepare(cx, def, options).await?;
     let (values, hidden) = top_values(cx, def, options).await?;
     let mut lines = Vec::new();
     definition_lines(
@@ -1599,12 +1606,48 @@ fn scope_batches(found: &[(&str, &Agg)]) -> Vec<Vec<usize>> {
     batches
 }
 
+struct SiblingPage {
+    money: (u32, Option<i64>),
+    names: BTreeMap<i64, String>,
+}
+
+async fn group_names(
+    cx: &mut ReportCx<'_>,
+    comodel: &str,
+    ids: Vec<i64>,
+) -> Result<BTreeMap<i64, String>> {
+    let mut names = BTreeMap::new();
+    let env = cx.env().clone();
+    let visible = env
+        .records(comodel)?
+        .browse(ids)?
+        .filtered_access(cx.tx(), Operation::Read)
+        .await?;
+    if !visible.is_empty() {
+        // filtered_access keeps the original prefetch set. A computed display name may
+        // otherwise read a denied companion while computing labels for permitted rows.
+        let visible = visible.browse_ids(visible.rec_ids().iter().copied());
+        let shown = visible.values(cx.tx(), "display_name").await?;
+        for (n, value) in visible.ids().into_iter().zip(shown) {
+            let Value::Str(name) = value else {
+                return Err(Error::internal(format!(
+                    "reporting: {comodel} {n} has no display name"
+                )));
+            };
+            names.insert(n, name.to_string());
+        }
+    }
+
+    Ok(names)
+}
+
 async fn expand(
     cx: &mut ReportCx<'_>,
     def: &ReportDef,
     options: &Options,
     id: &LineId,
     page: ExpandPage,
+    batch: Option<&SiblingPage>,
 ) -> Result<Expansion> {
     let bounds = *cx.bounds();
     let located = readable_path(cx, def, id).await?;
@@ -1649,7 +1692,10 @@ async fn expand(
         .ok_or_else(|| bad(format!("Line {id} groups no records.")))?;
     let labels: Vec<&str> = found.iter().map(|(l, _)| *l).collect();
     let specs: Vec<String> = found.iter().map(|(_, a)| spec(a)).collect();
-    let money = money(cx, def, options).await?;
+    let money = match batch {
+        Some(page) => page.money,
+        None => money(cx, def, options).await?,
+    };
     let env = cx.env().clone();
     let parent_keys = keys_domain(&located.keys)?;
     let domains = (0..options.column_groups.len())
@@ -1696,15 +1742,25 @@ async fn expand(
             .aggregates(specs.clone())
             .order(format!("{} {direction}, {}", specs[i], group.name));
     }
-    let paged = records._read_group(cx.tx(), paging).await?;
-    // Groups::group_count is absent for an empty result: its SQL window has no row.
-    // An authorized empty scope has no child lines.
-    if paged.is_empty() {
-        return Ok(Expansion::new(Vec::new()));
-    }
-    let total = paged
-        .group_count()
-        .ok_or_else(|| Error::internal("reporting: the paging read has no group count"))?;
+    let (paged, total, unseen_sum) = if let (Some(node), Some(target)) = (
+        cx.rollups
+            .get(&located.line)
+            .and_then(|root| root.child(&located.keys)),
+        group.comodel.as_deref(),
+    ) {
+        node.page(end, &env.records(target)?, &group.name, specs.clone())?
+    } else {
+        let paged = records._read_group(cx.tx(), paging).await?;
+        // Groups::group_count is absent for an empty result: its SQL window has no row.
+        // An authorized empty scope has no child lines.
+        if paged.is_empty() {
+            return Ok(Expansion::new(Vec::new()));
+        }
+        let total = paged
+            .group_count()
+            .ok_or_else(|| Error::internal("reporting: the paging read has no group count"))?;
+        (paged, total, None)
+    };
     let loaded: Vec<Key> = paged
         .column(0)
         .iter()
@@ -1767,35 +1823,21 @@ async fn expand(
             }
         }
     }
-    let mut names = BTreeMap::new();
-    if let Some(comodel) = &group.comodel {
-        let ids: Vec<i64> = keys
-            .iter()
-            .filter_map(|k| match k {
+    let local;
+    let names = if let Some(batch) = batch {
+        &batch.names
+    } else {
+        local = if let Some(comodel) = &group.comodel {
+            let ids = keys.iter().filter_map(|k| match k {
                 Key::Id(Some(n)) => Some(*n),
                 _ => None,
-            })
-            .collect();
-        let visible = env
-            .records(comodel)?
-            .browse(ids)?
-            .filtered_access(cx.tx(), Operation::Read)
-            .await?;
-        if !visible.is_empty() {
-            // filtered_access keeps the original prefetch set. A computed display name may
-            // otherwise read a denied companion while computing labels for permitted rows.
-            let visible = visible.browse_ids(visible.rec_ids().iter().copied());
-            let shown = visible.values(cx.tx(), "display_name").await?;
-            for (n, value) in visible.ids().into_iter().zip(shown) {
-                let Value::Str(name) = value else {
-                    return Err(Error::internal(format!(
-                        "reporting: {comodel} {n} has no display name"
-                    )));
-                };
-                names.insert(n, name.to_string());
-            }
-        }
-    }
+            });
+            group_names(cx, comodel, ids.collect()).await?
+        } else {
+            BTreeMap::new()
+        };
+        &local
+    };
     let last = depth + 1 >= line.group.len();
     let mut lines = Vec::with_capacity(keys.len() + 1);
     for (index, key) in keys.iter().enumerate() {
@@ -1858,35 +1900,41 @@ async fn expand(
     }
     if total > end && !keys.is_empty() {
         let mut values = Vec::with_capacity(domains.len());
-        let domain_of = |a: &Agg, g: usize| -> Result<Domain> {
-            Ok(scope(&env, a, options, g)? & parent_keys.clone())
-        };
-        // Use the same typed complement for aggregates and native functions. This
-        // includes a NULL group exactly when it is not on any page loaded so far.
-        let unseen = !in_domain(&group.name, &loaded)?;
-        let batches = scope_batches(&found);
-        for (g, scopes) in domains.iter().enumerate() {
-            let mut rest = Values::new();
-            for batch in &batches {
-                let domain = scopes[batch[0]].clone() & unseen.clone();
-                let query =
-                    ReadGroup::new(domain).aggregates(batch.iter().map(|i| specs[*i].clone()));
-                let remaining = records._read_group(cx.tx(), query).await?;
-                for (column, index) in batch.iter().enumerate() {
-                    let left = numeric(remaining.column(column).first())?;
-                    rest.insert(labels[*index].to_owned(), Some(left));
-                }
-            }
-            for (label, function, nagg) in natives(line) {
-                // A native function owns its precision/nonlinear total boundary. Evaluate
-                // the remaining source pool directly, rather than subtract rounded answers.
-                // Typed inversion includes/excludes NULL keys exactly as loaded membership.
-                let remaining = domain_of(nagg, g)? & unseen.clone();
-                let remaining = native(cx, function, options, nagg, remaining, None).await?;
-                rest.insert(label.to_owned(), Some(sum_of(&remaining)?));
-            }
+        if let Some(sum) = unseen_sum {
+            let mut rest = Values::from([(labels[0].to_owned(), Some(sum))]);
             same_line(def, located.line, &mut rest)?;
             values.push(rest);
+        } else {
+            let domain_of = |a: &Agg, g: usize| -> Result<Domain> {
+                Ok(scope(&env, a, options, g)? & parent_keys.clone())
+            };
+            // Use the same typed complement for aggregates and native functions. This
+            // includes a NULL group exactly when it is not on any page loaded so far.
+            let unseen = !in_domain(&group.name, &loaded)?;
+            let batches = scope_batches(&found);
+            for (g, scopes) in domains.iter().enumerate() {
+                let mut rest = Values::new();
+                for batch in &batches {
+                    let domain = scopes[batch[0]].clone() & unseen.clone();
+                    let query =
+                        ReadGroup::new(domain).aggregates(batch.iter().map(|i| specs[*i].clone()));
+                    let remaining = records._read_group(cx.tx(), query).await?;
+                    for (column, index) in batch.iter().enumerate() {
+                        let left = numeric(remaining.column(column).first())?;
+                        rest.insert(labels[*index].to_owned(), Some(left));
+                    }
+                }
+                for (label, function, nagg) in natives(line) {
+                    // A native function owns its precision/nonlinear total boundary. Evaluate
+                    // the remaining source pool directly, rather than subtract rounded answers.
+                    // Typed inversion includes/excludes NULL keys exactly as loaded membership.
+                    let remaining = domain_of(nagg, g)? & unseen.clone();
+                    let remaining = native(cx, function, options, nagg, remaining, None).await?;
+                    rest.insert(label.to_owned(), Some(sum_of(&remaining)?));
+                }
+                same_line(def, located.line, &mut rest)?;
+                values.push(rest);
+            }
         }
         let more_id = id.child(Segment::more());
         let refs: Vec<&Values> = values.iter().collect();
@@ -2042,7 +2090,55 @@ impl ReportProvider for DefinitionProvider {
         line: &'a LineId,
         page: ExpandPage,
     ) -> BoxFuture<'a, Result<Expansion>> {
-        Box::pin(expand(cx, report, options, line, page))
+        Box::pin(expand(cx, report, options, line, page, None))
+    }
+    fn expand_many<'a>(
+        &'a self,
+        cx: &'a mut ReportCx<'_>,
+        report: &'a ReportDef,
+        options: &'a Options,
+        lines: &'a [LineId],
+        page: ExpandPage,
+    ) -> BoxFuture<'a, Result<Option<Vec<Expansion>>>> {
+        Box::pin(async move {
+            if cx.rollups.is_empty() || page.offset != 0 {
+                return Ok(None);
+            }
+            let mut target = None;
+            let mut ids = std::collections::BTreeSet::new();
+            // Only the exact keys of the requested pages are eligible for label reads.
+            for line in lines {
+                let path = locate(report, line, cx.bounds())?;
+                let Some(node) = cx.rollups.get(&path.line).and_then(|n| n.child(&path.keys))
+                else {
+                    return Ok(None);
+                };
+                let Some(model) = report.lines[path.line]
+                    .group
+                    .get(path.keys.len())
+                    .and_then(|g| g.comodel.as_deref())
+                else {
+                    return Ok(None);
+                };
+                if target.replace(model).is_some_and(|m| m != model) {
+                    return Ok(None);
+                }
+                ids.extend(node.first_ids(page.limit));
+                if ids.len() > cx.bounds().max_screen_lines {
+                    return Ok(None);
+                }
+            }
+            let Some(model) = target else { return Ok(None) };
+            let batch = SiblingPage {
+                money: money(cx, report, options).await?,
+                names: group_names(cx, model, ids.into_iter().collect()).await?,
+            };
+            let mut pages = Vec::with_capacity(lines.len());
+            for line in lines {
+                pages.push(expand(cx, report, options, line, page, Some(&batch)).await?);
+            }
+            Ok(Some(pages))
+        })
     }
     fn drill<'a>(
         &'a self,

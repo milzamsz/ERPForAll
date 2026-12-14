@@ -48,7 +48,9 @@ fn a_stage_move_writes_a_tracking_message() {
         let group_user = xid(&client, "base", "group_user").await;
         let group_project_user = xid(&client, "project", "group_project_user").await;
 
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let project = create(&mut tx, "project.project", named("Tracked Project")).await;
         let users = tx
             .env()

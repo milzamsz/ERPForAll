@@ -54,7 +54,9 @@ async fn check(case: Case<'_>) {
         false,
     )
     .await;
-    let mut setup = installed_orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut setup = erp_testkit::begin_audited_fixture(&installed_orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let company = xid(&mut setup, "base", "main_company").await;
     let admin = ensure_admin(&mut setup, company).await;
     let ware = setup

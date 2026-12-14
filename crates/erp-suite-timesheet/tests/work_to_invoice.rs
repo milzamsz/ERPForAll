@@ -154,7 +154,9 @@ fn ticket_hours_are_reviewed_privately_valued_and_invoiced_once() {
             true,
         )
         .await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let c = xid(&mut tx, "base", "main_company").await;
         support::ensure_admin(&mut tx, c).await;
         // Releasing the cost allocation uses the accounting controlling feature.
@@ -984,7 +986,9 @@ async fn bill_expense(tx: &mut Transaction, id: i64, order: i64, product: i64) -
 fn historical_time_preserves_signed_hours_without_revaluing_or_billing() {
     support::run(|| async {
         let (db, installed) = support::installed(&["sale_timesheet"], false).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut tx, "base", "main_company").await;
         support::ensure_admin(&mut tx, company).await;
         let staff_group = xid(&mut tx, "base", "group_user").await;

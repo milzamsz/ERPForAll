@@ -1,4 +1,26 @@
-# ERPForAll v1.0 release candidates
+# ERPForAll 1.0
+
+## Install 1.0.0
+
+Use the matching [GitHub release](https://github.com/IndoERP/ERPForAll/releases) and check
+the published checksums before running a binary. Use a separate database and installation
+directory when evaluating the release. Back up the database, filestore and configuration
+together before upgrading.
+
+| Package | Platform | Command from the release source |
+| --- | --- | --- |
+| Native server, addons and browser assets | Linux AMD64 or macOS ARM64 | `scripts/install.sh --binary --tag v1.0.0` |
+| Container with the same addons and assets | Linux AMD64 | `scripts/install.sh --docker --tag 1.0.0` |
+| Dockerfile | Linux AMD64 builder | `docker build --platform linux/amd64 -t erpforall:1.0.0 .` |
+
+Run the Docker build from the extracted source root. The standalone Dockerfile needs
+the complete build context. Each native archive contains `bin/erp`, `addons/`, `assets/`,
+`licenses/`, `SOURCE_REVISION` and `RELEASE_VERSION`. The macOS package targets Apple
+Silicon. It uses an ad hoc signature without Developer ID or notarization. The installer
+checks the platform and SHA-256 digest before extraction. Verify downloads in one directory
+with `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS.
+
+## Candidate builds
 
 The maintainer advances the trusted `release/v1.0-rc` branch to an explicitly
 reviewed commit. Its push workflow automatically runs Agent Kit **normal**,
@@ -6,6 +28,18 @@ builds the optimized Linux amd64 distribution and publishes a GitHub
 pre-release and GHCR image. Ordinary pull requests, pushes to main and
 untrusted branches never publish RCs. No full workspace test runs in this
 RC pipeline. The stable release process remains separate.
+
+## Install RC.3
+
+[GitHub prerelease v1.0.0-rc.3](https://github.com/IndoERP/ERPForAll/releases/tag/v1.0.0-rc.3) is built from [`808b0234`](https://github.com/IndoERP/ERPForAll/commit/808b0234232d13fddd12b33eab99a12326f7759f). It includes [Map, Period Grid, dashboard customization and AI screen suggestions](workspace.md).
+
+| Goal | Command from a checkout of `main` |
+| --- | --- |
+| Install the native Linux bundle | `scripts/install.sh --binary --tag v1.0.0-rc.3` |
+| Pin the Docker application image | `scripts/install.sh --docker --tag 1.0.0-rc.3` |
+| Run the newer setup wizard | `scripts/install.sh --setup` |
+
+Pick one path for a fresh installation. The two tags differ by the leading `v`. The archive names contain the build SHA. The six downloads comprise the native archive, source archive, two metadata files, validation receipt and checksums. The wizard and Docker module selection flags were added in [`5f247c06`](https://github.com/IndoERP/ERPForAll/commit/5f247c060304d653ee81b08c63610e7b36b84158) after RC.3. The wizard resolves the rolling `rc` image on first installation. Use the Docker command above when the exact version matters.
 
 ## Scope and gates
 
@@ -85,8 +119,7 @@ image and completing that draft. Existing versioned images are preserved.
 If publication succeeds but rolling alias update fails, the versioned
 release and image remain valid; inspect and repair the alias separately.
 The image is built against Debian bookworm; check native runtime library
-compatibility on other distributions. Use an isolated PostgreSQL 18
-database and [deployment.md](deployment.md).
+compatibility on other distributions. For evaluation, use an isolated PostgreSQL 18 or 19 database. See the [deployment guide](deployment.md).
 
 ## Stable v1.0.0 (separate)
 

@@ -784,7 +784,7 @@ async fn field_groups_bump_but_field_texts_do_not() {
 async fn removing_a_model_bumps_once_through_its_cascades() {
     let h = harness().await;
     let (model, _) = reflected_model(&h).await;
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     installing(&mut tx);
     create(
         &mut tx,
@@ -831,7 +831,7 @@ async fn removing_a_model_bumps_once_through_its_cascades() {
 async fn access_rows_bump_and_follow_their_group() {
     let h = harness().await;
     let (model, _) = reflected_model(&h).await;
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     installing(&mut tx);
     let group = create(&mut tx, "res.groups", &[&[("name", Value::str("readers"))]]).await;
     let access = create(

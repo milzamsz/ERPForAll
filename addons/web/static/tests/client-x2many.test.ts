@@ -299,7 +299,7 @@ test("many2many tags add from the suggestions, quick-create a typed name and rem
   input.value = "sci"; input.dispatchEvent(new Event("input"));
   await Promise.all(jobs);
   // The tag already linked is not offered again; the typed text can be created.
-  await vi.waitFor(() => expect([...document.querySelectorAll("[role=option]:not([aria-disabled=true])")].map(n => n.textContent)).toEqual(["Science Fiction", 'Create "sci"']));
+  await vi.waitFor(() => expect([...document.querySelectorAll("[role=option]:not([aria-disabled=true])")].map(n => n.textContent)).toEqual(["Science Fiction", "Search more…", 'Create "sci"']));
   document.querySelector<HTMLElement>("[role=option]:not([aria-disabled=true])")!.click();
   expect(changed).toHaveBeenLastCalledWith([{ id: 3, display_name: "Fantasy" }, { id: 5, display_name: "Science Fiction" }]);
 
@@ -317,6 +317,27 @@ test("many2many tags add from the suggestions, quick-create a typed name and rem
   control.dispose();
 });
 
+
+test("many2many tags offer Search more…, which opens the picker without the chosen records and adds the pick", async () => {
+  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  const rpc = rpcWith(() => [{ id: 5, display_name: "Science Fiction" }, { id: 7, display_name: "Space Opera" }], calls);
+  const genres = field("genre_ids", "many2many", { label: "Genres", relation: "library.genre" });
+  const changed = vi.fn();
+  const control = createFieldControl({ field: genres, value: [{ id: 3, display_name: "Fantasy" }], rpc, context: {}, change: changed, run, editor: relationEnvironment() });
+  document.body.append(control.node);
+  const input = control.node.querySelector<HTMLInputElement>("input.many2many-input")!;
+  input.value = "s"; input.dispatchEvent(new Event("input"));
+  await Promise.all(jobs);
+  const more = () => [...document.querySelectorAll<HTMLElement>("[role=option]")].find(option => option.textContent === "Search more…");
+  await vi.waitFor(() => expect(more()).toBeDefined());
+  more()!.click();
+  await vi.waitFor(() => expect(document.querySelector("dialog [data-record-id='7']")).not.toBeNull());
+  const search = calls.filter(call => call.path.endsWith("/web_name_search")).at(-1)!;
+  expect(search.body["domain"]).toEqual([["id", "not in", [3]]]);
+  document.querySelector<HTMLButtonElement>("dialog [data-record-id='7']")!.click();
+  await vi.waitFor(() => expect(changed).toHaveBeenLastCalledWith([{ id: 3, display_name: "Fantasy" }, expect.objectContaining({ id: 7, display_name: "Space Opera" })]));
+  control.dispose();
+});
 
 test("disposing a record scope removes a line modal without flushing staged edits", async () => {
   const abort = new AbortController();
@@ -757,6 +778,31 @@ test("inline entry loads line defaults, adds an inline row with relation search 
   node.querySelector<HTMLButtonElement>(".x2many-detail-add")!.click();
   await Promise.all(jobs);
   expect(document.querySelector("dialog[open]")).not.toBeNull();
+  dispose(); messages.dispose();
+});
+
+test("an inline row keeps field help as the control's description and the cell tooltip, not as text in the row", async () => {
+  const help = "Blocks are placed left to right, top to bottom in this order.";
+  const helped = { ...title, options: { help } };
+  const owner = books();
+  owner.relationField = null;
+  const form: View = { ...formView, fields: [helped, year, author], nodes: [{ kind: "root", children: [{ kind: "sheet", children: [
+    { kind: "field", field: helped, label: "Title", widget: "char" },
+    { kind: "field", field: year, label: "Year", widget: "integer" },
+    { kind: "field", field: author, label: "Author", widget: "many2one" }
+  ] }] }] };
+  owner.subview = { ...subview, list: [helped, year], form, fields: new Map([[helped.name, helped], [year.name, year], [author.name, author]]) };
+  const rpc = rpcWith(path => path.includes("default_get") ? { title: "", publication_year: 2026 } : { value: {} });
+  const messages = new MessageServices(document.body, error => { throw error; });
+  const { node, dispose } = fieldWidgets.get("one2many").render({ field: owner, value: [], rpc, change: vi.fn(), run, context: {}, messages, report: error => { throw error; } });
+  document.body.append(node);
+  node.querySelector<HTMLButtonElement>(".x2many-add")!.click();
+  await Promise.all(jobs);
+  const cell = node.querySelector<HTMLTableCellElement>("tbody tr.x2many-row-editing td.x2many-cell-editing")!;
+  const detail = cell.querySelector<HTMLElement>(".field-help")!;
+  expect(detail.textContent).toBe(help);
+  expect(cell.querySelector("input")!.getAttribute("aria-describedby")).toBe(detail.id);
+  expect(cell.title).toBe(help);
   dispose(); messages.dispose();
 });
 
@@ -1245,11 +1291,8 @@ test("attachSubviews and specification stay acyclic when a nested comodel has a 
     };
     return {
       model,
-      registryVersion: "1",
-      descriptionVersion: "1",
       fields: new Map(fieldsList.map(f => [f.name, f])),
       views: new Map([["form", form], ["list", list]]),
-      notices: [],
     };
   };
 

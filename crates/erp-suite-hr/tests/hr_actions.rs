@@ -722,7 +722,9 @@ fn officer_fields_and_default_time_zone() {
         let user_group = xid(&db, "base", "group_user").await;
         let admin_group = xid(&db, "base", "group_system").await;
         let officer_group = xid(&db, "hr", "group_hr_user").await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         records(&tx, "res.company", company)
             .write(
                 &mut tx,

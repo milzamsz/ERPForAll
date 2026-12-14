@@ -34,7 +34,9 @@ fn position_applicant_subviews_load_with_role_scoped_cv_download() {
     run(|| async {
         let (db, orm) = installed("erp-suite-hr:recruitment:v2", "hr_recruitment").await;
         let company = xid(&db, "base", "main_company").await;
-        let mut setup = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let admin = xid(&db, "base", "group_system").await;
         recruitment_user(&mut setup, "Recruitment administrator", company, admin).await;
         let hr = xid(&db, "hr", "group_hr_user").await;
@@ -79,7 +81,9 @@ fn hiring_consumes_one_opening_and_creates_one_employee_and_checklist() {
     run(|| async {
         let (db, orm) = installed("erp-suite-hr:recruitment:v2", "hr_recruitment").await;
         let company = xid(&db, "base", "main_company").await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let currency = cell(&mut tx, "res.company", company, "currency_id").await;
         let foreign = create(
             &mut tx,
@@ -109,22 +113,29 @@ fn hiring_consumes_one_opening_and_creates_one_employee_and_checklist() {
         let vals = |name: &str| named(name).set_cell("job_id", Cell::Id(id));
         let app = tx.env().records(APP).unwrap();
         assert!(
-            app.create(
-                &mut tx,
-                vec![vals("Wrong company").set_cell("company_id", Cell::Id(company + 100))]
-            )
-            .await
-            .is_err()
+            tx.savepoint(async |tx| app
+                .create(
+                    tx,
+                    vec![vals("Wrong company").set_cell("company_id", Cell::Id(foreign))]
+                )
+                .await)
+                .await
+                .is_err()
         );
         let first = create(&mut tx, APP, vals("First candidate")).await;
         let second = create(&mut tx, APP, vals("Second candidate")).await;
-        assert!(stage(&mut tx, first, "action_hire").await.is_err());
         assert!(
-            records(&tx, APP, first)
+            tx.savepoint(async |tx| stage(tx, first, "action_hire").await)
+                .await
+                .is_err()
+        );
+        assert!(
+            tx.savepoint(async |tx| records(tx, APP, first)
                 .write(
-                    &mut tx,
+                    tx,
                     RawVals::new().set_cell("state", Cell::Str("hired".into()))
                 )
+                .await)
                 .await
                 .is_err()
         );
@@ -134,6 +145,7 @@ fn hiring_consumes_one_opening_and_creates_one_employee_and_checklist() {
             }
         }
         tx.commit().await.unwrap();
+        drop(tx);
         let mut tx = orm
             .begin(erp_orm::UserId::new(officer).unwrap())
             .await
@@ -161,13 +173,19 @@ fn hiring_consumes_one_opening_and_creates_one_employee_and_checklist() {
             ErrorKind::Lock
         );
         competing.rollback().await.unwrap();
+        drop(competing);
         tx.commit().await.unwrap();
+        drop(tx);
         let mut tx = orm
             .begin(erp_orm::UserId::new(officer).unwrap())
             .await
             .unwrap();
         stage(&mut tx, first, "action_hire").await.unwrap();
-        assert!(stage(&mut tx, second, "action_hire").await.is_err());
+        assert!(
+            tx.savepoint(async |tx| stage(tx, second, "action_hire").await)
+                .await
+                .is_err()
+        );
         assert_eq!(
             cell(&mut tx, APP, second, "state").await,
             Cell::Str("offer".into())
@@ -218,6 +236,7 @@ fn hiring_consumes_one_opening_and_creates_one_employee_and_checklist() {
             Cell::Id(company)
         );
         tx.commit().await.unwrap();
+        drop(tx);
 
         let mut tx = orm
             .begin(erp_orm::UserId::new(outside).unwrap())
@@ -300,7 +319,9 @@ fn form_intake_and_assigned_interview_have_distinct_access() {
         let (db, orm) = installed("erp-suite-hr:recruitment:v2", "hr_recruitment").await;
         let orm = with_cv_store(&orm).await;
         let company = xid(&db, "base", "main_company").await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let mut users = Vec::new();
         for (login, module, group) in [
             ("Recruitment admin", "base", "group_system"),
@@ -310,18 +331,8 @@ fn form_intake_and_assigned_interview_have_distinct_access() {
             let group = xid(&db, module, group).await;
             users.push(recruitment_user(&mut tx, login, company, group).await);
         }
-        // Include a technical administrator who is explicitly authorized to interview this candidate.
-        let technical = xid(&db, "base", "group_system").await;
-        records(&tx, "res.users", users[2])
-            .write(
-                &mut tx,
-                RawVals::new().set_commands(
-                    "group_ids",
-                    [Command::Link(RecId::from_real(technical).unwrap())],
-                ),
-            )
-            .await
-            .unwrap();
+        // Settings administrators inherit the HR manager role. An interviewer
+        // must have only the assignment role to exercise its record and field rules.
         let job = create(
             &mut tx,
             JOB,
@@ -333,6 +344,7 @@ fn form_intake_and_assigned_interview_have_distinct_access() {
         let intake = erp_sdk::UserId::new(users[1]).unwrap();
         let interview = erp_sdk::UserId::new(users[2]).unwrap();
         tx.commit().await.unwrap();
+        drop(tx);
         let vals = || named("Public candidate").set_cell("job_id", Cell::Id(job));
         let mut tx = orm.begin(intake).await.unwrap();
         assert!(
@@ -344,6 +356,7 @@ fn form_intake_and_assigned_interview_have_distinct_access() {
                 .is_err()
         );
         tx.rollback().await.unwrap();
+        drop(tx);
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         records(&tx, JOB, job)
             .call::<(), ()>(&mut tx, "action_publish", ())
@@ -372,6 +385,7 @@ fn form_intake_and_assigned_interview_have_distinct_access() {
             cv
         );
         tx.commit().await.unwrap();
+        drop(tx);
         let mut tx = orm.begin(intake).await.unwrap();
         let app = tx.env().records(APP).unwrap();
         assert!(
@@ -398,6 +412,7 @@ fn form_intake_and_assigned_interview_have_distinct_access() {
                 .is_err()
         );
         tx.commit().await.unwrap();
+        drop(tx);
         let mut tx = orm.begin(interview).await.unwrap();
         let assigned = tx
             .env()

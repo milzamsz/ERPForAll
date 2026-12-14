@@ -25,3 +25,7 @@ node_modules/
 
 # Documentation site build output (scripts/build-doc-site.sh)
 .kg/
+/site/.astro/
+/site/.generated/
+/site/dist/
+/site/src/content/docs

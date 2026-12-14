@@ -81,6 +81,37 @@ async fn test_auto_create_single_default_variant() {
 }
 
 #[tokio::test]
+async fn test_variant_created_without_template_is_the_only_variant() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let prod_model = tx.env().records("product.product").unwrap();
+
+    let product = prod_model
+        .create(
+            &mut tx,
+            vec![RawVals::new().set_cell("name", Cell::Str("Printer Paper".into()))],
+        )
+        .await
+        .unwrap();
+    let Cell::Id(tmpl_id) = product.cell(&mut tx, "product_tmpl_id").await.unwrap() else {
+        panic!("the variant has a template");
+    };
+
+    let variants = prod_model
+        .search(
+            &mut tx,
+            &Domain::condition("product_tmpl_id", Operator::Eq, tmpl_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        variants.rec_ids(),
+        product.rec_ids(),
+        "the created variant is the template's only variant"
+    );
+}
+
+#[tokio::test]
 async fn test_synchronized_scalars_single_variant() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();

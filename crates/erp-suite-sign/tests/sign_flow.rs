@@ -86,7 +86,7 @@ fn run_scenario(bridge: bool) {
             let currency: i64 = baseline.get(1);
             let (group_module,group_name) = if bridge { ("documents","group_documents_manager") } else { ("base","group_user") };
             let group: i64 = client.query_one("SELECT res_id::bigint FROM ir_model_data WHERE module=$1 AND name=$2",&[&group_module,&group_name]).await.unwrap().get(0);
-            let mut bootstrap = outcome.orm.begin(SUPERUSER_ID).await.unwrap();
+            let mut bootstrap = erp_testkit::begin_audited_fixture(&outcome.orm, SUPERUSER_ID).await.unwrap();
             let company = bootstrap.env().records("res.company").unwrap().create(&mut bootstrap,vec![
                 RawVals::new().set_cell("name",Cell::Str("Selected Sign Company".into())).set_cell("currency_id",Cell::Id(currency)),
             ]).await.unwrap().ensure_one().unwrap().int().unwrap();

@@ -1,0 +1,10 @@
+{
+  "@pagefind/default-ui@1.5.2": {
+    "file": "pagefind-default-ui-1.5.2.LICENSE",
+    "license": "MIT",
+    "source": "https://raw.githubusercontent.com/Pagefind/pagefind/bf17396721be637cc67c8ed7ead1dc7b8ac43d96/LICENSE",
+    "tag": "v1.5.2",
+    "tag_object": "97beee66666767c679d836a93488427066f0f3a5",
+    "reason": "The npm package declares MIT but omits its upstream root LICENSE."
+  }
+}

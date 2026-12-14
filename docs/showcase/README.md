@@ -1,6 +1,10 @@
 # ERPForAll screenshot gallery
 
-## Current workspace and public portal
+## First installation
+
+[Guided setup](current/guided-setup.png) shows the Simple preset for professional services. The panel previews the apps before installation. [Open the wizard from `main`](../install.md#guided-setup-and-database-manager) to try a different industry or choose individual apps.
+
+## Staff workspace and public portal
 
 Captured on 11 December 2026. The staff screens use the public ERPForAll source at [c6a598fe](https://github.com/IndoERP/ERPForAll/commit/c6a598fe77ba78629b320531b551b8da32334577), a fresh PostgreSQL database, and the bundled demo data. The support center is the public [ERPForAll Portal at 7acf32e9](https://github.com/IndoERP/erpforall-portal/tree/7acf32e9), using its default theme. Select a screen to view its original resolution.
 

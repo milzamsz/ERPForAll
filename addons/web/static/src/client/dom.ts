@@ -5,12 +5,12 @@ import { t } from "./translate.js";
 
 /** Built-in commands with a fixed icon. Only code opts in through `actionButton`: a label that comes from data
  *  (a menu, view, page or arch button that happens to read "Actions" or "Delete") never gets one. */
-const actionIcons = {New:"plus", Save:"save", Discard:"rotate-ccw", Reload:"refresh-cw", Archive:"archive", Unarchive:"archive-restore", Delete:"trash", Duplicate:"files", Search:"search", Previous:"chevron-left", Next:"chevron-right", Actions:"chevron-down"} as const satisfies Readonly<Record<string, IconName>>;
+const actionIcons = {"Edit layout":"panels-top-left", New:"plus", Save:"save", Discard:"rotate-ccw", Reload:"refresh-cw", Archive:"archive", Unarchive:"archive-restore", Delete:"trash", Duplicate:"files", Search:"search", Previous:"chevron-left", Next:"chevron-right", Actions:"chevron-down"} as const satisfies Readonly<Record<string, IconName>>;
 export type ActionLabel = keyof typeof actionIcons;
 export function isActionLabel(label: string): label is ActionLabel { return Object.hasOwn(actionIcons, label); }
 /** The shown text of each built-in command, in the user's language (translate.ts); written as literal calls so they extract. */
 const actionTexts: { readonly [K in ActionLabel]: () => string } = {
-  New: () => t("New"), Save: () => t("Save"), Discard: () => t("Discard"), Reload: () => t("Reload"), Archive: () => t("Archive"),
+  "Edit layout": () => t("Edit layout"), New: () => t("New"), Save: () => t("Save"), Discard: () => t("Discard"), Reload: () => t("Reload"), Archive: () => t("Archive"),
   Unarchive: () => t("Unarchive"), Delete: () => t("Delete"), Duplicate: () => t("Duplicate"), Search: () => t("Search"),
   Previous: () => t("Previous"), Next: () => t("Next"), Actions: () => t("Actions"),
 };

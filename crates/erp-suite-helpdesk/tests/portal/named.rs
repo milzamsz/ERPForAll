@@ -5,7 +5,9 @@ use super::*;
 fn named_portal_contacts_receive_only_their_ticket_capabilities() {
     common::run(|| async {
         let (db, installed) = common::installed(&["helpdesk"], false).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut tx, "base", "main_company").await;
         common::ensure_admin(&mut tx, company).await;
         let team = xid(&mut tx, "helpdesk", "team_support").await;

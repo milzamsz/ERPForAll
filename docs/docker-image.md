@@ -1,7 +1,8 @@
-# Run the release candidate with Docker
+# Run ERPForAll with Docker
 
-Install Docker Engine with Compose v2 (or Docker Desktop) and curl. From the
-checkout, run:
+For a browser walkthrough, use [Guided setup](install.md#guided-setup-and-database-manager) from `main`. It manages a separate collection of workspaces. This page covers the standalone Docker script, which uses its own state directory.
+
+Install Bash, Docker Engine with Compose v2 (or Docker Desktop) and curl. From the checkout, run
 
 ```sh
 scripts/install.sh --docker
@@ -10,8 +11,8 @@ scripts/install.sh --docker
 The standalone script also works outside a checkout:
 
 ```sh
-curl -fLO https://raw.githubusercontent.com/IndoERP/ERPForAll/main/scripts/install-docker.sh
-bash ./install-docker.sh
+curl -fsSLO https://raw.githubusercontent.com/IndoERP/ERPForAll/main/scripts/install-docker.sh &&
+  bash ./install-docker.sh
 ```
 
 Open <http://127.0.0.1:8069/erp>. Sign in as `admin` using the initial
@@ -20,14 +21,30 @@ script verifies an administrator login with a CSRF token, a session cookie
 and an authenticated visit to the ERP. Use **Apps** to install additional
 applications. The initial database includes the web client, Contacts and demo data.
 
-The default application image is the public
-`ghcr.io/indoerp/erpforall:rc` for **Linux amd64**. Other architectures need
-Docker's amd64 emulation. A fresh installation resolves the tag once and saves
-the registry digest. Supply a GHCR tag (without the Git tag's leading `v`)
-or a full image reference to select a specific candidate:
+## Choose the initial apps
+
+The installer on `main` accepts `--modules` and `--without-demo`. For example, install a clean Contacts, CRM and Email Marketing workspace with Map and Period Grid on its own port.
 
 ```sh
-scripts/install.sh --docker --tag 1.0.0-rc.1 --port 8070 --state-dir "$HOME/.erpforall/rc1"
+scripts/install.sh --docker --tag 1.0.0 --without-demo \
+  --modules web,contacts,crm,mass_mailing,web_map,web_grid \
+  --state-dir "$HOME/.erpforall/campaigns" --port 8072
+```
+
+In the standalone download, replace `scripts/install.sh --docker` with `bash ./install-docker.sh`. Give a comma-separated list without spaces. The list replaces the default `web,contacts` selection. Include those IDs if you want both. For direct CLI installs, specify any extra connectors you require. The installer resolves module dependencies and automatic integrations. See the [catalog](../addons/README.md) and [view instructions](workspace.md).
+
+The script saves `modules` and `data-mode` alongside the other settings. A retry reuses them and rejects conflicting choices. Start a new installation to switch between demo and clean data. To add apps to an existing workspace, use **Apps** or the [module lifecycle commands](install.md#install-more-modules).
+
+## Pin the image and PostgreSQL version
+
+The default application image is the public
+`ghcr.io/indoerp/erpforall:1.0.0` for **Linux amd64**. Other architectures need
+Docker's amd64 emulation. A fresh installation resolves the tag once and saves
+the registry digest. Supply a GHCR tag (without the Git tag's leading `v`)
+or a full image reference to select a specific release:
+
+```sh
+scripts/install.sh --docker --tag 1.0.0 --port 8070 --state-dir "$HOME/.erpforall/v1"
 ```
 
 For a digest pin use `--image ghcr.io/indoerp/erpforall@sha256:<digest>`.
@@ -39,7 +56,7 @@ major (18 or later) for a new installation, pass its number independently of
 the ERP tag or digest:
 
 ```sh
-scripts/install.sh --docker --pg-version 19 --tag 1.0.0-rc.1 --state-dir "$HOME/.erpforall/pg19" --port 8071
+scripts/install.sh --docker --pg-version 19 --tag 1.0.0 --state-dir "$HOME/.erpforall/pg19" --port 8071
 ```
 
 On startup the installer checks the major reported by the database. A rerun
@@ -50,7 +67,7 @@ requires a separate installation and a PostgreSQL data migration.
 ## State, credentials and restart
 
 Each installation owns a Compose project, bridge network, PostgreSQL
-data volume, configuration volume and runtime volume. PostgreSQL uses separate
+data volume, PostgreSQL secret volume, configuration volume and runtime volume. PostgreSQL uses separate
 owner, request, node and maintenance roles. The ERP runs as the image's
 unprivileged `erp` user. A non-root Nginx TCP relay shares its network
 namespace so the direct-mode server keeps its loopback socket. Only the
@@ -69,7 +86,7 @@ docker compose up -d
 ```
 
 Keep the state directory private and back it up together with PostgreSQL and
-runtime data. To try a second candidate side by side, use a different state
+runtime data. To try a second release side by side, use a different state
 directory **and** port.
 
 ## Build the image from source

@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { bindScreenActions } from "../screen-actions.js";
 import { icon } from "../icons.js";
 import { attachMenuDropdown } from "../menu-dropdown.js";
 import type { AutocompleteItem } from "./types.js";
@@ -55,6 +56,7 @@ export function createSearchBar(
   input.setAttribute("role", "searchbox");
   input.setAttribute("aria-label", "Search records");
   input.autocomplete = "off";
+  bindScreenActions(input, [{ id: "focus_search", label: "Search records", run: () => input.focus() }]);
   input.maxLength = 256;
   // The chip being edited and the value of it shown in the input.
   let editingFacetId: string | undefined;

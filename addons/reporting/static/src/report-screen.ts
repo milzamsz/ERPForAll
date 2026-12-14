@@ -1,7 +1,7 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 // The dynamic report screen (design REPORTING.CORE §12): options and filter bar, the line tree with unfold,
 // load more, sort, caret menu and drill-down, exports, and the state kept across the breadcrumb.
-import { icon } from "@erpforall/client";
+import { bindScreenActions, icon } from "@erpforall/client";
 import type { ClientActionEnvironment, ClientActionHandle } from "@erpforall/client";
 import * as data from "./report-data.js";
 import type { Cell, Line, Options } from "./report-data.js";
@@ -209,6 +209,7 @@ export class ReportScreen implements ClientActionHandle {
   // ---- rendering ----
   private render(): void {
     this.scope.replaceChildren();
+    delete this.root.dataset["reportPeriod"];
     if (this.shown) {
       const selected = this.shown.options["companies"];
       const names = this.env.companies.filter(company => Array.isArray(selected) && selected.includes(company.id)).map(company => company.name);
@@ -216,12 +217,32 @@ export class ReportScreen implements ClientActionHandle {
       const periods = data.periods(this.shown.options);
       const period = periods[data.mainGroup(this.shown.options)];
       if (period) {
+        if (Array.isArray(selected) && selected.length === 1 && selected[0] === this.env.activeCompanyIds?.[0]) {
+          this.root.dataset["reportPeriod"] = [period.from, period.to].filter(Boolean).join("/");
+        }
         const end = data.formatDate(period.to, this.lang);
         const range = period.from ? data.formatDate(period.from, this.lang) + " – " + end : end;
         this.scope.append(make("span", "report-scope-period", range));
       }
     }
     this.renderBar(); this.renderStatus(); this.renderTable(); this.syncControls();
+    const shown = this.shown;
+    const enabled = () => !this.disposed && this.phase === "ready" && !this.failure && !this.busy.size && !this.exports?.busy();
+    const expanded = shown?.options["unfold_all"] === true;
+    const hideZero = shown?.options["hide_zero"] === true;
+    bindScreenActions(this.root, [
+      ...(shown?.filters.unfoldAll ? [{
+        id: expanded ? "report_fold" as const : "report_unfold" as const,
+        label: expanded ? "Fold all lines" : "Unfold all lines", enabled,
+        run: () => this.patch({ unfold_all: !expanded, unfolded: [] }),
+      }] : []),
+      ...(shown && shown.filters.hideZero !== "never" ? [{
+        id: hideZero ? "report_show_zero" as const : "report_hide_zero" as const,
+        label: hideZero ? "Show lines at zero" : "Hide lines at zero", enabled,
+        run: () => this.patch({ hide_zero: !hideZero }),
+      }] : []),
+    ]);
+    if (this.root.isConnected) document.dispatchEvent(new Event("erp:screen-changed"));
   }
   private renderBar(): void {
     this.filtersBar?.dispose(); this.filtersBar = undefined; this.bar.replaceChildren();
@@ -322,12 +343,24 @@ export class ReportScreen implements ClientActionHandle {
       names.append(th);
     }
     head.append(names); table.append(head);
-    const body = make("tbody");
     const active = visible.some(l => l.id === this.activeId) ? this.activeId : visible[0]?.id;
     this.activeId = active;
-    const frag = document.createDocumentFragment();
-    for (const line of visible) frag.append(this.row(line, cols, main, line.id === active));
-    body.append(frag); table.append(body); this.scroller.append(table);
+    // Keep every cell searchable, printable and keyboard reachable. On long
+    // statements Chrome can skip layout of offscreen row groups as a unit.
+    const banded = visible.length > 400 && cols.length === 1 && cols[0]?.kind === "monetary";
+    const size = banded ? 80 : visible.length;
+    table.classList.toggle("report-banded", banded);
+    for (let at = 0; at < visible.length; at += size) {
+      const body = make("tbody");
+      const end = Math.min(at + size, visible.length);
+      if (banded) body.style.setProperty("--report-band-height", (end - at) * 33 + "px");
+      for (let i = at; i < end; i++) {
+        const line = visible[i]!;
+        body.append(this.row(line, cols, main, line.id === active));
+      }
+      table.append(body);
+    }
+    this.scroller.append(table);
     if (focused) [...this.scroller.querySelectorAll<HTMLElement>("tr[data-id]")].find(r => r.dataset["id"] === focused)?.focus();
   }
   private row(line: Line, columns: readonly data.Column[], mainGroup: number, tab: boolean): HTMLTableRowElement {
@@ -353,7 +386,7 @@ export class ReportScreen implements ClientActionHandle {
     const hasCellAction = line.cells.some((cell, index) => columns[index]?.group === mainGroup && canDrill(cell));
     if (line.kind !== "total" && (line.caret.length > 0 || hasCellAction)) {
       const caret = make("button", "report-caret"); caret.type = "button"; caret.tabIndex = -1; caret.dataset["action"] = "caret";
-      caret.append(icon("menu")); caret.setAttribute("aria-label", `Actions of ${line.name}`); inner.append(caret);
+      caret.setAttribute("aria-label", `Actions of ${line.name}`); inner.append(caret);
     }
     name.append(inner); tr.append(name);
     line.cells.forEach((cell, index) => {
@@ -389,10 +422,15 @@ export class ReportScreen implements ClientActionHandle {
     const tr = (event.target as Element).closest<HTMLElement>("tr[data-id]");
     if (!tr || event.target !== tr || event.altKey && event.key !== "ArrowDown" || event.ctrlKey || event.metaKey) return;
     const id = tr.dataset["id"] ?? "";
-    // The DOM already contains the visible order, including search, zero filters and paging.
+    // Cross row-group boundaries without entering the header or menu.
+    const table = tr.closest("table");
+    if (!table) return;
+    const adjacent = (row: Element, forward: boolean) => forward
+      ? row.nextElementSibling ?? row.parentElement?.nextElementSibling?.firstElementChild
+      : row.previousElementSibling ?? row.parentElement?.previousElementSibling?.lastElementChild;
     const go = (row: Element | null | undefined): void => {
-      if (!(row instanceof HTMLElement) || row === tr) return;
-      const previous = tr.tabIndex === 0 ? tr : tr.parentElement?.querySelector<HTMLElement>('tr[tabindex="0"]');
+      if (!(row instanceof HTMLElement) || row === tr || !row.hasAttribute("data-id")) return;
+      const previous = tr.tabIndex === 0 ? tr : table.querySelector<HTMLElement>('tr[tabindex="0"]');
       if (previous) previous.tabIndex = -1;
       this.activeId = row.dataset["id"];
       row.tabIndex = 0;
@@ -400,20 +438,20 @@ export class ReportScreen implements ClientActionHandle {
     };
     const handled = ((): boolean => {
       switch (event.key) {
-        case "ArrowDown": if (event.altKey) { this.openCaret(id, tr.querySelector<HTMLElement>(".report-caret")); return true; } go(tr.nextElementSibling); return true;
-        case "ArrowUp": go(tr.previousElementSibling); return true;
-        case "Home": go(tr.parentElement?.firstElementChild); return true;
-        case "End": go(tr.parentElement?.lastElementChild); return true;
+        case "ArrowDown": if (event.altKey) { this.openCaret(id, tr.querySelector<HTMLElement>(".report-caret")); return true; } go(adjacent(tr, true)); return true;
+        case "ArrowUp": go(adjacent(tr, false)); return true;
+        case "Home": go(table.tBodies[0]?.firstElementChild); return true;
+        case "End": go(table.tBodies[table.tBodies.length - 1]?.lastElementChild); return true;
         case "ArrowRight":
           if (tr.getAttribute("aria-expanded") === "false") this.toggle(id);
-          else if (tr.hasAttribute("aria-expanded")) go(tr.nextElementSibling);
+          else if (tr.hasAttribute("aria-expanded")) go(adjacent(tr, true));
           return true;
         case "ArrowLeft": {
           if (tr.getAttribute("aria-expanded") === "true") { this.toggle(id); return true; }
           const parent = this.line(id)?.parent;
           if (parent) {
-            let row = tr.previousElementSibling;
-            while (row && row.getAttribute("data-id") !== parent) row = row.previousElementSibling;
+            let row = adjacent(tr, false);
+            while (row && row.getAttribute("data-id") !== parent) row = adjacent(row, false);
             go(row);
           }
           return true;

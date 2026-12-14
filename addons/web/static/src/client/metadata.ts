@@ -96,7 +96,7 @@ export type Node = { kind: "field"; field: Field; label: string; widget: string 
   | SearchFieldNode | SearchFilterNode | SearchSeparatorNode | SearchGroupNode
   | PivotNode | PivotFieldNode | CalendarNode | CalendarFieldNode | GraphNode | GraphFieldNode | { kind: "dashboard"; config: DashboardConfig }
   | KanbanNode | KanbanCardNode | KanbanSectionNode | KanbanProgressbarNode
-  | GridNode | GanttNode | HierarchyNode | ActivityNode | { kind: "map"; latitude: Field; longitude: Field };
+  | GridNode | GanttNode | HierarchyNode | ActivityNode | { kind: "map"; latitude: Field; longitude: Field; located?: Field };
 export interface GridNode {
   kind: "grid"; row: Field; scope: Field | null; period: Field; measure: Field; edit: boolean;
   unit?: Field | null; available?: Field | null; lines?: Field[]; interval?: "week" | null;
@@ -376,7 +376,7 @@ export function describeViews(raw: unknown, model: string, registryVersion: stri
       else if (kind === "kanban_section") closed(node, ["kind", "region", "children"], "view node");
       else if (kind === "kanban_progressbar") closed(node, ["kind", "field", "colors", ...["sum_field", "help"].filter(key => Object.hasOwn(node, key))], "view node");
       else if (kind === "hierarchy") closed(node, ["kind", "children", "parent_field", "draggable", ...["child_field", "avatar_field", "color_field", "count_field", "label"].filter(key => Object.hasOwn(node, key))], "view node");
-      else if (kind === "map") closed(node, ["kind", "latitude", "longitude"], "map node");
+      else if (kind === "map") closed(node, ["kind", "latitude", "longitude", ...(Object.hasOwn(node, "located") ? ["located"] : [])], "map node");
       else if (kind === "activity") closed(node, ["kind", "children", ...(Object.hasOwn(node, "avatar_field") ? ["avatar_field"] : [])], "view node");
       else if (kind === "search_field") closed(node, ["kind", "field", "label", ...(Object.hasOwn(node, "filter_domain") ? ["filter_domain"] : []), ...(Object.hasOwn(node, "operator") ? ["operator"] : [])], "view node");
       else if (kind === "search_filter") closed(node, ["kind", "name", "label", ...(Object.hasOwn(node, "domain") ? ["domain"] : []), ...(Object.hasOwn(node, "context") ? ["context"] : [])], "view node");
@@ -638,7 +638,8 @@ export function describeViews(raw: unknown, model: string, registryVersion: stri
         if (lines && (!lines.some(field => field.name === measure.name) || lines.length > 12 ||
             lines.some(field => !["integer", "float"].includes(field.kind)) ||
             new Set(lines.map(field => field.name)).size !== lines.length)) unsupported("Invalid grid lines.");
-        if (period.kind !== "date" || !["integer","float"].includes(measure.kind) ||
+        const money = measure.kind === "monetary" && node["edit"] === false && unit?.kind === "many2one" && unit.relation === "res.currency";
+        if (period.kind !== "date" || !(money || ["integer","float"].includes(measure.kind)) ||
             ![row, scope, unit].every(f => !f || ["char","many2one","selection"].includes(f.kind)) || row.name === scope?.name) {
           unsupported("Invalid period grid fields.");
         }
@@ -667,7 +668,11 @@ export function describeViews(raw: unknown, model: string, registryVersion: stri
         const latitude = rootField(node["latitude"]), longitude = rootField(node["longitude"]);
         if (latitude.kind !== "float" || longitude.kind !== "float" || latitude.name === longitude.name) throw new ClientError("server", "Invalid map coordinate fields.");
         selected.push(latitude, longitude);
-        return {kind, latitude, longitude};
+        if (!Object.hasOwn(node, "located")) return {kind, latitude, longitude};
+        const located = rootField(node["located"]);
+        if (located.kind !== "boolean") throw new ClientError("server", "Invalid map location flag.");
+        selected.push(located);
+        return {kind, latitude, longitude, located};
       }
       const children = array(node["children"], "children").map(child => visit(integer(child, "child index"), depth + 1, kind));
       if (kind === "heading") {

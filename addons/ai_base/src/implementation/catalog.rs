@@ -72,6 +72,30 @@ pub fn coverage(addon: &str) -> Coverage {
             "Assign sales teams, responsible users and the sales access groups.",
             "Sign in as a test salesperson and verify team assignment and opportunity visibility.",
         ),
+        "hr_recruitment" => (
+            "Recruitment",
+            "hr.applicant",
+            "Assign a recruiter and define the stages for an open position.",
+            "Move a sample application to interview and confirm that only authorized recruiters can open the resume.",
+        ),
+        "utm" => (
+            "Campaign attribution",
+            "utm.campaign",
+            "Agree on the sources, media and campaign names used by sales and marketing.",
+            "Select a campaign in a test transaction and verify the campaign reference after reopening it.",
+        ),
+        "link_tracker" => (
+            "Tracked links",
+            "link.tracker",
+            "Choose the destination and campaign parameters for a tracked link.",
+            "Open a sample link and verify its destination and recorded click.",
+        ),
+        "mass_mailing" => (
+            "Email campaigns",
+            "mailing.mailing",
+            "Prepare a test list with one opted-in recipient and one blocked address.",
+            "Review the campaign audience and verify the blocked address is excluded before delivery.",
+        ),
         "crm" => (
             "CRM pipeline",
             "crm.pipeline",
@@ -570,7 +594,9 @@ pub fn coverage(addon: &str) -> Coverage {
             "Agree which confirmed sales and purchase orders are restored at cutover and import their invoices and receipts first.",
             "Restore a test historical order and reconcile its import receipt, confirmed state and original invoice link to the source.",
         ),
-        "web" | "web_gantt" | "web_grid" | "theme_office_blue" | "report_fonts" | "ai_base" => {
+        // Shared design tools and additional view types have no independent business workflow.
+        "web" | "web_gantt" | "web_grid" | "theme_office_blue" | "report_fonts" | "ai_base"
+        | "account_map" | "crm_grid" | "mass_mailing_grid" | "report_designer" | "view_editor" => {
             return Coverage::Platform;
         }
         _ => return Coverage::Unknown,

@@ -384,6 +384,7 @@ impl PolicyProvider for Swap {
 
 fn builder() -> erp_testkit::HarnessBuilder {
     Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON])
+        .identify_transactions()
         .with_decls([erp_data::ir_model_data_decl()])
 }
 
@@ -561,9 +562,7 @@ async fn contact(tx: &mut Transaction, name: &str, company: Option<i64>) -> i64 
 }
 
 async fn seed(h: &Harness) -> Scope {
-    let mut tx = erp_testkit::begin_audited_fixture(h.orm(), erp_orm::SUPERUSER_ID)
-        .await
-        .unwrap();
+    let mut tx = h.begin().await.unwrap();
     let currency: i64 = tx
         .query(
             "INSERT INTO res_currency (name, symbol, rounding, active) \

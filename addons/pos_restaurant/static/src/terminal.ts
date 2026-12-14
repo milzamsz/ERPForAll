@@ -4,12 +4,14 @@
  * Reuses retail catalog, decimal arithmetic, receipt renderer, and device bridge port
  * while keeping `point_of_sale` completely independent of `pos_restaurant`.
  */
+import { printLayouts, type ReceiptDecorator } from "@erpforall/client";
 import {
   button,
   ClientError,
   el,
   errorMessage,
   icon,
+  newRequestId,
   registerTranslations,
   t,
   type ClientActionEnvironment,
@@ -19,14 +21,18 @@ import { PosApi, readOptionalParamId, type PosRegisterRecord, type PosSessionRec
 import { Decimal, formatMoney, parseUserDecimal } from "../../../point_of_sale/static/src/decimal.js";
 import {
   BrowserDeviceBridge,
+  paperPreference,
   buildReceiptPrintJob,
   createPrintJobId,
   type BridgeCapabilities,
   type PosDeviceBridge,
   type PrintJobRecord,
 } from "../../../point_of_sale/static/src/devices.js";
+import { positions, placeTables, serializePlan, type Positions } from "./floor.js";
 import { ensurePosTranslations } from "../../../point_of_sale/static/src/i18n.js";
 import { applyCatalogDelta, frozenUnitPrice, type StoredCatalog } from "../../../point_of_sale/static/src/offline-pricing.js";
+import { CatalogPage } from "../../../point_of_sale/static/src/catalog-page.js";
+import { compactNavigation } from "../../../point_of_sale/static/src/navigation.js";
 import { createPosStandaloneController } from "../../../point_of_sale/static/src/pwa.js";
 import {
   buildReceiptDocument,
@@ -64,6 +70,34 @@ function ensureRestaurantTranslations(): void {
   if (restI18nRegistered) return;
   restI18nRegistered = true;
   registerTranslations("id", {
+    "No receipt printer is configured.": "Printer struk belum diatur.",
+    "Check the printer before reprinting.": "Periksa printer sebelum mencetak ulang.",
+    "Print job sent. Check the paper.": "Perintah cetak dikirim. Periksa hasil cetak.",
+    "Printing failed. Check the printer and try again.": "Cetak gagal. Periksa printer lalu coba lagi.",
+    "Arrange tables": "Atur meja",
+    "Save layout": "Simpan denah",
+    "Reset layout": "Susun ulang",
+    "Discard layout": "Batalkan",
+    "Invalid floor plan.": "Denah tidak valid.",
+    "Invalid layout. Showing the default arrangement.": "Denah tidak valid. Susunan awal ditampilkan.",
+    "Order": "Pesanan",
+    "Menu": "Menu",
+    "Estimated total": "Estimasi total",
+    "Round": "Bulat",
+    "Rectangle": "Persegi panjang",
+    "Oval": "Oval",
+    "Square": "Persegi",
+    "Shape": "Bentuk",
+    "Width": "Lebar",
+    "Height": "Tinggi",
+    "Seats": "Kursi",
+    "Snap to grid": "Ikuti kisi",
+    "Undo": "Urungkan",
+    "Leave space between tables.": "Beri jarak antar meja.",
+    "Zoom in": "Perbesar",
+    "Zoom out": "Perkecil",
+    "Drag a table to move it. Drag its corner to resize.": "Geser meja untuk memindahkan. Tarik sudutnya untuk mengubah ukuran.",
+    "Save or discard the floor plan first.": "Simpan atau batalkan denah terlebih dahulu.",
     "Choose a restaurant register": "Pilih register restoran",
     "No restaurant registers in {company}.": "Tidak ada register restoran di {company}.",
     "Requested restaurant register is unavailable.": "Register restoran yang diminta tidak tersedia.",
@@ -138,12 +172,12 @@ function ensureRestaurantTranslations(): void {
     "Confirm Checkout": "Konfirmasi Pembayaran",
     "Mark Ready": "Tandai Siap",
     "Mark Served": "Tandai Disajikan",
+    "Updates paused. Tables and kitchen tickets may be out of date.": "Pembaruan tertunda. Data meja dan pesanan dapur mungkin sudah berubah.",
     "All Stations": "Semua Dapur",
     "All": "Semua",
     "Pending": "Dimasak",
     "Ready": "Siap",
     "Served": "Disajikan",
-    "Order": "Pesanan",
     "No kitchen tickets match this filter.": "Tidak ada pesanan dapur yang cocok dengan filter ini.",
     "New orders sent from the Floor Plan will appear here automatically.": "Pesanan baru yang dikirim dari Denah Meja akan muncul di sini otomatis.",
     "Sound alerts: On": "Suara notifikasi: Aktif",
@@ -220,7 +254,13 @@ export async function restaurantTerminal(
   let disposed = false;
   let alertMsg: { kind: "error" | "warn"; text: string } | null = null;
   let soundEnabled = false;
+  let decorate: ReceiptDecorator | undefined;
   let paperWidth: PaperWidthMm = 80;
+  function setPaperWidth(width: PaperWidthMm): void {
+    if (!register) return;
+    paperWidth = paperPreference(register.company_id[0], register.id, width);
+    render();
+  }
 
   let availableRegisters: PosRegisterRecord[] = [];
   let choosingRegister = false;
@@ -232,6 +272,9 @@ export async function restaurantTerminal(
   let catalog: StoredCatalog | null = null;
   let bridgeCaps: BridgeCapabilities | null = null;
 
+  let draft: Positions | null = null;
+  let floorZoom = 1;
+  let phonePane: "order" | "menu" = "order";
   let floors: RestaurantFloor[] = [];
   let tables: RestaurantTable[] = [];
   let stations: RestaurantStation[] = [];
@@ -249,6 +292,7 @@ export async function restaurantTerminal(
   let selectedCourse = 1;
   let itemQtyInput = "1";
   let itemNoteInput = "";
+  const catalogPage = new CatalogPage();
   let menuSearchQuery = "";
   let tableOpsOpen = false;
   let confirmCancelCheck = false;
@@ -270,12 +314,15 @@ export async function restaurantTerminal(
   let checkoutSubmitting = false;
   let settledReceiptDoc: ReceiptDocument | null = null;
   let settledOrderId: number | null = null;
+  let lastReceiptPrint: PrintJobRecord | null = null;
 
   // Polling state (visibility-aware with offline backoff)
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let pollAbort: AbortController | null = null;
   let pollBackoffMs = overrides.pollIntervalMs ?? 3_000;
   const basePollMs = overrides.pollIntervalMs ?? 3_000;
+  let refreshing = false;
+  let stale = false;
 
   const root = el("section", undefined, "pos-root pos-standalone");
   root.setAttribute("aria-label", t("Restaurant & Kitchen"));
@@ -299,6 +346,7 @@ export async function restaurantTerminal(
   }
 
   function pendingChange(): string | null {
+    if (draft) return t("Save or discard the floor plan first.");
     if (view === "checkout") return t("Finish or cancel the payment before leaving the register.");
     if (conflictAction) return t("Resolve or dismiss the conflicting change before leaving the register.");
     if (rerouteJob) return t("Reroute or dismiss the kitchen print job before leaving the register.");
@@ -357,9 +405,14 @@ export async function restaurantTerminal(
       return;
     }
     const paramSession = readOptionalParamId(env.action.params, "session_id");
+    decorate = await printLayouts()?.receipt(env.rpc, register.company_id[0]).catch(() => {
+      env.notice(t("Custom receipt unavailable. Using the standard layout."));
+      return undefined;
+    });
     currency = await posApi.readCurrencySymbol(register.currency_id[0], register.company_id[0]);
     const sessions = await posApi.listTerminalSessions(register.id, register.company_id[0]);
     session = (paramSession ? sessions.find(s => s.id === paramSession) : sessions.find(s => s.state === "open")) ?? null;
+    paperWidth = paperPreference(register.company_id[0], register.id);
     floors = await restApi.listFloors(register.id, register.company_id[0]);
     activeFloorId = floors[0]?.id ?? null;
     tables = await restApi.listTables(floors.map(f => f.id), register.company_id[0]);
@@ -394,8 +447,7 @@ export async function restaurantTerminal(
     try {
       const checks = await restApi.listActiveChecks(session.id, register.company_id[0], ac.signal);
       if (ac.signal.aborted || disposed) return;
-      activeChecks = checks;
-      const checkIds = activeChecks.map(c => c.id);
+      const checkIds = checks.map(c => c.id);
       if (checkIds.length > 0) {
         const latestTickets = await restApi.listTickets(register.company_id[0], { checkIds }, ac.signal);
         if (ac.signal.aborted || disposed) return;
@@ -410,9 +462,11 @@ export async function restaurantTerminal(
       } else {
         tickets = [];
       }
+      activeChecks = checks;
       if (currentCheck && !ac.signal.aborted && !disposed) {
         await reloadCurrentCheck(currentCheck.id, ac.signal);
       }
+      if (!ac.signal.aborted && !disposed) stale = false;
     } catch (err) {
       if (isAbortError(err) || ac.signal.aborted || disposed) return;
       throw err;
@@ -512,7 +566,7 @@ export async function restaurantTerminal(
         content_hash: JSON.stringify(doc),
         copy_status: "original",
         open_drawer: false,
-        width_mm: printer?.widthMm ?? 80,
+        width_mm: bridgeCaps?.adapter === "browser" ? paperWidth : printer?.widthMm ?? 80,
         kitchenTicket: doc,
       });
       kitchenPrintJobs.unshift(job);
@@ -523,31 +577,39 @@ export async function restaurantTerminal(
     }
   }
 
+  // A background redraw replaces the entire terminal. Never interrupt typing or checkout.
+  function canRefresh(): boolean {
+    return !draft && !disposed && !operationPending && !navigating && !choosingRegister
+      && view !== "checkout" && !checkoutSubmitting && document.visibilityState !== "hidden"
+      && !root.querySelector("input:focus,textarea:focus,select:focus");
+  }
+
+  async function refreshBoard(): Promise<void> {
+    if (refreshing || disposed) return;
+    if (!canRefresh()) { schedulePoll(); return; }
+    refreshing = true;
+    try {
+      await refreshBoardData();
+      pollBackoffMs = basePollMs;
+    } catch {
+      stale = true;
+      pollBackoffMs = Math.min(30_000, pollBackoffMs * 2);
+    } finally {
+      refreshing = false;
+      schedulePoll();
+    }
+    if (canRefresh()) render();
+  }
+
   function schedulePoll(): void {
     if (pollTimer !== null) clearTimeout(pollTimer);
-    if (disposed) return;
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-    pollTimer = setTimeout(() => {
-      if (disposed) return;
-      void (async () => {
-        try {
-          await refreshBoardData();
-          pollBackoffMs = basePollMs;
-          render();
-        } catch {
-          pollBackoffMs = Math.min(30_000, pollBackoffMs * 2);
-        } finally {
-          schedulePoll();
-        }
-      })();
-    }, pollBackoffMs);
+    if (draft || disposed || !register || session?.state !== "open" || document.visibilityState === "hidden") return;
+    pollTimer = setTimeout(() => { void refreshBoard(); }, pollBackoffMs);
   }
 
   const onVisibilityChange = () => {
     if (document.visibilityState === "visible" && !disposed) {
-      pollBackoffMs = basePollMs;
-      void refreshBoardData().then(() => render()).catch(() => {});
-      schedulePoll();
+      void refreshBoard();
     } else if (pollTimer !== null) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -610,12 +672,16 @@ export async function restaurantTerminal(
       retailBtn.prepend(icon("store"));
       right.append(retailBtn);
     }
+    if (standalone.canInstall()) {
+      right.append(button(t("Install POS App"), () => { void standalone.promptInstall(); }, "pos-btn"));
+    }
     const fsBtn = button(standalone.isFullscreen() ? t("Exit Fullscreen") : t("Fullscreen"), () => {
       void standalone.toggleFullscreen();
     }, "pos-btn pos-btn-ghost");
     fsBtn.prepend(icon("maximize"));
     right.append(fsBtn);
     bar.append(left, right);
+    compactNavigation(bar);
     return bar;
   }
 
@@ -631,7 +697,9 @@ export async function restaurantTerminal(
 
   function renderFloorsView(): HTMLElement {
     const shell = el("div", undefined, "pos-floor-shell");
-    if (!session || session.state !== "open") {
+    const serving = session?.state === "open";
+    const manager = env.action.params["can_manager"] === true;
+    if (!serving && !(manager && tables.length)) {
       const body = el("div", undefined, "pos-body");
       const container = el("div", undefined, "pos-container");
       const empty = el("div", undefined, "pos-empty-state");
@@ -676,13 +744,96 @@ export async function restaurantTerminal(
       render();
     }), "pos-btn pos-btn-primary");
     takeawayBtn.prepend(icon("shopping-bag"));
-    toolbar.append(leftGroup, takeawayBtn);
+    const floor = floors.find(f => f.id === activeFloorId);
+    const editor = draft ? el("div", undefined, "pos-plan-editor") : null;
+    if (!serving && !draft) shell.append(el("div", t("Open a POS shift first to manage restaurant tables and takeaway orders."), "pos-arrange-hint"));
+    let plan = draft;
+    if (floor?.layout && !plan) {
+      try { plan = positions(visibleTables, floor.layout); }
+      catch { shell.append(el("div", t("Invalid layout. Showing the default arrangement."), "pos-alert pos-alert-warn")); }
+    }
+    const grid = el("div", undefined, "pos-rest-grid");
+    const tools = el("div", undefined, "pos-toolbar-group");
+    let reset: HTMLButtonElement | undefined;
+    if (floor && visibleTables.length && manager) {
+      const finish = () => {
+        draft = null;
+        alertMsg = null;
+        render();
+        schedulePoll();
+      };
+      if (draft) {
+        floorRail.inert = true;
+        tools.classList.add("pos-plan-actions");
+        reset = el("button", undefined, "pos-btn pos-plan-reset");
+        reset.type = "button";
+        reset.title = t("Reset layout");
+        reset.setAttribute("aria-label", reset.title);
+        reset.append(icon("rotate-ccw"), el("span", reset.title));
+        tools.append(
+          reset,
+          button(t("Discard layout"), () => { if (!operationPending) finish(); }, "pos-btn"),
+          button(t("Save layout"), () => runOperation(async () => {
+            if (!draft) return;
+            const saved = draft;
+            const layout = serializePlan(saved);
+            const changes = visibleTables.flatMap(table => {
+              const seats = saved.get(table.id)!.seats;
+              return seats === table.seats ? [] : [{ id: table.id, seats }];
+            });
+            root.inert = true;
+            try {
+              await restApi.saveLayout(floor.id, companyId, layout, changes);
+              floors = floors.map(f => f.id === floor.id ? { ...f, layout } : f);
+              tables = tables.map(table => saved.has(table.id) ? { ...table, seats: saved.get(table.id)!.seats } : table);
+              finish();
+            } finally {
+              root.inert = false;
+            }
+          }), "pos-btn pos-btn-primary"),
+        );
+      } else {
+        tools.append(button(t("Arrange tables"), () => {
+          if (operationPending) return;
+          draft = plan ?? positions(visibleTables, "");
+          if (pollTimer !== null) clearTimeout(pollTimer);
+          render();
+        }, "pos-btn"));
+      }
+    }
+    if (!draft && bridgeCaps?.adapter === "browser" && bridgeCaps.printers[0]?.connected) {
+      const width = button(paperWidth + " mm", () => setPaperWidth(paperWidth === 58 ? 80 : 58), "pos-btn");
+      width.title = t("Paper width");
+      width.setAttribute("aria-label", t("Paper width") + " · " + paperWidth + " mm");
+      tools.append(width);
+    }
+    if (plan) {
+      const zoom = el("div", undefined, "pos-segmented");
+      zoom.classList.add("pos-plan-scale");
+      const percent = el("span", undefined, "pos-floor-zoom");
+      function scale(step: number) {
+        floorZoom = Math.max(0.65, Math.min(1.5, floorZoom + step));
+        grid.style.zoom = String(floorZoom);
+        percent.textContent = Math.round(floorZoom * 100) + "%";
+      }
+      const minus = button("−", () => scale(-0.1), "pos-btn pos-btn-sm");
+      const plus = button("+", () => scale(0.1), "pos-btn pos-btn-sm");
+      minus.setAttribute("aria-label", t("Zoom out"));
+      plus.setAttribute("aria-label", t("Zoom in"));
+      zoom.append(minus, percent, plus);
+      tools.prepend(zoom);
+      scale(0);
+    }
+    if (!draft && serving) tools.append(takeawayBtn);
+    if (draft) toolbar.classList.add("pos-plan-editing");
+    toolbar.append(leftGroup, tools);
     shell.append(toolbar);
+    if (editor) shell.append(editor, el("div", t("Drag a table to move it. Drag its corner to resize."), "pos-arrange-hint"));
 
     const canvas = el("div", undefined, "pos-floor-canvas");
     const inner = el("div", undefined, "pos-floor-canvas-inner");
 
-    const grid = el("div", undefined, "pos-rest-grid");
+    const nodes = new Map<number, HTMLButtonElement>();
     for (const tbl of visibleTables) {
       const active = checkByTable.get(tbl.id);
       const nodeCls = active
@@ -691,7 +842,7 @@ export async function restaurantTerminal(
           : "pos-table-node pos-table-node-occupied"
         : "pos-table-node";
 
-      const node = button("", () => runOperation(async () => {
+      const node = button("", () => draft ? undefined : runOperation(async () => {
         if (active) {
           await reloadCurrentCheck(active.id);
         } else {
@@ -700,11 +851,14 @@ export async function restaurantTerminal(
           await refreshBoardData();
         }
         tableOpsOpen = false;
+        phonePane = "order";
         view = "check";
         render();
       }), nodeCls);
 
-      const visualChairs = Math.min(8, Math.max(2, tbl.seats));
+      node.disabled = !draft && !serving;
+      node.title = tbl.name;
+      const visualChairs = Math.min(12, tbl.seats);
       const topChairCount = Math.ceil(visualChairs / 2);
       const bottomChairCount = Math.floor(visualChairs / 2);
       const makeChairRow = (count: number) => {
@@ -716,7 +870,7 @@ export async function restaurantTerminal(
 
       const surfaceCls = tbl.seats <= 4 ? "pos-table-surface pos-table-surface-round" : "pos-table-surface";
       const surface = el("div", undefined, surfaceCls);
-      if (active) {
+      if (active && !plan) {
         const tableLabel = active.state === "paid" ? t("Paid") : t("Active");
         surface.append(el("span", tableLabel, "pos-table-corner-badge"));
       }
@@ -733,19 +887,30 @@ export async function restaurantTerminal(
         el("span", undefined, "pos-status-dot"),
         document.createTextNode(active ? (active.state === "paid" ? t("Paid – in service") : t("Occupied")) : t("Available")),
       );
-      surface.append(statusBadge);
-      if (active) {
+      if (!draft) surface.append(statusBadge);
+      if (active && !draft) {
         const elapsed = formatElapsed(active.create_date);
-        if (elapsed) surface.append(el("span", elapsed, "pos-table-timer"));
+        if (elapsed) {
+          if (plan) node.append(el("span", elapsed, "pos-table-timer"));
+          else surface.append(el("span", elapsed, "pos-table-timer"));
+        }
       }
 
-      node.append(makeChairRow(topChairCount), surface, makeChairRow(bottomChairCount));
-      grid.append(node);
+      if (plan) {
+        const ring = el("span", undefined, "pos-seat-ring");
+        ring.setAttribute("aria-hidden", "true");
+        node.append(ring, surface);
+      } else {
+        node.append(makeChairRow(topChairCount), surface, makeChairRow(bottomChairCount));
+      }
+      nodes.set(tbl.id, node);
+      if (!plan) grid.append(node);
     }
+    if (plan) placeTables(grid, nodes, plan, visibleTables, editor, announce, reset);
     inner.append(grid);
 
     const takeaways = activeChecks.filter(c => c.service_mode === "takeaway");
-    if (takeaways.length > 0) {
+    if (!draft && takeaways.length > 0) {
       const tkSec = el("div", undefined, "pos-takeaway-dock");
       const tkHead = el("div", undefined, "pos-row-between");
       tkHead.append(
@@ -856,21 +1021,23 @@ export async function restaurantTerminal(
       }
     }
 
+    const units = activeLines.reduce((sum, line) => sum.add(Decimal.parse(line.qty)), Decimal.ZERO).normalize().toString();
     const layout = el("div", undefined, "pos-rest-order-layout");
 
     // -----------------------------------------------------------------------
     // LEFT PANE: Live Table Check + Collapsible Table Actions + Dual Actionpad
     // -----------------------------------------------------------------------
-    const checkPane = el("section", undefined, "pos-pane");
+    const checkPane = el("section", undefined, "pos-pane pos-order-pane pos-check-pane");
     const checkHead = el("div", undefined, "pos-pane-head pos-rest-table-bar");
     const headLeft = el("div", undefined, "pos-row");
     const floorBack = button(t("Floor Plan"), () => { view = "floors"; render(); }, "pos-btn pos-btn-ghost pos-btn-sm");
     floorBack.prepend(icon("chevron-left"));
     const titleWrap = el("div", undefined, "pos-topbar-brand");
     titleWrap.append(
-      el("h2", `${currentCheck.name} · rev ${currentCheck.revision}`, "pos-title"),
+      el("h2", currentCheck.name, "pos-title"),
       el("span", `${currentCheck.service_mode === "takeaway" ? t("Takeaway") : t("Dine In")} · ${t("Guests: {count}", { count: currentCheck.guests })}`, "pos-subtitle"),
     );
+    titleWrap.title = `rev ${currentCheck.revision}`;
     headLeft.append(floorBack, titleWrap);
     checkHead.append(headLeft);
 
@@ -959,7 +1126,7 @@ export async function restaurantTerminal(
     }
 
     // Course-grouped check items scroll area
-    const checkScroll = el("div", undefined, "pos-pane-scroll");
+    const checkScroll = el("div", undefined, "pos-pane-scroll pos-order-scroll");
     const courses = [...new Set(activeLines.map(l => l.course))].sort((a, b) => a - b);
     let primaryUnsentCourse: number | null = null;
     let totalUnsentQty = Decimal.ZERO;
@@ -1000,7 +1167,7 @@ export async function restaurantTerminal(
           : el("span", t("Sent"), "pos-badge pos-badge-ok"),
       );
       cHead.append(cTitle);
-      if (currentCheck.state === "open") {
+      if (currentCheck.state === "open" && courses.length > 1 && courseUnsent.isPositive()) {
         cHead.append(button(t("Send Course {n}", { n: course }), () => {
           void withConflictHandling(`Send course ${course} to kitchen`, async rev => {
             const res = await restApi.sendCourse(currentCheck!.id, register!.company_id[0], rev, course);
@@ -1008,7 +1175,7 @@ export async function restaurantTerminal(
           });
         }, courseUnsent.isPositive() ? "pos-btn pos-btn-sm pos-btn-primary" : "pos-btn pos-btn-sm"));
       }
-      cGroup.append(cHead);
+      if (courses.length > 1) cGroup.append(cHead);
 
       for (const line of cLines) {
         const sentQty = lineSentMap.get(line.id) ?? Decimal.ZERO;
@@ -1023,7 +1190,7 @@ export async function restaurantTerminal(
         );
         row.append(top);
 
-        const metaRow = el("div", undefined, "pos-row");
+        const metaRow = el("div", undefined, "pos-row pos-line-status");
         const lineQtyDec = Decimal.parse(line.qty);
         const lineUnsent = lineQtyDec.sub(sentQty).max(Decimal.ZERO);
         metaRow.append(
@@ -1032,7 +1199,10 @@ export async function restaurantTerminal(
             ? el("span", t("In Kitchen"), "pos-badge pos-badge-ok")
             : el("span", t("{count} not sent", { count: lineUnsent.normalize().toString() }), "pos-badge pos-badge-warn"),
         );
-        row.append(metaRow);
+        if (currentCheck.state !== "open") {
+          metaRow.prepend(el("strong", "× " + lineQtyDec.normalize().toString(), "pos-num"));
+          row.append(metaRow);
+        }
 
         if (line.note) {
           row.append(el("div", `${t("Kitchen note")}: ${line.note}`, "pos-kds-note"));
@@ -1056,22 +1226,26 @@ export async function restaurantTerminal(
               });
             }, "pos-btn"),
           );
-          ctrls.append(qRow);
+          qRow.firstElementChild!.setAttribute("aria-label", t("Decrease quantity of {name}", { name: line.product_id[1] }));
+          qRow.lastElementChild!.setAttribute("aria-label", t("Increase quantity of {name}", { name: line.product_id[1] }));
+          ctrls.append(metaRow, qRow);
           row.append(ctrls);
         }
         cGroup.append(row);
       }
+
       checkScroll.append(cGroup);
     }
     checkPane.append(checkScroll);
 
-    // Sticky Odoo-style Dual Actionpad Footer
+    // Keep the estimate and the next kitchen action visible while scrolling.
     const checkFoot = el("div", undefined, "pos-pane-foot");
     const sumGrid = el("div", undefined, "pos-summary-grid");
     sumGrid.append(
-      el("span", t("Items ({count})", { count: activeLines.length })),
+      el("span", t("Items ({count})", { count: units })),
       el("span", totalUnsentQty.isPositive() ? t("{count} not sent to kitchen", { count: totalUnsentQty.normalize().toString() }) : t("All sent to kitchen"), "pos-num"),
-      el("span", t("Total"), "pos-summary-grand"), el("span", money(estSubtotal), "pos-summary-grand pos-num"),
+      el("span", t("Estimated total"), "pos-summary-grand"),
+      el("span", activeLines.every(line => productById.has(line.product_id[0])) ? money(estSubtotal) : "—", "pos-summary-grand pos-num"),
     );
     checkFoot.append(sumGrid);
 
@@ -1079,7 +1253,7 @@ export async function restaurantTerminal(
       const padGrid = el("div", undefined, "pos-actionpad-grid");
       const fireCourse = primaryUnsentCourse ?? courses[0] ?? selectedCourse;
       const fireBtn = button(
-        totalUnsentQty.isPositive() ? t("Send Kitchen ({count})", { count: totalUnsentQty.normalize().toString() }) : t("Send Kitchen"),
+        totalUnsentQty.isPositive() ? t("Send Course {n}", { n: fireCourse }) : t("Send Kitchen"),
         () => {
           void withConflictHandling(`Send course ${fireCourse} to kitchen`, async rev => {
             const res = await restApi.sendCourse(currentCheck!.id, register!.company_id[0], rev, fireCourse);
@@ -1088,7 +1262,7 @@ export async function restaurantTerminal(
         },
         totalUnsentQty.isPositive() ? "pos-btn pos-btn-primary pos-btn-lg" : "pos-btn pos-btn-lg",
       );
-      fireBtn.disabled = activeLines.length === 0;
+      fireBtn.disabled = !totalUnsentQty.isPositive();
       fireBtn.prepend(icon("coffee"));
 
       const payBtn = button(t("Split & Pay"), () => runOperation(async () => {
@@ -1122,6 +1296,7 @@ export async function restaurantTerminal(
     searchIn.value = menuSearchQuery;
     searchIn.addEventListener("input", () => {
       menuSearchQuery = searchIn.value;
+      menuScroll.scrollTop = 0;
       renderMenuGrid();
     });
 
@@ -1201,7 +1376,7 @@ export async function restaurantTerminal(
         menuGrid.append(el("p", t("No matching menu items."), "pos-subtitle"));
         return;
       }
-      for (const prod of filtered) {
+      for (const prod of catalogPage.show(menuGrid, filtered, q, renderMenuGrid)) {
         const basePrice = frozenUnitPrice(prod, Decimal.ONE);
         const onCheck = qtyByProduct.get(prod.product_id);
         const tile = button("", () => {
@@ -1225,8 +1400,16 @@ export async function restaurantTerminal(
     menuScroll.append(menuGrid);
     menuPane.append(menuScroll);
 
+    const tabs = el("div", undefined, "pos-mobile-tabs");
+    layout.dataset["pane"] = phonePane;
+    for (const pane of ["order", "menu"] as const) {
+      const label = pane === "order" ? t("Order") + " (" + units + ")" : t("Menu");
+      const tab = button(label, () => { phonePane = pane; render(); }, pane === phonePane ? "pos-btn pos-btn-active" : "pos-btn");
+      tab.setAttribute("aria-pressed", String(pane === phonePane));
+      tabs.append(tab);
+    }
     layout.append(checkPane, menuPane);
-    shell.append(layout);
+    shell.append(tabs, layout);
     return shell;
   }
 
@@ -1458,8 +1641,10 @@ export async function restaurantTerminal(
             buildCurrentSplitPlan(),
           );
           settledOrderId = res.order_id;
+          lastReceiptPrint = null;
           const official = await posApi.readReceipt(res.order_id, register!.company_id[0]);
           settledReceiptDoc = buildReceiptDocument({
+            decorate,
             storeName: register!.name,
             registerCode: register!.code,
             cashierName: session!.cashier_id[1],
@@ -1500,31 +1685,50 @@ export async function restaurantTerminal(
     const widthRow = el("div", undefined, "pos-row-between");
     const widthSeg = el("div", undefined, "pos-segmented");
     widthSeg.append(
-      button("58 mm", () => { paperWidth = 58; render(); }, paperWidth === 58 ? "pos-btn pos-btn-active" : "pos-btn"),
-      button("80 mm", () => { paperWidth = 80; render(); }, paperWidth === 80 ? "pos-btn pos-btn-active" : "pos-btn"),
+      button("58 mm", () => setPaperWidth(58), paperWidth === 58 ? "pos-btn pos-btn-active" : "pos-btn"),
+      button("80 mm", () => setPaperWidth(80), paperWidth === 80 ? "pos-btn pos-btn-active" : "pos-btn"),
     );
     widthRow.append(el("span", t("Paper width"), "pos-section-label"), widthSeg);
     right.append(widthRow);
 
     const row = el("div", undefined, "pos-row");
+    const duplicate = lastReceiptPrint !== null && lastReceiptPrint.status !== "failed_before_send";
+    if (lastReceiptPrint) {
+      const message = lastReceiptPrint.status === "failed_before_send"
+        ? t("Printing failed. Check the printer and try again.")
+        : lastReceiptPrint.status === "uncertain" ? t("Check the printer before reprinting.") : t("Print job sent. Check the paper.");
+      const status = el("p", message, "pos-subtitle");
+      status.setAttribute("role", "status");
+      right.append(status);
+    }
     row.append(
-      button(t("Print"), () => runOperation(async () => {
+      button(duplicate ? t("Reprint") : t("Print"), () => runOperation(async () => {
         if (!settledReceiptDoc || !register) return;
+        const printer = bridgeCaps?.printers.find(p => p.role === "receipt");
+        if (!printer) throw new Error(t("No receipt printer is configured."));
         const job = buildReceiptPrintJob({
           registerId: register.id,
-          printerId: bridgeCaps?.printers[0]?.id ?? "browser-default",
-          documentId: settledOrderId ?? "restaurant",
-          receipt: settledReceiptDoc,
+          printerId: printer.id,
+          documentId: settledOrderId ?? settledReceiptDoc.referenceKey,
+          receipt: duplicate ? { ...settledReceiptDoc, duplicate: true, duplicateAt: new Date().toISOString() } : settledReceiptDoc,
           widthMm: paperWidth,
-          copyStatus: "original",
-          attemptKey: "orig",
+          copyStatus: duplicate ? "duplicate" : "original",
+          attemptKey: duplicate ? newRequestId() : "orig",
         });
-        await bridge.submitPrint(job);
+        const result = await bridge.submitPrint(job);
+        if (!duplicate || result.status !== "failed_before_send") lastReceiptPrint = result;
+        if (result.status === "failed_before_send") {
+          alertMsg = { kind: "error", text: t("Printing failed. Check the printer and try again.") };
+        } else {
+          alertMsg = null;
+        }
+        render();
       }), "pos-btn pos-btn-primary pos-btn-lg"),
       button(t("Floor Plan"), () => {
         currentCheck = null;
         view = "floors";
-        void refreshBoardData().then(() => render());
+        render();
+        void refreshBoard();
       }, "pos-btn pos-btn-lg"),
     );
     right.append(row);
@@ -1652,7 +1856,16 @@ export async function restaurantTerminal(
   function render(): void {
     if (disposed) return;
     standalone.setStandalone(true);
+    const scrolls = new Map(Array.from(root.querySelectorAll<HTMLElement>(".pos-floor-canvas, .pos-rest-order-layout .pos-pane-scroll"),
+      area => [area.className, [area.scrollLeft, area.scrollTop] as const]));
     root.replaceChildren(live, renderTopbar());
+    if (stale) {
+      const warning = el("div", undefined, "pos-alert pos-alert-warn");
+      warning.setAttribute("role", "status");
+      warning.append(el("span", t("Updates paused. Tables and kitchen tickets may be out of date.")),
+        button(t("Refresh"), () => { void refreshBoard(); }, "pos-btn"));
+      root.append(warning);
+    }
     if (alertMsg) {
       const bar = el("div", undefined, `pos-alert ${alertMsg.kind === "error" ? "pos-alert-error" : "pos-alert-warn"}`);
       bar.setAttribute("role", "alert");
@@ -1686,6 +1899,10 @@ export async function restaurantTerminal(
       case "receipt": root.append(renderReceiptView()); break;
       case "kitchen": root.append(renderKitchenView()); break;
     }
+    root.querySelectorAll<HTMLElement>(".pos-floor-canvas, .pos-rest-order-layout .pos-pane-scroll").forEach(area => {
+      const scroll = scrolls.get(area.className);
+      if (scroll) [area.scrollLeft, area.scrollTop] = scroll;
+    });
   }
 
   await bootstrap();

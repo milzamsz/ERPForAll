@@ -4,7 +4,7 @@
 mod support;
 
 use erp_fields::{Cell, Decimal, Value};
-use erp_orm::{Records, SUPERUSER_ID};
+use erp_orm::{Command, RawVals, Records, SUPERUSER_ID};
 use serde_json::{Value as Json, json};
 
 fn returned(value: Value) -> Json {
@@ -41,6 +41,40 @@ async fn scenario() {
     let bar = support::xid(&db, "pos_restaurant", "demo_station_bar").await;
     let shift = support::shift(&orm, config).await;
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let floor_id = support::xid(&db, "pos_restaurant", "demo_floor").await;
+    let floor = tx
+        .env()
+        .records("pos.restaurant.floor")
+        .unwrap()
+        .browse([floor_id])
+        .unwrap();
+    let table = tx
+        .env()
+        .records("pos.restaurant.table")
+        .unwrap()
+        .browse([table_a])
+        .unwrap();
+    let layout = format!("[[{table_a},20,80,200,112,0]]");
+    floor
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("table_layout", Cell::Str(layout.clone().into()))
+                .set_commands(
+                    "table_ids",
+                    [Command::update(
+                        table.rec_ids()[0],
+                        RawVals::new().set_cell("seats", Cell::Int(8)),
+                    )],
+                ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(table.cell(&mut tx, "seats").await.unwrap(), Cell::Int(8));
+    assert_eq!(
+        floor.cell(&mut tx, "table_layout").await.unwrap(),
+        Cell::Str(layout.into())
+    );
     let session = tx
         .env()
         .records("pos.session")

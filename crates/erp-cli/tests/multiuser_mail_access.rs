@@ -442,6 +442,45 @@ async fn installed_thread_shell_advertises_configured_retry_bounds() {
 }
 
 #[test]
+fn thread_socket_checks_every_selected_company_before_observing_a_record() {
+    use tungstenite::{Message, protocol::frame::coding::CloseCode};
+    run(|f| {
+        let m = Mail::new(f);
+        let a = f.user(Subject::A).company;
+        let b = f.user(Subject::B).company;
+        let subscribe = |subject, companies: &[i64]| {
+            let bootstrap = f.bootstrap(subject);
+            let mut socket = f.user(subject).thread_socket(f.native.port);
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type":"subscribe", "model":"product.template", "id":m.b,
+                        "company":a, "companies":companies, "csrf":bootstrap["csrf"]["logout"]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+            socket.read().unwrap()
+        };
+        // The admin belongs to both companies. A's own user cannot add B by naming it.
+        assert_eq!(
+            subscribe(Subject::Admin, &[a, b]),
+            Message::Text(r#"{"type":"resync"}"#.into())
+        );
+        for reply in [
+            subscribe(Subject::Admin, &[a]),
+            subscribe(Subject::A, &[a, b]),
+        ] {
+            let Message::Close(Some(denial)) = reply else {
+                panic!("Expected policy closure for an unavailable company");
+            };
+            assert_eq!(denial.code, CloseCode::Policy);
+        }
+    });
+}
+
+#[test]
 fn saved_thread_websocket_wakes_authorized_reader_on_another_nodes_commit() {
     use tungstenite::{Message, protocol::frame::coding::CloseCode};
     run(|f| {

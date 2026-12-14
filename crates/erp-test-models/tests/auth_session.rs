@@ -514,7 +514,7 @@ async fn sync_schema_installs_the_authentication_tables() {
     // the harness created them as `sync_schema` does: remove them first (a throwaway database)
     let client = h.db().client().await.unwrap();
     client
-        .batch_execute("DROP TABLE erp_session; DROP TABLE erp_login_throttle")
+        .batch_execute("DROP TABLE erp_vault_rotation_invite, erp_vault_rotation, erp_vault_session, erp_session, erp_login_throttle")
         .await
         .unwrap();
     assert_eq!(count(&h, tables).await, 0);

@@ -61,8 +61,8 @@ export class MetadataCache {
 /**
  * Writes that can change what an action or view description contains for this user: technical
  * records (`ir.*`: views, actions, menus, filters, access, settings, modules) and the user/group
- * records that decide group-restricted fields and nodes.
+ * records that decide group-restricted fields and nodes, and company layout publications.
  */
 export function invalidatesMetadata(model: string): boolean {
-  return model.startsWith("ir.") || model === "res.users" || model === "res.groups";
+  return model.startsWith("ir.") || model === "res.users" || model === "res.groups" || model === "view.editor.revision";
 }

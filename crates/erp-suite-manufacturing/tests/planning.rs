@@ -22,7 +22,9 @@ async fn action(records: &Records, tx: &mut Transaction, name: &'static str) -> 
 fn forecasts_become_one_traceable_purchase_and_are_covered_on_the_next_run() {
     run(|| async {
         let (db, initial) = installed(&["mrp_planning"], false).await;
-        let mut setup = initial.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         let admin = ensure_admin(&mut setup, company).await;
         let warehouse = setup
@@ -185,7 +187,9 @@ fn forecasts_become_one_traceable_purchase_and_are_covered_on_the_next_run() {
 fn shift_downtime_and_parallel_work_are_revalidated_on_reschedule() {
     run(|| async {
         let (db, installed_orm) = installed(&["mrp_planning"], false).await;
-        let mut setup = installed_orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&installed_orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         let admin = ensure_admin(&mut setup, company).await;
         let warehouse = setup

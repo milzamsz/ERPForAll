@@ -88,6 +88,10 @@ A script that passes a limit stops with an error and its transaction is undone.
 | Records per call, and selected records | 256 |
 | Log text per run | 64 KiB |
 
+The server runs one script worker per available processor. When all workers are busy, up to one
+additional run per worker can wait in arrival order. The five-second limit includes the wait.
+A full queue or a wait that reaches the deadline returns a busy error.
+
 Only `math`, `string`, `table`, `utf8` and `bit32` are available, with the basic functions (`ipairs`, `pairs`,
 `tostring`, `tonumber`, `assert`, `error`, `pcall`, ...). There is no file, network, clock or operating-system
 access, and no `require`.

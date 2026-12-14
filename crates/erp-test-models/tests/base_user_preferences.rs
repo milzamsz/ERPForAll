@@ -132,6 +132,12 @@ async fn fixture() -> Fixture {
     let h = harness().await;
     let client = connect(&h).await;
     let internal = group(&client, "Internal User", "base.group_user").await;
+    group(
+        &client,
+        "Private party custodian",
+        "base.group_private_party_custodian",
+    )
+    .await;
     // the groups the field mask of res.users looks up by name
     let manager_group = group(&client, "Access Rights", "base.group_erp_manager").await;
     let system_group = group(&client, "Administrator", "base.group_system").await;
@@ -603,6 +609,17 @@ async fn spec_prefs_004_an_access_rights_manager_without_settings_writes_only_th
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // A refused membership change aborts its transaction. The accepted preferences are durable.
+    let mut tx = begin(&f.orm, f.manager).await;
+    let own = tx
+        .env()
+        .records("res.users")
+        .unwrap()
+        .browse([f.manager])
+        .unwrap();
     for (field, value) in [
         ("password", s("taken-over")),
         ("login", s("changed")),
@@ -624,7 +641,7 @@ async fn spec_prefs_004_an_access_rights_manager_without_settings_writes_only_th
         assert_eq!(err.kind(), ErrorKind::Access, "{field}: {err}");
         assert_eq!(own.value(&mut tx, "name").await.unwrap(), s("Boss"));
     }
-    tx.commit().await.unwrap();
+    tx.rollback().await.unwrap();
     drop(tx);
     let row = f
         .client

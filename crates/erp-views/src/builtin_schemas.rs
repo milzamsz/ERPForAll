@@ -722,6 +722,7 @@ pub fn grid_schema() -> ViewResult<ViewSchema> {
 static MAP_NODE: SchemaNode = SchemaNode::Object(&[
     SchemaProperty::required("latitude", &FIELD_REF),
     SchemaProperty::required("longitude", &FIELD_REF),
+    SchemaProperty::optional("located", &FIELD_REF),
 ]);
 static MAP_UNION: SchemaNode = SchemaNode::TaggedUnion {
     discriminator: "kind",

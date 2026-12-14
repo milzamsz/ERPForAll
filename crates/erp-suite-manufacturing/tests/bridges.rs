@@ -37,7 +37,9 @@ async fn product(tx: &mut Transaction, name: &str, code: &str) -> i64 {
 fn released_inspections_gate_scans_and_keep_failed_measurement_evidence() {
     common::run(|| async {
         let (db, bootstrap) = installed(&["mrp_quality", "mrp_barcode"], false).await;
-        let mut setup = bootstrap.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&bootstrap, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         let admin = ensure_admin(&mut setup, company).await;
         let wh=setup.query("SELECT id,lot_stock_id FROM stock_warehouse WHERE company_id=$1 ORDER BY id LIMIT 1",&[&company]).await.unwrap();
@@ -250,7 +252,9 @@ fn released_inspections_gate_scans_and_keep_failed_measurement_evidence() {
 fn a_vendor_operation_retains_one_service_po_and_requires_accepted_stock_before_finish() {
     common::run(|| async {
         let (db, bootstrap) = installed(&["mrp_subcontracting"], false).await;
-        let mut setup = bootstrap.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&bootstrap, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         let admin = ensure_admin(&mut setup, company).await;
         let internal = xid(&mut setup, "base", "group_user").await;
@@ -569,7 +573,9 @@ async fn validate_movement(tx: &mut Transaction, transfer: &Records, quantity: i
 fn inventory_manager_can_record_a_quality_release_only_through_its_action() {
     common::run(|| async {
         let (db, bootstrap) = installed(&["quality_control"], false).await;
-        let mut setup = bootstrap.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&bootstrap, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         let admin = ensure_admin(&mut setup, company).await;
         let manager = xid(&mut setup, "stock", "group_stock_manager").await;

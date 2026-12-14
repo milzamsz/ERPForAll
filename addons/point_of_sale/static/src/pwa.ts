@@ -43,6 +43,10 @@ export function createPosStandaloneController(options: {
 }): PosStandaloneController {
   const ownerId = Symbol(options.shortName);
   let standalone = false;
+  let disposed = false;
+  let ownsFullscreen = false;
+  let requesting = false;
+  let screenLock: WakeLockSentinel | null = null;
   let deferredInstall: BeforeInstallPromptEvent | null = null;
   let manifestLink: HTMLLinkElement | null = null;
   const injectedMetas: HTMLMetaElement[] = [];
@@ -89,18 +93,46 @@ export function createPosStandaloneController(options: {
     options.onChange?.();
   };
 
+  // Keep a dedicated till awake while foregrounded. Browser and battery policies take priority.
+  const needsScreen = () => canUseDom && !disposed && standalone && document.visibilityState === "visible"
+    && (!!document.fullscreenElement || !!window.matchMedia?.("(display-mode: standalone)").matches);
+  const releaseScreen = () => {
+    const lock = screenLock;
+    screenLock = null;
+    if (lock) void lock.release().catch(() => {});
+  };
+  const syncScreen = () => {
+    if (!needsScreen()) { releaseScreen(); return; }
+    if (requesting || screenLock || !navigator.wakeLock) return;
+    requesting = true;
+    void navigator.wakeLock.request("screen").then(lock => {
+      screenLock = lock;
+      lock.addEventListener("release", () => { if (screenLock === lock) screenLock = null; }, { once: true });
+      if (!needsScreen()) releaseScreen();
+    }).catch(() => {}).finally(() => { requesting = false; });
+  };
+  const onInstalled = () => {
+    deferredInstall = null;
+    options.onChange?.();
+  };
   const onFullscreenChange = () => {
+    if (!document.fullscreenElement) ownsFullscreen = false;
+    syncScreen();
     options.onChange?.();
   };
 
   if (canUseDom) {
     window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onInstalled);
+    document.addEventListener("visibilitychange", syncScreen);
     document.addEventListener("fullscreenchange", onFullscreenChange);
   }
 
   return {
     setStandalone(active: boolean): void {
+      if (disposed || active === standalone) return;
       standalone = active;
+      syncScreen();
       if (canUseDom) {
         if (active) activeStandaloneOwners.add(ownerId);
         else activeStandaloneOwners.delete(ownerId);
@@ -123,7 +155,10 @@ export function createPosStandaloneController(options: {
         if (document.fullscreenElement) {
           await document.exitFullscreen?.();
         } else {
-          await document.documentElement.requestFullscreen?.();
+          if (document.documentElement.requestFullscreen) {
+            await document.documentElement.requestFullscreen({ navigationUI: "hide" });
+            ownsFullscreen = document.fullscreenElement === document.documentElement;
+          }
         }
       } catch {
         // Browser may deny fullscreen outside user gesture or in headless mode
@@ -136,25 +171,30 @@ export function createPosStandaloneController(options: {
     },
 
     async promptInstall(): Promise<boolean> {
-      if (!deferredInstall) return false;
+      const prompt = deferredInstall;
+      if (!prompt || disposed) return false;
+      deferredInstall = null;
       try {
-        await deferredInstall.prompt();
-        const choice = await deferredInstall.userChoice;
-        deferredInstall = null;
-        options.onChange?.();
-        return choice.outcome === "accepted";
+        await prompt.prompt();
+        return (await prompt.userChoice).outcome === "accepted";
       } catch {
         return false;
+      } finally {
+        if (!disposed) options.onChange?.();
       }
     },
 
     dispose(): void {
+      disposed = true;
+      releaseScreen();
       if (canUseDom) {
         activeStandaloneOwners.delete(ownerId);
         syncStandaloneDom();
         window.removeEventListener("beforeinstallprompt", onBeforeInstall);
         document.removeEventListener("fullscreenchange", onFullscreenChange);
-        if (activeStandaloneOwners.size === 0 && document.fullscreenElement) {
+        window.removeEventListener("appinstalled", onInstalled);
+        document.removeEventListener("visibilitychange", syncScreen);
+        if (ownsFullscreen && activeStandaloneOwners.size === 0 && document.fullscreenElement === document.documentElement) {
           void document.exitFullscreen?.().catch(() => {});
         }
         manifestLink?.remove();

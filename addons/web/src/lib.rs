@@ -88,6 +88,7 @@ mod h18_transport;
 mod h18_transport_unit;
 mod kanban_settings;
 mod metadata;
+pub use metadata::{VIEW_LAYOUTS, ViewLayoutExtension, installed_view};
 pub mod pivot_export;
 pub mod portal;
 pub mod restricted_card;

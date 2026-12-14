@@ -95,6 +95,9 @@ export interface WidgetEnvironment extends FieldWidgetProps {
   context: Record<string, unknown>;
   run: (job: () => Promise<void>) => void;
   report: (error: unknown) => void;
+  /** A change that is on its way but has not reached `change` yet (a one2many line's own onchange): the owner holds
+   * Save and the other form actions until it settles, so they never run without it. */
+  hold?: (work: Promise<void>, cell: string, stillPresent: (value: unknown) => boolean) => void;
 }
 /** Optional retained draft lifecycle. No engine implementation objects escape. */
 export interface DraftWidgetLifecycle {
@@ -141,6 +144,8 @@ export interface ClientActionEnvironment extends Partial<ShellNavigation> {
   /** Company selection from the shell, with the current company first. */
   readonly activeCompanyIds?: readonly number[];
   action: ClientActionDescriptor;
+  /** Exact stored view selected by the host's Edit layout command. Never taken from the URL. */
+  readonly sourceView?: { readonly id: number; readonly model: string; readonly type: "list" | "form" };
   /** What `captureState` returned when the user left this action, or `null` on a first opening. */
   restored: unknown;
   /** Run an action result (an existing record form, a related list or another client action) through the normal navigation; the screen stays in the breadcrumb. */

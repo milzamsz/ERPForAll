@@ -1,6 +1,7 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { RpcClient } from "../src/client/transport.js";
+import { resetTranslations, setClientLanguage, t } from "../src/client/translate.js";
 import { Activities, defaultDeadline, relativeDay } from "../src/client/chatter-activities.js";
 
 const json = (value: unknown): Response => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
@@ -21,7 +22,7 @@ let host: HTMLElement;
 beforeEach(() => { host = document.createElement("div"); document.body.append(host); });
 afterEach(() => host.remove());
 
-function mount(rows: Record<string, unknown>[], extra: (call: Call) => Response | undefined = () => undefined): { a: Activities; calls: Call[]; rows: Record<string, unknown>[] } {
+function mount(rows: Record<string, unknown>[], extra: (call: Call) => Response | undefined = () => undefined, options: { translate?: (text: string) => string; locale?: string } = {}): { a: Activities; calls: Call[]; rows: Record<string, unknown>[] } {
   const calls: Call[] = [];
   const state = { rows };
   const rpc = new RpcClient(async (path, init) => {
@@ -36,7 +37,7 @@ function mount(rows: Record<string, unknown>[], extra: (call: Call) => Response 
     if (call.path.endsWith("/mail.activity/action_feedback")) { state.rows = []; return json(101); }
     throw new Error(`Unexpected path: ${path}`);
   }, () => {});
-  const a = new Activities({ rpc, model: "res.partner", recordId: 7, uid: 2, now: () => NOW, onLogged: async () => { calls.push({ path: "logged", body: {} }); } });
+  const a = new Activities({ rpc, model: "res.partner", recordId: 7, uid: 2, now: () => NOW, onLogged: async () => { calls.push({ path: "logged", body: {} }); }, ...options });
   host.append(a.element, a.button);
   return { a, calls, rows: state.rows };
 }
@@ -264,4 +265,50 @@ test("Escape closes the schedule and done forms, the toggle names its form, and 
 
 test("a month delay from Jan 31 lands on the last day of the shorter month", () => {
   expect(defaultDeadline({ delayCount: 1, delayUnit: "months" }, new Date(2026, 0, 31))).toBe("2026-02-28");
+});
+
+/// (partial: the host translator and its language reach the card, its aria labels and the due text)
+test("a host translator and language drive the card labels and the relative due text", async () => {
+  const tr = (text: string) => ({ Activity: "Tugas", Planned: "Rencana", "Mark done": "Selesaikan", "Activity actions": "Aksi" })[text] ?? text;
+  const { a } = mount([row(1, "Call Bob", "planned", "2026-11-12")], () => undefined, { translate: tr, locale: "id_ID" });
+  await a.load();
+  expect(a.button.getAttribute("aria-label")).toBe("Tugas: 1");
+  expect(host.querySelector(".erp-mail-activity-group-title")?.textContent).toBe("Rencana (1)");
+  expect(host.querySelector(".erp-mail-activity-due")?.textContent).toBe("Besok");
+  expect(host.querySelector('[data-action="done"]')?.getAttribute("aria-label")).toBe("Selesaikan");
+  expect(host.querySelector('[data-action="done"]')?.getAttribute("title")).toBe("Selesaikan");
+  expect(host.querySelector(".erp-mail-activity-actions")?.getAttribute("aria-label")).toBe("Aksi: Call Bob");
+  a.dispose();
+});
+
+/// (partial: the installed Indonesian catalog translates the card without a host translator)
+test("the Indonesian catalog translates the card, its accessible names and the schedule form", async () => {
+  // POS uses "Schedule" as a noun. Both catalogs must load without competing over that key.
+  const { ensurePosTranslations } = await import("../../../point_of_sale/static/src/i18n.js");
+  expect(() => ensurePosTranslations()).not.toThrow();
+  setClientLanguage("id_ID");
+  try {
+    expect(t("Schedule")).toBe("Jadwal");
+    const { a } = mount([row(1, "Call Bob", "planned", "2026-11-12")]);
+    await a.load();
+    expect(a.button.textContent).toContain("Aktivitas");
+    expect(a.button.getAttribute("aria-label")).toBe("Aktivitas: 1");
+    expect(a.element.getAttribute("aria-label")).toBe("Aktivitas");
+    expect(host.querySelector(".erp-mail-activity-group-title")?.textContent).toBe("Direncanakan (1)");
+    expect(host.querySelector(".erp-mail-activity-due")?.textContent).toBe("Besok");
+    a.button.click();
+    await settle();
+    const form = host.querySelector<HTMLFormElement>(".erp-mail-activity-form")!;
+    expect(form.getAttribute("aria-label")).toBe("Jadwalkan aktivitas");
+    expect([...form.querySelectorAll("label > span")].map((node) => node.textContent)).toEqual(["Jenis aktivitas", "Tenggat", "Ringkasan", "Ditugaskan kepada", "Catatan"]);
+    expect(form.querySelector(".erp-mail-activity-user-search")?.getAttribute("aria-label")).toBe("Cari pengguna untuk ditugaskan");
+    expect(form.querySelector("button[type=submit]")?.textContent).toBe("Jadwalkan aktivitas");
+    a.dispose();
+  } finally {
+    resetTranslations();
+  }
+});
+
+test("an unknown language tag falls back to English instead of breaking the card", () => {
+  expect(relativeDay("2026-11-12", NOW, "not a tag")).toBe("Tomorrow");
 });

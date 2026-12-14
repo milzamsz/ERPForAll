@@ -30,6 +30,18 @@ pub(super) fn ask(
     message: &str,
     session_id: Option<i64>,
 ) -> http::Reply {
+    submit(port, database, company, group, message, session_id, &[])
+}
+
+fn submit(
+    port: u16,
+    database: &str,
+    company: i64,
+    group: &str,
+    message: &str,
+    session_id: Option<i64>,
+    actions: &[&str],
+) -> http::Reply {
     let login = http::request(port, "GET", "/erp/login", &[], "");
     let prefs = http::cookie(&login, "prefs");
     let csrf = http::embedded(&login, "erp-login")["csrf"]
@@ -65,14 +77,22 @@ pub(super) fn ask(
     } else {
         "e7ce3765-f730-48a0-b75e-6a811fc0c9d0"
     };
-    let body = json!({
+    let mut body = json!({
         "company_id": company,
         "request_id": request,
         "session_id": session_id,
         "message": message
-    })
-    .to_string();
-    http::request(port, "POST", "/erp/ai/assistant/turn", &headers, &body)
+    });
+    if !actions.is_empty() {
+        body["screen_actions"] = json!(actions);
+    }
+    http::request(
+        port,
+        "POST",
+        "/erp/ai/assistant/turn",
+        &headers,
+        &body.to_string(),
+    )
 }
 
 pub(super) async fn configure(retail: &Retail, endpoint: &str) {
@@ -144,4 +164,59 @@ pub(super) async fn serve(
     let serving = tokio::spawn(app.serve(listen));
 
     (port, dir, serving)
+}
+
+#[test]
+fn browser_screen_action_is_a_metered_proposal_not_an_operation() {
+    big(async {
+        let db = TestDb::create().await.unwrap();
+        let retail = super::retail::install(&db).await;
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", provider.local_addr().unwrap());
+        configure(&retail, &endpoint).await;
+        let (port, _dir, serving) = serve(&db, &retail, &endpoint).await;
+        let database = db.name().to_owned();
+        let company = retail.company;
+        let browser = tokio::task::spawn_blocking(move || {
+            submit(
+                port,
+                &database,
+                company,
+                "sales_team",
+                "Switch to a pivot",
+                None,
+                &["view_graph", "view_pivot"],
+            )
+        });
+        let reply = tool(
+            "proposal",
+            "suggest_screen_action",
+            json!({"action":"view_pivot"}),
+        );
+        let (request, response) = tokio::join!(
+            super::history_turn::exchange(&provider, reply, "tool_calls"),
+            browser
+        );
+        let response = response.unwrap();
+        assert_eq!(response.status, 200, "{}", response.body);
+        let schema = &request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "suggest_screen_action")
+            .unwrap()["function"]["parameters"];
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["view_graph", "view_pivot"])
+        );
+        let result: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(result["screen_action"], "view_pivot");
+        assert_eq!(result["usage"]["round_trips"], 1);
+        assert_eq!(result["usage"]["tool_calls"], 1);
+        assert!(result.get("operations").is_none());
+        serving.abort();
+        let _cancelled = serving.await;
+        drop(retail);
+        db.cleanup().await.unwrap();
+    });
 }

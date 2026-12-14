@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="designer_action" model="ir.actions.client">
+    <field name="name">Report Designer</field>
+    <field name="tag">report_designer.studio</field>
+  </record>
+  <menuitem id="menu_designer" name="Report Designer" action="designer_action" web_icon="base,static/description/icons/report_designer.svg"
+            groups="base.group_system,report_designer.group_designer" sequence="68"/>
+</erp>

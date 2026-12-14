@@ -2,23 +2,106 @@
 
 | Path | Artifact | Database |
 | --- | --- | --- |
-| [Linux binary](#linux-binary) | Published Linux amd64 bundle with matching addons and browser assets | Local PostgreSQL 18+ or a PostgreSQL container |
+| [Guided setup](#guided-setup-and-database-manager) | Browser wizard using the published Docker image | Separate local PostgreSQL and attachment storage per workspace |
+| [Native binary](#native-binary) | Linux AMD64 or macOS ARM64 bundle with matching addons and browser assets | Local PostgreSQL 18+ or a PostgreSQL container |
 | [Docker](docker-image.md) | Public `ghcr.io/indoerp/erpforall` runtime image | PostgreSQL 18 by default, or another major from 18 onward via `--pg-version` |
 | [Source installation](#source-installation) | Build the checkout with Cargo and the project's web toolchain | Local PostgreSQL 18+ or a PostgreSQL container |
 
-All three installers create a single-node demo with a generated administrator password. Open <http://127.0.0.1:8069/erp> after the readiness check passes.
+The command-line installers include demo records by default. Guided setup starts with a clean company unless you select sample data.
 
-## Linux binary
+## Guided setup and database manager
 
-Use Linux x86_64 with Bash, Python 3.8 or newer and curl. The RC1 native binary requires glibc 2.35 and a libstdc++ runtime exporting `GLIBCXX_3.4.29`, as provided by Ubuntu 22.04. Supply an existing PostgreSQL 18 or later server and its `psql` client, or let the installer start PostgreSQL through Docker. For macOS, use the Docker image with amd64 support or the native source build on Apple Silicon.
+Use a checkout of `main` containing `scripts/setup/` on Linux or macOS. The wizard was added after [RC.3](release-v1.md#install-rc3). The two standalone binary installer files and the RC.3 source archive do not include it. Install Python 3.10 or later, Bash, curl
+and Docker with Compose v2 and Linux amd64 support. The operator needs access to the local Docker daemon.
 
-From a checkout, run the following command. For an installation without a checkout, download the two scripts as shown in the [quick start](../README.md#linux-binary).
+```sh
+scripts/install.sh --setup
+```
+
+![Choose an industry and preview the initial application list](showcase/current/guided-setup.png)
+
+### Choose your starting applications
+
+**Simple** adds Contacts and the preset below. **Advanced** starts from the selected preset and lets you change individual apps. For example, choose Distribution and add CRM, Period Grid and Email Marketing to compare sales targets and campaign activity alongside your customer map.
+
+| Industry | Applications in addition to Contacts |
+| --- | --- |
+| Professional services | CRM, Sales, Projects, Timesheets, Accounting & Reports |
+| Retail | Point of Sale, Inventory, Purchase, Barcodes, Accounting & Reports |
+| Distribution | Sales, Purchase, Inventory, Map, Accounting & Reports |
+| Manufacturing | Production Planning, Purchase, Inventory, Sales, Accounting & Reports |
+| Food & beverage | Point of Sale, Restaurant, Inventory, Purchase |
+| Start small | None |
+
+The [addon catalog](../addons/README.md) maps all 25 choices to module IDs. The preview lists your selections. ERPForAll resolves dependencies and integrations during installation, so the installed module count can be higher. For example, **Production Planning** installs `mrp_planning` and its dependencies. See the [Manufacturing Suite](manufacturing.md) for the full set of shop floor and costing modules.
+
+### Install a workspace
+
+A private launch file opens a loopback-only manager in your browser. If your browser does not open,
+use the file path printed by the command. It grants local administrative access for that run. Keep
+it private and never forward the manager port. Press Ctrl+C to quit. Running workspaces stay up.
+
+1. Enter the company name. Choose the mode and industry, then select **Continue**. In Advanced mode,
+   check the desired apps and choose PostgreSQL 18 or 19. Simple uses PostgreSQL 18.
+2. Check the suggested database ID, local port and business time zone. Use 2–40 lowercase letters,
+   digits, hyphens or underscores, starting with a letter. Use a free port between 1024 and 65535. The ID identifies an
+   isolated Compose project. Each project uses the internal database name `erpforall` in its own cluster.
+   Choose sample data only for a disposable demo. That choice persists through retries.
+3. Review the selections and click **Install workspace**. The installer pins the public `1.0.0` image
+   digest, initializes PostgreSQL, installs dependencies and selected apps, publishes grants and
+   verifies sign-in. It saves and reads back the company details through ERPForAll's authenticated API.
+4. Click **Open ERP** and log in as `admin`. The initial password is in
+   `~/.erpforall/manager/databases/<id>/instance/private/admin-password`. Change it after signing in.
+   Configure currencies, accounting localization, taxes, integrations and AI providers separately.
+   Review these settings before recording real transactions.
+
+Run the command again to manage the same workspaces. Use `--state-dir /absolute/private/directory`
+for a separate collection, `--port` for a fixed manager port or `--no-open` to open the launch file yourself.
+Existing installations outside this collection stay separate. The wizard uses the image published to
+GHCR, which can differ from a checkout of `main`.
+
+### Check the new company
+
+1. In **Settings → Users & Companies → Companies**, open the main company. Check the name and time zone. Verify the currency and accounting configuration before entering transactions.
+2. In **Apps**, confirm the expected modules are installed. Open an app in the chosen company. If its menu is missing, check [roles and feature settings](feature-settings.md).
+3. Create a separate test user with the intended role and allowed companies. Sign in as that user and check one permitted record and the boundary of another company using synthetic records.
+4. On a clean installation, check the sales and purchase lists for the apps you enabled. A clean workspace still has configuration and reference records. To practise with example transactions, create another workspace with **Include sample data** selected.
+
+### Local backup, duplication and removal
+
+- **Stop** shuts down the workspace. **Start** uses the original image digest, PostgreSQL version and data.
+- **Back up** requires a stopped workspace. Keep enough free disk space for an uncompressed copy of
+  the entire PostgreSQL cluster, configuration and runtime storage. The backup in `backups/` includes
+  attachments and secrets. Protect it like the live database and use encrypted storage for off-host copies.
+- Choose **Restore as new** to duplicate a saved workspace. The manager verifies the volume archive,
+  creates a different ID and port, and leaves the copy stopped. This is a same-platform cold copy.
+  It retains the original accounts, credentials, sessions and integration settings. Review outbound
+  connections before starting a copy. Only restore trusted backups created by this manager.
+- **Remove** requires the stopped database ID and a successful backup before it removes managed volumes.
+  Existing backups remain available. A failed setup can be resumed with **Retry setup**.
+
+### Scripted setup
+
+The Docker script takes explicit module IDs. Include `web` and the apps you need. For a minimal sales planning workspace with maps and a quota grid, run
+
+```sh
+scripts/install.sh --docker --state-dir "$HOME/.erpforall/sales" --without-demo --modules web,contacts,crm,web_map,web_grid
+```
+
+The initial data mode and module list are fixed for that state directory. Install additional modules
+using the application lifecycle commands after setup.
+
+## Native binary
+
+Use Linux x86_64 or Apple Silicon macOS with Bash, Python 3.8 or newer and curl. On Linux, check the [release bundle](release-v1.md) against the target system’s glibc and libstdc++ versions. The Docker image includes its own runtime libraries. Supply an existing PostgreSQL 18 or later server and its `psql` client, or let the installer start PostgreSQL through Docker. The macOS binary is ad hoc signed and has no Apple notarization. For a local build, use the source installer.
+
+From a checkout, run the following command. For an installation without a checkout, download the two scripts as shown in the [quick start](../README.md#native-binary).
 
 ```sh
 scripts/install.sh --binary
 ```
 
-The downloader verifies the native archive against the published SHA-256 checksum before installing it under `~/.erpforall/binary/release/`. The application, addons and web assets stay together. A subsequent run reuses the installed release. To pin the first install, pass `--tag` with a public release tag such as `v1.0.0-rc.1`. For an existing installation, follow the [upgrade procedure](deployment.md#upgrades) before changing application versions.
+The downloader verifies the native archive against the published SHA-256 checksum before installing it under `~/.erpforall/binary/release/`. The application, addons and web assets stay together. A subsequent run reuses the installed release. To pin the first install, pass `--tag` with a public release tag such as `v1.0.0`. For an existing installation, follow the [upgrade procedure](deployment.md#upgrades) before changing application versions.
 
 | Common option | Example |
 | --- | --- |
@@ -30,7 +113,7 @@ The downloader verifies the native archive against the published SHA-256 checksu
 
 For both `--binary` and `--source`, a new installer-managed PostgreSQL container defaults to 18. Use `--pg-version 19` to provision `postgres:19`. With `--pg-user`, the installer detects the running server and accepts major 18 or later. Adding `--pg-version` requires that exact major. The state directory records the selected major for restarts. States created by older installers keep PostgreSQL 18. To move data to another major, follow the [PostgreSQL upgrade procedure](https://www.postgresql.org/docs/current/upgrading.html) using a separate installation state.
 
-The RC1 binary was verified on Ubuntu 22.04 with a local PostgreSQL 18 server and an installer-managed PostgreSQL 19 container. Both installed the default demo modules, served an authenticated administrator session and reused the database on restart. An existing PostgreSQL 19 server also passed automatic detection, installation with the contacts demo, sign-in and restart.
+The earlier RC.1 native binary required glibc 2.35 and a libstdc++ runtime exporting `GLIBCXX_3.4.29`. Verification of that build used Ubuntu 22.04 with a local PostgreSQL 18 server and an installer-managed PostgreSQL 19 container. Both installed the default demo modules, served an authenticated administrator session and reused the database on restart. An existing PostgreSQL 19 server also passed automatic detection, installation with the contacts demo, sign-in and restart.
 
 The administrator password is in `private/admin-password` under the chosen state directory. Run the installer again with the same state directory to restart. To remove a disposable installation and its database, first review `scripts/install.sh --binary --reset --dry-run`, then use `--reset --yes` with the same state and PostgreSQL connection options.
 
@@ -66,9 +149,7 @@ Everything it owns is under `~/.erpforall/local` (`private/` holds the mode 600 
 purchase_mail stock_mail product_mail`. The rest of this guide is the manual route, for a setup of your own (other
 paths, a PostgreSQL server you manage, a different module list); it is also what the script does, step by step.
 
-ERPForAll is in early development. Every command in this guide was checked against the `erp` command-line source and
-`erp --help`; the sequence from "Create the roles and the database" to "Start the server" was also run end to end on a
-Linux x86_64 machine with PostgreSQL 18. Where a step was not run, the text says so.
+The manual sequence from **Create the roles and the database** to **Start the server** was exercised on Linux x86_64 with PostgreSQL 18. Check `erp --help` and the relevant subcommand help for the version you are installing.
 
 ## Source prerequisites
 
@@ -271,6 +352,19 @@ as WebAssembly packages (`erp addon --help` lists `build`, `package`, `install`,
 route is not covered here.
 
 ## Troubleshooting
+
+### Guided setup
+
+| Symptom | What to check |
+| --- | --- |
+| No browser opens, or the page asks you to reconnect | Open the private `open.html` file printed by the running command on the same machine. A new launch creates a new key. |
+| Docker is offline | Start Docker, check `docker compose version` and access to the daemon, then choose **Databases → Refresh**. |
+| An ID or port is in use | Choose another ID and port for a new workspace. Stopped workspaces keep their assigned ports. |
+| Setup incomplete | Check network and disk space, then use **Retry setup** on that workspace. It keeps the chosen image once pinned, module selection and demo policy. |
+| Backup or removal is refused | Stop the workspace and verify that the state directory and storage are intact. Keep the backup private. |
+| Restore cannot verify the archive | Use a known-good backup from this manager. Restoring a copy requires a free ID and port. |
+
+### Server and command-line installation
 
 - `Database <name> not initialized`: run `erp db init` first.
 - The server exits at start with a message about a symbolic link in an addon folder: serve the copy made in

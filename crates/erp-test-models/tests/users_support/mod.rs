@@ -31,6 +31,7 @@ pub fn map(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
 /// `base` and `ir.model.data` on a fresh database.
 pub async fn harness() -> Harness {
     Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON])
+        .identify_transactions()
         .with_decls([erp_data::ir_model_data_decl()])
         .build()
         .await

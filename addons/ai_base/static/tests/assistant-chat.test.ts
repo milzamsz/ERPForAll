@@ -107,7 +107,12 @@ test("the dock restores a workspace draft proposal as readable fields", async ()
     const log = document.querySelector(".ai-chat-thread")!;
     expect(log.querySelector("dd")?.textContent).toBe("DEMO-A");
     expect(log.textContent).not.toContain("erp-view");
-    expect(log.querySelector("button")).toBeNull();
+    expect(log.querySelector(".ai-chat-answer button")).toBeNull();
+    const editor = document.querySelector("textarea")!;
+    editor.value = "Keep this";
+    log.querySelector<HTMLButtonElement>(".ai-chat-question .ai-message-tool")!.click();
+    expect(editor.value).toBe("Keep this\nPrepare an RFQ");
+    expect(document.activeElement).toBe(editor);
   } finally { chat.dispose();sessionStorage.removeItem(key); }
 });
 
@@ -122,5 +127,137 @@ test("the dock adds only the selected record reference to the editable draft", a
   include.click();
   expect(document.querySelector("textarea")?.value).toBe("sale.order #18 ");
   expect(request).toHaveBeenCalledTimes(1);
+  chat.dispose();
+});
+
+test("screen shortcuts respect a draft, change on navigation and wait for explicit submit", async () => {
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ available: true, history: { turns: 4, bytes: 4096, message_bytes: 4096 } }));
+  const chat = assistantChat({ ...environment, screenModel: () => "stock.picking" }, request);
+  await vi.waitFor(() => expect(chat.node.hidden).toBe(false));
+  chat.node.click();
+  const input = document.querySelector("textarea")!;
+  input.value = "Draf awal";
+  input.dispatchEvent(new Event("input"));
+  expect(document.querySelector(".ai-chat-topics summary")?.textContent).toBe("Persediaan");
+  const report = document.createElement("div");
+  report.className = "report-screen";
+  report.dataset["reportPeriod"] = "2026-12-31";
+  report.innerHTML = '<table class="report-table" aria-label="Balance Sheet"><tr><td>hidden-data</td></tr></table>';
+  document.body.append(report);
+  document.dispatchEvent(new Event("erp:screen-changed"));
+  document.querySelector<HTMLButtonElement>(".ai-chat-chip")!.click();
+  expect(input.value).toContain("Draf awal\nBalance Sheet · 2026-12-31");
+  expect(input.value).not.toContain("hidden-data");
+  expect(document.activeElement).toBe(input);
+  report.dataset["reportPeriod"] = "unexpected";
+  document.dispatchEvent(new Event("erp:screen-changed"));
+  expect(document.querySelector(".ai-chat-topics summary")?.textContent).toBe("Laporan");
+  expect(request).toHaveBeenCalledOnce();
+  chat.dispose();
+});
+
+test("local controls preserve drafts, menu search stays local, and selection inclusion is explicit", async () => {
+  const open = vi.fn();
+  const request = vi.fn<typeof fetch>().mockResolvedValue(json({ available:true, history:{ turns:4,bytes:4096,message_bytes:4096 } }));
+  const chat = assistantChat({ ...environment, screenModel: () => "sale.order", screenSelection: () => [12, 42],
+    findMenus: query => query === "sales" ? [{ label:"Sales", open }] : [] }, request);
+  await vi.waitFor(() => expect(chat.node.hidden).toBe(false));
+  chat.node.click();
+  const editor = document.querySelector("textarea")!;
+  editor.dispatchEvent(new KeyboardEvent("keydown", {key:"/",bubbles:true}));
+  const search = document.querySelector<HTMLInputElement>(".ai-controls-panel input")!;
+  expect(document.activeElement).toBe(search);
+  search.value = "sales";
+  search.dispatchEvent(new Event("input"));
+  search.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter",bubbles:true,cancelable:true}));
+  expect(open).toHaveBeenCalledOnce();
+  expect(editor.value).toBe("");
+  document.querySelector<HTMLButtonElement>('[aria-label="Include selection (2)"]')!.click();
+  expect(editor.value.trim()).toBe("sale.order #12, #42");
+  document.querySelector<HTMLButtonElement>(".ai-controls-trigger")!.click();
+  search.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value.trim()).toBe("sale.order #12, #42");
+  expect(request).toHaveBeenCalledOnce();
+  chat.dispose();
+});
+
+test.each(["current","replaced","forged"])("screen proposal %s requires a click on the original control", async condition => {
+  const invoke = vi.fn(() => true);
+  let token = Symbol("screen");
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json({available:true,history:{
+    turns:4,bytes:4096,message_bytes:4096,saved_sessions:true,screen_actions:true
+  }})).mockResolvedValueOnce(json({text:"Review",session_id:101,screen_action:condition === "forged" ? "run_action" : "view_graph"}));
+  const chat = assistantChat({ ...environment, userId: 700 + ["current","replaced","forged"].indexOf(condition),
+    screenActions: () => [{id:"view_graph", label:"Private label", token, invoke}],
+    assistantContext: {active_model:"sale.order",active_id:101} },request);
+  await vi.waitFor(() => expect(chat.node.hidden).toBe(false));
+  chat.node.click();
+  const editor = document.querySelector("textarea")!;
+  editor.value = "Change view";
+  editor.form!.dispatchEvent(new Event("submit",{cancelable:true}));
+  await vi.waitFor(() => expect(document.querySelector(".ai-chat-answer .ai-screen-proposal,.ai-chat-error")).not.toBeNull());
+  const wire = String(request.mock.calls[1]![1]!.body);
+  expect(JSON.parse(wire).screen_actions).toEqual(["view_graph"]);
+  expect(wire).not.toMatch(/Private label|sale\.order/);
+  expect(invoke).not.toHaveBeenCalled();
+  const choice = document.querySelector<HTMLButtonElement>(".ai-chat-answer .ai-screen-proposal");
+  if (condition === "forged") expect(choice).toBeNull();
+  else {
+    if (condition === "replaced") token = Symbol("screen");
+    choice!.click();
+    expect(invoke).toHaveBeenCalledTimes(condition === "current" ? 1 : 0);
+    expect(choice!.disabled).toBe(true);
+  }
+  chat.dispose();
+});
+
+test("a failed clipboard write is visible and starting fresh preserves a typed follow-up", async () => {
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ available:true, history:{ turns:4,bytes:4096,message_bytes:4096 } }))
+    .mockResolvedValueOnce(json({ text:"Review complete" }));
+  const chat = assistantChat(environment, request);
+  await vi.waitFor(() => expect(chat.node.hidden).toBe(false));
+  chat.node.click();
+  const editor = document.querySelector("textarea")!;
+  editor.value = "Review this";
+  editor.form!.dispatchEvent(new Event("submit",{cancelable:true}));
+  await vi.waitFor(() => expect(document.querySelector(".ai-chat-answer .ai-message-tool")).not.toBeNull());
+  const copy = document.querySelector<HTMLButtonElement>(".ai-chat-answer .ai-message-tool")!;
+  const clipboard = vi.spyOn(window, "navigator", "get").mockReturnValue({
+    clipboard: { writeText: vi.fn().mockRejectedValue(new Error("denied")) }
+  } as unknown as Navigator);
+  try {
+    copy.click();
+    await vi.waitFor(() => expect(copy.textContent).toContain("Copy unavailable"));
+  } finally { clipboard.mockRestore(); }
+  editor.value = "A separate question";
+  editor.dispatchEvent(new Event("input"));
+  document.querySelector<HTMLButtonElement>(".ai-new-chat")!.click();
+  expect(editor.value).toBe("A separate question");
+  expect(document.querySelector(".ai-chat-answer")).toBeNull();
+  expect(request).toHaveBeenCalledTimes(2);
+  chat.dispose();
+});
+
+test("mobile slash opens local controls, oversized selections stay out of the draft and earlier servers get the old wire format", async () => {
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json({available:true,history:{
+    turns:4,bytes:4096,message_bytes:4096,saved_sessions:true
+  }})).mockResolvedValueOnce(json({text:"OK",session_id:17}));
+  const chat = assistantChat({ ...environment, userId: 821,
+    screenSelection: () => Array.from({ length:51 }, (_, i) => i + 1), screenModel:()=>"sale.order",
+    screenActions: () => [{ id:"view_pivot", label:"Pivot", token:Symbol(), invoke:() => true }]
+  }, request);
+  await vi.waitFor(() => expect(chat.node.hidden).toBe(false));
+  chat.node.click();
+  const include = document.querySelector<HTMLButtonElement>('[aria-label="Select up to 50 records"]')!;
+  expect(include.disabled).toBe(true);
+  const editor = document.querySelector("textarea")!;
+  editor.dispatchEvent(new InputEvent("beforeinput", { inputType:"insertText", data:"/", cancelable:true }));
+  expect(document.activeElement).toBe(document.querySelector(".ai-controls-panel input"));
+  editor.focus();
+  editor.value = "Hello";
+  editor.form!.dispatchEvent(new Event("submit",{cancelable:true}));
+  await vi.waitFor(() => expect(document.querySelector(".ai-chat-answer")).not.toBeNull());
+  expect(JSON.parse(String(request.mock.calls[1]![1]!.body))).not.toHaveProperty("screen_actions");
   chat.dispose();
 });

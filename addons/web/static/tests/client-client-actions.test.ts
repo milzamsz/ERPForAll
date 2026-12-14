@@ -177,7 +177,7 @@ test("a record opened in the page from a client action keeps a link back to that
   await expect(screen!.open({ type: "ir.actions.act_window" }, { sourceCompanyId: 2 })).rejects.toThrow("original company");
   await screen!.open({ type: "ir.actions.act_window" }, { sourceCompanyId: 1 });
   expect(contexts.length).toBeGreaterThanOrEqual(3);
-  for (const context of contexts) expect(context.allowed_company_ids).toEqual([1]);
+  for (const context of contexts) expect(context["allowed_company_ids"]).toEqual([1]);
   await vi.waitFor(() => expect(entryUrl().searchParams.get("id")).toBe("42"));
   const crumb = await vi.waitFor(() => {
     const link = document.querySelector<HTMLButtonElement>(".breadcrumb-origin");

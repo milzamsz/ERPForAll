@@ -50,8 +50,16 @@ const KERNEL_MODELS: [&str; 2] = ["ir.model.data", "ir.module.module"];
 
 #[test]
 fn every_base_primary_view_is_admitted_by_the_web_client() {
+    // The module loader extends privileges with the application relation. Standalone
+    // addon registries need that part of the catalog to lower the technical views.
+    static CATEGORY: ModelDecl =
+        ModelDecl::new("base", "ir.module.category").fields(&[FieldDecl::char("name")]);
+    static PRIVILEGE: ModelDecl = ModelDecl::new("web", "res.groups.privilege")
+        .inherit(&["res.groups.privilege"])
+        .fields(&[FieldDecl::many2one("category_id", "ir.module.category").string("Application")]);
     let views = base_primary_views();
     let registry = RegistryBuilder::new([&erp_addon_base::ADDON, &crate::ADDON])
+        .with_decls([&CATEGORY, &PRIVILEGE])
         .build()
         .unwrap();
     let refused: Vec<String> = views
@@ -60,18 +68,18 @@ fn every_base_primary_view_is_admitted_by_the_web_client() {
             if KERNEL_MODELS.contains(&model.as_str()) {
                 return None;
             }
-            if registry.model(model).is_none() {
+            let Some(spec) = registry.model(model) else {
                 return Some(format!(
                     "{file} {id}: model {model} is not in the base and web registry"
                 ));
-            }
+            };
             let kind = roxmltree::Document::parse(arch)
                 .unwrap()
                 .root_element()
                 .tag_name()
                 .name()
                 .to_owned();
-            fixture_model(model, arch, &kind, &DescriptionBudget::new())
+            fixture_spec(spec, arch, &kind, &DescriptionBudget::new())
                 .err()
                 .map(|error| format!("{file} {id} ({model} {kind}): {error}"))
         })

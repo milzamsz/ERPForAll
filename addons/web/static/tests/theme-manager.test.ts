@@ -56,7 +56,7 @@ function sampleCatalog(canManage = true): ThemeCatalog {
 test("renders all themes in General Settings and activates an installed theme atomically", async () => {
   const host = document.createElement("div");
   document.body.append(host);
-  const fetch = vi.fn(async () =>
+  const fetch = vi.fn<typeof globalThis.fetch>(async () =>
     new Response(
       JSON.stringify({
         ...sampleCatalog(true),

@@ -103,7 +103,9 @@ async fn start(orm: &Orm, uid: i64) -> Transaction {
 fn recurring_private_meeting_survives_dst_and_protects_invitations() {
     common::run(|| async {
         let (db, orm) = common::installed(&["calendar"], false).await;
-        let mut setup = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let c = xid(&mut setup, "base", "main_company").await;
         common::ensure_admin(&mut setup, c).await;
         let group = xid(&mut setup, "base", "group_user").await;
@@ -401,7 +403,9 @@ fn recurring_private_meeting_survives_dst_and_protects_invitations() {
 fn calendar_leave_masks_site_closures_for_personal_agendas_and_free_time() {
     common::run(|| async {
         let (db, orm) = common::installed(&["calendar_leave"], false).await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut tx, "base", "main_company").await;
         common::ensure_admin(&mut tx, company).await;
         let staff = xid(&mut tx, "base", "group_user").await;

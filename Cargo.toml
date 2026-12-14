@@ -50,6 +50,8 @@ members = [
     "addons/purchase_three_way_match",
     "addons/sales_team",
     "addons/sale",
+    "addons/report_designer",
+    "addons/view_editor",
     "addons/reporting",
     "addons/account_reporting",
     "addons/hr",
@@ -118,7 +120,7 @@ members = [
 exclude = ["vendor/hyper", "vendor/tokio-postgres"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -220,6 +222,8 @@ erp-addon-purchase-payment-status = { path = "addons/purchase_payment_status" }
 erp-addon-purchase-three-way-match = { path = "addons/purchase_three_way_match" }
 erp-addon-sales_team = { path = "addons/sales_team" }
 erp-addon-sale = { path = "addons/sale" }
+erp-addon-report_designer = { path = "addons/report_designer" }
+erp-addon-view_editor = { path = "addons/view_editor" }
 erp-addon-reporting = { path = "addons/reporting" }
 erp-addon-account-reporting = { path = "addons/account_reporting" }
 erp-addon-hr = { path = "addons/hr" }

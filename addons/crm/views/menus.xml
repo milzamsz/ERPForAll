@@ -57,4 +57,8 @@
   <record id="menu_teams" model="ir.ui.menu"><field name="web_icon">lucide:users</field></record>
   <record id="menu_rules" model="ir.ui.menu"><field name="web_icon">lucide:workflow</field></record>
   <record id="menu_quotas" model="ir.ui.menu"><field name="web_icon">lucide:target</field></record>
+  <record id="menu_attribution" model="ir.ui.menu"><field name="web_icon">lucide:chart-pie</field></record>
+  <record id="menu_utm_source" model="ir.ui.menu"><field name="web_icon">lucide:globe</field></record>
+  <record id="menu_utm_medium" model="ir.ui.menu"><field name="web_icon">lucide:tag</field></record>
+  <record id="menu_utm_campaign" model="ir.ui.menu"><field name="web_icon">lucide:megaphone</field></record>
 </erp>

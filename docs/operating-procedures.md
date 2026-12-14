@@ -2,6 +2,8 @@
 
 Use a demonstration company to practise. Each procedure ends with a result you can check. Menus depend on the installed addons, your company and your role.
 
+For a new installation, start with [company and app selection](install.md#guided-setup-and-database-manager). For day-to-day navigation, see [dashboard layouts](workspace.md#arrange-a-dashboard), [contact maps](workspace.md#locate-customers-and-vendors) and [assistant controls](workspace.md#work-with-the-assistant).
+
 ## Administration and reporting
 
 ### Run a contextual action
@@ -14,7 +16,7 @@ Open **Settings → Technical → Sequences & Identifiers → Sequences**. Find 
 
 ### Start without demonstration transactions
 
-For a new database, run `erp db init --help` and supply `--without-demo` along with your database and configuration arguments. Install the required addons, inspect their configuration records and check the sales and purchase order lists. Import the customers and vendors you need. This option controls initial demo loading. Applying it to an existing database will not remove earlier transactions.
+In the setup wizard, leave **Include sample data** off. For a [scripted Docker installation](docker-image.md#choose-the-initial-apps), use `--without-demo`. For manual database initialization, run `erp db init --help` and supply `--without-demo` along with your database and configuration arguments. Install the required addons, inspect their configuration records and check the sales and purchase order lists. Import the customers and vendors you need. This option controls initial demo loading. Applying it to an existing database will not remove earlier transactions.
 
 ### Set up approval stages
 
@@ -26,7 +28,7 @@ Enable developer mode and open the list or form you are investigating. Open the 
 
 ### Enter a weekly forecast in a grid
 
-With warehouse planning and grid support installed, open **Warehouse Plans**, choose a warehouse and planning horizon, add a product and select **Prepare Forecast Grid**. Enter a forecast quantity for one week and reopen the grid to check the same product and week. A grid requires a view declared by the addon.
+With warehouse planning and grid support installed, open **Warehouse Plans**, choose a warehouse and planning horizon, add a product and select **Prepare Forecast Grid**. Enter a forecast quantity for one week and reopen the grid to check the same product and week. For comparison, the [sales quota and campaign grids](workspace.md#compare-periods) show read-only measures.
 
 ### Reuse a custom search
 
@@ -88,6 +90,10 @@ Open **Inventory → Moves History**, filter by product and date and open one mo
 In **Physical Inventory**, select the product and location and request a count. Enter **Counted Quantity** only after counting. Enter zero when the location was checked and found empty. Review the difference and location before **Apply**, then reopen the stock position and check the result.
 
 ## Accounting
+
+### Inspect a financial statement
+
+Use the [financial report walkthrough](workspace.md#check-a-financial-report) to verify a balance, check an expanded line or trace a deferral installment. Match the company and cutoff date before comparing reports.
 
 ### Enter an exchange rate
 

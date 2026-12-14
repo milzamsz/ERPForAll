@@ -435,7 +435,7 @@ async fn intake_create_applies_per_model_fields_origin_quota_and_audits_committe
             403
         );
     }
-    let idem = erp_rpc::IdempotencyKey::parse("intake-batch").unwrap();
+    let idem = erp_rpc::IdempotencyKey::parse("a7bce877-e137-4f2b-b0b6-4d960a16a759").unwrap();
     let call = || request(data, Some(origin)).idempotency_key(idem.clone());
     let success = h.service().call(call()).await;
     assert_eq!(success.status(), 200);

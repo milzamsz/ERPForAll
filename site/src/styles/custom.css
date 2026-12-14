@@ -1,0 +1,620 @@
+/* ERPForAll documentation theme on Starlight (ADR 0043). Starlight's dark palette is :root, light is
+   :root[data-theme='light']. Colours: navy ink, ERPForAll blue for links and the active page, amber for markers. */
+
+:root {
+  --sl-font: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto,
+    'Helvetica Neue', Arial, sans-serif;
+  --sl-font-mono: ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
+  --sl-content-width: 46rem;
+  --sl-sidebar-width: 17.5rem;
+  --sl-nav-height: 3.75rem;
+  --sl-text-h1: 2.125rem;
+  --sl-text-h2: 1.5rem;
+  --sl-text-h3: 1.1875rem;
+  --sl-text-h4: 1.0625rem;
+
+  /* Dark */
+  --sl-color-accent-low: #18265a;
+  --sl-color-accent: #6f8cff;
+  --sl-color-accent-high: #c7d3ff;
+  --sl-color-white: #f2f5fb;
+  --sl-color-gray-1: #dfe5f0;
+  --sl-color-gray-2: #b9c3d6;
+  --sl-color-gray-3: #8c98b0;
+  --sl-color-gray-4: #5d6982;
+  --sl-color-gray-5: #3a4560;
+  --sl-color-gray-6: #1f2a42;
+  --sl-color-black: #0e1526;
+  --sl-color-bg-nav: #0e1526;
+  --sl-color-bg-sidebar: #111a2d;
+  --doc-surface: #151f33;
+  --doc-border: #26314a;
+  --doc-marker: #f0a64a;
+  --doc-code-bg: #121b2e;
+  --doc-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px rgb(0 0 0 / 0.35);
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #e3e9ff;
+  --sl-color-accent: #2346c9;
+  --sl-color-accent-high: #172f8a;
+  --sl-color-white: #16213a;
+  --sl-color-gray-1: #26314a;
+  --sl-color-gray-2: #3d4862;
+  --sl-color-gray-3: #5a6680;
+  --sl-color-gray-4: #8a94a8;
+  --sl-color-gray-5: #c9d0dc;
+  --sl-color-gray-6: #e8ecf2;
+  --sl-color-gray-7: #f5f7fa;
+  --sl-color-black: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #f5f7fa;
+  --doc-surface: #ffffff;
+  --doc-border: #dde3ec;
+  --doc-marker: #b45309;
+  --doc-code-bg: #f5f7fa;
+  --doc-shadow: 0 1px 2px rgb(22 33 58 / 0.06), 0 8px 24px rgb(22 33 58 / 0.08);
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Header ---------------------------------------------------------------------------------------------------- */
+
+header.header {
+  border-bottom-color: var(--doc-border);
+}
+
+.site-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.site-title {
+  font-size: 1.0625rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--sl-color-white);
+}
+
+.site-title img {
+  height: 1.75rem;
+  width: auto;
+}
+
+.site-version {
+  flex: none;
+  padding: 0.125rem 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--doc-marker) 45%, transparent);
+  border-radius: 999px;
+  color: var(--doc-marker);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* Search ---------------------------------------------------------------------------------------------------- */
+
+.doc-search {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+}
+
+.doc-search-open {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  width: 100%;
+  max-width: 26rem;
+  height: 2.375rem;
+  padding: 0 0.625rem 0 0.75rem;
+  border: 1px solid var(--doc-border);
+  border-radius: 0.5rem;
+  background: var(--sl-color-bg-sidebar);
+  color: var(--sl-color-gray-3);
+  font: inherit;
+  font-size: 0.9375rem;
+  cursor: pointer;
+  transition-property: border-color, color;
+  transition-duration: 150ms;
+}
+
+.doc-search-open:hover:not(:disabled) {
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-gray-2);
+}
+
+.doc-search-open:disabled {
+  cursor: progress;
+}
+
+.doc-search-label {
+  flex: 1;
+  text-align: start;
+}
+
+.doc-search-key {
+  padding: 0.0625rem 0.4375rem;
+  border: 1px solid var(--doc-border);
+  border-radius: 0.3125rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+}
+
+.doc-search-dialog {
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: min(36rem, calc(100vh - 6rem));
+  margin: 5rem auto auto;
+  padding: 0;
+  border: 1px solid var(--doc-border);
+  border-radius: 0.75rem;
+  background: var(--doc-surface);
+  color: var(--sl-color-gray-1);
+  box-shadow: var(--doc-shadow);
+}
+
+.doc-search-dialog::backdrop {
+  background: rgb(10 16 30 / 0.55);
+}
+
+.doc-search-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+}
+
+.doc-search-field {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--doc-border);
+  color: var(--sl-color-gray-3);
+}
+
+.doc-search-field input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sl-color-white);
+  font: inherit;
+  font-size: 1.0625rem;
+  outline: none;
+}
+
+.doc-search-close {
+  border: 1px solid var(--doc-border);
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--sl-color-gray-2);
+  font: inherit;
+  font-size: 0.8125rem;
+  padding: 0.25rem 0.5rem;
+  cursor: pointer;
+}
+
+.doc-search-status {
+  margin: 0;
+  padding: 0.625rem 1rem 0.25rem;
+  color: var(--sl-color-gray-3);
+  font-size: 0.8125rem;
+}
+
+.doc-search-results {
+  margin: 0;
+  padding: 0.25rem 0.5rem 0.75rem;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.doc-search-results a {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.5rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+.doc-search-results a:hover,
+.doc-search-results a:focus-visible {
+  background: var(--sl-color-accent-low);
+  outline: none;
+}
+
+.doc-search-result-title {
+  color: var(--sl-color-white);
+  font-weight: 600;
+}
+
+.doc-search-result-snippet {
+  color: var(--sl-color-gray-3);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Sidebar --------------------------------------------------------------------------------------------------- */
+
+.sidebar-pane {
+  border-inline-end-color: var(--doc-border);
+}
+
+.sidebar-content {
+  padding-top: 1.25rem;
+}
+
+.sidebar-content details > summary .group-label > span,
+.sidebar-content .group-label > span {
+  color: var(--sl-color-white);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.sidebar-content a {
+  border-radius: 0.375rem;
+  padding: 0.3125rem 0.625rem;
+  color: var(--sl-color-gray-2);
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.sidebar-content a:hover {
+  color: var(--sl-color-white);
+  background: color-mix(in srgb, var(--sl-color-gray-5) 35%, transparent);
+}
+
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover {
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--sl-color-accent);
+}
+
+/* Content --------------------------------------------------------------------------------------------------- */
+
+.content-panel {
+  border-top-color: var(--doc-border);
+}
+
+h1#_top {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+.sl-markdown-content {
+  line-height: 1.7;
+}
+
+.sl-markdown-content :is(h2, h3, h4) {
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.sl-markdown-content h2 {
+  font-weight: 650;
+}
+
+/* Starlight wraps headings with their anchor link; the section rule goes on the full-width wrapper. */
+.sl-markdown-content .sl-heading-wrapper.level-h2 {
+  margin-top: 2.75rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--doc-border);
+}
+
+.sl-markdown-content h3 {
+  margin-top: 2rem;
+  font-weight: 650;
+}
+
+.sl-markdown-content a {
+  color: var(--sl-color-accent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  text-decoration-color: color-mix(in srgb, var(--sl-color-accent) 40%, transparent);
+}
+
+.sl-markdown-content a:hover {
+  text-decoration-color: currentColor;
+}
+
+.sl-markdown-content :not(pre) > code {
+  padding: 0.125rem 0.375rem;
+  border: 1px solid var(--doc-border);
+  border-radius: 0.3125rem;
+  background: var(--doc-code-bg);
+  font-size: 0.875em;
+}
+
+.sl-markdown-content pre,
+.sl-markdown-content .expressive-code .frame {
+  border-radius: 0.5rem;
+}
+
+.sl-markdown-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content :is(th, td) {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--doc-border);
+}
+
+.sl-markdown-content th {
+  border-bottom-width: 2px;
+  color: var(--sl-color-white);
+  background: transparent;
+  text-align: start;
+}
+
+.sl-markdown-content blockquote {
+  border-inline-start: 3px solid var(--doc-marker);
+  color: var(--sl-color-gray-2);
+}
+
+/* Table of contents */
+starlight-toc a {
+  color: var(--sl-color-gray-3);
+}
+
+starlight-toc a[aria-current='true'] {
+  color: var(--sl-color-accent);
+  font-weight: 600;
+}
+
+/* Release status (ADR 0043) ------------------------------------------------------------------------------- */
+
+#release-status-landmark {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 1.25rem;
+}
+
+#release-status-landmark:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+#release-status-banner,
+#release-navigation-error,
+#release-navigation-notice,
+#unavailable-page {
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--doc-border);
+  border-inline-start-width: 3px;
+  border-radius: 0.375rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+#release-status-banner {
+  border-inline-start-color: var(--doc-marker);
+  background: color-mix(in srgb, var(--doc-marker) 8%, var(--sl-color-black));
+  color: var(--sl-color-gray-1);
+}
+
+#release-status-banner a {
+  color: var(--sl-color-accent);
+  font-weight: 600;
+}
+
+#release-navigation-error {
+  border-color: #d14343;
+  background: color-mix(in srgb, #d14343 10%, var(--sl-color-black));
+  color: var(--sl-color-white);
+}
+
+#release-navigation-notice {
+  border-inline-start-color: var(--sl-color-accent);
+  background: var(--sl-color-accent-low);
+}
+
+#unavailable-page {
+  margin: 2rem var(--sl-content-pad-x);
+  background: var(--sl-color-bg-sidebar);
+}
+
+/* Landing page ---------------------------------------------------------------------------------------------- */
+
+.hero {
+  padding-block: 3.5rem 2rem;
+}
+
+.hero > .stack {
+  align-items: flex-start;
+  text-align: start;
+}
+
+.hero h1 {
+  font-size: clamp(2.25rem, 5vw, 3.25rem);
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  color: var(--sl-color-white);
+}
+
+.hero .tagline {
+  max-width: 38rem;
+  color: var(--sl-color-gray-2);
+  font-size: 1.1875rem;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.hero .actions {
+  justify-content: flex-start;
+}
+
+.landing-status {
+  max-width: 44rem;
+  color: var(--sl-color-gray-3);
+  font-size: 0.9375rem;
+}
+
+.landing-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+  margin: 1.25rem 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.sl-markdown-content .landing-steps li {
+  margin: 0;
+  counter-increment: step;
+}
+
+.sl-markdown-content .landing-steps a {
+  display: grid;
+  grid-template-columns: 2rem 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 0.75rem;
+  height: 100%;
+  padding: 1rem 1.125rem;
+  border: 1px solid var(--doc-border);
+  border-radius: 0.625rem;
+  background: var(--doc-surface);
+  color: inherit;
+  text-decoration: none;
+  transition-property: border-color, box-shadow;
+  transition-duration: 150ms;
+}
+
+.sl-markdown-content .landing-steps a::before {
+  content: counter(step);
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content .landing-steps a:hover {
+  border-color: var(--sl-color-accent);
+  box-shadow: var(--doc-shadow);
+}
+
+.landing-step-title {
+  color: var(--sl-color-white);
+  font-weight: 650;
+}
+
+.landing-step-summary {
+  color: var(--sl-color-gray-3);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.landing-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 2rem 2.5rem;
+  margin-top: 1.25rem;
+}
+
+.sl-markdown-content .landing-group {
+  margin: 0;
+  padding-top: 1rem;
+  border-top: 2px solid var(--sl-color-white);
+}
+
+.sl-markdown-content .landing-group h3 {
+  margin: 0;
+  font-size: 1.125rem;
+}
+
+.sl-markdown-content .landing-group p {
+  margin: 0.375rem 0 0.75rem;
+  color: var(--sl-color-gray-3);
+  font-size: 0.9375rem;
+}
+
+.sl-markdown-content .landing-group ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sl-markdown-content .landing-group li {
+  margin: 0;
+  border-bottom: 1px solid var(--doc-border);
+}
+
+.sl-markdown-content .landing-group li a {
+  display: block;
+  padding: 0.5rem 0;
+  color: var(--sl-color-gray-1);
+  font-size: 0.9375rem;
+  text-decoration: none;
+}
+
+.sl-markdown-content .landing-group li a:hover {
+  color: var(--sl-color-accent);
+}
+
+/* The landing h2 sections sit directly under the hero; keep their rule lighter than article sections. */
+[data-has-hero] .sl-markdown-content .sl-heading-wrapper.level-h2 {
+  margin-top: 3rem;
+  border-top: 0;
+  padding-top: 0;
+}
+
+/* Focus and motion ------------------------------------------------------------------------------------------ */
+
+:is(a, button, input, summary):focus-visible {
+  outline: 2px solid var(--sl-color-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0ms !important;
+  }
+}
+
+@media (max-width: 50rem) {
+  .doc-search-label,
+  .doc-search-key,
+  .site-version {
+    display: none;
+  }
+
+  .doc-search {
+    justify-content: flex-end;
+  }
+
+  .doc-search-open {
+    width: 2.375rem;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .doc-search-dialog {
+    margin-top: 1rem;
+  }
+}

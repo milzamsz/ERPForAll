@@ -519,6 +519,31 @@ where
 
 #[methods(ReportJob, addon = "base")]
 impl ReportJob {
+    /// A renderer extension may return the full source set for this action and
+    /// document company. An empty result uses the installed view catalogue.
+    #[method]
+    async fn _print_template_sources(
+        _this: &RecordSet<ReportJob>,
+        _tx: &mut Transaction,
+        _action: i64,
+        _company: i64,
+    ) -> Result<Value> {
+        Ok(Value::Json(Arc::new(Json::Null)))
+    }
+
+    /// Installed browser renderers may contribute layout revisions to the print menu.
+    /// The web bundle may contain clients for addons absent from this database.
+    #[method]
+    #[rpc(effect = read, model)]
+    async fn erp_print_layouts(
+        _this: &RecordSet<ReportJob>,
+        _tx: &mut Transaction,
+        res_model: String,
+    ) -> Result<Value> {
+        check_name("model", &res_model)?;
+        Ok(Value::Json(Arc::new(json!([]))))
+    }
+
     /// The reports the caller may print for `res_model`, for the Print menu: a list of
     /// `{report, name}`. Without a report runtime no report exists, so the list is empty.
     #[method]

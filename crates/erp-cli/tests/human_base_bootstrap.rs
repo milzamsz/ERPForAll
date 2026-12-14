@@ -135,7 +135,7 @@ async fn groups_company_and_explicit_acl_only() {
     let company_id: i64 = company.get(0);
     assert_eq!(company.get::<_, String>(2), "USD");
     let rows = client.query(
-        "SELECT m.model, a.operation, g.name FROM ir_access a JOIN ir_model m ON m.id=a.model_id \
+        "SELECT m.model, a.operation, g.name, a.domain FROM ir_access a JOIN ir_model m ON m.id=a.model_id \
          JOIN ir_model_data g ON g.model='res.groups' AND g.res_id=a.group_id AND g.module='base' \
          ORDER BY m.model, a.operation, g.name", &[]).await.unwrap();
     assert!(!rows.is_empty(), "base must ship real ACL data");
@@ -149,10 +149,32 @@ async fn groups_company_and_explicit_acl_only() {
         .map(|row| row.get(1))
         .collect();
     assert_eq!(settings_operations, vec!["ru".to_owned()]);
+    let archive_grants: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get::<_, &str>(2) == "group_private_party_custodian")
+        .map(|row| {
+            (
+                row.get::<_, &str>(0),
+                row.get::<_, &str>(1),
+                row.get::<_, &str>(3),
+            )
+        })
+        .collect();
+    assert_eq!(
+        archive_grants,
+        [(
+            "res.partner",
+            "cr",
+            "[('type','=','archived_private'),('company_id','in',company_ids)]"
+        )]
+    );
     for row in &rows {
         let model: String = row.get(0);
         let operation: String = row.get(1);
         let group: String = row.get(2);
+        if group == "group_private_party_custodian" {
+            continue;
+        }
         assert!(!["res.users.log", "ir.session", "ir.audit"].contains(&model.as_str()));
         assert!(["group_system", "group_user", "group_erp_manager"].contains(&group.as_str()));
         if group == "group_erp_manager" {

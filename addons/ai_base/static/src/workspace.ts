@@ -1,5 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
-import { type ClientActionEnvironment, type ClientActionHandle } from "@erpforall/client";
+import { icon, type ClientActionEnvironment, type ClientActionHandle } from "@erpforall/client";
+import { insertDraft, messageTools, signal, starter } from "./conversation-ui.js";
 import { assistantSession, messageCanvases, readHistoryPolicy, type AssistantMessage } from "./assistant-session.js";
 import { createCanvasStage } from "./canvas/canvas-stage.js";
 import { companySales, isCompanySales, orderDrill } from "./company-sales.js";
@@ -23,7 +24,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   const toolbar = document.createElement("header");
   const heading = document.createElement("h2");
   heading.textContent = "Conversation";
-  toolbar.append(heading);
+  toolbar.append(signal(), heading);
   function button(label: string, action: () => void) {
     const el = document.createElement("button");
     el.type = "button";
@@ -51,7 +52,14 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     conversation.append(panel.node);
     panel.node.querySelector<HTMLInputElement>("input")?.focus();
   });
-  const newChat = button("New chat", () => { chat.startNew(); closeHistory(); });
+  const newChat = button("New chat", () => {
+    const draft = input.value;
+    chat.startNew();
+    chat.updateDock({ draft });
+    closeHistory();
+  });
+  history.prepend(icon("clock"));
+  newChat.prepend(icon("plus"));
   toolbar.append(history, newChat);
   const thread = document.createElement("div");
   thread.className = "ai-workspace-thread";
@@ -74,11 +82,12 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   input.setAttribute("aria-label", "Message to AI Assistant");
   input.placeholder = "Ask a question or describe a task…";
   const send = document.createElement("button");
-  send.textContent = "Send";
+  send.append(icon("send"), "Send");
   send.type = "submit";
   send.className = "erp-button erp-button-primary";
   const update = () => {
     send.disabled = chat.busy || !input.value.trim();
+    thread.setAttribute("aria-busy", String(chat.busy));
     newChat.disabled = history.disabled = chat.busy;
   };
   input.oninput = () => { chat.updateDock({ draft: input.value }); update(); };
@@ -99,7 +108,17 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   form.append(input, send);
   conversation.append(toolbar, thread, jump, form);
   const drill = orderDrill(env);
-  const canvas = createCanvasStage(prompt => { showPane("chat"); chat.updateDock({ draft: prompt }); input.focus(); },
+  const welcome = document.createElement("div");
+  welcome.className = "ai-workspace-welcome";
+  const start = document.createElement("h3");
+  start.textContent = "Where should we start?";
+  const detail = document.createElement("p");
+  detail.textContent = "Choose a question to edit, or describe your own task.";
+  welcome.append(start, detail,
+    starter("clock", "Plan my day", () => insertDraft(input, "Which of my activities are due today? Group them by urgency and link to the records.")),
+    starter("chart-column", "Check open orders", () => insertDraft(input, "Group open sales orders by billing status and currency. Show the records behind each total.")),
+    starter("clipboard-list", "Review overdue invoices", () => insertDraft(input, "Summarize overdue receivables by aging bucket and currency. Explain the cutoff date and link the sources.")));
+  const canvas = createCanvasStage(prompt => { showPane("chat"); closeHistory(); insertDraft(input, prompt); },
     env.openDraft ? (name, definition) => env.run(() => env.openDraft!("ai_base.insight_action", {name,definition})) : undefined,
     (name, model, domain) => env.run(() => env.open({
       type:"ir.actions.act_window", name, res_model:model, domain,
@@ -140,6 +159,8 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     const atBottom = nearLatest();
     let newReply = false;
     const messages = new Set(chat.messages);
+    if (messages.size || chat.busy) welcome.remove();
+    else thread.append(welcome);
     const awaitingReply = [...rendered.keys()].some(message => message.state === "pending");
     for (const [item, node] of rendered) {
       if (!messages.has(item)) { node.remove(); rendered.delete(item); }
@@ -182,6 +203,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
         }
         renderOperations(part, item.operations, chat, id => env.run(() => env.open(id)));
       } else { body.textContent = item.text; }
+      messageTools(part, item, input);
       thread.insertBefore(part, previous ? previous.nextSibling : thread.firstChild);
       previous = part;
       rendered.set(item, part);

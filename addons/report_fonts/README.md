@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Report font assets
 
+See the [addon catalog](../README.md#accounting-and-reporting) for the reporting modules and the [optional CJK font package](../../optional-assets/report_fonts_cjk/README.md) for Chinese, Japanese and Korean fonts.
+
 This data-only addon packages Noto and Amiri font files for an embedding report renderer. It declares no models or database records. Its empty data list does not install a font registry: the embedding caller loads the manifest and admitted bytes explicitly.
 
 All font bytes and each family's OFL notice come from `google/fonts` at the immutable commit `cc39c4c2c304bc368c9b7c311ea2bcc6013299fe`. The source directory listing was retrieved with the GitHub contents API at that commit. Files were downloaded from the pinned raw URLs recorded in `fonts.json` and `source-inventory.json`; no system-font installation was used. Downloaded byte lengths were compared to the API listing, each font was checked against a 20 MiB maximum, and SHA-256 values were calculated from the saved download bytes. The original font bytes and OFL notices are unmodified; local font filenames omit bracketed axis suffixes.

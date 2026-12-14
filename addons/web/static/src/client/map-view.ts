@@ -859,7 +859,8 @@ export async function readStoredMap(rpc: Pick<RpcClient, "call">, model: string,
   if (fields?.kind !== "map") throw new ClientError("server", "Invalid map view.");
   const limit = view.pageLimit ?? 80;
   const raw = object(await rpc.call(model, "web_search_read", {
-    domain, specification: { display_name: {}, [fields.latitude.name]: {}, [fields.longitude.name]: {} }, limit, order: "id asc", context,
+    domain: fields.located ? [...domain, [fields.located.name, "=", true]] : domain,
+    specification: { display_name: {}, [fields.latitude.name]: {}, [fields.longitude.name]: {} }, limit, order: "id asc", context,
   }));
   const records = array(raw["records"], "map records").map(row => object(row));
   const length = integer(raw["length"], "map count");

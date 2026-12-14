@@ -32,6 +32,15 @@ test("running an action sends its id and the records as a write, and hands the a
   expect(calls).toEqual([{ model: "ir.actions.server", method: "erp_run", args: { action_id: 41, res_model: "res.partner", res_ids: [7, 9] }, options: { write: true } }]);
 });
 
+test("running an action sends the page's companies, current first, so the script works in them", async () => {
+  const { rpc, calls } = fakeRpc(() => false);
+  const context = { allowed_company_ids: [2, 1, 3], lang: "en_US", tz: "Asia/Jakarta" };
+  expect(await runBoundAction(rpc, flag, "res.partner", [7], context)).toBe(false);
+  expect(calls).toEqual([{ model: "ir.actions.server", method: "erp_run",
+    args: { action_id: 41, res_model: "res.partner", res_ids: [7], context: { allowed_company_ids: [2, 1, 3], lang: "en_US", tz: "Asia/Jakarta" } },
+    options: { write: true } }]);
+});
+
 test("running an action on no record is refused before any call", async () => {
   const { rpc, calls } = fakeRpc(() => false);
   await expect(runBoundAction(rpc, flag, "res.partner", [])).rejects.toThrow("Select at least one record");

@@ -1212,3 +1212,21 @@ async fn label_primary_assignment_report(
     }
     Ok(())
 }
+
+/// The matrix is flat. Its protected XML definition also needs updating on existing databases.
+#[erp_sdk::migration(addon = "account_reporting", version = "1.23", stage = post)]
+async fn disable_matrix_unfold(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    set_when(
+        tx,
+        REPORT,
+        "report_ic_reconciliation",
+        &[
+            ("provider", Some("account_reporting.ic_reconciliation")),
+            ("unfold_all", Some("true")),
+        ],
+        "unfold_all",
+        Some("false"),
+    )
+    .await?;
+    Ok(())
+}

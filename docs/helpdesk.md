@@ -5,8 +5,7 @@ The Project, Sales, Inventory and Accounting connectors are separate installable
 named helpdesk_project, helpdesk_sale, helpdesk_stock and helpdesk_account.
 Each connector installs automatically when its business app and Helpdesk are both installed.
 A user initiating an after-sales action also needs access to the source document in its own app.
-On an existing deployment, upgrade the Mail addon to 1.6.0 and include `helpdesk` in the web
-asset bundle when deploying the rebuilt server. Existing queued email keeps its relay reply address.
+On an existing deployment, [upgrade](deployment.md#upgrades) the installed `mail` and `helpdesk` addons with the matching server release and include `helpdesk` in the browser assets. Existing queued email keeps its relay reply address.
 
 ## Setting up the support queue
 
@@ -26,6 +25,8 @@ customer updates. **Reporting → Resolution history** preserves previous resolu
 when a customer reopens a ticket.
 
 ## Customer communication
+
+Selecting **Helpdesk** in [Advanced setup](install.md#guided-setup-and-database-manager) installs the ERP application. For the separate customer frontend, follow the [portal integration guide](../integrations/portal/README.md). Verify access with a portal user linked to a contact in the ticket company.
 
 Use the ticket form's customer reply for updates the customer should see. Use the internal chatter
 for agent collaboration. A portal reporter opens **My Support Tickets** to see progress, reply or

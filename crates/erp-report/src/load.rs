@@ -673,6 +673,7 @@ impl<'p> DataStage<'p> {
             .ok_or_else(|| data("decimal precision answer is still pending"))?;
         store.html_images = self.html_images;
         store.helpers = self.helper_results;
+        store.relations = self.plan.relations();
         for (model, records) in self.loaded {
             for (id, record) in records {
                 store.add(&model, id, record.display_name, record.fields)?;

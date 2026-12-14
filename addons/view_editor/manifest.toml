@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "View Editor"
+summary = "Arrange fields, configure widgets and publish form, list and wizard layouts"
+version = "1.0.0"
+category = "Productivity"
+icon = "lucide:panels-top-left"
+application = true
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+depends = ["base", "web"]
+data = ["security/groups.xml", "security/ir.access.csv", "views/designer.xml"]

@@ -5,14 +5,17 @@ umask 077
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install.sh --docker [--state-dir DIR] [--port N] [--pg-version MAJOR] [--tag TAG | --image REFERENCE]
+Usage: scripts/install.sh --docker [--state-dir DIR] [--port N] [--pg-version MAJOR]
+       [--tag TAG | --image REFERENCE] [--modules LIST] [--without-demo]
        bash scripts/install-docker.sh [the same options]
 
 Run ERPForAll locally using Docker Engine, Docker Compose v2 and curl.
   --state-dir DIR      Installation settings and private credentials (default ~/.erpforall/docker)
   --port N             Port on 127.0.0.1 (default 8069)
   --pg-version MAJOR   PostgreSQL major (18 or later, default 18 on first install)
-  --tag TAG            Public ghcr.io/indoerp/erpforall tag (default rc on first install)
+  --modules LIST       Comma-separated module names (default web,contacts)
+  --without-demo       Start without sample transactions (default includes demos)
+  --tag TAG            Public ghcr.io/indoerp/erpforall tag (default 1.0.0 on first install)
   --image REF          Full pullable image, including a tag or @sha256 digest
   -h, --help           Show this help
 
@@ -21,14 +24,18 @@ EOF
 }
 die() { printf 'install-docker: %s\n' "$*" >&2; exit 1; }
 state="${HOME}/.erpforall/docker"
-requested_image= requested_port= requested_pg_version=
+requested_image= requested_port= requested_pg_version= requested_modules= requested_data=
 while (($#)); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --state-dir|--port|--pg-version|--tag|--image)
+    --without-demo) requested_data=empty; shift ;;
+    --state-dir|--port|--pg-version|--modules|--tag|--image)
       [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "missing value for $1"
       case "$1" in
         --state-dir) state=$2 ;;
+        --modules)
+          [[ $2 =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]] || die 'invalid module list'
+          requested_modules=$2 ;;
         --port) requested_port=$2 ;;
         --pg-version) requested_pg_version=$2 ;;
         --tag|--image)
@@ -83,6 +90,21 @@ trap 'rmdir .installing' EXIT
 # Another installer can finish between the preflight and lock acquisition.
 select_pg_version
 if [[ ! -f project ]]; then record project "erpforall-$(random_hex 8)"; fi
+# Keep the install plan immutable across retries, including a failed first start.
+if [[ -s modules ]]; then modules=$(cat modules)
+elif [[ -e db-identity ]]; then modules=web,contacts
+else modules=${requested_modules:-web,contacts}; fi
+if [[ -s data-mode ]]; then data_mode=$(cat data-mode)
+elif [[ -e db-identity ]]; then data_mode=demo
+else data_mode=${requested_data:-demo}; fi
+[[ $modules =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ && ( $data_mode == empty || $data_mode == demo ) ]] || die 'invalid saved setup'
+[[ ! $requested_modules || $modules == "$requested_modules" ]] || die 'this installation has a different module plan'
+[[ ! $requested_data || $data_mode == "$requested_data" ]] || die 'this installation has a different sample data policy'
+record modules "$modules"
+record data-mode "$data_mode"
+IFS=, read -r -a module_args <<< "$modules"
+demo_flag=--with-demo
+if [[ $data_mode == empty ]]; then demo_flag=--without-demo; fi
 project=$(cat project)
 [[ $project =~ ^erpforall-[0-9a-f]{16}$ ]] || die 'invalid project marker'
 if [[ ! -f port ]]; then
@@ -92,7 +114,7 @@ if [[ ! -f port ]]; then
 fi
 port=$(cat port)
 [[ ! $requested_port || $port == "$requested_port" ]] || die "this installation uses port $port"
-if [[ ! -f image-source ]]; then record image-source "${requested_image:-ghcr.io/indoerp/erpforall:rc}"; fi
+if [[ ! -f image-source ]]; then record image-source "${requested_image:-ghcr.io/indoerp/erpforall:1.0.0}"; fi
 source_image=$(cat image-source)
 [[ ! $requested_image || $source_image == "$requested_image" ]] || die "this installation uses $source_image; use a separate state directory for another image"
 
@@ -100,6 +122,7 @@ source_image=$(cat image-source)
 
 # Save the content-addressed distribution reference so future starts use the same application.
 if [[ ! -s image ]]; then
+  echo "==> Fetching the pinned application image"
   docker pull --platform linux/amd64 "$source_image" | tee pull.log
   digest=$(sed -n 's/^Digest: //p' pull.log)
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 'registry returned no content-addressed image reference'
@@ -214,6 +237,7 @@ if [[ ! -f db-identity ]]; then
       mv /run/pg-secret/new /run/pg-secret/password
     fi' < /dev/null
 fi
+echo "==> Starting the database"
 compose up -d --wait --wait-timeout 120 db
 sql() {
   if [[ $# == 1 ]]; then
@@ -247,8 +271,15 @@ GRANT erp_maint TO erp_owner;
 SELECT 'CREATE DATABASE erpforall OWNER erp_owner' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname='erpforall') \gexec
 SQL
   } | sql postgres
+fi
+# A restored copy has its own public origin and configuration volume.
+if [[ ! -f initialized || -f configure-copy ]]; then
   tar -C private/runtime -cf - server.toml request-url owner-url node-url |
     compose run --rm --no-deps -T -v config:/etc/erp:rw --entrypoint sh app -ec 'cd /etc/erp && umask 077 && tar -xf - --no-same-owner'
+  if [[ -f configure-copy ]]; then unlink configure-copy; fi
+fi
+if [[ ! -f initialized ]]; then
+  echo "==> Initializing company and administrator"
   active=false
   if [[ $(sql erpforall -c "SELECT to_regclass('public.res_users') IS NOT NULL") == t ]]; then
     [[ $(sql erpforall -c "SELECT EXISTS(SELECT FROM res_users WHERE active AND login='admin')") != t ]] || active=true
@@ -259,18 +290,20 @@ SQL
       admin=$(mktemp)
       trap '\''rm -f "$admin"'\'' EXIT
       cat > "$admin"
-      erp db init --config /etc/erp/server.toml --admin-login admin --admin-password-file "$admin" --with-demo
-    ' < private/admin-password
+      erp db init --config /etc/erp/server.toml --admin-login admin --admin-password-file "$admin" "$1"
+    ' sh "$demo_flag" < private/admin-password
   fi
+  echo "==> Installing selected applications"
   compose run --rm --no-deps -T --entrypoint sh app -ec '
     DATABASE_URL=$(cat /etc/erp/owner-url)
     export DATABASE_URL
-    erp module install -d erpforall web contacts --addons-path /srv/erp/addons
+    erp module install -d erpforall "$@" --addons-path /srv/erp/addons
     erp db publish-grants --config /etc/erp/server.toml
     erp cluster login-selection publish -d erpforall --maintenance-role erp_maint --request-role erp_request
-    erp db publish-grants --config /etc/erp/server.toml' < /dev/null
+    erp db publish-grants --config /etc/erp/server.toml' sh "${module_args[@]}" < /dev/null
   touch initialized
 fi
+echo "==> Verifying application startup"
 compose up -d app relay
 base="http://127.0.0.1:$port"
 ready=$(curl --noproxy '*' --retry 30 --retry-all-errors --retry-delay 2 --retry-max-time 70 --max-time 4 -fsS -o /dev/null -w '%{http_code}' "$base/erp/health/ready") && [[ $ready == 200 ]] || die 'server did not become ready; inspect docker compose logs in the state directory'

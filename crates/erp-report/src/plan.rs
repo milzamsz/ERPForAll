@@ -143,6 +143,18 @@ pub struct PrefetchPlan {
     precisions: BTreeSet<String>,
 }
 impl PrefetchPlan {
+    /// The target model of every relation the plan follows, by model and relation field.
+    pub(crate) fn relations(&self) -> BTreeMap<(String, String), String> {
+        let mut relations = BTreeMap::new();
+        for path in &self.paths {
+            for (field, child) in &path.children {
+                if let Some(target) = self.paths.get(*child) {
+                    relations.insert((path.model.clone(), field.clone()), target.model.clone());
+                }
+            }
+        }
+        relations
+    }
     /// Distinct literal precision names, in name order; loaded together once per batch.
     pub fn precision_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.precisions.iter().map(String::as_str)

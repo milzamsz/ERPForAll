@@ -495,6 +495,7 @@ async fn default_company_cannot_be_deleted() {
 async fn user_changes_own_default_company_within_allowed() {
     let policy = FieldPolicy::new().with_overrides();
     let h = Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON])
+        .identify_transactions()
         .with_decls([erp_data::ir_model_data_decl()])
         .policy(policy.clone())
         .build()

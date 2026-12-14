@@ -1,5 +1,7 @@
 # Indonesian payroll
 
+Start with the [payroll workflow](../../docs/payroll.md) and check the company localization. The [setup wizard](../../docs/install.md#choose-your-starting-applications) can provision Employees. Install the Indonesian payroll addon separately.
+
 Install `l10n_id_hr_payroll`, select an IDR company, create an empty salary structure, and choose **Install Indonesian salary rules**. On each employee contract select the structure, tax recipient, PTKP at the start of the tax year, continuous employment start, fixed allowance, BPJS enrolments and JKK risk class. A dated salary revision can have its own effective start. Set the actual end of employment separately for the final tax reconciliation. Set the applicable UMK or UMP for each JKN participant.
 
 ## Payroll inputs

@@ -116,6 +116,20 @@ describe("Receipt rendering & Device bridge print semantics", () => {
       openDrawer: true,
     });
     const print = vi.fn().mockImplementationOnce(() => { throw new Error("Dialog unavailable"); });
+    const bridgeAndroid = new BrowserDeviceBridge();
+    const dialog = vi.spyOn(window, "print").mockImplementation(() => {});
+    try {
+      expect((await bridgeAndroid.submitPrint(origJob)).status).toBe("handed_off");
+      expect(document.querySelector(".pos-print-root")).not.toBeNull();
+      expect((await bridgeAndroid.submitPrint({ ...origJob, job_id: "other" })).status).toBe("failed_before_send");
+      window.dispatchEvent(new Event("afterprint"));
+      expect(document.querySelector(".pos-print-root")).toBeNull();
+      expect((await bridgeAndroid.submitPrint(origJob)).status).toBe("handed_off");
+      expect(dialog).toHaveBeenCalledOnce();
+    } finally {
+      dialog.mockRestore();
+      bridgeAndroid.dispose();
+    }
     const browser = new BrowserDeviceBridge(print);
     expect((await browser.submitPrint(origJob)).status).toBe("failed_before_send");
     expect((await browser.submitPrint(origJob)).status).toBe("handed_off");

@@ -2995,7 +2995,15 @@ mod tests {
             .with_decls([&MODEL, &THREAD, &ACTIVITY, &THREADED, &SCHEDULED, &FILES])
             .build()
             .unwrap();
-        let spec = registry.model(model).unwrap();
+        fixture_spec(registry.model(model).unwrap(), xml, kind, budget)
+    }
+
+    fn fixture_spec(
+        spec: &super::ModelSpec,
+        xml: &str,
+        kind: &str,
+        budget: &DescriptionBudget,
+    ) -> Result<Value, ViewError> {
         let catalogue =
             ViewCatalogue::new(vec![ViewDescriptor::new(1, "fixture", spec.name, xml)])?;
         let combined = catalogue.combine(1)?;

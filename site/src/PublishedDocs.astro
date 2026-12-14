@@ -1,0 +1,12 @@
+---
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import StarlightRoute from '@astrojs/starlight/routes/static/index.astro';
+import { publishedDocSlugs } from './published-docs';
+
+export const prerender = true;
+
+export function getStaticPaths() {
+  return [...publishedDocSlugs].map((slug) => ({ params: { slug } }));
+}
+---
+<StarlightRoute />

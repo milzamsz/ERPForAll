@@ -203,3 +203,18 @@ test("the header row offers Send message, Log note and Activity as separate butt
   expect([...header.querySelectorAll(".erp-mail-kind, .erp-mail-activities-button")].map((b) => b.textContent?.trim().replace(/\d+$/, ""))).toEqual(["Send message", "Log note", "Activity"]);
   chatter.dispose();
 });
+
+/// (partial: the chatter hands its translator and language to the activities card)
+test("the chatter forwards its translator to the activities card", async () => {
+  const chatter = new Chatter({
+    host, model: "res.partner", recordId: nextRecord++, hasActivities: true,
+    translate: (text) => (text === "Activity" ? "Tugas" : text),
+    locale: "id_ID",
+    rpc: new RpcClient(async () => { throw new Error("Unable to connect"); }, () => {}),
+  });
+  await settle();
+  const button = host.querySelector<HTMLButtonElement>(".erp-mail-activities-button")!;
+  expect(button.textContent).toContain("Tugas");
+  expect(button.getAttribute("aria-label")).toBe("Tugas");
+  chatter.dispose();
+});

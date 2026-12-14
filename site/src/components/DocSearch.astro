@@ -1,0 +1,34 @@
+---
+// Header search (replaces Starlight's Pagefind UI, which this site does not use; ADR 0043 §4).
+---
+<doc-search class="doc-search">
+  <button type="button" class="doc-search-open" data-search-open disabled aria-label="Search the documentation" aria-keyshortcuts="Control+K Meta+K /">
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M10.5 3a7.5 7.5 0 0 1 5.9 12.1l4.8 4.8-1.4 1.4-4.8-4.8A7.5 7.5 0 1 1 10.5 3Zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z"/></svg>
+    <span class="doc-search-label">Search the docs</span>
+    <kbd class="doc-search-key" aria-hidden="true">/</kbd>
+  </button>
+  <dialog class="doc-search-dialog" aria-label="Search the documentation">
+    <div class="doc-search-panel">
+      <div class="doc-search-field">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M10.5 3a7.5 7.5 0 0 1 5.9 12.1l4.8 4.8-1.4 1.4-4.8-4.8A7.5 7.5 0 1 1 10.5 3Zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z"/></svg>
+        <input type="search" placeholder="Search titles, headings and page text" aria-label="Search query" autocomplete="off" spellcheck="false" maxlength="256" />
+        <button type="button" class="doc-search-close" data-search-close>Close</button>
+      </div>
+      <p class="doc-search-status" data-search-status role="status" aria-live="polite"></p>
+      <ul class="doc-search-results" data-search-results></ul>
+    </div>
+  </dialog>
+</doc-search>
+<script>
+  import { DocSearchClient } from '../scripts/search-client.js';
+  import { mountSearch } from '../scripts/search-ui.js';
+  import workerUrl from '../scripts/search-worker.js?worker&url';
+  const configured = import.meta.env.BASE_URL;
+  const base = configured.endsWith('/') ? configured : `${configured}/`;
+  class DocSearchElement extends HTMLElement {
+    connectedCallback() {
+      mountSearch(this, { base, workerUrl, createClient: options => new DocSearchClient(options) });
+    }
+  }
+  customElements.define('doc-search', DocSearchElement);
+</script>

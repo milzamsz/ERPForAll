@@ -32,6 +32,8 @@ pub const LINKED: &[&str] = &[
     "purchase_payment_status",
     "purchase_three_way_match",
     "barcodes_gs1_nomenclature",
+    "report_designer",
+    "view_editor",
     "reporting",
     "account_reporting",
     "stock",

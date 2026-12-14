@@ -149,6 +149,24 @@ test("menu geometry follows resize and scroll only while open and restores only 
   measureOpener.mockClear(); window.dispatchEvent(new Event("resize")); document.dispatchEvent(new Event("scroll")); expect(measureOpener).not.toHaveBeenCalled();
 });
 
+test("fixed menu placement compensates a glass surface, whose backdrop-filter is a fixed containing block", () => {
+  vi.spyOn(window, "innerWidth", "get").mockReturnValue(400); vi.spyOn(window, "innerHeight", "get").mockReturnValue(600);
+  const { host, opener, menu, controller } = fixture();
+  const computed = window.getComputedStyle.bind(window);
+  vi.spyOn(window, "getComputedStyle").mockImplementation((node, pseudo) => {
+    const style = computed(node, pseudo);
+    if (node !== host) return style;
+    return new Proxy(style, { get: (target, name) => name === "backdropFilter" ? "blur(22px)" : Reflect.get(target, name, target) });
+  });
+  vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(40, 100, 260, 380));
+  vi.spyOn(opener, "getBoundingClientRect").mockReturnValue(new DOMRect(180, 150, 100, 24));
+  vi.spyOn(menu, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 180));
+  controller.open();
+  // Below the opener in viewport terms (150 + 24 + 4 = 178), written relative to the glass surface at (40, 100).
+  expect(Number.parseFloat(menu.style.top) + 100).toBe(178);
+  expect(Number.parseFloat(menu.style.left) + 40).toBe(80);
+});
+
 test("fixed menu placement compensates the existing translated dialog containing block", () => {
   vi.spyOn(window, "innerWidth", "get").mockReturnValue(400); vi.spyOn(window, "innerHeight", "get").mockReturnValue(600);
   const { host, opener, menu, controller } = fixture(); host.style.transform = "translate(-50%, -50%)";

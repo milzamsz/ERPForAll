@@ -213,6 +213,7 @@ async fn seed(tx: &mut Transaction) -> Seeded {
 /// The rows `seed` wrote, built with the rows API.
 fn expected(s: &Seeded, generation: u64) -> PolicyRows {
     PolicyRows::builder(generation)
+        .has_vault_catalog(true)
         .privilege(
             PrivilegeRow::new(PrivilegeId::new(s.privilege).unwrap(), "Sales")
                 .unwrap()

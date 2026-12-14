@@ -33,7 +33,9 @@ async fn bind(tx: &mut Transaction, id: i64, token: &str) -> erp_fields::Result<
 fn a_staged_receipt_survives_rollback_and_streams_only_to_its_owner() {
     run(|| async {
         let (db, installed) = installed(&["hr_expense"], true).await;
-        let mut admin = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut admin = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = external(&mut admin, "base", "main_company").await;
         ensure_admin(&mut admin, company).await;
         let internal = external(&mut admin, "base", "group_user").await;

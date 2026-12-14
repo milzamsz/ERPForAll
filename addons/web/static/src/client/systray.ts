@@ -24,6 +24,14 @@ export interface SystrayEnvironment {
    * record keys never widen other items' RPC contexts.
    */
   assistantContext?: Record<string, unknown>;
+  /** UI hint for local shortcuts only. Never included in the request context. */
+  screenModel?: () => string | undefined;
+  /** Identifiers only, for explicit inclusion in an editable draft. */
+  screenSelection?: () => readonly number[];
+  /** Live controls of this page. The shell enforces page lifetime and busy state. */
+  screenActions?: () => readonly import("./screen-actions.js").ScreenAction[];
+  /** Local search over the same authorized destinations as the command palette. */
+  findMenus?: (query: string) => readonly { label: string; open(): void }[];
   run?: (job: () => Promise<void>) => void;
   report?: (error: unknown) => void;
   messages?: MessageServices;

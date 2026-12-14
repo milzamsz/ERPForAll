@@ -166,3 +166,21 @@ test("opening Canvas transfers an expanded dock, its pending response and draft 
   expect(dock.querySelector('[role="log"]')?.textContent).toContain("Order reviewed");
   chat.dispose();
 });
+
+test("conversation and Canvas starters append to the same editable draft without a provider call", async () => {
+  const env = { host: document.body, rpc: {}, currentCompanyId: 7, userId: 887, csrfToken: "fixture",
+    action: { params: { company_id: 7, history: { turns: 4, bytes: 4096, message_bytes: 2048 } } },
+    run: vi.fn() } as unknown as ClientActionEnvironment;
+  const view = await workspace(env);
+  try {
+    const input = document.querySelector("textarea")!;
+    input.value = "For the current quarter";
+    document.querySelector<HTMLButtonElement>(".ai-workspace-welcome button")!.click();
+    const draft = input.value;
+    expect(draft).toMatch(/^For the current quarter\nWhich of my activities/);
+    document.querySelector<HTMLButtonElement>(".canvas-suggestion-chip")!.click();
+    expect(input.value).toContain(draft + "\nChart monthly sales");
+    expect(document.activeElement).toBe(input);
+    expect(env.run).not.toHaveBeenCalled();
+  } finally { view.dispose(); }
+});

@@ -204,6 +204,21 @@ async fn report() {
         .await
         .unwrap();
     balances(&credit["lines"][0], [-30, -30, 0]);
+    // Batch expansion uses the same signed, caller-visible installment rows as a single schedule.
+    let mut all = jan.clone();
+    all["unfold_all"] = json!(true);
+    let opened = runtime::report_lines(&env, &mut tx, &all).await.unwrap();
+    for expected in credit["lines"].as_array().unwrap() {
+        assert!(
+            opened["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == expected["id"]
+                    && row["cells"] == expected["cells"]
+                    && row["caret"] == expected["caret"])
+        );
+    }
     balances(&kinds[1], [300, 100, 200]);
     let details = runtime::report_expand(&env, &mut tx, &jan, line_id(&kinds[1]), 0)
         .await

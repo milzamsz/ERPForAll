@@ -655,7 +655,9 @@ async fn a_reused_transaction_forgets_revoked_groups() {
     let client = connect(&h).await;
     let s = seed(&client).await;
     let orm = policy_orm(&h).await;
-    let mut tx = orm.begin(UserId::new(s.user).unwrap()).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, UserId::new(s.user).unwrap())
+        .await
+        .unwrap();
     assert_eq!(visible(&mut tx).await, [s.public, s.secret]);
     tx.env()
         .sudo(true)

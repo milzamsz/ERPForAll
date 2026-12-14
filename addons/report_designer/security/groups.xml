@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp noupdate="1">
+  <record id="group_designer" model="res.groups">
+    <field name="name">Report Designer</field>
+    <field name="comment">Create and publish report and receipt layouts in the current company.</field>
+  </record>
+</erp>

@@ -31,7 +31,9 @@ async fn assert_report_access(tx: &mut Transaction, ids: [i64; 3], allowed: bool
 fn source_claimant_controls_access_to_the_report_items_and_original_receipt() {
     run(|| async {
         let (db, installed) = installed(&["hr_expense"], true).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = external(&mut tx, "base", "main_company").await;
         ensure_admin(&mut tx, company).await;
         let currency = external(&mut tx, "base", "USD").await;
@@ -188,7 +190,9 @@ fn source_claimant_controls_access_to_the_report_items_and_original_receipt() {
         let mut tx = start(importer).await.unwrap();
         assert!(restore(&mut tx, &changed).await.is_err());
         drop(tx);
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         tx.env()
             .records("res.users")
             .unwrap()

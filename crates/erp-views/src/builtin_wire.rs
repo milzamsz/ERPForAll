@@ -1229,6 +1229,9 @@ impl Output {
             "map" => wire::ViewNode::Map {
                 latitude: self.field(required(object, "latitude")?)?,
                 longitude: self.field(required(object, "longitude")?)?,
+                located: optional(object, "located")
+                    .map(|v| self.field(v))
+                    .transpose()?,
             },
             "activity" => wire::ViewNode::Activity {
                 children: self.indices(object)?,

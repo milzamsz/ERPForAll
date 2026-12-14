@@ -12,7 +12,9 @@ async fn collateral(tx: &mut Transaction) -> Vec<i64> {
 fn sales_and_hr_manager_can_open_order_line_delivery_history() {
     support::run(|| async {
         let (db, installed) = support::installed(&["sale_timesheet"], false).await;
-        let mut setup = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         support::ensure_admin(&mut setup, company).await;
         let sales = xid(&mut setup, "sales_team", "group_sale_salesman").await;
@@ -59,7 +61,9 @@ fn sales_and_hr_manager_can_open_order_line_delivery_history() {
 fn original_time_in_hours_restores_days_once_without_creating_billable_work() {
     support::run(|| async {
         let (db, orm) = support::installed(&["sale_timesheet"], true).await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let c = xid(&mut tx, "base", "main_company").await;
         support::ensure_admin(&mut tx, c).await;
         let customer = xid(&mut tx, "base", "partner_demo_griya_persada").await;

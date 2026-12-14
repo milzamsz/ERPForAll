@@ -793,7 +793,7 @@ async fn installed_native() {
     assert_eq!(result(&denied)["name"], "erp.exceptions.AccessError");
     assert_eq!(
         result(&denied)["message"],
-        "Your access rights do not let you access 'Library Book' (sample_library.book) records.\n\nGroups that may do this:\n\t- Access Administration\n\t- Export Records\n\t- Internal User\n\t- Regular User\n\t- Settings Administration\n\nAsk an administrator if you need this access."
+        "Your access rights do not let you access 'Library Book' (sample_library.book) records.\n\nGroups that may do this:\n\t- Access Administration\n\t- Export Records\n\t- Internal User\n\t- Private Archived Party Custodian\n\t- Regular User\n\t- Settings Administration\n\nAsk an administrator if you need this access."
     );
     ok(
         &service,
@@ -1017,7 +1017,7 @@ async fn native_browser(db: &TestDb, installed: &erp_orm::Orm, reader: &erp_orm:
         "bookModel":"sample_library.book","wizardModel":"sample_library.lend.wizard","loanModel":"sample_library.loan",
         "bookId":book,"bookTitle":"Browser Kindred","borrowerId":borrower,"borrowerName":"Octavia",
         "openMethod":"lend","confirmMethod":"action_confirm",
-        "deniedError":{"status":403,"name":"erp.exceptions.AccessError","message":"Your access rights do not let you access 'Library Book' (sample_library.book) records.\n\nGroups that may do this:\n\t- Access Administration\n\t- Export Records\n\t- Internal User\n\t- Regular User\n\t- Settings Administration\n\nAsk an administrator if you need this access."}
+        "deniedError":{"status":403,"name":"erp.exceptions.AccessError","message":"Your access rights do not let you access 'Library Book' (sample_library.book) records.\n\nGroups that may do this:\n\t- Access Administration\n\t- Export Records\n\t- Internal User\n\t- Private Archived Party Custodian\n\t- Regular User\n\t- Settings Administration\n\nAsk an administrator if you need this access."}
     });
     let browser =
         tokio::task::spawn_blocking(move || wizard_browser::run(dir.path(), contract)).await;

@@ -6,6 +6,7 @@ import { Chatter } from "../src/client/chatter.js";
 import { initializeAttachmentPolicy } from "../src/client/attachment-policy.js";
 import { RecordForm } from "../src/client/record-form.js";
 import { RecordState } from "../src/client/record.js";
+import { clientLanguage, setClientLanguage } from "../src/client/translate.js";
 import { refuseInvalidAttachmentRequest } from "./fixtures/attachment-upload.js";
 import "../src/client/fields.js";
 import type { Field, Node, View } from "../src/client/metadata.js";
@@ -1830,4 +1831,79 @@ test("Discuss keeps a focused message, draft and earlier history during wakes an
   await vi.waitFor(() => expect(chatter.thread!.displayedIds()).toEqual([81, 83]));
   expect(draft.value).toBe("Send later");
   chatter.dispose();
+});
+
+/// (partial: the record form forwards its editor language to the chatter's activities card)
+test("RecordForm hands its editor language to the activities card, not the client language", async () => {
+  const previousLanguage = clientLanguage();
+  // The global client language stays English on purpose: an Indonesian due date can then only come from the
+  // form's `editorLocale.lang` forwarded through the chatter, never from `clientLanguage()`.
+  setClientLanguage("en_US");
+  try {
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const fields: Field[] = [{ name: "name", kind: "char", label: "Name", readonly: false, required: false, selection: null, relation: null, relationField: null }];
+    const formNodes: Node[] = [
+      {
+        kind: "root",
+        children: [
+          { kind: "sheet", children: [{ kind: "field", field: fields[0]!, label: "Name", widget: "char" }] },
+          { kind: "chatter", reloadOnPost: false, reloadOnAttachment: false, reloadOnActivity: false, reloadOnFollower: false, openAttachments: false, hasActivities: true },
+        ],
+      },
+    ];
+    const view: View = { type: "form", mode: "record", nodes: formNodes, fields };
+    const activityRow = {
+      id: 9, summary: "Follow up", note: "", date_deadline: tomorrow, state: "planned", can_write: true,
+      user_id: { id: 2, display_name: "Alice Adams" }, activity_type_id: { id: 4, display_name: "Call", icon: "phone" },
+    };
+    const rpc = new RpcClient(async (path) => {
+      if (String(path).endsWith("web_read")) return new Response(JSON.stringify([{ id: 42, name: "Partner 1" }]), { headers: { "Content-Type": "application/json" } });
+      if (String(path).endsWith("/mail.activity/web_search_read")) return new Response(JSON.stringify({ length: 1, records: [activityRow] }), { headers: { "Content-Type": "application/json" } });
+      if (String(path).endsWith("/mail.activity.type/web_search_read")) return new Response(JSON.stringify({ length: 1, records: [{ id: 4, name: "Call", summary: "Call", delay_count: 2, delay_unit: "days", default_user_id: null }] }), { headers: { "Content-Type": "application/json" } });
+      if (String(path).endsWith("/mail.store/store_fetch")) {
+        return new Response(
+          JSON.stringify({
+            store: answerPayload(10, { "res.partner": [], "mail.message": [] }),
+            topics: [
+              { topic: "schema", ok: true, data: JSON.parse(TEST_SCHEMA) },
+              { topic: "thread", ok: true, data: { thread: { model: "res.partner", id: 42, can_post: true }, messages: { model: "res.partner", id: 42, message_ids: [], has_more_before: false, has_more_after: false } } },
+            ],
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    }, () => {});
+
+    const state = new RecordState(rpc, "res.partner", fields, {});
+    await state.load(42);
+
+    const formElement = document.createElement("form");
+    const chatterHost = document.createElement("aside");
+    chatterHost.className = "record-form-chatter";
+    host.append(formElement, chatterHost);
+
+    const recordForm = new RecordForm({
+      form: formElement,
+      state,
+      view,
+      rpc,
+      context: {},
+      chatterHost,
+      editorLocale: { lang: "id_ID", tz: "UTC", date_format: "%m/%d/%Y", time_format: "%H:%M:%S" },
+      run: (fn) => fn(),
+      report: () => {},
+      openRecord: async () => {},
+      change: () => {},
+      button: () => {},
+    });
+    recordForm.render();
+    await flushAsync();
+
+    const due = chatterHost.querySelector(".erp-mail-activity-due")?.textContent;
+    expect(due).toBe("Besok");
+    recordForm.dispose();
+  } finally {
+    setClientLanguage(previousLanguage);
+  }
 });

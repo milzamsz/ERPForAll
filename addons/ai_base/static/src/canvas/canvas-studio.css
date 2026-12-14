@@ -21,10 +21,10 @@
 .canvas-studio .canvas-cards-grid { display: block; min-width: 0; min-height: 0; height: 100%; overflow-y: auto; }
 .canvas-studio .canvas-blank-state {
   display: grid; align-content: center; align-items: start; justify-content: stretch;
-  gap: 0; min-height: 100%; padding: clamp(24px, 6cqw, 80px);
+  gap: 0; min-height: 100%; padding: clamp(20px, 4cqw, 64px);
   background: var(--surface); border: 0; border-radius: 0; overflow: visible;
 }
-.canvas-blank-state h3 { margin: 0 0 10px; color: var(--text); font-size: clamp(24px, 4.5cqw, 38px); line-height: 1.13; letter-spacing: -0.04em; font-weight: 650; text-wrap: balance; }
+.canvas-blank-state h3 { margin: 0 0 10px; color: var(--text); font-size: clamp(23px, 4cqw, 32px); line-height: 1.13; letter-spacing: -0.04em; font-weight: 650; text-wrap: balance; }
 .canvas-blank-state > p { margin: 0 0 24px; font-size: 14px; line-height: 1.55; max-width: 50ch; }
 .canvas-studio .canvas-suggestion-list { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
 .canvas-studio .canvas-suggestion-chip {
@@ -38,10 +38,10 @@
 }
 .canvas-suggestion-chip:is([data-kind=document],[data-kind=slides]) > svg:first-child { color: var(--group-text); background: var(--group-bg); }
 .canvas-suggestion-chip:is([data-kind=checklist],[data-kind=flow]) > svg:first-child { color: var(--success); background: var(--success-bg); }
-.canvas-suggestion-chip > span { display: grid; gap: 3px; line-height: 1.3; }
+.canvas-suggestion-chip > span:not(.studio-preview) { display: grid; gap: 3px; line-height: 1.3; }
 .canvas-suggestion-chip > span > span { color: var(--text); font-weight: 600; }
 .canvas-suggestion-chip small { font-size: 12px; font-weight: 400; color: var(--muted); }
-.canvas-suggestion-chip > svg:last-child { width: 14px; color: var(--muted); }
+.canvas-suggestion-chip > svg:last-of-type { width: 14px; color: var(--muted); }
 .canvas-studio .canvas-suggestion-chip:hover { border-color: var(--selected-line); background: var(--surface-subtle); }
 .studio-index { display: none; min-width: 0; overflow-y: auto; background: var(--surface-subtle); border-inline-end: 1px solid var(--line); padding: 20px 8px; box-sizing: border-box; }
 .studio-index > h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 10px 12px; }
@@ -526,3 +526,64 @@
 }
 
 .studio-picker:has(option:only-child) { display: none; }
+
+/* Format thumbnails are decorative. No example values enter a report. */
+.studio-preview { display: none; }
+@container canvas-frame (min-width: 42rem) {
+  .canvas-studio .canvas-suggestion-list { gap: 14px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .canvas-studio .canvas-suggestion-chip {
+    grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto 1fr;
+    align-items: start; padding: 0 0 14px; overflow: hidden; gap: 12px 4px;
+  }
+  .canvas-suggestion-chip > svg:first-child { display: none; }
+  .canvas-suggestion-chip > svg:last-of-type { margin-inline-end: 10px; height: 18px; }
+  .canvas-suggestion-chip > span:not(.studio-preview) { padding-inline-start: 13px; }
+  .canvas-suggestion-chip .studio-preview {
+    grid-column: 1 / -1; grid-row: 1; display: flex; gap: 4px; height: clamp(76px, 12cqw, 124px);
+    width: 100%; align-items: center; justify-content: center; box-sizing: border-box;
+    color: var(--accent); background: var(--selected); border-bottom: 1px solid var(--line);
+  }
+  .studio-preview i { background: currentColor; border-radius: 2px; }
+  [data-kind=chart] .studio-preview { align-items: end; padding-bottom: 12%; }
+  [data-kind=chart] .studio-preview i { width: 6%; height: 32%; }
+  [data-kind=chart] i:nth-child(2) { height: 55%; opacity: .55; }
+  [data-kind=chart] i:nth-child(3) { height: 44%; }
+  [data-kind=chart] i:nth-child(4) { height: 72%; opacity: .55; }
+  [data-kind=chart] i:nth-child(5) { height: 65%; }
+  [data-kind=chart] i:nth-child(6) { height: 81%; }
+  [data-kind=document] .studio-preview, [data-kind=slides] .studio-preview {
+    flex-direction: column; background: var(--group-bg); color: var(--group-text);
+  }
+  [data-kind=document] i { height: 4%; width: 44%; opacity: .45; }
+  [data-kind=document] i:first-child { height: 8%; width: 26%; margin-inline-end: 18%; opacity: 1; margin-bottom: 3px; }
+  [data-kind=document] i:last-child { width: 31%; margin-inline-end: 13%; }
+  [data-kind=checklist] .studio-preview, [data-kind=flow] .studio-preview { background: var(--info-bg); color: var(--info); }
+  [data-kind=checklist] .studio-preview { display: grid; grid-template-columns: 10px 34%; align-content: center; gap: 7px; }
+  [data-kind=checklist] i:nth-child(odd) { height: 10px; }
+  [data-kind=checklist] i:nth-child(even) { height: 5px; opacity: .55; }
+  [data-kind=checklist] i:nth-child(5) { background: transparent; border: 1px solid currentColor; }
+  [data-kind=pivot] .studio-preview { display: grid; grid-template-columns: repeat(5, 9%); gap: 3px; align-content: center; }
+  [data-kind=pivot] i { height: clamp(11px, 1.9cqw, 18px); opacity: .25; }
+  [data-kind=pivot] i:nth-child(5n+1), [data-kind=pivot] i:nth-child(-n+5) { opacity: .68; }
+  [data-kind=pivot] i:first-child { opacity: 1; }
+  [data-kind=slides] .studio-preview { flex-flow: row; }
+  [data-kind=slides] i { width: 19%; height: 43%; background: var(--surface); border: 1px solid currentColor; }
+  [data-kind=slides] i:nth-child(2) { transform: translateY(-10%); background: currentColor; }
+  [data-kind=slides] i:nth-child(n+4), [data-kind=flow] i:last-child { display: none; }
+  [data-kind=flow] .studio-preview { gap: 0; }
+  [data-kind=flow] i:nth-child(odd) { width: 12%; aspect-ratio: 1; border-radius: 5px; }
+  [data-kind=flow] i:nth-child(even) { width: 10%; height: 2px; }
+  [data-kind=flow] i:nth-child(3) { transform: rotate(45deg); background: var(--surface); border: 2px solid currentColor; }
+  @media (prefers-reduced-motion: no-preference) {
+    .studio-preview i { transition: scale .2s ease; }
+    .canvas-suggestion-chip:is(:hover,:focus-visible) i { scale: 1.06; }
+  }
+}
+.canvas-studio .canvas-card-item { overflow-wrap: anywhere; }
+.canvas-studio :is(.canvas-card-actions,.canvas-view-switcher) { flex-wrap: wrap; }
+.canvas-studio :is(.canvas-card-actions,.canvas-view-switcher) button { min-height: 34px; white-space: normal; }
+.canvas-studio :is(table,input[type=number],.studio-count) { font-variant-numeric: tabular-nums; }
+.canvas-studio :is(.canvas-card-followups,.canvas-card-body) { min-width: 0; }
+@media (max-width: 640px) {
+  .canvas-studio :is(.canvas-card-actions,.canvas-view-switcher) button { min-height: 44px; }
+}

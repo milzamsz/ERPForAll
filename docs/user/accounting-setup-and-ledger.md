@@ -1,0 +1,79 @@
+---
+schema: 1
+id: user/accounting-setup-and-ledger
+title: "Accounting Setup, Chart of Accounts, and Manual Journal Entries"
+description: "Navigate the Accounting dashboard, configure your Chart of Accounts, journals, taxes, fiscal positions, payment terms, and fiscal periods, and post or reverse manual journal entries."
+audience: "functional"
+kind: "task"
+module: "account"
+version: "next"
+lang: "en"
+models: []
+rpc: []
+spec_ids: []
+---
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
+# Accounting Setup, Chart of Accounts, and Manual Journal Entries
+
+The **Accounting** application is organized around a journal-based double-entry ledger. Before issuing invoices or closing periods, verify your Chart of Accounts, journals, taxes, payment terms, and fiscal periods so every operational document posts cleanly to the right accounts.
+
+![The Accounting Dashboard groups daily work by journal—Customer Invoices, Vendor Bills, Bank, and Cash—with quick action buttons.](../assets/user-manual/accounting/dashboard.webp)
+
+<a id="before-starting"></a>
+## Prerequisites and Accounting Roles
+
+Assign accounting roles under **Settings → Users & Companies → Users**:
+
+* **Read-only (`Accounting Read-Only`)**: View posted journal entries, invoices, bills, and financial reports without modifying accounting data.
+* **Billing / Invoicing User**: Draft and post customer invoices, vendor bills, and payments.
+* **Accountant / Administrator**: Configure Chart of Accounts, journals, taxes, fiscal positions, fiscal periods, lock dates, controlling, budgets, fixed assets, and group consolidation.
+
+<a id="chart-of-accounts"></a>
+## Chart of Accounts and Account Tags
+
+1. Open **Accounting → More → Configuration → Chart of Accounts**.
+2. Review existing accounts by **Code**, **Account Name**, **Type** (Asset, Liability, Equity, Income, Expense, Off-Balance), and **Allow Reconciliation**.
+3. Enable **Allow Reconciliation** on receivable, payable, and outstanding payment/receipt clearing accounts so payments and credit notes can be matched against open items.
+4. Click **New** to add a custom account, assign its code, account type, currency (optional), and any **Account Tags** used for tax or cash-flow classification.
+
+![The Chart of Accounts defines every statutory ledger account, type classification, and reconciliation capability.](../assets/user-manual/accounting/chart-of-accounts.webp)
+
+<a id="journals-and-taxes"></a>
+## Journals, Taxes, Fiscal Positions, and Payment Terms
+
+Configure daily posting rules under **Accounting → More → Configuration**:
+
+* **Journals**: Maintain separate journals for **Sales** (Customer Invoices), **Purchases** (Vendor Bills), **Bank**, **Cash**, and **Miscellaneous** (manual accruals, depreciation, closing entries). Each journal defines its default debit/credit accounts, sequence prefix, and optional dedicated credit-note sequence.
+* **Taxes & Tax Groups**: Define sales and purchase taxes (percentage or fixed, price-included or price-excluded) together with tax repartition lines and tax accounts.
+* **Fiscal Positions**: Map default domestic taxes and accounts to export, tax-exempt, or regional equivalents automatically based on the customer or vendor's fiscal position or country.
+* **Payment Terms**: Configure due-date schedules such as *Immediate Payment*, *15 Days*, *30 Days*, *End of Following Month*, or split installments (for example, 30% upfront and 70% within 30 days).
+
+<a id="fiscal-periods-and-locks"></a>
+## Fiscal Periods and Lock Dates
+
+1. Open **Accounting → More → Configuration → Fiscal Periods** to verify open accounting periods for the current fiscal year.
+2. When month-end or year-end review finishes, close or lock completed periods (or set lock dates in **Accounting → More → Configuration → Settings**) to prevent backdated postings from altering audited financial statements.
+3. Only authorized Accounting Administrators can adjust lock dates or reopen a closed period if a statutory adjustment is required.
+
+<a id="manual-journal-entries"></a>
+## Posting and Reversing Manual Journal Entries
+
+Use manual journal entries for payroll accruals, prepayments, adjustments, or inter-account reclassifications:
+
+1. Open **Accounting → More → Accounting → Journal Entries** and click **New**.
+2. Fill the header: **Accounting Date**, **Journal** (typically *Miscellaneous Operations*), **Company**, and a descriptive **Reference** (for example, monthly rent accrual or adjustment memo).
+3. Under **Journal Items**, click **Add a line** for each debit and credit leg:
+   * Choose the **Account**, optional **Partner**, **Label**, and **Debit** or **Credit** amount (plus **Analytic Distribution** if Controlling is active).
+   * Confirm that total Debits equal total Credits so the entry is balanced.
+4. Click **Save**, review the generated lines, and click **Post**. ERPForAll assigns the final sequence number (such as `GEN/2026/11/0003`) and locks the entry from direct editing.
+5. **Reversing an Entry**: If a posted manual entry needs correction or an accrual must reverse in the next period, click **Reverse Entry**, enter the reversal date and reason, and confirm. ERPForAll posts a linked reversal entry (such as `GEN/2026/11/0004`) preserving a full audit trail.
+
+![A posted manual journal entry shows balanced debit and credit items, sequence number, and the Reverse Entry action.](../assets/user-manual/accounting/posted-journal-entry.webp)
+
+<a id="troubleshooting"></a>
+## Troubleshooting Common Setup Issues
+
+* **Entry Will Not Post (Unbalanced)**: Verify that the sum of Debit lines equals the sum of Credit lines to the exact currency precision before clicking **Post**.
+* **Missing Required Header Fields**: Ensure **Journal**, **Date**, and **Company** are selected before posting a new manual entry.
+* **Period Locked Error**: If ERPForAll refuses posting on an earlier date, either move the **Accounting Date** to the current open period or ask an Accounting Administrator to review **Fiscal Periods** and lock dates.

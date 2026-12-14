@@ -95,4 +95,10 @@
   <menuitem id="blacklist_menu" name="Blocked Addresses" parent="mailings_menu" action="blocked" groups="mass_mailing.group_marketer" sequence="40"/>
   <menuitem id="templates_menu" name="Templates" parent="mailings_menu" action="templates" groups="mass_mailing.group_marketer" sequence="50"/>
   <menuitem id="performance_menu" name="Performance" parent="mailings_menu" action="metrics" groups="mass_mailing.group_metrics" sequence="60"/>
+  <record id="campaigns_menu" model="ir.ui.menu"><field name="web_icon">lucide:send</field></record>
+  <record id="lists_menu" model="ir.ui.menu"><field name="web_icon">lucide:list</field></record>
+  <record id="contacts_menu" model="ir.ui.menu"><field name="web_icon">lucide:users</field></record>
+  <record id="blacklist_menu" model="ir.ui.menu"><field name="web_icon">lucide:shield</field></record>
+  <record id="templates_menu" model="ir.ui.menu"><field name="web_icon">lucide:file-text</field></record>
+  <record id="performance_menu" model="ir.ui.menu"><field name="web_icon">lucide:chart-column</field></record>
 </erp>

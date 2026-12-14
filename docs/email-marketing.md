@@ -8,6 +8,10 @@ Install Email Marketing and configure the company's outbound SMTP relay and the 
 2. In **Templates**, give the template a unique code beginning with `mailing.`. Use `{name}` for the recipient name. Add `{link}` where the campaign's tracked link should appear. Enter the destination once in **Link Tracker**. A short URL resolves to the saved HTTP or HTTPS address. The destination's UTM labels take precedence over the campaign's labels.
 3. In **Campaigns**, select the list, template and optional audience tag. A tag matches contacts on that list exactly. Set the date and time to send later, or leave it empty to queue the campaign immediately. **Queue Campaign** freezes the template and the audience criteria. The job checks consent and the company blacklist while selecting recipients and again before reserving each delivery for SMTP. Once the relay has accepted a message it cannot be recalled.
 
+## Compare campaigns by day
+
+Open **Email Marketing → Performance**. Use List for the source records, Pivot for totals, or Graph to compare trends. With `web_grid` installed, `mass_mailing_grid` adds **Period Grid**. Filter to one company and campaign, then compare the four read-only metrics across days. The [workspace guide](workspace.md#compare-periods) covers setup and permissions.
+
 **Performance** counts each recipient's first send, tracked open, click and unsubscribe for that campaign on the UTC day of the event. Sent means the relay accepted the email. An open records a request for the image in the HTML version. Image blocking, mail proxies and link scanners affect open and click counts. Individual recipient records also retain cumulative open and click counts. Every delivery includes a recipient-specific opt-out link. The recipient confirms the withdrawal for that list. Merely opening the confirmation page leaves consent intact.
 
 ## Subscribe through a website

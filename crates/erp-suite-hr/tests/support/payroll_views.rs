@@ -33,7 +33,9 @@ pub async fn check(db: &TestDb, orm: &Orm, modules: &[&str]) {
         .await
         .unwrap();
     drop(client);
-    let mut setup = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut setup = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let viewer = setup
         .env()
         .records("res.users")

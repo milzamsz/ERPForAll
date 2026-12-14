@@ -2,6 +2,8 @@
 import { button, el, errorMessage } from "./dom.js";
 import { icon, type IconName } from "./icons.js";
 import { ClientError, type RpcClient } from "./transport.js";
+import { clientLanguage, t as translateText } from "./translate.js";
+import "./chatter-activities-i18n.js";
 
 /** Options of the activities card and its header button in the chatter. */
 export interface ActivitiesOptions {
@@ -16,6 +18,10 @@ export interface ActivitiesOptions {
   readonly onLogged?: () => Promise<void>;
   /** Today, injectable for tests. */
   readonly now?: () => Date;
+  /** Translator of the host chatter; without one the client catalogs apply. */
+  readonly translate?: (text: string) => string | { toString(): string };
+  /** BCP-47 language of relative due dates, such as `id-ID`; defaults to the client's selected language. */
+  readonly locale?: string;
 }
 
 type State = "overdue" | "today" | "planned";
@@ -90,13 +96,20 @@ export function defaultDeadline(type: Pick<ActivityType, "delayCount" | "delayUn
   return isoDay(d);
 }
 
-/** Due date as relative text ("Tomorrow", "In 3 days", "2 days ago"). */
-export function relativeDay(value: string, today: Date): string {
+/** Due date as relative text ("Tomorrow", "In 3 days", "2 days ago") in the given language. */
+export function relativeDay(value: string, today: Date, locale = "en"): string {
   const day = parseDay(value);
   if (!day) return value;
   const base = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const diff = Math.round((day.getTime() - base.getTime()) / 86_400_000);
-  const rel = new Intl.RelativeTimeFormat("en", { numeric: "auto" }).format(diff, "day");
+  let format: Intl.RelativeTimeFormat;
+  try {
+    format = new Intl.RelativeTimeFormat(locale.replaceAll("_", "-"), { numeric: "auto" });
+  } catch {
+    // A language tag this runtime does not know must not stop the card; English stays readable.
+    format = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+  }
+  const rel = format.format(diff, "day");
   return rel.charAt(0).toUpperCase() + rel.slice(1);
 }
 
@@ -122,21 +135,27 @@ export class Activities {
   private opening = false;
   /** Set while a change runs: the row actions are disabled and a second one is refused. */
   private busy = false;
+  private readonly t: (text: string) => string;
+  private readonly locale: string;
   private readonly fail = (error: unknown): void => this.setError(errorMessage(error));
 
   constructor(private readonly o: ActivitiesOptions) {
+    const tr = o.translate;
+    // A host translator wins; otherwise the card follows the client catalogs, as the rest of the UI does.
+    this.t = tr ? (text) => String(tr(text)) : (text) => translateText(text);
+    this.locale = o.locale ?? clientLanguage();
     this.element = el("section", undefined, "erp-mail-activities");
-    this.element.setAttribute("aria-label", "Activities");
+    this.element.setAttribute("aria-label", this.t("Activities"));
     this.element.hidden = true;
     this.formHost.id = `erp-mail-activities-form-${++nextFormHost}`;
     this.element.append(this.status, this.list, this.formHost);
     this.button = el("button", undefined, "erp-mail-activities-button");
     this.button.type = "button";
     // A name from the start: the label can be hidden on a narrow column before the first load answers.
-    this.button.setAttribute("aria-label", "Activity");
+    this.button.setAttribute("aria-label", this.t("Activity"));
     this.button.setAttribute("aria-expanded", "false");
     this.button.setAttribute("aria-controls", this.formHost.id);
-    this.button.append(icon("clock"), el("span", "Activity"), this.countBadge);
+    this.button.append(icon("clock"), el("span", this.t("Activity")), this.countBadge);
     this.button.addEventListener("click", () => {
       if (this.formHost.childElementCount) this.closeForm();
       else this.openForm().catch(this.fail);
@@ -175,7 +194,7 @@ export class Activities {
     const alert = el("div", undefined, "erp-mail-activities-error");
     alert.setAttribute("role", "alert");
     alert.append(el("span", message));
-    if (retry) alert.append(button("Retry", retry, "erp-mail-retry"));
+    if (retry) alert.append(button(this.t("Retry"), retry, "erp-mail-retry"));
     this.status.append(alert);
     this.element.hidden = false;
   }
@@ -184,14 +203,15 @@ export class Activities {
     if (this.disposed) return;
     this.list.replaceChildren();
     this.countBadge.textContent = this.items.length ? String(this.items.length) : "";
-    this.button.setAttribute("aria-label", this.items.length ? `Activity: ${this.items.length}` : "Activity");
+    const activity = this.t("Activity");
+    this.button.setAttribute("aria-label", this.items.length ? `${activity}: ${this.items.length}` : activity);
     const today = this.today();
     for (const group of GROUPS) {
       const rows = this.items.filter((a) => a.state === group.state);
       if (!rows.length) continue;
       const section = el("div", undefined, `erp-mail-activity-group is-${group.state}`);
       section.dataset["state"] = group.state;
-      section.append(el("h3", `${group.title} (${rows.length})`, "erp-mail-activity-group-title"));
+      section.append(el("h3", `${this.t(group.title)} (${rows.length})`, "erp-mail-activity-group-title"));
       const ul = el("ul", undefined, "erp-mail-activity-rows");
       for (const a of rows) ul.append(this.row(a, today));
       section.append(ul);
@@ -206,8 +226,8 @@ export class Activities {
     const glyph = el("span", undefined, "erp-mail-activity-icon");
     glyph.append(icon(a.type && TYPE_ICONS[a.type.icon] ? TYPE_ICONS[a.type.icon]! : "list-todo"));
     const main = el("div", undefined, "erp-mail-activity-main");
-    main.append(el("div", a.summary || a.type?.name || "Activity", "erp-mail-activity-summary"));
-    const due = el("time", relativeDay(a.deadline, today), "erp-mail-activity-due");
+    main.append(el("div", a.summary || a.type?.name || this.t("Activity"), "erp-mail-activity-summary"));
+    const due = el("time", relativeDay(a.deadline, today, this.locale), "erp-mail-activity-due");
     due.title = a.deadline;
     due.dateTime = a.deadline;
     const meta = el("div", undefined, "erp-mail-activity-meta");
@@ -217,7 +237,7 @@ export class Activities {
     if (a.canWrite) {
       const actions = el("div", undefined, "erp-mail-activity-actions");
       actions.setAttribute("role", "group");
-      actions.setAttribute("aria-label", `Actions for ${a.summary || "activity"}`);
+      actions.setAttribute("aria-label", `${this.t("Activity actions")}: ${a.summary || this.t("Activity")}`);
       actions.append(
         this.iconButton("square-check-big", "Mark done", "done", () => this.openDone(li, a)),
         this.iconButton("notebook-pen", "Edit", "edit", () => this.openForm(a).catch(this.fail)),
@@ -229,8 +249,9 @@ export class Activities {
   }
 
   private iconButton(name: IconName, label: string, action: string, run: () => void): HTMLButtonElement {
+    const text = this.t(label);
     const b = el("button", undefined, "erp-mail-activity-action");
-    b.type = "button"; b.title = label; b.setAttribute("aria-label", label); b.dataset["action"] = action;
+    b.type = "button"; b.title = text; b.setAttribute("aria-label", text); b.dataset["action"] = action;
     b.append(icon(name));
     b.addEventListener("click", () => { if (!this.busy) run(); });
     return b;
@@ -291,13 +312,13 @@ export class Activities {
     this.button.setAttribute("aria-expanded", "false");
     row.querySelector(".erp-mail-activity-done")?.remove();
     const form = el("form", undefined, "erp-mail-activity-done");
-    form.setAttribute("aria-label", "Mark done");
+    form.setAttribute("aria-label", this.t("Mark done"));
     const field = el("textarea", undefined, "erp-mail-activity-feedback");
-    field.rows = 2; field.placeholder = "Feedback (optional, logged in the thread)"; field.setAttribute("aria-label", "Feedback");
-    const submit = el("button", "Done", "erp-mail-send");
+    field.rows = 2; field.placeholder = this.t("Feedback (optional, logged in the thread)"); field.setAttribute("aria-label", this.t("Feedback"));
+    const submit = el("button", this.t("Done"), "erp-mail-send");
     submit.type = "submit";
     const dismissForm = (): void => { form.remove(); row.querySelector<HTMLElement>('[data-action="done"]')?.focus(); };
-    const dismiss = button("Cancel", dismissForm, "erp-mail-discard");
+    const dismiss = button(this.t("Cancel"), dismissForm, "erp-mail-discard");
     form.addEventListener("keydown", (event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismissForm(); } });
     form.append(field, el("div", undefined, "erp-mail-activity-form-bar"));
     form.lastElementChild!.append(dismiss, submit);
@@ -384,7 +405,7 @@ export class Activities {
     const users = editing?.user && !loaded.some((u) => u.id === editing.user!.id) ? [editing.user, ...loaded] : loaded;
     const names = new Map(users.map((u) => [u.id, u.name]));
     const form = el("form", undefined, "erp-mail-activity-form");
-    form.setAttribute("aria-label", editing ? "Edit activity" : "Schedule an activity");
+    form.setAttribute("aria-label", this.t(editing ? "Edit activity" : "Schedule an activity"));
     const select = el("select", undefined, "erp-mail-activity-type");
     for (const t of types) { const op = el("option", t.name); op.value = String(t.id); select.append(op); }
     const due = el("input", undefined, "erp-mail-activity-date"); due.type = "date"; due.required = true;
@@ -397,7 +418,7 @@ export class Activities {
       who.value = String(keep);
     };
     fillWho(users, users[0]?.id ?? 0);
-    const find = el("input", undefined, "erp-mail-activity-user-search"); find.type = "search"; find.placeholder = "Search users"; find.setAttribute("aria-label", "Search users to assign");
+    const find = el("input", undefined, "erp-mail-activity-user-search"); find.type = "search"; find.placeholder = this.t("Search users"); find.setAttribute("aria-label", this.t("Search users to assign"));
     find.addEventListener("keydown", (event) => { if (event.key === "Enter") event.preventDefault(); });
     let searching = 0;
     find.addEventListener("input", () => {
@@ -430,22 +451,22 @@ export class Activities {
     due.addEventListener("input", () => { dueTouched = true; });
     who.addEventListener("change", () => { whoTouched = true; });
     // The search box sits in the assignee field so it gets the same styling and grouping.
-    const assignee = field("Assigned to", who);
+    const assignee = field(this.t("Assigned to"), who);
     assignee.append(find);
-    const note = el("textarea", undefined, "erp-mail-activity-note"); note.rows = 2; note.setAttribute("aria-label", "Note");
+    const note = el("textarea", undefined, "erp-mail-activity-note"); note.rows = 2; note.setAttribute("aria-label", this.t("Note"));
     if (editing) note.value = editing.note;
-    const submit = el("button", editing ? "Save" : "Schedule", "erp-mail-send"); submit.type = "submit";
+    const submit = el("button", this.t(editing ? "Save" : "Schedule activity"), "erp-mail-send"); submit.type = "submit";
     const bar = el("div", undefined, "erp-mail-activity-form-bar");
-    bar.append(button("Discard", () => this.closeForm(), "erp-mail-discard"), submit);
-    form.append(field("Activity type", select), field("Due date", due), field("Summary", summary), assignee, field("Note", note), bar);
+    bar.append(button(this.t("Discard"), () => this.closeForm(), "erp-mail-discard"), submit);
+    form.append(field(this.t("Activity type"), select), field(this.t("Due date"), due), field(this.t("Summary"), summary), assignee, field(this.t("Note"), note), bar);
     form.addEventListener("keydown", (event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); this.closeForm(); } });
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (!due.value) { this.setError("Choose a due date."); return; }
+      if (!due.value) { this.setError(this.t("Choose a due date.")); return; }
       // A select with no matching option reads as 0: refuse it instead of sending an id that is nobody's.
       const userId = Number(who.value), typeId = Number(select.value);
-      if (!Number.isSafeInteger(userId) || userId <= 0) { this.setError("Choose who the activity is assigned to."); return; }
-      if (!editing && (!Number.isSafeInteger(typeId) || typeId <= 0)) { this.setError("Choose an activity type."); return; }
+      if (!Number.isSafeInteger(userId) || userId <= 0) { this.setError(this.t("Choose who the activity is assigned to.")); return; }
+      if (!editing && (!Number.isSafeInteger(typeId) || typeId <= 0)) { this.setError(this.t("Choose an activity type.")); return; }
       this.setError(null);
       const vals: Record<string, unknown> = { summary: summary.value.trim() || null, date_deadline: due.value, user_id: userId, note: note.value.trim() || null };
       submit.disabled = true;

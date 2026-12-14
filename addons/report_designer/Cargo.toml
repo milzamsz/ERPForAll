@@ -1,0 +1,17 @@
+[package]
+name = "erp-addon-report_designer"
+description = "Versioned print layouts and receipt designer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+roxmltree.workspace = true
+sha2.workspace = true
+base64.workspace = true
+erp-sdk.workspace = true
+erp-addon-base.workspace = true
+
+[lints]
+workspace = true

@@ -6,9 +6,9 @@ import { readStoredMap } from "../src/client/map-view.js";
 const field = (name: string) => ({ model: "res.partner", name });
 const node = { kind: "map", latitude: field("lat"), longitude: field("lon") };
 const metadata = { type: "float", label: "Coordinate", required: false, readonly: false, relation: null, relation_field: null, selection: null };
-const read = (root = node) => describeViews({
+const read = (root: typeof node & { located?: ReturnType<typeof field> } = node) => describeViews({
   wire_major: 1, registry_version: "r", description_version: "d", model: "res.partner",
-  fields: { "res.partner": { lat: metadata, lon: metadata } }, notices: [],
+  fields: { "res.partner": { lat: metadata, lon: metadata, located: { ...metadata, type: "boolean" } } }, notices: [],
   views: [{ identity: { kind: "stored", id: 3 }, type: "map", schema_major: 1, renderer: "web.map", root: 0, nodes: [root] }]
 }, "res.partner", "r").views.get("map")!;
 
@@ -78,4 +78,16 @@ test("supports zoom in/out, layer switching to OpenStreetMap Standard, pin popup
 test("missing and duplicate coordinate field handles fail during admission", () => {
   expect(() => read({ ...node, latitude: field("private") })).toThrow();
   expect(() => read({ ...node, latitude: field("lon") })).toThrow("Invalid map coordinate fields");
+});
+
+test("a location flag filters before the cap without changing the list search or excluding zero", async () => {
+  const domain = ["|", ["customer_rank", ">", 0], ["supplier_rank", ">", 0]];
+  const call = vi.fn(async () => ({ length: 1, records: [{ id: 7, display_name: "Port", lat: 0, lon: 0 }] }));
+  const map = await readStoredMap({ call }, "res.partner", read({ ...node, located: field("located") }), domain, {});
+  expect(domain).toHaveLength(3);
+  expect(call).toHaveBeenCalledWith("res.partner", "web_search_read", expect.objectContaining({
+    domain: [...domain, ["located", "=", true]], limit: 80,
+  }));
+  expect(map.querySelector('.stored-map-pin[data-record-id="7"]')).not.toBeNull();
+  expect(() => read({ ...node, located: field("lat") })).toThrow("Invalid map location flag");
 });

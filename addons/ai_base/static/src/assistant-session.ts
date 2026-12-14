@@ -1,8 +1,11 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import type { ScreenAction } from "@erpforall/client";
 import { conversationHistory, locateSubmission, type RpcLike } from "./session-contract.js";
 import { operations, type Operation } from "./operations.js";
 
+type Choice = Pick<ScreenAction, "id" | "token">;
 export interface AssistantMessage {
+  readonly proposal?: Choice;
   readonly operations?: readonly Operation[];
   readonly role: "user" | "assistant";
   readonly text: string;
@@ -27,7 +30,7 @@ export interface AssistantSession {
   resume(id: number): Promise<void>;
   startNew(): void;
   resumeOperation(approval: number): Promise<Operation>;
-  send(prompt: string, providerText?: string): Promise<void>;
+  send(prompt: string, providerText?: string, choices?: readonly Choice[]): Promise<void>;
   subscribe(changed: () => void): () => void;
   subscribeDraft(changed: (text: string) => void): () => void;
   readDock(): DockState;
@@ -257,7 +260,7 @@ export function assistantSession(rpcKey: object, company: number, token: string,
       }
       if (draftChanged) for (const notify of draftSubscribers) notify(dock.draft);
     },
-    async send(value, providerText) {
+    async send(value, providerText, choices) {
       const prompt = value.trim();
       if (!prompt || pending || loading || ended || !token || !Number.isSafeInteger(company) || company <= 0) return;
       pending = new AbortController();
@@ -281,6 +284,7 @@ export function assistantSession(rpcKey: object, company: number, token: string,
       let reply: AssistantMessage;
       const text = providerText ?? prompt;
       const durable = Boolean(policy.savedSessions && options.userId);
+      const offered = durable ? choices ?? [] : [];
       let requestId = (conversationId || ((policy.savedSessions || !history.length) && options.userId)) ? crypto.randomUUID().toString() : undefined;
       if (durable && requestId) {
         if (retryText === text && submission) requestId = submission;
@@ -293,6 +297,7 @@ export function assistantSession(rpcKey: object, company: number, token: string,
           method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store",
           headers: { "Content-Type": "application/json", "X-CSRF-Token": token },
           body: JSON.stringify({ message: text, company_id: company,
+            ...(offered.length && { screen_actions: offered.map(choice => choice.id) }),
             ...(conversationId ? {session_id:conversationId} : {history:policy.savedSessions ? [] : history}),
             ...(requestId && {request_id:requestId}) }), signal: pending.signal,
         });
@@ -302,6 +307,8 @@ export function assistantSession(rpcKey: object, company: number, token: string,
           throw new Error(reason ? reason[0]!.toUpperCase() + reason.slice(1) : "The assistant could not return a reply.");
         }
         if (!record(data) || typeof data["text"] !== "string" || !data["text"].trim()) throw new Error("The provider returned an empty or invalid reply.");
+        const proposal = offered.find(choice => choice.id === data["screen_action"]);
+        if (data["screen_action"] !== undefined && !proposal) throw new Error("Unavailable screen action.");
         const canvases = data["canvases"];
         if (canvases !== undefined && (!Array.isArray(canvases) || !canvases.length || canvases.length > 12 ||
             !canvases.every(value => record(value) && typeof value["canvas_type"] === "string"))) {
@@ -314,7 +321,7 @@ export function assistantSession(rpcKey: object, company: number, token: string,
           if (!ended) { conversationId = id; save("conversation",id); }
         }
         if (durable && !ended) { submission = retryText = undefined; save("submission", null); }
-        reply = { role: "assistant", text: data["text"], state: "ready", ...(Array.isArray(canvases) ? {canvases} : {canvas:data["canvas"]}),
+        reply = { role: "assistant", text: data["text"], state: "ready", ...(proposal && { proposal }), ...(Array.isArray(canvases) ? {canvases} : {canvas:data["canvas"]}),
           ...(data["operations"] !== undefined && {operations:operations(data["operations"])}) };
       } catch (error) {
         reply = { role: "assistant", state: "error", text: error instanceof TypeError ? "Connection lost. The provider may already have processed this question."

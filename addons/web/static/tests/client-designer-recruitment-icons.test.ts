@@ -1,0 +1,39 @@
+/*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { expect, test } from "vitest";
+import { knownMenuIcon, menuIcon } from "../src/client/icons.js";
+
+const read = (file: string) => readFileSync(resolve(process.cwd(), "../addons", file), "utf8");
+function xml(file: string) {
+  const view = new DOMParser().parseFromString(read(file), "application/xml");
+  expect(view.querySelector("parsererror")).toBeNull();
+  return view;
+}
+
+test.each([
+  ["hr_recruitment", "menus"],
+  ["report_designer", "designer"],
+  ["view_editor", "designer"],
+])("%s has its own app tile in the base asset bundle", (addon, file) => {
+  const view = xml(`${addon}/views/${file}.xml`);
+  const value = view.querySelector("menuitem:not([parent])")!.getAttribute("web_icon");
+  const path = `static/description/icons/${addon}.svg`;
+  expect(value).toBe("base," + path);
+  expect(menuIcon(value).getAttribute("src")).toBe("/base/" + path);
+  expect(JSON.parse(read("base/static/dist/manifest.json")).static_files).toContain(path);
+  expect(xml("base/" + path).documentElement.localName).toBe("svg");
+});
+
+test("each Recruitment submenu declares a distinct, shipped glyph", () => {
+  const view = xml("hr_recruitment/views/menus.xml");
+  const menus = [...view.querySelectorAll("menuitem[parent]")];
+  expect(menus.length).toBeGreaterThanOrEqual(4);
+  const icons = menus.map(menu => {
+    const id = menu.getAttribute("id");
+    const field = view.querySelector(`record[model="ir.ui.menu"][id="${id}"] > field[name="web_icon"]`);
+    return knownMenuIcon(field?.textContent);
+  });
+  expect(icons).not.toContain(null);
+  expect(new Set(icons).size).toBe(menus.length);
+});

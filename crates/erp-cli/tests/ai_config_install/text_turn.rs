@@ -90,7 +90,7 @@ fn browser_text_turn_requires_csrf_and_budget_then_returns_metered_provider_text
         assert_eq!(
             status,
             json!({"available":true, "history":{"turns":32,"bytes":262144,"message_bytes":4096,
-            "saved_sessions":true,"workspace_action_id":workspace}})
+            "saved_sessions":true,"screen_actions":true,"workspace_action_id":workspace}})
         );
         assert_eq!(invoke("POST", turn, None, None).status, 403);
         assert_eq!(

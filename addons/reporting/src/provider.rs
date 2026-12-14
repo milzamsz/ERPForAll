@@ -74,11 +74,17 @@ pub struct ReportCx<'a> {
     env: Env,
     tx: &'a mut Transaction,
     bounds: Bounds,
+    pub(crate) rollups: std::collections::BTreeMap<usize, crate::definition::rollup::Node>,
 }
 
 impl<'a> ReportCx<'a> {
     pub(crate) fn new(env: Env, tx: &'a mut Transaction, bounds: Bounds) -> Self {
-        Self { env, tx, bounds }
+        Self {
+            env,
+            tx,
+            bounds,
+            rollups: Default::default(),
+        }
     }
     /// The caller's environment.
     pub fn env(&self) -> &Env {

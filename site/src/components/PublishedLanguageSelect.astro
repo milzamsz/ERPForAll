@@ -1,0 +1,10 @@
+---
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import LanguageSelect from '@astrojs/starlight/components/LanguageSelect.astro';
+import { publishedDocSlugs } from '../published-docs';
+
+const { id, locale } = Astro.locals.starlightRoute;
+const otherLocale = locale === 'en' ? 'id' : 'en';
+const hasTranslation = locale && publishedDocSlugs.has(otherLocale + id.slice(locale.length));
+---
+{hasTranslation && <LanguageSelect />}

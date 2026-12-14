@@ -158,7 +158,7 @@ impl Fixture {
     }
 
     async fn user(&self) -> i64 {
-        let mut tx = self.h.begin().await.unwrap();
+        let mut tx = self.h.begin_audited().await.unwrap();
         let uid = create(
             &mut tx,
             "res.users",

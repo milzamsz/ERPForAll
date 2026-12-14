@@ -40,4 +40,5 @@
     <field name="params" eval="{'report': ref('report_deferrals')}"/>
   </record>
   <menuitem id="menu_deferrals" name="Deferral Balances" parent="menu_account_reporting" action="action_deferrals" groups="account.group_account_readonly" sequence="65"/>
+  <record id="menu_deferrals" model="ir.ui.menu"><field name="web_icon">lucide:calendar-days</field></record>
 </erp>

@@ -1246,6 +1246,7 @@ async fn spec_sec_032_light_onchange_keeps_the_default_groups() {
 
 async fn users_harness(policy: FieldPolicy) -> Harness {
     let h = Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON])
+        .identify_transactions()
         .with_decls([erp_data::ir_model_data_decl()])
         .policy(policy.clone())
         .build()
@@ -1470,6 +1471,7 @@ impl TestRules for DemoIsRestricted {
 #[tokio::test]
 async fn spec_rel_060_users_and_groups_refuse_sudo_commands() {
     let h = Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON])
+        .identify_transactions()
         .with_decls([erp_data::ir_model_data_decl()])
         .rules(DemoIsRestricted)
         .build()
@@ -1602,10 +1604,13 @@ fn vmap(pairs: &[(&str, Value)]) -> erp_sdk::ValueMap {
 }
 
 /// A prefetch chunk smaller than the batches below, so a statement per chunk would show.
-const CHUNK: usize = 50;
+// Eight chunks exercise each of the five bulk calls in one transaction. Leave room
+// for their membership and policy events under the 512-event audit row limit.
+const CHUNK: usize = 8;
 
 async fn chunked_harness() -> Harness {
     Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON])
+        .identify_transactions()
         .with_decls([erp_data::ir_model_data_decl()])
         .config(erp_orm::OrmConfig {
             prefetch_chunk: CHUNK,

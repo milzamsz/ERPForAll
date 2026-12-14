@@ -37,7 +37,9 @@ async fn seed(client: &tokio_postgres::Client, orm: &Orm) -> Seed {
     let group_user = xid(client, "base", "group_user").await;
     let group_project_user = xid(client, "project", "group_project_user").await;
     let group_project_manager = xid(client, "project", "group_project_manager").await;
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let foreign_company = other_company(&mut tx, company, "Other Company").await;
     let own_project = create(
         &mut tx,
@@ -792,7 +794,9 @@ fn a_project_move_takes_the_tasks_its_manager_cannot_see() {
         // As the superuser: the manager works in both companies; the project of the main
         // company gets a plain, a hidden, an archived and a hidden archived task; a restriction
         // row hides the two hidden ones from everyone but the superuser.
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         records(&tx, "res.users", seed.manager)
             .write(
                 &mut tx,
@@ -935,7 +939,9 @@ fn a_role_that_creates_projects_but_cannot_edit_them_adds_the_first_task_inline(
         let seed = seed(&client, &installed).await;
         let company = xid(&client, "base", "main_company").await;
         let group_user = xid(&client, "base", "group_user").await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let creators = create(&mut tx, "res.groups", named("Project Creators")).await;
         // a second role that also updates tasks, never projects
         let linkers = create(&mut tx, "res.groups", named("Project Linkers")).await;
@@ -1200,7 +1206,9 @@ fn a_create_grant_that_needs_a_kickoff_task_is_decided_with_the_first_tasks() {
         seed(&client, &installed).await;
         let company = xid(&client, "base", "main_company").await;
         let group_user = xid(&client, "base", "group_user").await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let group = create(&mut tx, "res.groups", named("Kickoff Creators")).await;
         let mut rows = Vec::new();
         for (label, model, operation, domain) in [

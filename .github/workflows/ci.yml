@@ -87,6 +87,9 @@ jobs:
           bash -n scripts/build-release-candidate.sh
           bash -n scripts/publish-release-candidate.sh
           python3 -I scripts/test-rc-release-gate.py
+          bash -n scripts/install-docker.sh
+          bash scripts/test-install-modes.sh
+          python3 -I scripts/test-setup.py
           if [ -f scripts/test-install-profile.sh ]; then
             for script in scripts/install.sh scripts/install-profile.sh scripts/test-install-profile.sh; do
               bash -n "$script"

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Customer and Vendor Maps"
+category = "Hidden"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+author = "ERPForAll"
+depends = ["base", "account", "web_map"]
+auto_install = true
+data = ["views/views.xml"]

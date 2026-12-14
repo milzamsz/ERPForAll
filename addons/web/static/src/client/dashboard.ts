@@ -1,5 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import type { Field } from "./metadata.js";
+import { dashboardLayout } from "./dashboard-layout.js";
 import { ClientError } from "./transport.js";
 import { button, el, errorMessage } from "./dom.js";
 import { icon, type IconName } from "./icons.js";
@@ -146,6 +147,7 @@ export function dashboardMetricIcon(item: DashboardMetric): IconName {
 
 export function mountDashboard(options: {
   config: DashboardConfig;
+  layoutKey?: string | undefined;
   read: (domain: unknown[], period: string) => Promise<unknown>;
   apply: (name: string, domain: unknown[]) => void;
   selected: (name: string) => boolean;
@@ -199,6 +201,11 @@ export function mountDashboard(options: {
     }
     return { item, cell, value, change };
   });
+  if (options.layoutKey && handles.length > 1) {
+    controls.append(dashboardLayout(cells, handles.map(({ item, cell }) => ({
+      id: item.name, label: item.label, node: cell,
+    })), options.layoutKey));
+  }
   let generation = 0,
     disposed = false,
     period = "",

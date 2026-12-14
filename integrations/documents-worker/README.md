@@ -1,5 +1,7 @@
 # Documents worker
 
+Choosing **Documents** in [Advanced setup](../../docs/install.md#choose-your-starting-applications) installs the ERP addon. Provision this separate worker for the PDF and OCR operations that require it. Follow the [Documents and Sign guide](../../docs/documents-and-sign.md) to verify the workflow with a sample file.
+
 This executable runs the Documents addon's PDF operations and OCR outside the
 server process. It reads local job files and local model files. Provision model
 files before starting the server. Give the worker a private job directory and

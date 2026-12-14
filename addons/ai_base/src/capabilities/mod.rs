@@ -32,6 +32,10 @@ const BUILTINS: &[(&str, &str)] = &[
     ("aggregate_records", "Group and total readable records."),
     ("render_canvas", "Render a report or chart."),
     (
+        "suggest_screen_action",
+        "Suggest an available screen control for the user to activate.",
+    ),
+    (
         "repeat_previous_read",
         "Refresh the previous authorized query.",
     ),

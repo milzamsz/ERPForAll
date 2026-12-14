@@ -1,0 +1,3 @@
+id,name,model_id/id,group_id/id,operation,domain
+design_admin,Manage view layouts,model_view_editor_revision,base.group_system,cr,"[('company_id', '=', company_id)]"
+design_author,Design view layouts,model_view_editor_revision,view_editor.group_designer,cr,"[('company_id', '=', company_id)]"
