@@ -570,6 +570,19 @@ async fn deny_foreign(
             &format!("{role}: read of the other company's moves"),
             secret,
         );
+        // the posted invoice alone: an allowed document must not hide behind the draft
+        let r = w
+            .rpc(
+                uid,
+                "account.move/read",
+                json!({"ids": [foreign.inv], "fields": ["name", "ref"]}),
+            )
+            .await;
+        refused(
+            &r,
+            &format!("{role}: read of the other company's posted move alone"),
+            secret,
+        );
         let r = w
             .rpc(
                 uid,
@@ -701,6 +714,20 @@ async fn deny_foreign(
             )
             .await;
         let what = format!("{role}: export of the other company's moves");
+        if exports {
+            refused(&r, &what, secret);
+        } else {
+            refused_as(&r, &what, secret, USER_ERROR);
+        }
+        // the posted invoice alone: an allowed document must not hide behind the draft
+        let r = w
+            .rpc(
+                uid,
+                "account.move/export_data",
+                json!({"ids": [foreign.inv], "fields_to_export": ["name", "ref"]}),
+            )
+            .await;
+        let what = format!("{role}: export of the other company's posted move alone");
         if exports {
             refused(&r, &what, secret);
         } else {
