@@ -51,6 +51,9 @@ mod screens;
 #[path = "sale_order/delivery.rs"]
 mod delivery;
 
+#[path = "sale_order/golden.rs"]
+mod golden;
+
 fn system(db: &TestDb) -> ModuleSystem {
     system_with_stock(db, false)
 }
