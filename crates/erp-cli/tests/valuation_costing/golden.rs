@@ -23,12 +23,20 @@ async fn example(product: fn(&Prods) -> i64, label: &str) {
         sorted(vec![(w.asset, dec("1000000")), (w.grni, dec("-1000000"))]),
         "{label}: receipt journal"
     );
-    assert_eq!(pool(&mut tx, item).await, (dec("10"), dec("1000000")), "{label}");
+    assert_eq!(
+        pool(&mut tx, item).await,
+        (dec("10"), dec("1000000")),
+        "{label}"
+    );
     assert_eq!(gl(&mut tx, w.asset).await, dec("1000000"), "{label}");
 
     // bill 8 of the 10: the clearing account keeps the 2 unbilled units as an open item
     bill(&mut tx, &w, order, "8").await;
-    assert_eq!(gl(&mut tx, w.grni).await, dec("-200000"), "{label}: GRNI after the bill");
+    assert_eq!(
+        gl(&mut tx, w.grni).await,
+        dec("-200000"),
+        "{label}: GRNI after the bill"
+    );
 
     // ship 4: cost of goods sold at the cost of the units that leave
     ship(&mut tx, &w, item, "4").await;
@@ -37,8 +45,16 @@ async fn example(product: fn(&Prods) -> i64, label: &str) {
         sorted(vec![(w.asset, dec("-400000")), (w.cogs, dec("400000"))]),
         "{label}: delivery journal"
     );
-    assert_eq!(gl(&mut tx, w.asset).await, dec("600000"), "{label}: asset after shipping");
-    assert_eq!(pool(&mut tx, item).await, (dec("6"), dec("600000")), "{label}");
+    assert_eq!(
+        gl(&mut tx, w.asset).await,
+        dec("600000"),
+        "{label}: asset after shipping"
+    );
+    assert_eq!(
+        pool(&mut tx, item).await,
+        (dec("6"), dec("600000")),
+        "{label}"
+    );
 
     // the customer sends one unit back: it re-enters at the cost it left with
     let deliveries = tx
@@ -56,11 +72,31 @@ async fn example(product: fn(&Prods) -> i64, label: &str) {
         sorted(vec![(w.asset, dec("100000")), (w.cogs, dec("-100000"))]),
         "{label}: return journal"
     );
-    assert_eq!(gl(&mut tx, w.asset).await, dec("700000"), "{label}: asset after the return");
-    assert_eq!(gl(&mut tx, w.cogs).await, dec("300000"), "{label}: cost of goods sold");
-    assert_eq!(gl(&mut tx, w.grni).await, dec("-200000"), "{label}: open GRNI is unchanged");
-    assert_eq!(pool(&mut tx, item).await, (dec("7"), dec("700000")), "{label}");
-    assert_eq!(unbalanced_entries(&mut tx).await, 0, "{label}: every entry balances");
+    assert_eq!(
+        gl(&mut tx, w.asset).await,
+        dec("700000"),
+        "{label}: asset after the return"
+    );
+    assert_eq!(
+        gl(&mut tx, w.cogs).await,
+        dec("300000"),
+        "{label}: cost of goods sold"
+    );
+    assert_eq!(
+        gl(&mut tx, w.grni).await,
+        dec("-200000"),
+        "{label}: open GRNI is unchanged"
+    );
+    assert_eq!(
+        pool(&mut tx, item).await,
+        (dec("7"), dec("700000")),
+        "{label}"
+    );
+    assert_eq!(
+        unbalanced_entries(&mut tx).await,
+        0,
+        "{label}: every entry balances"
+    );
     tx.commit().await.unwrap();
     drop(tx);
     w.db.cleanup().await.unwrap();

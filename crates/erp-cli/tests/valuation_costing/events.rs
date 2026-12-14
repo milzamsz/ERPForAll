@@ -194,7 +194,7 @@ async fn landed_cost(w: &W, picking_id: i64, amount: &str) -> i64 {
     tx.commit().await.unwrap();
     drop(tx);
     let id = document.ids()[0];
-    let mut read = su(&w).await;
+    let mut read = su(w).await;
     let requests: Vec<i64> = read
         .query(
             "SELECT id FROM stock_cost_adjustment WHERE landed_document_id=$1 ORDER BY id",
@@ -402,7 +402,15 @@ fn transfer_between_warehouses_of_one_pool_posts_nothing() {
             .get(0);
         let entries = inventory_entries(&mut tx, &w).await;
         let rows = distributions(&mut tx, w.p.avg, "receipt").await;
-        let id = transfer(&mut tx, &w, "internal", w.p.avg, "3", Some((jakarta, surabaya))).await;
+        let id = transfer(
+            &mut tx,
+            &w,
+            "internal",
+            w.p.avg,
+            "3",
+            Some((jakarta, surabaya)),
+        )
+        .await;
         validate(&mut tx, id).await.unwrap();
         assert_eq!(pool(&mut tx, w.p.avg).await, (dec("10"), dec("1000000")));
         assert_eq!(inventory_entries(&mut tx, &w).await, entries);
@@ -574,16 +582,9 @@ fn standard_revaluation_is_refused_for_every_other_method() {
     run(|| async {
         let w = setup(Opts::STANDARD).await;
         for product in [w.p.avg, w.p.fifo, w.p.spec, w.p.per] {
-            let id = prepare_adjustment(
-                &w,
-                w.a,
-                product,
-                "standard_revaluation",
-                "5",
-                w.today,
-                None,
-            )
-            .await;
+            let id =
+                prepare_adjustment(&w, w.a, product, "standard_revaluation", "5", w.today, None)
+                    .await;
             let error = approve_adjustment(&w, w.b, id).await;
             refused(error, "requires the Standard costing method");
         }

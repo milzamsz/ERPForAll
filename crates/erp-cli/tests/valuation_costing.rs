@@ -32,12 +32,12 @@ use erp_testkit::{TemplateDb, TestDb};
 #[path = "support/accounting.rs"]
 mod bill_books;
 
-#[path = "valuation_costing/golden.rs"]
-mod golden;
-#[path = "valuation_costing/events.rs"]
-mod events;
 #[path = "valuation_costing/controls.rs"]
 mod controls;
+#[path = "valuation_costing/events.rs"]
+mod events;
+#[path = "valuation_costing/golden.rs"]
+mod golden;
 
 // ----------------------------------------------------------------------------------------------
 // harness
@@ -91,10 +91,9 @@ async fn installed() -> (TestDb, Orm) {
         .pool_size(8)
         .clone_or_init(move |pool| async move {
             let system = system_for_pool(pool);
-            let init =
-                Box::pin(system.initialize(InitOptions::new().with_skip_auto_install(true)))
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let init = Box::pin(system.initialize(InitOptions::new().with_skip_auto_install(true)))
+                .await
+                .map_err(|e| e.to_string())?;
             if !init.post_commit.is_clean() {
                 return Err(format!("initialize: {:?}", init.post_commit));
             }
@@ -207,7 +206,6 @@ pub(crate) struct W {
     pub today: Date,
     pub unit: i64,
     pub vendor: i64,
-    pub customer: i64,
     pub asset: i64,
     pub grni: i64,
     pub cogs: i64,
@@ -341,7 +339,6 @@ pub(crate) async fn setup(o: Opts) -> W {
         today,
         unit,
         vendor: books.vendor,
-        customer: books.customer,
         asset,
         grni,
         cogs,
@@ -509,7 +506,11 @@ pub(crate) async fn prepare_adjustment(
 pub(crate) async fn approve_adjustment(w: &W, who: UserId, id: i64) -> erp_sdk::Result<()> {
     let mut tx = w.orm.begin(who).await.unwrap();
     let env = tx.env().with_company(w.company).unwrap();
-    let record = env.records("stock.cost.adjustment").unwrap().browse([id]).unwrap();
+    let record = env
+        .records("stock.cost.adjustment")
+        .unwrap()
+        .browse([id])
+        .unwrap();
     match record.call::<(), ()>(&mut tx, "action_approve", ()).await {
         Ok(()) => {
             tx.commit().await.unwrap();
@@ -553,10 +554,7 @@ pub(crate) async fn purchase(
         .env()
         .with_company(w.company)
         .unwrap()
-        .with_context([(
-            "allowed_company_ids",
-            Value::list([Value::Int(w.company)]),
-        )]);
+        .with_context([("allowed_company_ids", Value::list([Value::Int(w.company)]))]);
     let order = env
         .records("purchase.order")
         .unwrap()
@@ -612,11 +610,12 @@ pub(crate) async fn bill(tx: &mut Transaction, w: &W, order: i64, qty: &str) -> 
         .env()
         .with_company(w.company)
         .unwrap()
-        .with_context([(
-            "allowed_company_ids",
-            Value::list([Value::Int(w.company)]),
-        )]);
-    let po = env.records("purchase.order").unwrap().browse([order]).unwrap();
+        .with_context([("allowed_company_ids", Value::list([Value::Int(w.company)]))]);
+    let po = env
+        .records("purchase.order")
+        .unwrap()
+        .browse([order])
+        .unwrap();
     let Value::Json(action) = po
         .call::<(), Value>(tx, "action_create_vendor_bill", ())
         .await
@@ -643,7 +642,11 @@ pub(crate) async fn bill(tx: &mut Transaction, w: &W, order: i64, qty: &str) -> 
         )
         .await
         .unwrap();
-    let moves = env.records("account.move").unwrap().browse([bill_id]).unwrap();
+    let moves = env
+        .records("account.move")
+        .unwrap()
+        .browse([bill_id])
+        .unwrap();
     moves
         .write(
             tx,
@@ -719,24 +722,16 @@ pub(crate) async fn transfer(
         .call::<(), ()>(tx, "action_confirm", ())
         .await
         .unwrap();
-    record.call::<(), ()>(tx, "action_assign", ()).await.unwrap();
+    record
+        .call::<(), ()>(tx, "action_assign", ())
+        .await
+        .unwrap();
     picking_id
 }
 
 /// Ship `qty` units to the customer location and validate the delivery.
 pub(crate) async fn ship(tx: &mut Transaction, w: &W, product: i64, qty: &str) -> i64 {
     let id = transfer(tx, w, "outgoing", product, qty, None).await;
-    validate(tx, id).await.unwrap();
-    id
-}
-
-/// A return of the whole done transfer `original`, validated; returns the return transfer.
-pub(crate) async fn return_all(tx: &mut Transaction, original: i64) -> i64 {
-    let id = return_draft(tx, original).await;
-    picking(tx, id)
-        .call::<(), ()>(tx, "action_return_all", ())
-        .await
-        .unwrap();
     validate(tx, id).await.unwrap();
     id
 }

@@ -16,7 +16,11 @@ fn roles_are_held_to_their_access_on_books_and_adjustments() {
         // the clerk reads no ledger table and creates no book
         let mut tx = w.orm.begin(w.clerk).await.unwrap();
         let env = tx.env().with_company(w.company).unwrap();
-        for model in ["stock.cost.distribution", "stock.cost.pool", "stock.posting.book"] {
+        for model in [
+            "stock.cost.distribution",
+            "stock.cost.pool",
+            "stock.posting.book",
+        ] {
             let error = env
                 .records(model)
                 .unwrap()
