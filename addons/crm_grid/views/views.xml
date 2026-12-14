@@ -1,0 +1,22 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="quota_grid" model="ir.ui.view">
+    <field name="name">crm.quota.grid</field>
+    <field name="model">crm.quota</field>
+    <field name="arch" type="xml">
+      <grid row="user_id" scope="company_id" period="month" measure="amount" unit="currency_id" edit="0"/>
+    </field>
+  </record>
+  <record id="quota_list_view" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="crm.quota_window"/>
+    <field name="view_id" ref="crm.quota_list"/>
+    <field name="view_mode">list</field>
+    <field name="sequence" eval="10"/>
+  </record>
+  <record id="quota_grid_view" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="crm.quota_window"/>
+    <field name="view_id" ref="quota_grid"/>
+    <field name="view_mode">grid</field>
+    <field name="sequence" eval="20"/>
+  </record>
+</erp>

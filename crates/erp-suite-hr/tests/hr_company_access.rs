@@ -155,7 +155,9 @@ async fn seed(db: &TestDb, orm: &Orm) -> Seed {
     let own_company = base_xid(db, "main_company").await;
     let user_group = base_xid(db, "group_user").await;
     let admin_group = base_xid(db, "group_system").await;
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let companies = tx.env().records("res.company").unwrap();
     let currency = companies
         .browse([own_company])

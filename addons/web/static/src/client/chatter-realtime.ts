@@ -2,8 +2,10 @@
 import { ClientError } from "./transport.js";
 import type { ThreadRef } from "@erpforall/mail-store";
 
-/** The socket carries invalidations. Only the existing permitted mail.store read populates the UI. */
-export function watchChatterThread(ref: ThreadRef, policy: { company: number; csrf: string; retry: readonly [number, number] }, refresh: () => Promise<void>, report: (error: unknown) => void,
+/** The socket carries invalidations. Only the existing permitted mail.store read populates the UI. The subscription
+ *  names the active company and, in `companies`, every company the page reads with, so a record of another selected
+ *  company gets its updates as the page shows it. */
+export function watchChatterThread(ref: ThreadRef, policy: { company: number; companies?: readonly number[]; csrf: string; retry: readonly [number, number] }, refresh: () => Promise<void>, report: (error: unknown) => void,
   connect: (url: string) => WebSocket = url => new WebSocket(url)): () => void {
   let closed = false;
   let busy = false;
@@ -31,7 +33,7 @@ export function watchChatterThread(ref: ThreadRef, policy: { company: number; cs
     catch (error) { report(error); return; }
     const current = socket;
     current.addEventListener("open", () => {
-      if (!closed) current.send(JSON.stringify({type:"subscribe", model:ref.model, id:ref.id, company: policy.company, csrf: policy.csrf}));
+      if (!closed) current.send(JSON.stringify({type:"subscribe", model:ref.model, id:ref.id, company: policy.company, ...(policy.companies ? { companies: [...policy.companies] } : {}), csrf: policy.csrf}));
     });
     current.addEventListener("message", event => {
       if (closed) return;

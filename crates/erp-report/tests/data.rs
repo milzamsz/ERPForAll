@@ -94,9 +94,10 @@ fn row(model: &str, id: i64) -> Option<Vec<(&'static str, FieldValue)>> {
         "sale.order" => vec![
             ("name", FieldValue::char(&format!("S{id:05}"))),
             ("note", FieldValue::html("<unknown>Terms</unknown>")),
+            // order 5005 has no customer
             (
                 "partner_id",
-                FieldValue::many2one("res.partner", Some(partner_of(id))),
+                FieldValue::many2one("res.partner", (id != 5_005).then(|| partner_of(id))),
             ),
             ("company_id", FieldValue::many2one("res.company", Some(1))),
             ("currency_id", FieldValue::many2one("res.currency", Some(1))),
@@ -386,6 +387,28 @@ fn a_record_that_no_longer_exists_is_left_out_and_not_followed() {
             .contains("record sale.order(40404) was not loaded for this report"),
         "{err}"
     );
+}
+
+#[test]
+fn an_unset_relation_reads_as_empty_when_no_record_of_its_model_was_loaded() {
+    // No order of the batch has a customer, so no partner is read; the partner's country still
+    // reads as an empty recordset, as in the reference, and not as False.
+    let program = compile(
+        "<div><t t-foreach='docs' t-as='o'><p t-out=\"o.partner_id.country_id.name or \
+         'none'\"/></t></div>",
+    );
+    let plan = plan_of(&program);
+    let mut stage = DataStage::new(
+        &plan,
+        &docs(&[5_005]),
+        ReportLimits::default(),
+        Limits::default(),
+    )
+    .unwrap();
+    run(&mut stage).unwrap();
+    let store = Arc::new(stage.finish().unwrap());
+    let context = EvalContext::standard().with_var("docs", store.recordset("sale.order", &[5_005]));
+    assert_eq!(print(&program, &context, &store).unwrap(), ["none"]);
 }
 
 /// by the expression context)

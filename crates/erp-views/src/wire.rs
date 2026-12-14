@@ -1350,6 +1350,13 @@ pub enum ViewNode {
     Map {
         latitude: FieldRef,
         longitude: FieldRef,
+        #[serde(
+            default,
+            deserialize_with = "present_optional",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[cfg_attr(feature = "schema-gen", ts(optional))]
+        located: Option<FieldRef>,
     },
     /// Activity matrix root.
     Activity {

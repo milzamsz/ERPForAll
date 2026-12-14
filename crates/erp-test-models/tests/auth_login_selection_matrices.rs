@@ -88,7 +88,7 @@ async fn selection_world_with(config: HashPoolConfig) -> World {
 }
 
 async fn plain_user(h: &Harness, login: &str, alias: &str, priority: i32) -> i64 {
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     let id = create(
         &mut tx,
         "res.users",

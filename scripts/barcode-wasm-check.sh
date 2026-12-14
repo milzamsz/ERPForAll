@@ -8,7 +8,8 @@ eval "$(scripts/web-toolchain.sh env)"
 scripts/web-toolchain.sh check
 command -v node >/dev/null
 out="${CARGO_TARGET_DIR:-target}/barcode-browser"
-cargo rustc --locked --release -p erp-addon-barcodes --no-default-features --features browser --target wasm32-unknown-unknown --target-dir "$out" --crate-type cdylib
+# A native linker flag such as -fuse-ld=lld is invalid for the wasm linker.
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo rustc --locked --release -p erp-addon-barcodes --no-default-features --features browser --target wasm32-unknown-unknown --target-dir "$out" --crate-type cdylib
 wasm-bindgen "$out/wasm32-unknown-unknown/release/erp_addon_barcodes.wasm" --target nodejs --out-dir "$out/binding"
 wasm-bindgen "$out/wasm32-unknown-unknown/release/erp_addon_barcodes.wasm" --target web --out-dir "$out/web-binding"
 node web/scripts/barcode-wasm-conformance.cjs "$out/binding/erp_addon_barcodes.js" "$out/web-binding"

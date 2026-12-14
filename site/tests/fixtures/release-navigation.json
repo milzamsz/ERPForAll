@@ -1,0 +1,256 @@
+{
+  "inventories": {
+    "versions": {
+      "1.0.0": {
+        "pages": {
+          "user/start": {
+            "en": {
+              "anchors": [
+                "old"
+              ],
+              "anchor_aliases": {}
+            }
+          }
+        }
+      },
+      "2.0.0": {
+        "pages": {
+          "user/start": {
+            "en": {
+              "anchors": [
+                "new"
+              ],
+              "anchor_aliases": {
+                "old": "new"
+              }
+            }
+          }
+        }
+      },
+      "3.0.0": {
+        "pages": {
+          "user/start": {
+            "en": {
+              "anchors": [],
+              "anchor_aliases": {}
+            }
+          }
+        }
+      },
+      "next": {
+        "pages": {}
+      },
+      "4.0.0-rc.1": {
+        "pages": {
+          "user/start": {
+            "en": {
+              "anchors": [
+                "old"
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "releases": {
+    "latest_stable": "3.0.0",
+    "releases": [
+      {
+        "version": "next",
+        "status": "development"
+      },
+      {
+        "version": "4.0.0-rc.1",
+        "status": "development"
+      },
+      {
+        "version": "3.0.0",
+        "status": "supported"
+      },
+      {
+        "version": "2.0.0",
+        "status": "supported"
+      },
+      {
+        "version": "1.0.0",
+        "status": "unsupported"
+      }
+    ]
+  },
+  "switches": [
+    {
+      "page": "user/start",
+      "anchor": "old",
+      "lang": "en",
+      "version": "2.0.0",
+      "expected": {
+        "status": "match",
+        "url": "/docs/en/2.0.0/user/start/#new",
+        "notice_required": false
+      }
+    },
+    {
+      "page": "user/start",
+      "anchor": "old",
+      "lang": "en",
+      "version": "3.0.0",
+      "expected": {
+        "status": "anchor_missing",
+        "url": "/docs/en/3.0.0/user/start/?missing_anchor=old",
+        "notice_required": true
+      }
+    },
+    {
+      "page": "user/start",
+      "anchor": null,
+      "lang": "en",
+      "version": "2.0.0",
+      "expected": {
+        "status": "match",
+        "url": "/docs/en/2.0.0/user/start/",
+        "notice_required": false
+      }
+    },
+    {
+      "page": "user/start",
+      "anchor": "old",
+      "lang": "id",
+      "version": "2.0.0",
+      "expected": {
+        "status": "page_missing",
+        "url": "/docs/id/2.0.0/unavailable/?page=user%2Fstart",
+        "notice_required": true
+      }
+    }
+  ],
+  "banners": [
+    {
+      "version": "1.0.0",
+      "page": "user/start",
+      "anchor": "old",
+      "lang": "en",
+      "expected_url": "/docs/en/2.0.0/user/start/#new"
+    },
+    {
+      "version": "next",
+      "page": "user/start",
+      "anchor": null,
+      "lang": "en",
+      "expected_url": "/docs/en/3.0.0/user/start/"
+    }
+  ],
+  "invalid_switches": [
+    {
+      "page": "user/start",
+      "anchor": null,
+      "lang": "en",
+      "version": "2.0.0",
+      "inventory": {
+        "versions": {
+          "2.0.0": {
+            "pages": []
+          }
+        }
+      },
+      "error": "Invalid target inventory"
+    },
+    {
+      "page": "user/start",
+      "anchor": null,
+      "lang": "en",
+      "version": "2.0.0",
+      "inventory": {
+        "versions": {
+          "2.0.0": {
+            "pages": {},
+            "aliases": []
+          }
+        }
+      },
+      "error": "Invalid page aliases"
+    },
+    {
+      "page": "user/start",
+      "anchor": null,
+      "lang": "en",
+      "version": "2.0.0",
+      "inventory": {
+        "versions": {
+          "2.0.0": {
+            "pages": {
+              "user/start": {
+                "en": {
+                  "anchors": [],
+                  "anchor_aliases": []
+                }
+              }
+            }
+          }
+        }
+      },
+      "error": "Invalid anchor aliases"
+    },
+    {
+      "page": "user/start",
+      "anchor": "old",
+      "lang": "en",
+      "version": "2.0.0",
+      "inventory": {
+        "versions": {
+          "2.0.0": {
+            "pages": {
+              "user/start": {
+                "en": {
+                  "anchors": [
+                    "new"
+                  ],
+                  "anchor_aliases": {
+                    "old": "absent"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "error": "Invalid anchor alias target"
+    }
+  ],
+  "versions": {
+    "valid": [
+      "next",
+      "0.0.0",
+      "1.2.3",
+      "1.2.3-0",
+      "1.2.3-alpha.1",
+      "1.2.3-x-y-z.--",
+      "1.2.3+001",
+      "1.2.3-rc.1+build.002"
+    ],
+    "invalid": [
+      "01.2.3",
+      "1.02.3",
+      "1.2.03",
+      "1.2.3-01",
+      "1.2.3-alpha..1",
+      "1.2.3-",
+      "1.2.3+",
+      "1.2.3+build..1",
+      "1.2.3-\u03b1",
+      "1.2.3\n",
+      "v1.2.3"
+    ],
+    "stable_valid": [
+      "0.0.0",
+      "1.2.3",
+      "1.2.3+001"
+    ],
+    "stable_invalid": [
+      "next",
+      "1.2.3-rc.1",
+      "01.2.3",
+      "1.2.3+"
+    ]
+  }
+}

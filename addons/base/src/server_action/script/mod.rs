@@ -16,7 +16,40 @@ use std::time::Instant;
 use tokio::sync::{Semaphore, mpsc};
 use value::Budget;
 
-static PERMITS: OnceLock<std::result::Result<Arc<Semaphore>, String>> = OnceLock::new();
+static WORKERS: OnceLock<std::result::Result<WorkerPool, String>> = OnceLock::new();
+
+struct WorkerPool {
+    workers: Arc<Semaphore>,
+    waiting: Semaphore,
+}
+
+impl WorkerPool {
+    fn new(capacity: usize) -> Self {
+        Self {
+            workers: Arc::new(Semaphore::new(capacity)),
+            waiting: Semaphore::new(capacity),
+        }
+    }
+
+    // A waiting script already owns a transaction. Admit at most one waiter per worker,
+    // and charge its wait against the same deadline as execution and host calls.
+    async fn acquire(&self, deadline: Instant) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if let Ok(permit) = Arc::clone(&self.workers).try_acquire_owned() {
+            return Ok(permit);
+        }
+        let _slot = self
+            .waiting
+            .try_acquire()
+            .map_err(|_| ServerActionError::ScriptBusy)?;
+        match tokio::time::timeout_at(deadline.into(), Arc::clone(&self.workers).acquire_owned())
+            .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(ServerActionError::ScriptBusy.into()),
+        }
+    }
+}
+
 const MAX_CALLS: usize = 1024;
 
 struct Request {
@@ -44,11 +77,14 @@ pub(super) fn script_error(error: ScriptError) -> Error {
 fn cancelled() -> Error {
     script_error(ScriptError::Cancelled)
 }
-fn timeout() -> Error {
-    script_error(ScriptError::LimitExceeded {
+fn time_limit() -> ScriptError {
+    ScriptError::LimitExceeded {
         limit: erp_sdk::script::LimitKind::Time,
-        max: 5000,
-    })
+        max: u64::try_from(ScriptLimits::MAX_TIME.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+fn timeout() -> Error {
+    script_error(time_limit())
 }
 
 pub(super) async fn evaluate(
@@ -66,22 +102,22 @@ pub(super) async fn evaluate(
             "Server action script source exceeds 262144 bytes",
         ));
     }
-    let permits = PERMITS.get_or_init(|| {
+    let pool = WORKERS.get_or_init(|| {
         std::thread::available_parallelism()
-            .map(|n| Arc::new(Semaphore::new(n.get())))
+            .map(|n| WorkerPool::new(n.get()))
             .map_err(|e| e.to_string())
     });
-    let permits = permits.as_ref().map_err(|message| {
+    let pool = pool.as_ref().map_err(|message| {
         Error::programming(format!(
             "Cannot determine script worker capacity: {message}"
         ))
     })?;
-    let permit = acquire_worker(permits)?;
     let cancellation = ScriptCancellation::default();
     let _cancel = CancelOnDrop(cancellation.clone());
     let deadline = Instant::now()
         .checked_add(ScriptLimits::MAX_TIME)
         .ok_or_else(|| Error::programming("Script deadline overflow"))?;
+    let permit = pool.acquire(deadline).await?;
     let async_deadline = tokio::time::Instant::from_std(deadline);
     let (sender, mut receiver) = mpsc::channel::<Request>(1);
     let mut context = ScriptContext::new();
@@ -151,7 +187,7 @@ pub(super) async fn evaluate(
             .map_err(script_error)?;
     }
     drop(sender);
-    let mut task = spawn_vm(permit, source, context, cancellation);
+    let mut task = spawn_vm(permit, source, context, cancellation, deadline);
     let mut calls = 0usize;
     let mut logs = String::new();
     let mut closed = false;
@@ -211,21 +247,24 @@ pub(super) fn checked_values(
     host::safe_vals(records, values, protection)
 }
 
-fn acquire_worker(pool: &Arc<Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    Arc::clone(pool)
-        .try_acquire_owned()
-        .map_err(|_| ServerActionError::ScriptBusy.into())
-}
-
 fn spawn_vm(
     permit: tokio::sync::OwnedSemaphorePermit,
     source: String,
     context: ScriptContext,
     cancellation: ScriptCancellation,
+    deadline: Instant,
 ) -> tokio::task::JoinHandle<std::result::Result<Evaluation, ScriptError>> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        LuauSandbox::default().run_cancellable(source.as_bytes(), &context, &cancellation)
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(time_limit());
+        }
+        LuauSandbox::new(ScriptLimits::default().with_time(remaining)?).run_cancellable(
+            source.as_bytes(),
+            &context,
+            &cancellation,
+        )
     })
 }
 
@@ -246,10 +285,14 @@ pub(super) fn check_active_count(count: usize) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
     use super::*;
+    use std::time::Duration;
     #[tokio::test]
     async fn vm_holds_permit_until_cancelled_worker_exits() {
-        let pool = Arc::new(Semaphore::new(1));
-        let permit = acquire_worker(&pool).unwrap();
+        let pool = WorkerPool::new(1);
+        let permit = pool
+            .acquire(Instant::now() + ScriptLimits::MAX_TIME)
+            .await
+            .unwrap();
         let token = ScriptCancellation::default();
         let (started, wait) = tokio::sync::oneshot::channel();
         let started = std::sync::Mutex::new(Some(started));
@@ -280,10 +323,14 @@ mod tests {
             "hold(); while true do end".to_owned(),
             context,
             token.clone(),
+            Instant::now() + ScriptLimits::MAX_TIME,
         );
         wait.await.unwrap();
         token.cancel();
-        let busy = acquire_worker(&pool).unwrap_err();
+        let busy = pool
+            .acquire(Instant::now() + Duration::from_millis(50))
+            .await
+            .unwrap_err();
         assert_eq!(busy.kind(), erp_sdk::ErrorKind::ResourceExhausted);
         assert_eq!(
             busy.message(),
@@ -295,6 +342,59 @@ mod tests {
         ));
         release.send(()).unwrap();
         assert!(matches!(worker.await.unwrap(), Err(ScriptError::Cancelled)));
-        assert!(pool.try_acquire_owned().is_ok());
+        assert!(pool.workers.try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_one_run_per_worker_waits_and_excess_load_is_refused() {
+        let pool = WorkerPool::new(1);
+        let deadline = Instant::now() + ScriptLimits::MAX_TIME;
+        let held = pool.acquire(deadline).await.unwrap();
+        let mut waiting = std::pin::pin!(pool.acquire(deadline));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("worker was still occupied"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(pool.waiting.available_permits(), 0);
+        let busy = pool.acquire(deadline).await.unwrap_err();
+        assert_eq!(busy.kind(), erp_sdk::ErrorKind::ResourceExhausted);
+        drop(held);
+        let permit = waiting.await.unwrap();
+        assert_eq!(pool.waiting.available_permits(), 1);
+        assert_eq!(pool.workers.available_permits(), 0);
+        drop(permit);
+        assert_eq!(pool.workers.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_wait_frees_its_slot_and_an_expired_script_never_starts() {
+        let pool = WorkerPool::new(1);
+        let held = pool
+            .acquire(Instant::now() + ScriptLimits::MAX_TIME)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            pool.acquire(deadline).await.unwrap_err().kind(),
+            erp_sdk::ErrorKind::ResourceExhausted
+        );
+        assert_eq!(pool.waiting.available_permits(), 1);
+        let result = spawn_vm(
+            held,
+            "return true".to_owned(),
+            ScriptContext::new(),
+            ScriptCancellation::default(),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(ScriptError::LimitExceeded {
+                limit: erp_sdk::script::LimitKind::Time,
+                ..
+            })
+        ));
     }
 }

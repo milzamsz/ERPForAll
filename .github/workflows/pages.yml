@@ -1,0 +1,68 @@
+name: Documentation
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
+      - '.github/assets/**'
+      - '.github/workflows/pages.yml'
+      - 'scripts/*doc*site*'
+      - 'scripts/doc_adapter.py'
+      - 'scripts/build_doc_search.py'
+      - 'scripts/web-toolchain.sh'
+      - 'web/.node-version'
+      - 'web/package.json'
+      - 'deny.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned documentation tools
+        run: |
+          scripts/web-toolchain.sh install
+          eval "$(scripts/web-toolchain.sh env)"
+          pnpm --dir site install --ignore-scripts --frozen-lockfile
+      - name: Test, build and validate the site
+        env:
+          DOC_SITE_URL: https://indoerp.github.io
+          DOC_SITE_BASE: /ERPForAll
+        run: |
+          eval "$(scripts/web-toolchain.sh env)"
+          pnpm --dir site run licenses
+          pnpm --dir site test
+          python3 -I scripts/test-doc-site.py
+          scripts/build-doc-site.sh
+          printf '%s\n' "$GITHUB_SHA" > site/dist/revision.txt
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

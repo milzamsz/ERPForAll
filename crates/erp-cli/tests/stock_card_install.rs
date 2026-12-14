@@ -18,6 +18,10 @@ use erp_sdk::{Cell, RecId};
 use erp_security::{resolver::Resolver, source::PolicySource};
 use erp_testkit::TestDb;
 
+#[path = "support/installed_views.rs"]
+mod installed_views;
+use installed_views::get_views;
+
 fn addons_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -149,7 +153,7 @@ async fn install_modules(db: &TestDb, modules: &[&str]) -> Orm {
         installed.post_commit
     );
     eprintln!("all-addon install finished in {:?}", started.elapsed());
-    policy_orm(db, &installed.orm).await
+    installed.orm
 }
 
 async fn policy_orm(db: &TestDb, installed: &Orm) -> Orm {
@@ -194,7 +198,8 @@ fn every_addon_installs_together_and_the_stock_card_report_is_there() {
             .collect();
         assert!(names.iter().any(|n| n == "stock_card"));
         let all: Vec<&str> = names.iter().map(String::as_str).collect();
-        let orm = install_modules(&db, &all).await;
+        let installed = install_modules(&db, &all).await;
+        let orm = policy_orm(&db, &installed).await;
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         let waiting = tx
             .query(
@@ -223,6 +228,58 @@ fn every_addon_installs_together_and_the_stock_card_report_is_there() {
         assert_eq!(report[0].get::<_, i64>(0), 1);
         tx.rollback().await.unwrap();
         drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn optional_map_and_grid_bindings_keep_the_business_lists_first() {
+    run(async {
+        let db = TestDb::builder().pool_size(8).create().await.unwrap();
+        let orm = install_modules(
+            &db,
+            &["account", "crm", "mass_mailing", "web_map", "web_grid"],
+        )
+        .await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        for (module, action, order) in [
+            ("account", "res_partner_action_customer", "list,form,map"),
+            ("account", "res_partner_action_supplier", "list,form,map"),
+            ("crm", "quota_window", "list,grid"),
+            ("mass_mailing", "metrics", "list,pivot,graph,grid"),
+        ] {
+            let rows = tx.query(
+                "SELECT string_agg(v.view_mode, ',' ORDER BY v.sequence) FROM ir_act_window_view v
+                 JOIN ir_model_data d ON d.res_id=v.act_window_id AND d.model='ir.actions.act_window'
+                 WHERE d.module=$1 AND d.name=$2",
+                &[&module, &action],
+            ).await.unwrap();
+            assert_eq!(
+                rows[0].get::<_, Option<String>>(0).as_deref(),
+                Some(order),
+                "{module}.{action}"
+            );
+        }
+        tx.rollback().await.unwrap();
+        drop(tx);
+        for (model, row, period, measure) in [
+            ("crm.quota", "user_id", "month", "amount"),
+            ("mailing.performance", "mailing_id", "date", "sent_count"),
+        ] {
+            let description = get_views(&orm, model, &["grid"]).await;
+            let grid = &description["views"][0]["nodes"][0];
+            assert_eq!(grid["row"]["name"], row);
+            assert_eq!(grid["scope"]["name"], "company_id");
+            assert_eq!(grid["period"]["name"], period);
+            assert_eq!(grid["measure"]["name"], measure);
+            assert_eq!(grid["edit"], false);
+            if model == "crm.quota" {
+                assert_eq!(grid["unit"]["name"], "currency_id");
+            } else {
+                assert_eq!(grid["lines"].as_array().unwrap().len(), 4);
+            }
+        }
         drop(orm);
         db.cleanup().await.unwrap();
     });

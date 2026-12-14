@@ -1,8 +1,27 @@
-# Point of Sale backend
+# Point of Sale
 
-Install `point_of_sale` to enable register operations, Promotion Manager and Membership. Add `pos_restaurant` for table service. **Point of Sale → Dashboard** shows active registers in the selected company. Each card shows the shift and cashier visible to the current user, sales and refunds for the business day by currency, and the last closing variance. Select a figure to see its receipts or closing shift. An idle register shows its next scheduled shift or its last closed shift when available.
+Choose **Retail** in [Guided setup](../../docs/install.md#choose-your-starting-applications) or install `point_of_sale` for register operations, Promotion Manager and Membership. Choose **Food & beverage** or add `pos_restaurant` for table service. Configure the register, payment methods and shifts before taking payments.
 
-Use **Terminal** to open or resume a shift and take payments. In both the retail and restaurant terminals, **Switch register** selects another register in the current company. **Back to dashboard** returns to the register cards. Managers maintain register settings under **Configuration → Registers**.
+**Point of Sale → Dashboard** shows active registers in the selected company. Each card shows the shift and cashier visible to the current user, sales and refunds for the business day by currency, and the last closing variance. Select a figure to see its receipts or closing shift. An idle register shows its next scheduled shift or its last closed shift when available.
+
+Use **Terminal** to open or resume a shift and take payments. The cart highlights the last scan. Use the quantity controls to adjust the order and expand **Customer** or **Promo code** when needed. On a phone, **POS menu** opens register actions. In both the retail and restaurant terminals, **Switch register** selects another register in the current company. **Back to dashboard** returns to the register cards. Managers maintain register settings under **Configuration → Registers**.
+
+## Run a tablet register
+
+Open **Terminal** or **Restaurant** over HTTPS. Select **Install POS App** when the browser offers installation. Open that shortcut and choose the company, register and shift. The shortcut stores the action address only. The terminal hides the office navigation during service. **Fullscreen** requests the rest of the screen. On supported devices the terminal requests a screen wake lock while a dedicated or fullscreen window is visible. Battery settings can suspend it.
+
+Search the full catalogue by name or barcode. The grid prices and renders up to 48 matches at a time. Use the arrows above the tiles to page through results. A new search returns to the first page. A quantity badge identifies items already in the basket.
+
+### Set up thermal printing
+
+Use the optional [Report Designer](../report_designer/README.md#design-a-pos-receipt) to publish company-specific headers and footers for 58 mm and 80 mm browser receipts. Reopen the terminal after publication.
+
+1. Enable the printer in the tablet's system print settings. For an iMin device check the [manufacturer's printing guide](https://oss-sg.imin.sg/docs/en/Printer.html) for the model and Android version. Install the compatible print service if required.
+2. In the retail terminal open **Devices**. Choose **58 mm** or **80 mm** and select **Test Print**. Match the manufacturer's paper setting in the print dialog, disable headers and footers, and check the last line on paper. The width preference is local to this browser, company and register.
+3. In **Restaurant**, use the width control on the floor plan before sending the first kitchen ticket. Browser printing uses the system dialog for tickets and receipts. A configured device bridge can route kitchen jobs by station.
+4. Check the paper before using **Reprint**. The system dialog can be cancelled after handoff. A reprint is marked as a duplicate and leaves the drawer closed. A failure before handoff allows retrying the original.
+
+Installation does not make a shared restaurant check available offline. Check the queue and complete pending sales before clearing browser storage.
 
 ## Set up a register
 
@@ -13,6 +32,13 @@ Use **Terminal** to open or resume a shift and take payments. In both the retail
 5. Schedule a shift, assign its cashier and opening float, then open it. Cash movements require a reason. At close, enter the physical count. A manager must explain a discrepancy that exceeds tolerance.
 
 When demo data is enabled, the two example IDR registers are in Jakarta and Bandung. The demo member earns 10 points on a Rp100,000 sale in Jakarta. In Bandung the member exchanges 5 points for a Rp500 voucher and spends it with Rp49,500 cash on a Rp50,000 purchase. The two closed shifts and their settlement documents can be inspected alongside two scheduled shifts for practice. The Jakarta campaign has an optional `DEMO10` promotion code. All menus use the native ERP back office.
+
+## Choose a shift
+
+1. Open **Terminal** in the intended company. Use **Switch register** to change registers. Times follow the user's configured time zone.
+2. If the register has several scheduled shifts, use **Choose a shift**. Check the dates, cashier, shift name and opening cash. One eligible scheduled shift is preselected.
+3. Select **Open Shift** while connected. If you already have a shift open, choose **Resume Shift**. If the register is occupied or no shift is assigned to you, ask the manager to check the schedule.
+4. At closing, compare the counted cash with the expected amount and inspect the variance on **Dashboard**. [Example closing screen](../../docs/showcase/current/pos-close.jpg).
 
 ## JSON-2 v1
 
@@ -119,6 +145,16 @@ For sizing, 50 tills at two receipts per minute and a one-hour outage produce 6,
 The Membership Desk can enroll members or redeem points. Cashiers can scan a member card and reserve an existing voucher. Use `membership.voucher.reserve_v1(code, reference, amount)` online. Pass the returned `voucher_id` and the same reference as `reservation` on the voucher tender. Use `release_v1` on the voucher if the customer abandons payment. The member card offers `refresh_balance_v1`, `redeem_voucher_v1(reference, points)` and `redeem_reward_v1(reference, reward_id, quantity)`. Redemption references are stable per operation. Merchandise gifts have a separate stock delivery step. Network finance can trace participating-company settlements to the member ledger and the corresponding accounting moves.
 
 ## Restaurant
+
+### Arrange a café floor
+
+Upgrade `pos_restaurant` to 1.0.3 with its matching client assets. A retail manager can edit a floor before opening a shift. Select **Floor & Kitchen → Floor Plan**, pick a floor, then choose **Arrange tables**.
+
+- Select a table and drag it or tap an empty destination. Use the arrow keys for small adjustments and hold Shift for single-pixel steps. Enable **Snap to grid** to line tables up. A conflicting move leaves both tables in place.
+- Pick a round, square, rectangular or oval table. Drag the corner or enter dimensions. **Seats** changes the table's actual capacity (1–1,000). The drawing shows up to 12 chairs and the exact count in the label.
+- **Undo** reverses the last edit. **Reset layout** repacks the floor. **Discard layout** drops pending edits. **Save layout** writes the geometry and capacity changes together. Table IDs, checks and current guest counts stay intact. Reopen other terminals to load the saved plan. Existing five-column layouts load automatically.
+
+### Check operations
 
 Open a check with `pos.session.open_check_v1(name, guests, table_id)`. Omit the table for takeaway. On `pos.restaurant.check`, use the current `expected_revision` for changes. Clients reload the check after a revision conflict.
 

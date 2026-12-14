@@ -113,22 +113,26 @@ struct Input {
     history: Option<Vec<HistoryEntry>>,
     session_id: Option<i64>,
     request_id: Option<String>,
+    #[serde(default)]
+    screen_actions: Vec<String>,
 }
 
 /// One explicit submission. The request identity is also used to deduplicate business actions.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ConversationTurn {
     /// Server conversation to continue, or a new conversation.
     pub session_id: Option<i64>,
     /// Stable identity of this submission.
     pub request_id: erp_fields::Uuid,
+    /// Ephemeral browser controls. The assistant validates the vocabulary before offering a tool.
+    pub screen_actions: Vec<String>,
 }
 
 impl Input {
     fn conversation(&self) -> erp_fields::Result<Option<ConversationTurn>> {
         let invalid = || erp_fields::Error::validation("Invalid saved conversation request.");
         let Some(id) = self.request_id.as_deref() else {
-            return if self.session_id.is_none() {
+            return if self.session_id.is_none() && self.screen_actions.is_empty() {
                 Ok(None)
             } else {
                 Err(invalid())
@@ -136,6 +140,11 @@ impl Input {
         };
         let id = erp_fields::Uuid::parse(id)?;
         if id.is_nil()
+            || self.screen_actions.len() > 24
+            || self
+                .screen_actions
+                .iter()
+                .any(|id| id.is_empty() || id.len() > 48)
             || self.session_id.is_some_and(|id| id < 1)
             || self.history.as_ref().is_some_and(|h| !h.is_empty())
         {
@@ -144,6 +153,7 @@ impl Input {
         Ok(Some(ConversationTurn {
             session_id: self.session_id,
             request_id: id,
+            screen_actions: self.screen_actions.clone(),
         }))
     }
 }
@@ -391,6 +401,8 @@ mod conversation_input_tests {
     fn persisted_turn_refuses_mixed_or_invalid_identity() {
         for raw in [
             json!({"company_id":1,"message":"go","session_id":3}),
+            json!({"company_id":1,"message":"go","screen_actions":["view_grid"]}),
+            json!({"company_id":1,"message":"go","request_id":"10000000-0000-4000-8000-000000000001","screen_actions":vec!["view_grid";25]}),
             json!({"company_id":1,"message":"go","request_id":"not-a-uuid"}),
             json!({"company_id":1,"message":"go","request_id":"00000000-0000-0000-0000-000000000000"}),
             json!({"company_id":1,"message":"go","request_id":"10000000-0000-4000-8000-000000000001","history":[{"role":"assistant","text":"old"}]}),

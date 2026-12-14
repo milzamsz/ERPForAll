@@ -89,18 +89,27 @@ fn grid<'a>(input: &'a CheckedViewInput<'_>) -> ViewResult<Grid<'a>> {
             )));
         }
     }
-    if scope == Some(row)
-        || !matches!(ty(period), Some(FieldType::Date))
-        || !matches!(
-            ty(measure),
-            Some(FieldType::Integer | FieldType::Float { .. })
-        )
-    {
+    let unit = root.attr("unit");
+    let numeric = match ty(measure) {
+        Some(FieldType::Integer | FieldType::Float { .. }) => true,
+        Some(FieldType::Monetary {
+            currency_field: Some(currency),
+        }) => {
+            if unit != Some(currency.as_str()) || !matches!(root.attr("edit"), Some("0" | "false"))
+            {
+                return Err(invalid(
+                    "A monetary grid requires its currency as the unit and edit disabled.",
+                ));
+            }
+            true
+        }
+        _ => false,
+    };
+    if scope == Some(row) || !matches!(ty(period), Some(FieldType::Date)) || !numeric {
         return Err(invalid(
             "Grid requires distinct row dimensions, a stored date, and a stored numeric measure.",
         ));
     }
-    let unit = root.attr("unit");
     if let Some(name) = unit
         && !matches!(
             input.field_spec(name).map(|field| &field.ty),

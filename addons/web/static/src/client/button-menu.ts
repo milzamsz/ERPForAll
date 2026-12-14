@@ -58,12 +58,14 @@ export function createButtonMenu(options: ButtonMenuOptions): ButtonMenuControll
     for (const [property, { value, priority }] of placementStyles) menu.style.setProperty(property, value, priority);
     placementStyles = undefined;
   };
-  // A translated dialog establishes a fixed containing block. Retain descendant ownership
-  // while converting viewport placement back into that ancestor's padding-box coordinates.
+  // A translated dialog establishes a fixed containing block, and so does a glass surface (backdrop-filter). Retain
+  // descendant ownership while converting viewport placement back into that ancestor's padding-box coordinates.
+  const set = (value: string | undefined): boolean => !!value && value !== "none";
   const fixedOrigin = (): { left: number; top: number } => {
     for (let parent = menu.parentElement; parent; parent = parent.parentElement) {
       const style = view.getComputedStyle(parent);
-      if (style.transform && style.transform !== "none" || style.perspective && style.perspective !== "none" || style.filter && style.filter !== "none" || /(?:^|\s)(?:paint|layout|strict|content)(?:\s|$)/.test(style.contain) || /(?:^|,\s*)(?:transform|perspective|filter)(?:,|$)/.test(style.willChange)) {
+      const backdrop = set(style.backdropFilter) || set(style.getPropertyValue("backdrop-filter")) || set(style.getPropertyValue("-webkit-backdrop-filter"));
+      if (set(style.transform) || set(style.perspective) || set(style.filter) || backdrop || /(?:^|\s)(?:paint|layout|strict|content)(?:\s|$)/.test(style.contain) || /(?:^|,\s*)(?:transform|perspective|filter|backdrop-filter)(?:,|$)/.test(style.willChange)) {
         const bounds = parent.getBoundingClientRect();
         return { left: bounds.left + parent.clientLeft - parent.scrollLeft, top: bounds.top + parent.clientTop - parent.scrollTop };
       }

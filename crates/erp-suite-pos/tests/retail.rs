@@ -32,6 +32,113 @@ fn run(body: impl std::future::Future<Output = ()> + Send + 'static) {
         .unwrap();
 }
 #[test]
+fn retail_manager_can_schedule_a_shift_but_cannot_rewrite_it() {
+    use erp_fields::{DateTime, RecId};
+    use erp_orm::{Command, RawVals, UserId};
+    run(async {
+        let (db, orm) = support::demo().await;
+        let config = support::xid(&db, "point_of_sale", "demo_register").await;
+        let uid = support::xid(&db, "point_of_sale", "demo_cashier").await;
+        let group = support::xid(&db, "point_of_sale", "group_manager").await;
+        let mut setup = support::membership_setup(&orm).await.unwrap();
+        setup
+            .env()
+            .records("res.users")
+            .unwrap()
+            .browse([uid])
+            .unwrap()
+            .write(
+                &mut setup,
+                RawVals::new().set_commands(
+                    "group_ids",
+                    [Command::set([RecId::from_real(group).unwrap()])],
+                ),
+            )
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+        drop(setup);
+        let application = support::application(&db, &orm).await;
+        let mut tx = application.begin(UserId::new(uid).unwrap()).await.unwrap();
+        let env = tx.env();
+        let sessions = env.records("pos.session").unwrap();
+        let views = erp_addon_web::metadata_test_support::test_get_views(
+            &env,
+            &mut tx,
+            "pos.session",
+            vec![Value::list([Value::False, Value::str("form")])],
+            32 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let form = &views.views[0];
+        let root = json!(&form.nodes[form.root as usize]);
+        assert_ne!(root["create"], false);
+        assert_eq!(root["edit"], false);
+        let fields = json!(views.fields);
+        for name in [
+            "name",
+            "config_id",
+            "cashier_id",
+            "starts_at",
+            "ends_at",
+            "opening_cash",
+        ] {
+            assert_eq!(fields["pos.session"][name]["readonly"], false, "{name}");
+        }
+        assert_eq!(fields["pos.session"]["currency_id"]["readonly"], true);
+        let metadata = sessions
+            .fields_get(&mut tx, Some(&["name"]), Some(&["readonly"]))
+            .await
+            .unwrap();
+        assert_eq!(metadata["name"]["readonly"], Value::Bool(true));
+
+        let missing = tx
+            .savepoint(async |tx| sessions.create(tx, vec![RawVals::new()]).await)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing.message(),
+            "Select a register to schedule the shift."
+        );
+
+        let now = DateTime::now().micros();
+        let created = sessions
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Scheduled at the register".into()))
+                        .set_cell("config_id", Cell::Id(config))
+                        .set_cell("cashier_id", Cell::Id(uid))
+                        .set_cell("starts_at", Cell::DateTime(DateTime::from_micros(now)))
+                        .set_cell(
+                            "ends_at",
+                            Cell::DateTime(DateTime::from_micros(now + 3_600_000_000)),
+                        ),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            created.cell(&mut tx, "state").await.unwrap(),
+            Cell::Str("scheduled".into())
+        );
+        let denied = created
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("name", Cell::Str("Rewrite".into())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), erp_fields::ErrorKind::Access);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
 fn settle_return_and_reconcile_offline_receipts() {
     run(scenario());
 }
@@ -515,7 +622,9 @@ async fn event_reader_access(
     let company = support::xid(db, "membership", "demo_operator").await;
     let group = support::xid(db, "point_of_sale", "group_event_reader").await;
     let other = support::xid(db, "point_of_sale", "demo_register_partner").await;
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let env = tx.env().with_company(company).unwrap();
     let partner = env
         .records("res.partner")

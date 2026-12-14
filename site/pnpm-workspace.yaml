@@ -1,0 +1,5 @@
+# Only the pinned documentation tooling; permit no dependency lifecycle scripts.
+packages: []
+onlyBuiltDependencies: []
+overrides:
+  css-what: 8.1.0

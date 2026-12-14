@@ -902,6 +902,28 @@ const ENTRY_POINTS: &[(&str, Class)] = &[
             "operator-only privilege publication on the audit event objects, reads and writes no record of a model; refused to every principal but System with full elevation before any statement (test: system_only_entry_points.rs, grant_audit_reader_role_refuses_a_user_transaction); publication behaviour in audit_reader_roles.rs",
         ),
     ),
+    (
+        "AuditReaderConnection::access_changes",
+        Unchecked(AUDIT_READER),
+    ),
+    (
+        "audit::store::prepare_access_audit",
+        Unchecked(
+            "Checks the audit store before a governed write. Returns readiness only and never returns record data.",
+        ),
+    ),
+    (
+        "governed_account::lock_access_protection",
+        Unchecked(
+            "Serializes checks against the access protection switch before changing credentials or authority. No user records are returned.",
+        ),
+    ),
+    (
+        "governed_account::require_account_authority",
+        Unchecked(
+            "Checks the original actor's steward authority over the target. Returns a denial or unit, never account data.",
+        ),
+    ),
     ("AuditReader::search", Unchecked(AUDIT_READER)),
     ("AuditReader::export", Unchecked(AUDIT_READER)),
     ("AuditReader::read", Unchecked(AUDIT_READER)),
@@ -2780,6 +2802,26 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "stock/trade_steps.rs::settle_short_supply",
         1,
         "After a transfer was validated, cancelled or deleted under the caller's own write or unlink check and row locks, lowers the demand of the waiting moves of the next generated warehouse stage to what the completed upstream moves supplied and cancels those left with nothing. The moves are found by SQL from the stage links of the moves just settled, so the caller supplies no id or value, and only `product_uom_qty` is written with privileges.",
+    ),
+    (
+        "hr_recruitment/resume.rs::attach",
+        1,
+        "Attaches the resume to the applicant just created under job and company checks. The parent, field and filename come from the server.",
+    ),
+    (
+        "sale/portal.rs::portal_accept_quotation",
+        1,
+        "Confirms only the signed quotation locked for the caller's partner and company after checking its revision, deadline and state. Replaces the caller context before changing the order.",
+    ),
+    (
+        "trade_history_migration/customer_amendment.rs::restore",
+        1,
+        "The historical restore updates its receipt only after validating the amendment and writing the resolved order under the caller.",
+    ),
+    (
+        "trade_history_migration/service_progress.rs::advance",
+        1,
+        "After the authorized line update, creates the service receipt change from the validated progress delta. No caller-supplied field map is forwarded.",
     ),
     (
         "trade_history_migration/acceptance.rs::restore",

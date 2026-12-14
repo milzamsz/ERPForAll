@@ -1,0 +1,35 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="metrics_grid" model="ir.ui.view">
+    <field name="name">mailing.performance.grid</field>
+    <field name="model">mailing.performance</field>
+    <field name="arch" type="xml">
+      <grid row="mailing_id" scope="company_id" period="date" measure="sent_count" edit="0"
+            lines="sent_count,opened_count,clicked_count,unsubscribed_count"/>
+    </field>
+  </record>
+  <record id="metrics_list_view" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="mass_mailing.metrics"/>
+    <field name="view_id" ref="mass_mailing.metrics_list"/>
+    <field name="view_mode">list</field>
+    <field name="sequence" eval="10"/>
+  </record>
+  <record id="metrics_pivot_view" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="mass_mailing.metrics"/>
+    <field name="view_id" ref="mass_mailing.mailing_performance_pivot"/>
+    <field name="view_mode">pivot</field>
+    <field name="sequence" eval="20"/>
+  </record>
+  <record id="metrics_graph_view" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="mass_mailing.metrics"/>
+    <field name="view_id" ref="mass_mailing.mailing_performance_graph"/>
+    <field name="view_mode">graph</field>
+    <field name="sequence" eval="30"/>
+  </record>
+  <record id="metrics_grid_view" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="mass_mailing.metrics"/>
+    <field name="view_id" ref="metrics_grid"/>
+    <field name="view_mode">grid</field>
+    <field name="sequence" eval="40"/>
+  </record>
+</erp>

@@ -46,9 +46,13 @@ export function returnItems(records: readonly PosOrderLineRecord[], priced: read
   return items;
 }
 
+import type { ReceiptDecorator } from "@erpforall/client";
 export type PaperWidthMm = 58 | 80;
 
+// Browser presentation follows duplicate copies, but never enters serialized device jobs or receipt hashes.
+const decoration = Symbol("receipt decoration");
 export interface ReceiptDocument {
+  readonly [decoration]?: ReceiptDecorator;
   readonly storeName: string;
   readonly registerCode: string;
   readonly receiptNumber: string;
@@ -83,6 +87,7 @@ export function maskMemberCard(cardNumber: string | null | undefined): string | 
 }
 
 export function buildReceiptDocument(input: {
+  decorate?: ReceiptDecorator;
   storeName: string;
   registerCode: string;
   cashierName: string;
@@ -110,6 +115,7 @@ export function buildReceiptDocument(input: {
   }
 
   return {
+    ...(input.decorate ? { [decoration]: input.decorate } : {}),
     storeName: input.storeName,
     registerCode: input.registerCode,
     receiptNumber: input.receipt.receipt,
@@ -140,8 +146,9 @@ export function buildReceiptDocument(input: {
   };
 }
 
-export function buildTestReceiptDocument(storeName: string, registerCode: string, cashierName: string): ReceiptDocument {
+export function buildTestReceiptDocument(storeName: string, registerCode: string, cashierName: string, decorate?: ReceiptDecorator): ReceiptDocument {
   return {
+    ...(decorate ? { [decoration]: decorate } : {}),
     storeName,
     registerCode,
     receiptNumber: "TEST-PRINT-0001",
@@ -284,6 +291,10 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
   if (doc.issuedVoucherCode) {
     paper.append(el("div", `${t("Voucher")}: ${doc.issuedVoucherCode}`, "pos-receipt-voucher"));
   }
+  doc[decoration]?.(paper, widthMm, {
+    storeName: doc.storeName, registerCode: doc.registerCode, receiptNumber: doc.receiptNumber,
+    cashierName: doc.cashierName, timestamp: doc.timestamp,
+  });
   return paper;
 }
 

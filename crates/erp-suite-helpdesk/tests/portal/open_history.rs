@@ -14,7 +14,9 @@ async fn restore(tx: &mut Transaction, original: &Json) -> erp_fields::Result<Js
 fn restored_open_cases_keep_their_original_clocks_until_a_real_service_action() {
     common::run(|| async {
         let (db, installed) = common::installed(&["helpdesk"], false).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut tx, "base", "main_company").await;
         common::ensure_admin(&mut tx, company).await;
         let team = xid(&mut tx, "helpdesk", "team_support").await;

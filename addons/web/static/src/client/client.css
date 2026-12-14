@@ -591,6 +591,12 @@ button.pager-count:focus-visible {
   padding: 0; border: 0; background: transparent; color: var(--muted);
 }
 .control-panel-list .breadcrumbs .list-data-toggle-btn:is(:hover, [aria-expanded=true]) { background: var(--hover); color: var(--text); }
+.nav-dropdown-menu.list-data-menu {
+  width: max-content;
+  min-width: min(14rem, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.list-data-menu .dropdown-item { column-gap: 10px; min-height: 36px; }
 .list-data-menu .list-wrap-toggle[aria-checked=true]::after { content: "✓" / ""; margin-inline-start: auto; }
 .list-data-menu .action-delete-btn[hidden] { display: none; }
 
@@ -972,7 +978,8 @@ td button.link { border: 0; background: transparent; color: var(--accent); paddi
 .x2many-row-editing td.x2many-cell-editing > .datetime-editor { display: block; width: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; gap: 0; }
 .x2many-row-editing td.x2many-cell-editing > .field-label > span:first-child,
 .x2many-row-editing td.x2many-cell-editing > .field-shell > span:first-child,
-.x2many-row-editing td.x2many-cell-editing > .datetime-editor > label { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
+.x2many-row-editing td.x2many-cell-editing > .datetime-editor > label,
+.x2many-row-editing td.x2many-cell-editing .field-help { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
 .record-form .x2many-table .x2many-row-editing td.x2many-cell-editing :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
   width: 100%;
   min-width: 0;
@@ -3533,6 +3540,8 @@ button.statusbar-step.is-passed:hover, button.statusbar-step:not(.is-current):ho
 .form-tabs-bar > .form-tabs { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
 .form-tab-more-wrap { flex: 0 0 auto; display: flex; }
 .form-tab-overflow-menu .form-tab-overflow-item { justify-content: flex-start; text-align: start; }
+/* Menu items are display:flex, which would override the hidden attribute: a tab that fits in the row stays out of More. */
+.form-overflow-menu > [hidden] { display: none; }
 
 /* Choice controls share the menu engine and base control geometry across appearances. */
 .choice-dropdown { min-width: 0; }
@@ -11091,3 +11100,166 @@ select.styled-select::picker-icon { display: none; }
   overflow-wrap: anywhere;
 }
 .access-rights-options input[type="checkbox"] { margin: 0; justify-self: start; }
+
+/* Personal dashboard layouts. Edit tools are siblings of the live card, so
+   dragging never activates a filter, a chart or an action inside the card. */
+.dashboard-workspace { min-inline-size: 0; }
+.dashboard-workspace > .dashboard-layout { margin-block-end: 12px; }
+.dashboard-workspace .kanban-card {
+  border-radius: var(--radius-panel);
+  transition: border-color var(--motion-fast) ease-out, box-shadow var(--motion-fast) ease-out;
+}
+.dashboard-workspace .kanban-card:is(:hover, :focus-within) {
+  border-color: var(--selected-line);
+  box-shadow: var(--shadow-sm);
+}
+.dashboard-workspace .kanban-card-title { letter-spacing: -.015em; }
+.dashboard-workspace .dashboard-card-stat { padding-block: 6px; }
+.dashboard-workspace .dashboard-card-stat-count {
+  min-width: 2.25em;
+  padding-inline: 6px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  text-align: center;
+}
+.dashboard-workspace .dashboard-card-stat-amount { font-weight: 600; }
+.dashboard-layout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.dashboard-layout.is-editing {
+  background: var(--surface);
+  border: 1px solid var(--selected-line);
+  border-radius: var(--radius-panel);
+  padding: 8px 12px;
+}
+.dashboard-layout-note {
+  flex: 1 1 200px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.dashboard-layout-note:empty { display: none; }
+.dashboard-layout button, .dashboard-layout-tool {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 550;
+}
+.dashboard-layout button svg, .dashboard-layout-tool svg { width: 16px; height: 16px; }
+.dashboard-customize { color: var(--accent); }
+.dashboard-layout button:focus-visible, .dashboard-layout-tool:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.dashboard-controls:has(.dashboard-layout) {
+  flex-flow: column;
+  justify-content: center;
+  gap: 6px;
+  max-width: 220px;
+}
+.dashboard-controls:has(.dashboard-layout) .dashboard-period-field { height: auto; }
+.dashboard-controls:has(.dashboard-layout) :is(.dashboard-period-select, .dashboard-customize) { width: 100%; }
+.dashboard-strip:has(.dashboard-layout.is-editing) { grid-template-columns: minmax(0, 1fr); }
+.dashboard-strip:has(.dashboard-layout.is-editing) .dashboard-controls {
+  grid-row: 1;
+  max-width: none;
+}
+.dashboard-strip:has(.dashboard-layout.is-editing) .dashboard-period-field { display: none; }
+.dashboard-full-row { grid-column: 1 / -1; }
+.dashboard-layout-tile {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--selected-line);
+  background: var(--surface);
+  position: relative;
+}
+.dashboard-layout-tile > :is(.dashboard-count, .dashboard-kpi, .kanban-card) {
+  flex: 1;
+  border: none;
+  box-shadow: none;
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+.dashboard-layout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--line);
+  border-start-start-radius: inherit;
+  border-start-end-radius: inherit;
+}
+.dashboard-layout-tool {
+  min-width: 32px;
+  padding: 4px;
+  border-color: transparent;
+  color: var(--muted);
+  background: transparent;
+}
+.dashboard-layout-tool:is(:hover:not(:disabled), [aria-pressed="true"]) {
+  background: var(--selected);
+  color: var(--selected-text);
+  border-color: var(--selected-line);
+}
+.dashboard-grip { flex: 1; cursor: grab; touch-action: none; user-select: none; justify-content: flex-start; padding-inline-start: 10px; }
+.dashboard-grip-dots { width: 10px; height: 15px; border-inline: 3px dotted currentColor; }
+.dashboard-layout-tile.is-moving {
+  z-index: 2;
+  opacity: .76;
+  box-shadow: var(--shadow-dialog);
+  pointer-events: none;
+}
+.dashboard-layout-tile.is-moving * { pointer-events: none; }
+.dashboard-layout-tile.is-drop { outline: 2px dashed var(--accent); outline-offset: 2px; }
+.dashboard-layout-tile.is-drop .dashboard-layout-actions { background: var(--selected); }
+@media (max-width: 820px) {
+  .dashboard-controls:has(.dashboard-layout) {
+    grid-row: 1;
+    flex-flow: row wrap;
+    justify-content: space-between;
+    max-width: none;
+  }
+  .dashboard-controls .dashboard-layout.is-editing { width: 100%; }
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .dashboard-layout button, .dashboard-layout-tool { min-height: 44px; }
+  .dashboard-layout-tool { min-width: 44px; }
+  .dashboard-items:has(.dashboard-layout-tile) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  }
+}
+@media (max-width: 480px) {
+  .dashboard-strip:has(.dashboard-layout.is-editing) .dashboard-items { grid-template-columns: minmax(0, 1fr); }
+  .dashboard-layout.is-editing { padding: 8px; gap: 6px; }
+  .dashboard-layout-note { flex-basis: 100%; }
+  .dashboard-layout.is-editing button { flex-grow: 1; padding-inline: 7px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dashboard-workspace .kanban-card { transition: none; }
+}
+/* Tag capsules and badges centre their label. A capsule without a remove button has the same padding on both sides
+   (the narrow end padding is room for the remove button). The label is centred on its cap height: centring the line
+   box leaves the text low with fonts whose ascent and descent differ, such as SF Pro. In a list cell the capsules keep
+   their width and only the last one shortens with an ellipsis, instead of every capsule clipping its name. */
+.many2many-tags .relation-chip:not(:has(> .relation-chip-remove)) { padding-inline: 8px; }
+.list-wrap .list-table .many2many-tags .relation-chip { flex: 0 0 auto; min-height: 22px; }
+.list-wrap .list-table .many2many-tags .relation-chip:last-child { flex: 0 1 auto; min-width: 0; }
+.list-wrap .list-table .many2many-tags .relation-chip-name { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+@supports (text-box: trim-both cap alphabetic) {
+  /* The trimmed box is only cap high: a long name clips sideways (for its ellipsis) but not its descenders. */
+  .many2many-tags .relation-chip > :is(.relation-chip-name, .link-button) { text-box: trim-both cap alphabetic; overflow-x: clip; overflow-y: visible; }
+  /* Same outer height as before (line box of 1.3em plus 2px padding on each side), whatever the font's cap height. */
+  .field-badge { display: inline-block; padding-block: calc((1.3em + 4px - 1cap) / 2); text-box: trim-both cap alphabetic; }
+}

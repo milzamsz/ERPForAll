@@ -1,0 +1,4 @@
+id,name,model_id/id,group_id/id,operation,domain
+design_admin,Manage print layouts,model_report_design,base.group_system,cr,"[('company_id', '=', company_id)]"
+design_author,Design print layouts,model_report_design,report_designer.group_designer,cr,"[('company_id', '=', company_id)]"
+design_reader,Read published layouts,model_report_design,base.group_user,r,"[('company_id', '=', company_id), ('target', '!=', 'ir.actions.report'), ('state', 'in', ['published','retired'])]"

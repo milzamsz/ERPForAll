@@ -1,5 +1,7 @@
 # Leave
 
+In [Advanced setup](../../docs/install.md#choose-your-starting-applications), select **Time Off** (`hr_leave`). For calendar availability and timesheet capacity, see [Workforce apps](../../docs/workforce.md).
+
 An internal user opens **Leave → My leave** to check available hours or start a request. Link the user to an active employee in the selected company. HR officers can submit on an employee’s behalf. Standard requests go to the linked manager. HR handles requests for an employee without a linked manager. A type requiring HR approval needs a different person to confirm the second step. Employees cannot approve their own requests.
 
 ## Configure working time and entitlements

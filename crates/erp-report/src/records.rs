@@ -157,6 +157,9 @@ pub(crate) struct Record {
 pub struct RecordStore {
     pub(crate) precisions: BTreeMap<String, u8>,
     records: BTreeMap<(String, i64), Record>,
+    /// The target model of each relation the plan follows, by model and field. An empty recordset
+    /// reads such a relation as an empty recordset even when no record of its model was loaded.
+    pub(crate) relations: BTreeMap<(String, String), String>,
     pub(crate) html_images: crate::html_images::HtmlImages,
     pub(crate) helpers: Vec<HelperResults>,
     /// The bytes of every set binary field, in the order the records were added.
@@ -495,7 +498,16 @@ impl ExprObject for Recordset {
                 Some(Kind::One(model, _) | Kind::Many(model, _)) => {
                     set(&self.store, model, Vec::new())
                 }
-                _ => ExprValue::Bool(false),
+                Some(_) => ExprValue::Bool(false),
+                // No record of this model was loaded: the plan still knows its relations.
+                None => match self
+                    .store
+                    .relations
+                    .get(&(self.model.clone(), name.to_owned()))
+                {
+                    Some(model) => set(&self.store, model, Vec::new()),
+                    None => ExprValue::Bool(false),
+                },
             }),
             [id] => match name {
                 "id" => Ok(ExprValue::Int(*id)),

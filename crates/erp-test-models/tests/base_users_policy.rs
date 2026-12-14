@@ -105,7 +105,9 @@ async fn production_orm(h: &Harness) -> Orm {
 }
 
 async fn begin(orm: &Orm, uid: i64) -> Transaction {
-    orm.begin(UserId::new(uid).unwrap()).await.unwrap()
+    erp_testkit::begin_audited_fixture(orm, UserId::new(uid).unwrap())
+        .await
+        .unwrap()
 }
 
 fn denied(field: &str) -> String {
@@ -215,6 +217,12 @@ async fn spec_sec_033_users_write_only_user_writeable_fields_on_the_compiled_pol
         own.value(&mut tx, "email").await.unwrap(),
         s("me@example.com")
     );
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // A refused membership change aborts its transaction. The accepted preferences are durable.
+    let mut tx = begin(&orm, me).await;
+    let own = tx.env().records("res.users").unwrap().browse([me]).unwrap();
     // and nothing else does, whatever else is in the same write; adding base.group_system is the
     // privilege escalation the mask exists for
     let escalation = Value::list([Value::list([int(4), int(system), int(0)])]);
@@ -246,7 +254,7 @@ async fn spec_sec_033_users_write_only_user_writeable_fields_on_the_compiled_pol
     );
     assert_eq!(own.value(&mut tx, "name").await.unwrap(), s("Me Myself"));
     assert_eq!(own.value(&mut tx, "login").await.unwrap(), s("me"));
-    tx.commit().await.unwrap();
+    tx.rollback().await.unwrap();
     // a committed transaction holds its connection until it is dropped
     drop(tx);
     assert_eq!(memberships(&client, me).await, [internal]);

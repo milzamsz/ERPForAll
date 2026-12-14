@@ -55,6 +55,7 @@ export class RecordForm {
   private effective = new Map<Node, Extract<Node, { kind: "field" }>>();
   private committed = new Map<string, unknown>();
   private pending = new Set<string>();
+  private readonly lineChecks = new Map<string, () => boolean>();
   private committing: Promise<void> | undefined;
   private dead = false;
   private rendering = false;
@@ -82,12 +83,14 @@ export class RecordForm {
     recordEvents?: boolean;
     form: HTMLFormElement; state: RecordState; view: View; rpc: RpcClient; context: Record<string, unknown>;
     messagingStore?: MessagingStore;
-    threadSocket?: { company: number; csrf: string; retry: readonly [number, number] };
+    threadSocket?: { company: number; companies?: readonly number[]; csrf: string; retry: readonly [number, number] };
     /** Signed-in user id (chatter followers). */
     uid?: number;
     userName?: string;
     composeEmail?: () => void;
     run(job: () => Promise<void>): void; report(error: unknown): void;
+    /** Handed to the field widgets (`hold` of the widget environment). */
+    hold?(work: Promise<void>): void;
     openRecord(model: string, id: number): Promise<void>;
     /** The page's cached view loader, handed to the field widgets (a relation dialog, the lines of a one2many). */
     views?: ViewLoader;
@@ -112,6 +115,10 @@ export class RecordForm {
         for (const [node] of this.retained) if (node.kind === "field") this.committed.set(node.field.name, values[node.field.name]);
       },
       beforeSave: () => {
+        for (const [key, stillPresent] of this.lineChecks) {
+          if (stillPresent()) throw new ClientError("validation", "Finish or correct the edited line before saving.");
+          this.lineChecks.delete(key);
+        }
         // Ordinary forms keep their existing validation/admission path.
         if (!this.retained.size && !this.pending.size && !this.committing) return undefined;
         return this.commit().then(() => { if (!this.valid()) throw new ClientError("validation", "Complete the required fields before saving."); });
@@ -185,6 +192,7 @@ export class RecordForm {
   /** Authoritative load/save/discard starts a fresh editor baseline, even for identical source. */
   reset(): void {
     if (this.dead) return;
+    this.lineChecks.clear();
     this.refreshChatter();
     if (!this.retained.size) { this.epoch++; this.pending.clear(); this.committed.clear(); return; }
     this.rendering = true; this.epoch++;
@@ -343,6 +351,17 @@ export class RecordForm {
         columnScope: this.env.uid === undefined ? undefined : JSON.stringify([this.env.uid, "form", state.model, this.env.view.id]),
         field: { ...node.field, widget: node.widget, label: node.label }, value: state.values[node.field.name], values: state.values, model: state.model, changed: state.isChanged(node.field.name), fields: state.currentFields, changeValues: this.env.changeValues ? changes => this.env.changeValues!(changes, this.focus()) : undefined, numericLocale: this.env.numericLocale, currencies: this.currencies, viewContext: "form",
         rpc: this.env.rpc, context: this.env.context, ...(this.env.messages ? { messages: this.env.messages } : {}), editorLocale: this.env.editorLocale, signal: this.env.signal, run: this.env.run, report: this.env.report,
+        hold: (work, cell, stillPresent) => {
+          const key = `${node.field.name}:${cell}`;
+          const check = () => stillPresent(state.values[node.field.name]);
+          this.lineChecks.set(key, check);
+          // A failed cell stays unsavable until corrected, removed or discarded. An older
+          // response must never clear a newer check for the same cell.
+          void work.then(() => {
+            if (this.lineChecks.get(key) === check) this.lineChecks.delete(key);
+          }, () => { /* The widget reports the failure and keeps the draft. */ });
+          this.env.hold?.(work);
+        },
         openRecord: this.env.openRecord, ...(this.env.views ? { views: this.env.views } : {}),
         ...(this.env.navigation ? { navigate: this.env.navigation.navigate, openAction: this.env.navigation.openAction } : {}),
         draft: {
@@ -452,6 +471,7 @@ export class RecordForm {
         hasActivities: node.hasActivities,
         reloadOnActivity: node.reloadOnActivity,
         ...(this.env.uid !== undefined ? { uid: this.env.uid } : {}),
+        ...(this.env.editorLocale?.lang ? { locale: this.env.editorLocale.lang } : {}),
         ...(this.env.userName !== undefined ? { userName: this.env.userName } : {}),
         reloadForm: () => {
           if (state.id === undefined) return Promise.resolve();

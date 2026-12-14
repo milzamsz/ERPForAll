@@ -5,7 +5,7 @@ import { setClientLanguage } from "../src/client/translate.js";
 import { mountPeriodGrid } from "../src/client/period-grid.js";
 import type { RpcClient } from "../src/client/transport.js";
 
-function view(edit = true, model = "budget.forecast", withUnit = false, multi = false) {
+function view(edit = true, model = "budget.forecast", withUnit = false, multi = false, money = false) {
   const column = (type: string, label: string) => ({
     type, label, required: true, readonly: false, relation: null, relation_field: null, selection: null,
   });
@@ -13,8 +13,8 @@ function view(edit = true, model = "budget.forecast", withUnit = false, multi = 
   const node = {kind:"grid", row:field("product"), scope:field("site"), period:field("week"), measure:field("qty"), edit, ...(withUnit && {unit:field("unit")}),
     ...(multi && {interval:"week",lines:[field("opening"),field("qty"),field("ending")],available:field("available")})};
   return describeViews({wire_major:1, registry_version:"r", description_version:"d", model, notices:[],
-    fields:{[model]:{product:column("char","Product"),site:column("char","Site"),week:column("date","Week"),qty:column("float","Units"), ...(multi && {opening:{...column("float","Opening stock"),readonly:true},
-      ending:{...column("float","Closing stock"),readonly:true},available:{...column("boolean","Projection available"),readonly:true}}), ...(withUnit && {unit:{...column("many2one","Unit"),relation:"uom.uom"}})}},
+    fields:{[model]:{product:column("char","Product"),site:column("char","Site"),week:column("date","Week"),qty:column(money ? "monetary" : "float","Units"), ...(multi && {opening:{...column("float","Opening stock"),readonly:true},
+      ending:{...column("float","Closing stock"),readonly:true},available:{...column("boolean","Projection available"),readonly:true}}), ...(withUnit && {unit:{...column("many2one","Unit"),relation: money ? "res.currency" : "uom.uom"}})}},
     views:[{identity:{kind:"stored",id:45},type:"grid",renderer:"web.grid",schema_major:1,root:0,nodes:[node]}],
   }, model, "r").views.get("grid")!;
 }
@@ -90,7 +90,7 @@ test("scope groups are named once and localized date columns keep missing values
   expect([...table.querySelectorAll('[scope="rowgroup"]')].map(node=>node.textContent)).toEqual(["SiteJakarta","SiteBandung"]);
   expect(table.tBodies).toHaveLength(2);
   expect([...table.querySelectorAll('[scope="colgroup"]')].map(node=>node.textContent)).toEqual(["Desember 2026","Januari 2027"]);
-  expect(table.querySelector('time[datetime="2027-01-04"]')?.title).toContain("4 Januari 2027");
+  expect(table.querySelector<HTMLTimeElement>('time[datetime="2027-01-04"]')?.title).toContain("4 Januari 2027");
   expect(table.querySelectorAll(".period-grid-missing")).toHaveLength(3);
   expect([...table.querySelectorAll("input")].map(node=>node.value)).toContain("0");
   expect(grid.element.querySelector(".pager")).toBeNull();
@@ -223,4 +223,12 @@ test("the Indonesian catalog translates grid states, period headers and unavaila
   } finally {
     setClientLanguage("en_US");
   }
+});
+
+test("monetary grids need a currency and cannot edit the target inline", () => {
+  expect(view(false, "crm.quota", true, false, true).nodes[0]).toMatchObject({
+    edit: false, unit: {relation: "res.currency"}, measure: {kind: "monetary"},
+  });
+  expect(() => view(true, "crm.quota", true, false, true)).toThrow();
+  expect(() => view(false, "crm.quota", false, false, true)).toThrow();
 });

@@ -239,7 +239,9 @@ fn project_demo_data_loads_cleanly_with_stages_per_project() {
         let group_user = xid(&client, "base", "group_user").await;
         let group_project_user = xid(&client, "project", "group_project_user").await;
         let group_project_manager = xid(&client, "project", "group_project_manager").await;
-        let mut setup = outcome.orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&outcome.orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let created = setup
             .env()
             .records("res.users")

@@ -85,6 +85,7 @@
     <record id="report_ic_reconciliation" model="reporting.report">
       <field name="name">Intercompany Reconciliation Matrix</field>
       <field name="provider">account_reporting.ic_reconciliation</field>
+      <field name="unfold_all" eval="False"/>
       <field name="date_mode">single</field>
       <field name="date_default">this_year</field>
       <field name="comparison" eval="False"/>

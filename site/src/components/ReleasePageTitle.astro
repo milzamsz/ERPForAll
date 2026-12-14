@@ -1,0 +1,11 @@
+---
+import DefaultPageTitle from '@astrojs/starlight/components/PageTitle.astro';
+// Release status mounts (ADR 0043) sit in the content column above the title, so they line up with the page at
+// every width. ReleasePageFrame's script fills them on release pages.
+---
+<aside id="release-status-landmark" aria-label="Release status">
+  <div id="release-status-banner" role="status" hidden></div>
+  <div id="release-navigation-error" role="alert" hidden></div>
+  <div id="release-navigation-notice" role="status" hidden></div>
+</aside>
+<DefaultPageTitle />

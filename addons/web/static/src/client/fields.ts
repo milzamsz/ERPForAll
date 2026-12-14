@@ -31,6 +31,8 @@ import { copyClipboardControl } from "./copy-clipboard.js";
 import type { NumericLocale } from "./numeric-values.js";
 import { readRelationChoice } from "./relation-picker.js";
 import { withRelationPicker } from "./field-picker.js";
+import { selectCreateDialog } from "./select-create-dialog.js";
+import type { DialogHandle } from "./dialog-service.js";
 import "./x2many.js";
 import "./statusbar.js";
 
@@ -126,6 +128,8 @@ interface RelationAutocompleteOptions {
   editor: EditorEnvironment | undefined;
   values?: Readonly<Record<string, unknown>>;
   fields?: readonly Field[];
+  /** Opens the full picker with the typed text; a many2one finds its picker button instead. */
+  searchMore?: (query: string) => void;
 }
 function relationAutocomplete(options: RelationAutocompleteOptions): ReturnType<typeof createAutocomplete> {
   const { field, input, host, rpc, context, run, exclude, pick, editor, representedValue } = options;
@@ -138,6 +142,8 @@ function relationAutocomplete(options: RelationAutocompleteOptions): ReturnType<
   // The picker button is appended by withRelationPicker inside the many2one buttons; the typed text travels in
   // data-query, which its click handler reads once.
   const searchMoreOption = (query: string): AutocompleteOption | undefined => {
+    const open = options.searchMore;
+    if (open) return { kind: "option", label: "Search more…", select: () => open(query) };
     const button = field.kind === "many2one" ? host.querySelector<HTMLButtonElement>(".relation-search-more") : null;
     return button ? { kind: "option", label: "Search more…", select: () => { button.dataset["query"] = query; button.click(); delete button.dataset["query"]; } } : undefined;
   };
@@ -407,7 +413,18 @@ function many2manyControl({ field, value, rpc, context, change: changed, run, ed
     input.setAttribute("aria-required", String(field.required));
     input.setCustomValidity(field.required && values.length === 0 ? `${field.label} is required.` : "");
     tags.append(input);
-    const complete = relationAutocomplete({ field, input, host: area, rpc, context, run, exclude: () => new Set(values.map(idOf)), representedValue: () => "", editor, values: recordValues, fields: authorizedFields, pick: item => {
+    // Search more…: the full picker, without the records already chosen; each pick adds one tag.
+    let picker: DialogHandle | undefined;
+    const searchMore = editor ? (query: string): void => {
+      if (picker?.dialog.isConnected) return;
+      const effective = relationQuery(field, recordValues ?? {}, context, authorizedFields);
+      const chosen = values.map(idOf);
+      picker = selectCreateDialog({ dialogs: editor.messages.dialogs, rpc, model: field.relation!, title: `Add ${field.label}`, query,
+        domain: chosen.length ? [...effective.domain, ["id", "not in", chosen]] : effective.domain, context: effective.context,
+        select: choice => { changed([...values.filter(old => idOf(old) !== choice.id), choice]); },
+        report: editor.report, ...(editor.signal ? { signal: editor.signal } : {}) });
+    } : undefined;
+    const complete = relationAutocomplete({ field, input, host: area, rpc, context, run, exclude: () => new Set(values.map(idOf)), representedValue: () => "", editor, values: recordValues, fields: authorizedFields, ...(searchMore ? { searchMore } : {}), pick: item => {
       changed([...values.filter(old => idOf(old) !== item.id), item]);
     } });
     input.addEventListener("keydown", event => {
@@ -422,7 +439,7 @@ function many2manyControl({ field, value, rpc, context, change: changed, run, ed
     });
     tags.append(input);
 
-    dispose = complete.dispose;
+    dispose = () => { complete.dispose(); picker?.dispose(); };
     drafts = relationQueryDraft(input, complete);
   }
   if (viewContext === "list") return { node: fieldShell(field, area, viewContext).node, dispose };

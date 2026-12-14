@@ -50,7 +50,19 @@
 .report-toggle:focus-visible, .report-caret:focus-visible, .report-sort:focus-visible, .report-more:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
 .report-label:first-child { margin-inline-start: 28px; }
 .report-toggle:disabled { opacity: .55; }
-.report-caret { opacity: 0; }
+/* The same three strokes on every actionable row, without a separate SVG tree. */
+.report-caret { opacity: 0; background-image: none; }
+.report-caret::before {
+  content: "";
+  width: 14px;
+  height: 1.5px;
+  border-radius: 1px;
+  background-color: currentColor;
+  box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+@media (forced-colors: active) {
+  .report-caret::before { content: "⋯"; width: auto; height: auto; background: none; box-shadow: none; }
+}
 .report-name-inner > .report-toggle { flex-shrink: 0; }
 .report-actions [data-action=pdf] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .report-actions [data-action=pdf]:enabled:hover { background: var(--accent-hover); }
@@ -182,4 +194,21 @@
 }
 @media (prefers-reduced-motion: reduce) {
   :root:not([data-office-theme]) .report-skeleton-row { animation: none; }
+}
+
+/* Long, single-amount statements have a common column split. Only desktop
+   screen layout uses containment. Printing and narrow screens keep the table. */
+@media screen and (min-width: 901px) {
+  @supports (content-visibility: auto) and (contain-intrinsic-block-size: auto 33px) {
+    .report-banded { display: block; min-width: 640px; }
+    .report-banded thead { display: block; position: sticky; top: 0; z-index: 3; }
+    .report-banded tbody {
+      display: block;
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto var(--report-band-height);
+    }
+    .report-banded tr { display: table; table-layout: fixed; width: 100%; }
+    .report-banded .report-name { position: static; }
+    .report-banded :is(.report-col, .report-cell) { width: 40%; white-space: normal; overflow-wrap: anywhere; }
+  }
 }

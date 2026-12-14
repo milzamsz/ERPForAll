@@ -2,13 +2,17 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 <erp>
   <menuitem id="recruitment_menu" name="Recruitment" sequence="71"
-            groups="hr.group_hr_user,hr_recruitment.group_interviewer" web_icon="lucide:briefcase"/>
+            groups="hr.group_hr_user,hr_recruitment.group_interviewer" web_icon="base,static/description/icons/hr_recruitment.svg"/>
   <menuitem id="vacancies_menu" parent="recruitment_menu" name="Vacancies" sequence="10"
             groups="hr.group_hr_user" action="vacancies"/>
+  <record id="vacancies_menu" model="ir.ui.menu"><field name="web_icon">lucide:briefcase</field></record>
   <menuitem id="applicants_menu" parent="recruitment_menu" name="Applications" sequence="20"
             groups="hr.group_hr_user" action="applicants"/>
+  <record id="applicants_menu" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-list</field></record>
   <menuitem id="interviews_menu" parent="recruitment_menu" name="My Interviews" sequence="30"
             groups="hr_recruitment.group_interviewer,hr.group_hr_user" action="my_interviews"/>
+  <record id="interviews_menu" model="ir.ui.menu"><field name="web_icon">lucide:calendar-days</field></record>
   <menuitem id="onboarding_menu" parent="recruitment_menu" name="Onboarding" sequence="40"
             groups="hr.group_hr_user" action="onboarding"/>
+  <record id="onboarding_menu" model="ir.ui.menu"><field name="web_icon">lucide:user-check</field></record>
 </erp>

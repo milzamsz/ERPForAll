@@ -1,0 +1,35 @@
+[
+  {
+    "text": "Pengaturan Akun caf\u00e9",
+    "tokens": [
+      "pengaturan",
+      "akun",
+      "caf\u00e9"
+    ]
+  },
+  {
+    "text": "Gr\u00f6\u00dfe der Fa\u00e7ade \u00dcn\u00efc\u00f6d\u00e9 2\u00b2",
+    "tokens": [
+      "gr\u00f6\u00dfe",
+      "der",
+      "fa\u00e7ade",
+      "\u00fcn\u00efc\u00f6d\u00e9",
+      "2\u00b2"
+    ]
+  },
+  {
+    "text": "r\u00e9glage_fin res.partner",
+    "tokens": [
+      "r\u00e9glage_fin",
+      "res.partner"
+    ]
+  },
+  {
+    "text": "Cafe\u0301 au lait",
+    "tokens": [
+      "caf\u00e9",
+      "au",
+      "lait"
+    ]
+  }
+]

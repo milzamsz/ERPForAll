@@ -22,6 +22,17 @@ erp db publish-grants --config server.toml
 
 For employee and finance workflows, see the [Leave guide](../addons/hr_leave/README.md), [Expenses guide](expenses.md) and [Timesheets guide](timesheets.md).
 
+## Recruitment and onboarding
+
+Choose **Recruitment** in [Advanced setup](install.md#choose-your-starting-applications) or install `hr_recruitment`. HR staff manage vacancies and applications. Assigned interviewers use **Recruitment → My Interviews**.
+
+1. In **Recruitment → Vacancies**, open a position and choose **Open Recruitment**. For applications through the [separately deployed careers portal](https://github.com/IndoERP/erpforall-portal/blob/main/docs/integrasi.md), also choose **Publish Vacancy**. Check that the intended position appears on the site.
+2. Review the position's **Applications** tab or go to **Recruitment → Applications**. Open an application and choose **Start Screening**. Assign the interviewer and set a follow-up date, then follow the application through **Move to Interview** and **Make Offer** when appropriate.
+3. When the candidate accepts, select **Hire** and confirm. Check the employee link and the **Complete employee onboarding** task in the **Onboarding** tab. The initial task goes to the recruiter when one is assigned.
+4. In **Recruitment → Onboarding**, review assignees and due dates. Use Pivot or Graph to compare workloads. Choose **Mark Done** when a task is complete and confirm the updated status on the application.
+
+Use **Unpublish Vacancy** to remove public visibility or **Close Recruitment** when the position is no longer open. Use synthetic applicants and files for practice.
+
 ## Meetings
 
 Open Calendar to see your week in the standard ERP Calendar view. Switch between Day, Week and Month, use the side panel to filter by calendar owner, or select Team agenda to compare colleagues. Use **Find free time** to compare availability, then select a slot to prefill a meeting. The organizer can invite colleagues, set a reminder, mark a meeting private or repeat it in its original time zone. The ending date of an all-day meeting is exclusive. Each occurrence can be edited individually. Cancellation can apply to one occurrence or that occurrence and all later ones.

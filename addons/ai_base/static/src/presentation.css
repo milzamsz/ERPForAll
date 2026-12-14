@@ -80,3 +80,28 @@ button.ai-company-sales-row:hover { background: var(--hover); }
 .ai-company-sales :is(button,select):focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .ai-company-sales-track line { stroke: var(--text); }
 .ai-company-sales > small { display: block; margin-top: .5rem; color: var(--muted); }
+
+.ai-message-tool {
+  margin-top: 4px; padding: 3px 0; display: flex; align-items: center; gap: 5px; text-align: start; align-self: flex-start;
+  background: none; border: none; font: inherit; font-size: 11.5px; font-weight: 500; color: var(--muted); cursor: pointer;
+}
+.ai-message-tool svg { width: 13px; height: 13px; flex: none; }
+.ai-message-tool:is(:hover,:focus-visible) { color: var(--accent); }
+.ai-workspace-message.ai-awaiting, .ai-chat-message.ai-awaiting {
+  display: flex; flex-flow: row wrap; gap: 8px; align-items: center; font-size: 13px; color: var(--muted);
+}
+.ai-awaiting > strong { display: none; }
+.ai-awaiting .ai-signal { background: none; color: var(--accent); width: 22px; height: 24px; }
+.ai-failed { border-inline-start: 3px solid var(--danger); padding-inline-start: 12px; }
+.ai-reply-table, .ai-answer-table { overscroll-behavior-inline: contain; font-variant-numeric: tabular-nums; }
+.ai-reply-table tbody tr:hover { background: var(--surface-subtle); }
+.ai-reply-prose :is(th, td) { vertical-align: top; }
+@media (prefers-reduced-motion: no-preference) {
+  .ai-awaiting .ai-signal i { animation: ai-response-wave 1.05s ease-in-out infinite alternate; }
+  .ai-awaiting .ai-signal i:nth-child(even) { animation-delay: -.48s; }
+  .ai-awaiting .ai-signal i:nth-child(3) { animation-delay: -.76s; }
+  @keyframes ai-response-wave { from { transform: scaleY(.38); } to { transform: scaleY(1.05); } }
+}
+@media (max-width: 640px) {
+  .ai-message-tool { min-height: 36px; font-size: 12px; }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@erpforall-addon/report-designer",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "interactjs": "1.10.29",
+    "jsbarcode": "3.12.3",
+    "qrcode-generator": "2.0.4"
+  }
+}

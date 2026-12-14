@@ -22,11 +22,17 @@ export async function loadBoundActions(rpc: RpcClient, model: string, options: C
 
 /**
  * Run `action` on `ids` of `model` as the user. Answers what the server wants done next (an action dictionary for
- * `erp_normalize_action_result`), or `false` when the action only changed records.
+ * `erp_normalize_action_result`), or `false` when the action only changed records. `context` is the session context
+ * of the page (its `allowed_company_ids`, current company first, with `lang` and `tz`): without it the server runs
+ * the action in the companies last saved for the user, which differ from the page's when it was opened from an
+ * address naming other companies.
  */
-export async function runBoundAction(rpc: RpcClient, action: BoundAction, model: string, ids: readonly number[]): Promise<unknown> {
+export async function runBoundAction(rpc: RpcClient, action: BoundAction, model: string, ids: readonly number[],
+  context?: Readonly<Record<string, unknown>>): Promise<unknown> {
   if (!ids.length) throw new ClientError("validation", "Select at least one record to run the action on.");
-  return rpc.call(MODEL, "erp_run", { action_id: action.id, res_model: model, res_ids: [...ids] }, { write: true });
+  const args: Record<string, unknown> = { action_id: action.id, res_model: model, res_ids: [...ids] };
+  if (context !== undefined) args["context"] = { ...context };
+  return rpc.call(MODEL, "erp_run", args, { write: true });
 }
 
 export interface BoundActionsDropdown { readonly node: HTMLElement; dispose(): void }

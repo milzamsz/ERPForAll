@@ -69,6 +69,16 @@ test("the rights answer is decoded strictly", () => {
   expect(() => decodeImpexRights({ export: "yes", import: false })).toThrow("unknown form");
 });
 
+test("every list action has a leading icon after the permitted file actions load", async () => {
+  const { rpc } = fakeRpc(() => ({ export: true, import: true }));
+  const { node, dispose } = menu(rpc, { editLayout: vi.fn(), deleteSelected: vi.fn() });
+  open(node);
+  await vi.waitFor(() => expect(entries(node)).toHaveLength(2));
+  const icons = [...node.querySelectorAll(".list-data-menu button")].map(item => item.firstElementChild?.getAttribute("data-icon"));
+  expect(icons).toEqual(["notepad-text", "panels-top-left", "inbox", "download", "trash"]);
+  dispose();
+});
+
 test("the rights are read at the first opening only, and each entry follows its right", async () => {
   const { rpc, calls } = fakeRpc(() => ({ export: true, import: true }));
   const { node } = menu(rpc);

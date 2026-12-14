@@ -146,10 +146,12 @@ async fn installed_company(with_history: bool) -> (TestDb, erp_orm::Orm, Transac
         .await
         .unwrap()
         .get(0);
-    let mut tx = orm
-        .begin_with(SUPERUSER_ID, Context::new().with_company_id(company))
-        .await
-        .unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture_with(
+        &orm,
+        erp_orm::BeginOptions::new(SUPERUSER_ID).context(Context::new().with_company_id(company)),
+    )
+    .await
+    .unwrap();
     let idr: i64 = client
         .query_one("SELECT id FROM res_currency WHERE name='IDR'", &[])
         .await

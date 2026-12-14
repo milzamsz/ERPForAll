@@ -10,7 +10,7 @@ rules for contributions (licence, sign-off, pull requests) and the build and tes
 | Path | What is in it |
 |---|---|
 | `crates/` | The Rust framework, one crate per concern (below). |
-| `addons/` | Addons that ship in this repository: `base`, `web`, `uom`, `product`, `contacts`, `mail`, the stock family, a theme, and `sample_library` (a data-only example). |
+| `addons/` | The [addon catalog](../addons/README.md) lists business apps, automatic integrations, view types and examples such as `sample_library`. |
 | `web/` | The web client runtime ("Elang") as a pnpm workspace: `src/` (runtime), `packages/`, `tests/`, `scripts/`, `vendor/` (vendored web libraries). The client side of each addon lives next to the addon, in `addons/<name>/static/`. |
 | `examples/` | Sample addons built as WebAssembly components (`examples/wasm`). |
 | `wit/` | The WebAssembly interface (WIT) that addon components implement, with its golden files. |
@@ -19,6 +19,41 @@ rules for contributions (licence, sign-off, pull requests) and the build and tes
 | `testdata/` | Shared fixtures used by tests. |
 | `scripts/` | Helper scripts: `check.sh` (format, lints, build, tests), `web-toolchain.sh` (pinned Node and pnpm), generators and checks. |
 | `docs/` | These guides. |
+
+### Publishing documentation
+
+[GitHub Pages](https://indoerp.github.io/ERPForAll/) builds from `main` through [Documentation](https://github.com/IndoERP/ERPForAll/actions/workflows/pages.yml). The workflow tests the site, verifies the generated headings and links, builds both search indexes and deploys the artifact. The live [revision](https://indoerp.github.io/ERPForAll/revision.txt) identifies the published commit. A failed build leaves the existing site available. Run the workflow manually on `main` to republish.
+
+- Edit a guide in `docs/` or a supported README in place. `GUIDE_PATTERNS` in [doc_site_assemble.py](../scripts/doc_site_assemble.py) selects tracked public sources for `/en/next/guides/`. Use relative Markdown links to guides and images. Stage new files before previewing.
+- For the bilingual manuals, keep the page IDs and explicit heading anchors stable. Register sources in `docs/manifest.json` and the English sidebar in `docs/site-navigation.json`. Translations in `docs/i18n/id/` share the English page ID.
+- Use the pinned tools from the repository root. Serve the generated directory under `/ERPForAll/` or set `DOC_SITE_BASE=/` for a root preview. Keep generated files out of Git.
+
+```sh
+scripts/web-toolchain.sh install
+eval "$(scripts/web-toolchain.sh env)"
+pnpm --dir site install --frozen-lockfile --ignore-scripts
+pnpm --dir site run licenses
+pnpm --dir site test
+python3 -I scripts/test-doc-site.py
+DOC_SITE_URL=https://indoerp.github.io DOC_SITE_BASE=/ERPForAll scripts/build-doc-site.sh
+```
+
+### Maintaining guided setup
+
+The `--setup` entry point in [install.sh](../scripts/install.sh) starts [manager.py](../scripts/setup/manager.py) in isolated Python mode. The loopback server serves the browser assets in `scripts/setup/`. The wizard uses the published application image. For changes to native code or addon data in a checkout, use [source installation](install.md#source-installation).
+
+- `APPS` maps module IDs to labels. `PRESETS` selects starting apps by industry. `plan` validates the choice independently of the browser. `install_modules` adds the web client and selected cross-app integrations.
+- [install-docker.sh](../scripts/install-docker.sh) records the initial choices and image digest. A restart must preserve them. After first startup, `company_setup` writes the company and partner through the authenticated ERP API and reads them back.
+- Keep the [preset table](install.md#choose-your-starting-applications) and [catalog](../addons/README.md) aligned with the manifests. Exercise the offline checks from the repository root.
+
+```sh
+python3 -I scripts/test-setup.py
+bash scripts/test-install-modes.sh
+bash scripts/test-install-profile.sh
+node --check scripts/setup/setup.js
+```
+
+For a browser check, use a disposable workspace with synthetic data. Verify the selected company and installed apps, stop it, back it up, restore to a second ID and port and check the copy independently. Keep both the launch file and backups private.
 
 ### Crates
 
@@ -629,6 +664,34 @@ the body of that page (at most one page is registered) with `registerRefusedActi
 `public.ts`: `env` has `rpc` and `navigate(route)`, never the refused action; `create` returns
 `{ element, dispose }`, and a `create` that throws is reported and the fixed page is shown instead.
 
+### Let the assistant offer a screen control
+
+In the internal assistant, press `/` in an empty composer to find local controls and authorized menus. The picker
+does not call a provider. On lists, **Include selection** inserts up to 50 record identifiers in the editable
+draft. Only sending the message shares those references. Record access is checked by the regular ERP tools.
+
+A client component can register a reversible control on an element it owns inside the active page.
+
+```ts
+import { bindScreenActions } from "@erpforall/client";
+
+bindScreenActions(searchBox, [{
+  id: "focus_search",
+  label: "Search records",
+  enabled: () => !searchBox.readOnly,
+  run: () => searchBox.focus(),
+}]);
+```
+
+Use the same handler and guards as the control itself. Rebind when the target changes, or pass an empty array to
+withdraw the actions. A detached, disabled, hidden or ambiguous control is unavailable. The local binding identity
+stays in memory. The provider receives only the offered action keys in the schema of `suggest_screen_action`.
+The assistant can propose one button. Only a user click can invoke it, and a new screen invalidates the proposal.
+Never bind a save, delete, approval, export or external send. Those operations keep their own authorization paths.
+
+For a new kind of control, extend both `ScreenActionId` and the vocabulary in
+`crates/erp-cli/src/assistant_turn/screen.rs`. Test the mounted control and rejection of a stale proposal.
+
 ### Portal-capable client actions
 
 The web client is for internal users (`base.group_user`). A portal user (or any other non-internal user) who opens
@@ -976,12 +1039,25 @@ Each multi-day event occupies one bar per displayed week. A pivot can declare a 
 to month. The pivot export worker bound is `web.pivot_export_max_concurrent` per server process.
 Graph SVG export uses the chart and applied filters already on screen.
 
-Install `web_map` to add Contact Map. Mark a contact as having coordinates and enter its stored
-latitude and longitude on the Details tab. The optional addon owns the bare `map` type. Its
-`<map latitude="..." longitude="..."/>` declaration takes two distinct stored float fields.
-The action domain and the caller's usual record rules constrain the single bounded map read.
-Zero is a valid coordinate. The map's land outlines come from Natural Earth's public-domain
-1:110m land dataset, version 5.1.2. All map rendering happens locally.
+### Maps and period grids
+
+See the [user walkthrough](workspace.md) for the end-to-end checks. Install `web_map` to switch from the Contacts directory to Map. Mark a contact as having coordinates
+and enter its latitude and longitude on the Details tab. With Accounting installed, `account_map`
+adds the same switch to Customers and Vendors. Their usual filters and record rules still apply.
+Contact Map also opens the located contacts directly.
+
+A `<map latitude="..." longitude="..." located="..."/>` uses two distinct stored float fields.
+The optional stored boolean `located` filters the map before its bounded read. This leaves contacts
+without coordinates in the directory and accepts an explicit point at zero latitude and longitude.
+The browser requests map tiles from the selected tile provider. Opening directions shares the
+destination with OpenStreetMap.
+
+With `web_grid` installed, Sales Quotas in CRM shows monthly targets by salesperson and company
+(`crm_grid`). A monetary grid requires `edit="0"` and the measure's currency field as `unit`.
+Open a quota to change the target. Email Marketing → Performance shows daily sends, opens, clicks
+and unsubscribes per mailing and company (`mass_mailing_grid`). Both actions open in List and
+offer Period Grid without changing the editable weekly Master Production Schedule in Manufacturing.
+Each grid cell represents one record per row, scope and date. A missing record is distinct from zero.
 
 ### Calendar and Gantt views for schedules
 
@@ -1146,6 +1222,8 @@ node web/scripts/browser-oidc-keycloak.mjs < /private/fixture/oidc-input.json
 - LDAP. Add directory sign-in and identity mapping with an explicit group and company policy.
 
 ### Extend the native AI Assistant
+
+For browser controls, follow [screen action registration](#let-the-assistant-offer-a-screen-control). For provider setup, see [routes and budgets](deployment.md#ai-assistant-and-implementation-projects).
 
 A trusted native addon can contribute a Markdown skill and a callable ERP operation independently. A skill guides the model for a relevant question. A tool reads or changes ERP state through the normal RPC action path.
 

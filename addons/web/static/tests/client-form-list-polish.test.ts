@@ -245,3 +245,25 @@ test("multiple native actions wrap below the title and switcher in a narrow cont
   expect(inCompactPanel(" [data-control-actions]")).toMatch(/grid-column: 1 \/ -1; grid-row: 2;.*flex-wrap: wrap;/);
   expect(inCompactPanel(" [data-control-search]")).toMatch(/grid-column: 1 \/ -1; grid-row: 3;/);
 });
+
+test("tag capsules and badges centre their label", () => {
+  // a capsule without a remove button pads both ends alike; one with the button keeps the narrow end for it
+  expect(last(".many2many-tags .relation-chip:not(:has(> .relation-chip-remove))")).toContain("padding-inline: 8px");
+  // the label is centred on its cap height where the browser can trim the text box
+  const trimmed = lastRule(clientCss, ".many2many-tags .relation-chip > :is(.relation-chip-name, .link-button)", { media: "any" });
+  expect(trimmed.media).toBe("@supports (text-box: trim-both cap alphabetic)");
+  expect(trimmed.body).toContain("text-box: trim-both cap alphabetic");
+  const badge = lastRule(clientCss, ".field-badge", { media: "any" });
+  expect(badge.media).toBe("@supports (text-box: trim-both cap alphabetic)");
+  expect(normal(badge.body)).toContain("padding-block: calc((1.3em + 4px - 1cap) / 2)");
+  // in a list cell the capsules keep their width and only the last one shortens
+  expect(last(".list-wrap .list-table .many2many-tags .relation-chip")).toContain("flex: 0 0 auto");
+  expect(last(".list-wrap .list-table .many2many-tags .relation-chip:last-child")).toContain("flex: 0 1 auto");
+  expect(last(".list-wrap .list-table .many2many-tags .relation-chip-name")).toContain("text-overflow: ellipsis");
+});
+
+test("field help inside an inline-edited sub-list cell is visually hidden instead of overflowing the row", () => {
+  const body = normal(last(".x2many-row-editing td.x2many-cell-editing .field-help"));
+  expect(body).toContain("position: absolute");
+  expect(body).toContain("clip-path: inset(50%)");
+});

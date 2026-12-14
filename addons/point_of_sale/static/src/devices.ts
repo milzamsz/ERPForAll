@@ -7,6 +7,17 @@ import type { BridgeScanFrame } from "./scanner.js";
 import type { KitchenTicketDocument, PaperWidthMm, ReceiptDocument } from "./receipt.js";
 import { receiptContentHash, renderKitchenTicketElement, renderReceiptElement } from "./receipt.js";
 
+// Persist only the mechanical width, never a receipt or a printer credential.
+export function paperPreference(company: number, register: number, width?: PaperWidthMm): PaperWidthMm {
+  const key = "pos.paper.v1:" + company + ":" + register;
+  try {
+    if (width) localStorage.setItem(key, String(width));
+    return localStorage.getItem(key) === "58" ? 58 : 80;
+  } catch {
+    return width ?? 80;
+  }
+}
+
 export type PrintJobStatus =
   | "queued"
   | "handed_off"
@@ -130,7 +141,10 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
   private printHost: HTMLElement | null = null;
   private disposed = false;
 
-  constructor(private readonly printFn: () => void = () => globalThis.window?.print?.()) {}
+  private cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly printed = () => this.clearPrintHost();
+
+  constructor(private readonly printFn?: () => void) {}
 
   async capabilities(): Promise<BridgeCapabilities> {
     return {
@@ -144,8 +158,8 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
           name: "Browser System Print",
           role: "receipt",
           widthMm: 80,
-          connected: true,
-          paperStatus: "ok",
+          connected: !!this.printFn || typeof globalThis.window?.print === "function",
+          paperStatus: this.printFn || typeof globalThis.window?.print === "function" ? "ok" : "offline",
         },
       ],
     };
@@ -159,6 +173,12 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
     }
     if (this.disposed) {
       return this.store(job, "failed_before_send", false, "Device bridge has been disposed.");
+    }
+    if (!this.printFn && typeof globalThis.window?.print !== "function") {
+      return this.store(job, "failed_before_send", false, "System printing is unavailable on this device.");
+    }
+    if (this.printHost) {
+      return this.store(job, "failed_before_send", false, "Finish the previous print dialog first.");
     }
     const element = job.receipt
       ? renderReceiptElement(job.receipt, job.width_mm)
@@ -178,17 +198,24 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
         document.body.append(host);
         this.printHost = host;
       }
-      this.printFn();
+      if (this.printFn) {
+        this.printFn();
+        this.clearPrintHost();
+      } else {
+        // Android print services can snapshot the page after print() returns.
+        window.addEventListener("afterprint", this.printed, { once: true });
+        this.cleanupTimer = setTimeout(this.printed, 60_000);
+        window.print();
+      }
       return this.store(job, "handed_off", false);
     } catch (error) {
+      this.clearPrintHost();
       return this.store(
         job,
         "failed_before_send",
         false,
         error instanceof Error ? error.message : "System print dialog failed.",
       );
-    } finally {
-      this.clearPrintHost();
     }
   }
 
@@ -224,6 +251,8 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
   }
 
   private clearPrintHost(): void {
+    clearTimeout(this.cleanupTimer);
+    if (typeof window !== "undefined") window.removeEventListener("afterprint", this.printed);
     this.printHost?.remove();
     this.printHost = null;
   }

@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://erpforall.dev/schemas/manifest.v1.json",
+  "title": "ERPForAll Documentation Publication Manifest Schema v1",
+  "description": "Publication manifest contract pinning sources, hashes, and locales (ADR 0043 \u00a72, \u00a73, \u00a76).",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "status",
+    "supported_locales",
+    "sources"
+  ],
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1,
+      "description": "Required integer, exactly 1."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:next|(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)$",
+      "description": "Target release version ('next' or exact SemVer)."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "development",
+        "supported",
+        "unsupported",
+        "lts"
+      ],
+      "description": "Release lifecycle support status."
+    },
+    "erp_commit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{7,40}$",
+      "description": "Pinned ERP git commit hash."
+    },
+    "docs_commit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{7,40}$",
+      "description": "Pinned documentation git commit hash."
+    },
+    "registry_export_hash": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hash of pinned registry export artifact."
+    },
+    "toolchain_hash": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hash of toolchain/lockfile."
+    },
+    "supported_locales": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "enum": [
+          "en",
+          "id"
+        ]
+      },
+      "description": "Supported language locales."
+    },
+    "sources": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string"
+      },
+      "description": "List of source file paths included in this publication."
+    },
+    "translation_exemptions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 200,
+        "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*$"
+      },
+      "description": "Page IDs of developer/spec/adr/reference pages temporarily permitted to be English-only."
+    },
+    "functional_debt": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "item",
+          "reason"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "waiver": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "Tracked functional documentation debt."
+    },
+    "anchor_aliases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        }
+      },
+      "description": "Renamed section anchor aliases per page ID."
+    },
+    "page_aliases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*$"
+      },
+      "description": "Renamed page ID aliases."
+    }
+  },
+  "additionalProperties": false
+}

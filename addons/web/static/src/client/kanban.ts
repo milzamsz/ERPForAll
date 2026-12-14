@@ -3,6 +3,7 @@
 // description, the ungrouped card grid and its keyboard. The application owns every read; this file only draws records.
 import { prepareRestrictedCard } from "@erpforall/elang";
 import { displayValue } from "./fields.js";
+import { dashboardLayout } from "./dashboard-layout.js";
 import { icon, type IconName } from "./icons.js";
 import { ClientError } from "./transport.js";
 import type { Field, Node, View } from "./metadata.js";
@@ -65,6 +66,8 @@ export function initials(value: unknown): string {
 
 export interface KanbanRendered { node: HTMLElement; dispose: () => void }
 export interface KanbanCardsOptions {
+  /** Personal layout is available only on ungrouped dashboard views. */
+  layoutKey?: string | undefined;
   layout: KanbanCardLayout;
   records: readonly Record<string, unknown>[];
   /** Draws one field of one record read-only (the application's field widgets). */
@@ -190,8 +193,16 @@ export function renderKanbanCards(options: KanbanCardsOptions): KanbanRendered {
   const cards = records.map(record => kanbanCard(options, record, stops));
   if (cards[0]) cards[0].tabIndex = 0;
   grid.append(...cards);
+  let node = grid;
+  if (options.layoutKey && cards.length > 1) {
+    const tools = dashboardLayout(grid, cards.map(card => ({
+      id: card.dataset["id"]!, label: card.getAttribute("aria-label")!, node: card,
+    })), options.layoutKey);
+    node = el("div", "dashboard-workspace");
+    node.append(tools, grid);
+  }
   // Rows come from the layout, so Up and Down follow what the user sees at any width.
-  const move = (from: number, key: string): number => {
+  const move = (cards: HTMLElement[], from: number, key: string): number => {
     if (key === "ArrowLeft") return from - 1;
     if (key === "ArrowRight") return from + 1;
     if (key === "Home") return 0;
@@ -205,18 +216,20 @@ export function renderKanbanCards(options: KanbanCardsOptions): KanbanRendered {
   const onKey = (event: KeyboardEvent): void => {
     const card = (event.target as HTMLElement).closest<HTMLElement>(".kanban-card");
     if (!card || event.target !== card || event.altKey || event.ctrlKey || event.metaKey) return;
-    const from = cards.indexOf(card);
+    // A personal dashboard may have a different display order than the read.
+    const fromOrder = node === grid ? cards : [...grid.querySelectorAll<HTMLElement>(".kanban-card")];
+    const from = fromOrder.indexOf(card);
     if (event.key === "Enter" && open) { event.preventDefault(); open(Number(card.dataset["id"])); return; }
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    focusCard(cards[Math.max(0, Math.min(cards.length - 1, move(from, event.key)))]!);
+    focusCard(fromOrder[Math.max(0, Math.min(fromOrder.length - 1, move(fromOrder, from, event.key)))]!);
   };
   const focusCard = (card: HTMLElement): void => {
     for (const other of cards) other.tabIndex = other === card ? 0 : -1;
     card.focus();
   };
   grid.addEventListener("keydown", onKey);
-  return { node: grid, dispose: () => { grid.removeEventListener("keydown", onKey); for (const stop of stops.splice(0)) stop(); } };
+  return { node, dispose: () => { grid.removeEventListener("keydown", onKey); for (const stop of stops.splice(0)) stop(); } };
 }
 
 /** Moves the roving focus to the card of `id` (the one a user opened and came back from). */

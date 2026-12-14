@@ -16,3 +16,7 @@ web/dist
 .kg/
 logs/
 **/logs/
+
+# Standalone GitHub Pages site and its generated assets
+site/
+docs/assets/user-manual/

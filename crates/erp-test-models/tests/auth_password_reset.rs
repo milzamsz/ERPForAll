@@ -15,7 +15,7 @@ use erp_security::auth::{IdentityCheck, PasswordReset};
 async fn manager(w: &World) -> i64 {
     company_scope(&w.h).await;
     let uid = user_with_password(&w.h, "reset-manager", "actor-old").await;
-    let mut tx = w.h.begin().await.unwrap();
+    let mut tx = w.h.begin_audited().await.unwrap();
     let grp = named_group(&mut tx, "base.group_erp_manager", "Access Administration").await;
     records(&tx, "res.users", &[uid])
         .write_values(

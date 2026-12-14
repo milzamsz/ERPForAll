@@ -77,6 +77,8 @@ let failRead: number | undefined, gone: number | undefined;
 let saved: Map<number, Record<string, unknown>>;
 /** The `vals` of each `web_save` of a note, in order. */
 let writes: Record<string, unknown>[];
+/** Set, a line's onchange answers only once it resolves. */
+let lineOnchange: Promise<"ok" | "refused"> | undefined;
 /** The client screen "Board" as it was mounted. */
 let board: ClientActionEnvironment | undefined;
 registerClientAction("demo.related_board", { create: async environment => {
@@ -91,7 +93,7 @@ const showModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "
 const closeDialog = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
 
 beforeEach(() => {
-  extraMenus = false; failSearch = false; denyRelatedRecord = false; editableLines = false; failRead = undefined; gone = undefined; saved = new Map(); writes = []; board = undefined;
+  extraMenus = false; failSearch = false; denyRelatedRecord = false; editableLines = false; lineOnchange = undefined; failRead = undefined; gone = undefined; saved = new Map(); writes = []; board = undefined;
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value(this: HTMLDialogElement) { this.open = true; } });
   Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value(this: HTMLDialogElement) { this.open = false; } });
   configureClientTemplates([{
@@ -162,6 +164,12 @@ async function start(resolve: (model: string) => unknown = model => model === "r
     else if (call === "test.note/web_search_read" && failSearch) return new Response(JSON.stringify({ name: "erp.exceptions.ServerError", message: "The notes could not be read." }), { status: 500, headers: { "Content-Type": "application/json" } });
     else if (call === "test.note/web_search_read") value = { length: 2, records: [{ id: 5, name: "Source record" }, { id: 6, name: "Parent record" }] };
     else if (call === "test.note/default_get") value = { name: false, company_id: { id: 9, display_name: "Company record" }, parent_id: false, line_ids: [] };
+    else if (call === "test.note.line/onchange" && lineOnchange) {
+      if (await lineOnchange === "refused") return new Response(JSON.stringify({
+        name: "erp.exceptions.ValidationError", message: "The line was refused."
+      }), { status: 422, headers: { "Content-Type": "application/json" } });
+      value = { value: {} };
+    }
     else if (call === "test.note/onchange" || call === "test.note.line/onchange") value = { value: {} };
     else if (call === "test.note/web_save") {
       const vals = body["vals"] as Record<string, unknown>, id = (body["ids"] as number[])[0] ?? 7;
@@ -481,6 +489,60 @@ test("a line changed in its dialog is saved with the form before a record opened
   await opened(root, "Company record");
   expect(JSON.stringify(writes)).toContain("Changed line");
   expect(trail(root)).toEqual(["Notes", "Source record", "Company record"]);
+});
+
+async function deferredLineSave(keyboard = false) {
+  editableLines = true;
+  let answerLine!: (outcome: "ok" | "refused") => void;
+  lineOnchange = new Promise(resolve => { answerLine = resolve; });
+  const { root, calls } = await start();
+  root.querySelector<HTMLTableCellElement>('tbody tr td[data-column="name"]')!.click();
+  const input = await vi.waitFor(() => {
+    const found = root.querySelector<HTMLInputElement>('tbody tr.x2many-row-editing td[data-column="name"] input');
+    expect(found).not.toBeNull();
+    return found!;
+  });
+  input.value = "Typed line";
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(calls).toContain("test.note.line/onchange"));
+  if (keyboard) input.dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "KeyS", altKey: true, bubbles: true, cancelable: true }));
+  else button(root, "Save")!.click();
+  // the save waits for the line: nothing is written while its onchange is on its way
+  expect(writes).toEqual([]);
+  return { root, answerLine };
+}
+
+test.each([false, true])("Save waits for the inline onchange and saves the line as typed (keyboard=%s)", async keyboard => {
+  const { root, answerLine } = await deferredLineSave(keyboard);
+  answerLine("ok");
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(JSON.stringify(writes[0])).toContain("Typed line");
+  await vi.waitFor(() => expect(root.textContent).toContain("Record saved."));
+  expect(root.textContent).not.toContain("Wait for the current operation to finish.");
+});
+
+test("a rejected inline onchange cancels Save and keeps the draft until corrected", async () => {
+  const { root, answerLine } = await deferredLineSave();
+  answerLine("refused");
+  const closeError = async (message: string) => {
+    await vi.waitFor(() => expect(document.querySelector("dialog.client-error-dialog")?.textContent).toContain(message));
+    document.querySelector<HTMLButtonElement>("dialog.client-error-dialog [data-error-close]")!.click();
+    await vi.waitFor(() => expect(document.querySelector("dialog.client-error-dialog")).toBeNull());
+  };
+  await closeError("The line was refused.");
+  expect(writes).toEqual([]);
+  expect(root.textContent).not.toContain("Record saved.");
+  button(root, "Save")!.click();
+  await closeError("Finish or correct the edited line before saving.");
+  expect(writes).toEqual([]);
+  lineOnchange = undefined;
+  const input = root.querySelector<HTMLInputElement>('tbody tr.x2many-row-editing td[data-column="name"] input')!;
+  expect(input.value).toBe("Typed line");
+  input.value = "Corrected line";
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+  button(root, "Save")!.click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(JSON.stringify(writes[0])).toContain("Corrected line");
 });
 
 test("a navigation that fails after the list drew its trail leaves the trail of the page that stays", async () => {

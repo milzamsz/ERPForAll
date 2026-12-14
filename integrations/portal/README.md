@@ -1,5 +1,11 @@
 # Connect a custom customer portal
 
+The [ERPForAll Portal](https://github.com/IndoERP/erpforall-portal) is a separate frontend. Select **Helpdesk** and, for careers, **Recruitment** in [Advanced setup](../../docs/install.md#guided-setup-and-database-manager) to explore the backend. A shared site also needs an [HTTPS deployment](../../docs/deployment.md#https-behind-a-reverse-proxy) and the corresponding portal gateway.
+
+This directory covers the Helpdesk API. Use the [portal integration guide](https://github.com/IndoERP/erpforall-portal/blob/main/docs/integrasi.md) for the frontend and careers gateway. Configure [customer communication](../../docs/helpdesk.md#customer-communication) and [vacancy publication](../../docs/workforce.md#recruitment-and-onboarding) in ERPForAll.
+
+## Sign-in and ticket routes
+
 Serve the frontend on the ERP site's canonical HTTPS origin. The browser signs in at `/erp/login` and uses its HttpOnly session cookie for portal API calls. ERPForAll associates each ticket operation with the signed-in portal contact and company and checks the operation against that ticket. The frontend never needs the customer's password or a service API key. Keep anonymous website form integration credentials in the website backend.
 
 The supplied Nginx gateway exposes eight Helpdesk operations under `/portal/api/v1/tickets/`. Include [routes.conf](nginx/routes.conf) in the existing `http` block and [api.conf](nginx/api.conf) in the canonical ERP `server` block. The server's primary `server_name` must be the exact public DNS name on standard HTTPS port 443. Its existing `/erp/` upstream must already pin the ERP database, overwrite trusted proxy headers and disable response caching. Put your frontend bundle under a separate path on that origin. Preserve the ERP login, external sign-in callback and logout handlers. Run `nginx -t` before reloading the gateway.

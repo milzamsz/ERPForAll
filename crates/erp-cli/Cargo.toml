@@ -74,6 +74,8 @@ erp-addon-sale.workspace = true
 erp-addon-sale_stock.workspace = true
 erp-addon-stock_delivery.workspace = true
 # dynamic reports: options, line tree and engines of the report screen
+erp-addon-report_designer.workspace = true
+erp-addon-view_editor.workspace = true
 erp-addon-reporting.workspace = true
 erp-addon-account-reporting.workspace = true
 erp-addon-stock_account.workspace = true

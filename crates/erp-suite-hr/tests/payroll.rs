@@ -10,6 +10,8 @@
     reason = "integration fixtures"
 )]
 
+const SEALED_TEST_KEYS: &str = "t1 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n";
+
 #[path = "support/payroll_vault.rs"]
 mod payroll_vault;
 #[path = "support/payroll_views.rs"]
@@ -80,10 +82,7 @@ async fn check() {
     if sealed {
         // a fixed test key, never a deployment's
         erp_orm::field_encryption::install(
-            erp_orm::field_encryption::FieldKeys::parse(
-                "t1 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n",
-            )
-            .unwrap(),
+            erp_orm::field_encryption::FieldKeys::parse(SEALED_TEST_KEYS).unwrap(),
         )
         .unwrap();
     }
@@ -392,6 +391,8 @@ async fn check() {
     verify_rule_versions(&mut tx, company, &structure, &rule, &employee).await;
     verify_nonbank_approval(&mut tx, company, &structure, &employee).await;
     tx.commit().await.unwrap();
+    drop(tx);
+    drop(client);
     if sealed {
         payroll_vault::check(&db, &orm, company).await;
     }

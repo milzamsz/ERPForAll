@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Report Designer"
+summary = "Compose, preview and publish print layouts and thermal receipts"
+version = "1.0.0"
+category = "Productivity"
+icon = "lucide:printer"
+application = true
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+depends = ["base", "web"]
+data = ["security/groups.xml", "security/ir.access.csv", "views/designer.xml"]

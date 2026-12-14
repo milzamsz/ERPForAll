@@ -1,0 +1,17 @@
+[package]
+name = "erp-addon-view_editor"
+description = "Company-specific form, list and wizard layouts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tracing.workspace = true
+sha2.workspace = true
+base64.workspace = true
+erp-sdk.workspace = true
+erp-addon-web.workspace = true
+
+[lints]
+workspace = true

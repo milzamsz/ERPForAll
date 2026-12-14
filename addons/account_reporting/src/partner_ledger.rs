@@ -294,7 +294,28 @@ pub(super) async fn item_pages(
     page: ExpandPage,
     fields: &[&str],
 ) -> Result<Vec<ItemPage>> {
-    let records = cx.env().records("account.move.line")?;
+    group_pages(
+        cx,
+        cx.env().records("account.move.line")?,
+        domain,
+        (group, keys),
+        order,
+        page,
+        fields,
+    )
+    .await
+}
+
+/// Stream the narrow id/group projection, then materialize only the selected pages.
+pub(super) async fn group_pages(
+    cx: &mut ReportCx<'_>,
+    records: Records,
+    domain: &Domain,
+    (group, keys): (&str, &[i64]),
+    order: &str,
+    page: ExpandPage,
+    fields: &[&str],
+) -> Result<Vec<ItemPage>> {
     if keys.len() == 1 {
         let count = records.search_count(cx.tx(), domain, None).await?;
         let found = records
@@ -335,7 +356,7 @@ pub(super) async fn item_pages(
             let key = opt_int_field(&row, group)?.unwrap_or(0);
             let index = *indices
                 .get(&key)
-                .ok_or_else(|| Error::internal("Unexpected journal item group."))?;
+                .ok_or_else(|| Error::internal("Unexpected report group."))?;
             let count = &mut pages[index].count;
             if (page.offset..end).contains(count) {
                 selected.push((int_field(&row, "id")?, index));
@@ -351,7 +372,7 @@ pub(super) async fn item_pages(
         .browse(selected.iter().map(|(id, _)| *id))?
         .read_rows(cx.tx(), &fields, Load::Raw)
         .await?;
-    let changed = || invalid("The journal item scope changed. Refresh the report.");
+    let changed = || invalid("The report scope changed. Refresh the report.");
     if rows.len() != selected.len() {
         return Err(changed());
     }

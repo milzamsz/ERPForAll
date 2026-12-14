@@ -56,7 +56,7 @@ function customTheme(
 }
 
 function server(payload: Record<string, unknown>) {
-  const fetch = vi.fn(
+  const fetch = vi.fn<typeof globalThis.fetch>(
     async () =>
       new Response(JSON.stringify(payload), {
         headers: { "Content-Type": "application/json" },

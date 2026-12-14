@@ -14,6 +14,8 @@ erp-addon-account = { workspace = true }
 erp-addon-analytic = { workspace = true }
 erp-addon-barcodes = { workspace = true }
 erp-addon-barcodes_gs1_nomenclature = { workspace = true }
+erp-addon-report_designer.workspace = true
+erp-addon-view_editor.workspace = true
 erp-addon-reporting = { workspace = true }
 erp-addon-membership = { workspace = true }
 erp-addon-point_of_sale = { workspace = true }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install a verified native Linux amd64 release into an installation-specific directory."""
+"""Install a verified native Linux or macOS release into an installation-specific directory."""
 import argparse
 import fcntl
 import hashlib
@@ -7,6 +7,7 @@ from http.client import HTTPException
 import io
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -20,9 +21,21 @@ from urllib.request import Request, urlopen
 REPO = "IndoERP/ERPForAll"
 API = f"https://api.github.com/repos/{REPO}/releases"
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
-NATIVE = re.compile(r"erpforall-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-linux-amd64\.tar\.gz")
+NATIVE = re.compile(r"erpforall-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:linux-amd64|macos-arm64)\.tar\.gz")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RECEIPT = ".erpforall-release.json"
+
+
+def native_platform():
+    host = (platform.system(), platform.machine())
+    supported = {("Linux", "x86_64"): "linux-amd64", ("Darwin", "arm64"): "macos-arm64"}
+    if host not in supported:
+        raise ValueError(f"No native binary for {host[0]} {host[1]}")
+    return supported[host]
+
+
+def native_asset(name):
+    return name.endswith(f"-{native_platform()}.tar.gz") and NATIVE.fullmatch(name)
 
 
 def public_json(url):
@@ -42,15 +55,17 @@ def select_release(tag):
     while True:
         releases = public_json(f"{API}?per_page=100&page={page}")
         for release in releases:
-            if release["draft"] or not any(NATIVE.fullmatch(a["name"]) for a in release["assets"]):
+            if release["draft"] or not any(native_asset(a["name"]) for a in release["assets"]):
                 continue
-            if newest is None or release["published_at"] > newest["published_at"]:
+            # Prefer stable releases even when a newer RC is available.
+            if newest is None or (not release["prerelease"], release["published_at"]) > (
+                    not newest["prerelease"], newest["published_at"]):
                 newest = release
         if len(releases) < 100:
             break
         page += 1
     if newest is None:
-        raise ValueError("No public release provides a native Linux amd64 bundle")
+        raise ValueError(f"No public release provides a {native_platform()} bundle")
     return newest
 
 
@@ -111,14 +126,15 @@ def validate_layout(root, version):
         path = root / name
         if path.is_symlink() or not path.is_dir():
             raise ValueError(f"Missing or invalid package directory: {name}")
-    for name in ("bin/erp", "assets/manifest.json", "addons/base/manifest.toml", "SOURCE_REVISION", "RELEASE_CANDIDATE"):
+    marker_file = "RELEASE_CANDIDATE" if "-" in version else "RELEASE_VERSION"
+    for name in ("bin/erp", "assets/manifest.json", "addons/base/manifest.toml", "SOURCE_REVISION", marker_file):
         path = root / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"Missing or invalid package file: {name}")
     if not os.access(root / "bin/erp", os.X_OK):
         raise ValueError("The packaged ERP binary is not executable")
     revision = (root / "SOURCE_REVISION").read_text().strip()
-    marker = (root / "RELEASE_CANDIDATE").read_text().strip()
+    marker = (root / marker_file).read_text().strip()
     if marker != version or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid package version or source revision")
     if ".g" in marker and not marker.endswith(".g" + revision[:12]):
@@ -127,9 +143,11 @@ def validate_layout(root, version):
 
 
 def distribution(name, tag):
-    match = NATIVE.fullmatch(name)
+    match = native_asset(name)
     if not match or match.group(1).split("-", 1)[0] != tag[1:].split("-", 1)[0]:
         raise ValueError("Native asset name does not match the public release version")
+    if "-" not in tag and match.group(1) != tag[1:]:
+        raise ValueError("A stable release requires a matching stable binary")
     return match.group(1)
 
 
@@ -167,10 +185,10 @@ def install(root, tag):
         if not TAG.fullmatch(tag):
             raise ValueError("Unsupported public release tag")
         assets = release["assets"]
-        native = [a for a in assets if NATIVE.fullmatch(a["name"])]
+        native = [a for a in assets if native_asset(a["name"])]
         sums = [a for a in assets if a["name"] == "SHA256SUMS"]
         if len(native) != 1 or len(sums) != 1:
-            raise ValueError("Expected one native Linux amd64 bundle and one SHA256SUMS")
+            raise ValueError(f"Expected one {native_platform()} bundle and one SHA256SUMS")
         asset = native[0]
         name = asset["name"]
         version = distribution(name, tag)

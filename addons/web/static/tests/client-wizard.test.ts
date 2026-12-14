@@ -1520,3 +1520,27 @@ test.each(["form", "wizard"] as const)("a typed edit hiding the queued %s action
   expect(session.calls.filter(call => call.path.endsWith("web_save") || call.path.endsWith("confirm_loan"))).toEqual([]);
   expect(presented).toEqual([]);
 });
+
+test("Edit layout confirms leaving a wizard before opening its stored form without submitting", async () => {
+  const open = vi.fn(async (_env: ClientActionEnvironment) => ({ dispose() {} }));
+  registerClientAction("view_editor.studio", { create: open });
+  const { calls } = await setup(undefined, undefined, path => {
+    if (path.endsWith("erp_load_web_menus")) return json({ wire_major: 1, registry_version: "r1", roots: [10, 11], nodes: [
+      { module: null, id: 10, parent_id: null, label: "Books", action_id: 20, action_kind: "window", children: [], icon: null },
+      { module: "view_editor", id: 11, parent_id: null, label: "Editor", action_id: 30, action_kind: "client", children: [], icon: null }
+    ] });
+    if (path.endsWith("erp_load_web_client_action")) return json({ wire_major: 1, result: {
+      kind: "client", id: 30, name: "Editor", tag: "view_editor.studio", params: {} } });
+    return undefined;
+  });
+  for (const decision of ["Cancel", "Discard"]) {
+    dialogButton("Edit layout").click();
+    await vi.waitFor(() => expect(document.querySelectorAll("dialog")).toHaveLength(2));
+    choice(decision);
+    await vi.waitFor(() => expect(document.querySelectorAll("dialog")).toHaveLength(decision === "Cancel" ? 1 : 0));
+    if (decision === "Cancel") expect(open).not.toHaveBeenCalled();
+  }
+  await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+  expect(open.mock.calls[0]![0].sourceView).toEqual({ model: "test.wizard", type: "form", id: 1 });
+  expect(calls.some(c => c.path.includes("test.wizard/web_save") || c.path.endsWith("/confirm_loan"))).toBe(false);
+});

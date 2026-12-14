@@ -30,16 +30,20 @@ expect_pg_error() {
 for invalid in 17 018 19.0 latest; do expect_pg_error '--pg-version must' --pg-version "$invalid"; done
 [[ ! -e $state ]]
 if "$installer" --port 0 >/dev/null 2>&1; then exit 1; fi
+options=(--port "$port")
 if [[ -n ${ERP_DOCKER_TEST_IMAGE:-} ]]; then
-  options=(--image "$ERP_DOCKER_TEST_IMAGE")
-else
-  options=(--tag "${ERP_DOCKER_TEST_TAG:-1.0.0-rc.1}")
+  options+=(--image "$ERP_DOCKER_TEST_IMAGE")
+elif [[ -n ${ERP_DOCKER_TEST_TAG:-} ]]; then
+  options+=(--tag "$ERP_DOCKER_TEST_TAG")
 fi
 if [[ -n ${ERP_DOCKER_TEST_PG_VERSION:-} ]]; then
   options+=(--pg-version "$major")
 fi
-"$installer" --state-dir "$state" --port "$port" "${options[@]}"
+"$installer" --state-dir "$state" "${options[@]}"
 cd "$state"
+if [[ -z ${ERP_DOCKER_TEST_IMAGE:-} && -z ${ERP_DOCKER_TEST_TAG:-} ]]; then
+  [[ $(cat image-source) == ghcr.io/indoerp/erpforall:1.0.0 ]]
+fi
 [[ -e login-verified && -s image && -s private/admin-password ]]
 [[ $(docker compose exec -T app id -u < /dev/null) != 0 ]]
 [[ $(docker compose port app 8080) == "127.0.0.1:$port" ]]

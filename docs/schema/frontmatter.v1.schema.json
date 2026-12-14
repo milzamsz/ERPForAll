@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://erpforall.dev/schemas/frontmatter.v1.json",
+  "title": "ERPForAll Documentation Front-Matter Schema v1",
+  "description": "Strict, bounded front-matter specification for ERPForAll documentation pages (ADR 0043 \u00a73).",
+  "type": "object",
+  "required": [
+    "schema",
+    "id",
+    "title",
+    "description",
+    "audience",
+    "kind",
+    "module",
+    "version",
+    "lang",
+    "models",
+    "rpc",
+    "spec_ids"
+  ],
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1,
+      "description": "Required integer, exactly 1."
+    },
+    "id": {
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*$",
+      "description": "Required ASCII page ID, <=200 characters, slash-separated alphanumeric and hyphen segments."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "description": "Required title string, nonempty, <=160 Unicode characters."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 320,
+      "description": "Required description string, nonempty, <=320 Unicode characters."
+    },
+    "audience": {
+      "type": "string",
+      "enum": [
+        "developer",
+        "functional"
+      ],
+      "description": "Target audience."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "concept",
+        "task",
+        "tutorial",
+        "reference",
+        "troubleshooting",
+        "adr",
+        "spec"
+      ],
+      "description": "Document kind."
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^(core|[a-z0-9_]+)$",
+      "description": "Registered addon name or reserved 'core'."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:next|(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)$",
+      "description": "'next' or exact SemVer."
+    },
+    "lang": {
+      "type": "string",
+      "enum": [
+        "en",
+        "id"
+      ],
+      "description": "Language code."
+    },
+    "models": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 200,
+        "pattern": "^[a-z0-9._]+$"
+      },
+      "description": "Unique array of registered technical model names."
+    },
+    "rpc": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": [
+          "model",
+          "method"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": "string",
+            "maxLength": 200,
+            "pattern": "^[a-z0-9._]+$"
+          },
+          "method": {
+            "type": "string",
+            "maxLength": 200,
+            "pattern": "^[a-z0-9_]+$"
+          }
+        }
+      },
+      "description": "Unique array of exposed RPC methods."
+    },
+    "spec_ids": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^SPEC-[A-Z]+-\\d{3}$"
+      },
+      "description": "Unique array of exact existing SPEC-* acceptance IDs."
+    },
+    "source_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 source hash for translations (lang: id)."
+    },
+    "aliases": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 200,
+        "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*$"
+      },
+      "description": "Optional unique array of old page IDs."
+    }
+  },
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "lang": {
+        "const": "id"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "source_hash"
+    ]
+  },
+  "else": {
+    "not": {
+      "required": [
+        "source_hash"
+      ]
+    }
+  }
+}

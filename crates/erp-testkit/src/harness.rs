@@ -178,6 +178,12 @@ impl Harness {
         Ok(self.orm.begin(self.principal).await?)
     }
 
+    /// Start an audited setup transaction without changing the harness principal.
+    pub async fn begin_audited(&self) -> Result<Transaction, HarnessError> {
+        let options = erp_orm::BeginOptions::new(self.principal);
+        Ok(crate::begin_audited_fixture_with(&self.orm, options).await?)
+    }
+
     /// Run a unit of work as the harness principal through [`Orm::run`]: committed on success,
     /// retried on serialization failures and deadlocks.
     pub async fn run<T, F>(&self, work: F) -> Result<T, HarnessError>

@@ -52,7 +52,9 @@ async fn begin(orm: &Orm, uid: i64) -> Transaction {
 fn routes_eligible_agents_and_retains_the_completed_cycle_on_reopen() {
     common::run(|| async {
         let (db, installed) = common::installed(&["helpdesk"], false).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let team_id = xid(&mut tx, "helpdesk", "team_support").await;
         let team = tx
             .env()

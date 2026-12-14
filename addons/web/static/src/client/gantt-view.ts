@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { bindScreenActions } from "./screen-actions.js";
 import { DateTime } from "luxon";
 import { button, el, errorMessage } from "./dom.js";
 import type { EditorLocale } from "./datetime-values.js";
@@ -177,6 +178,7 @@ export function mountGantt(o: Options) {
   searchWrap.append(icon("search"));
   const filter = el("input", undefined, "gantt-search-input");
   filter.type = "search";
+  bindScreenActions(filter, [{ id: "focus_search", label: t("Search"), run: () => filter.focus() }]);
   filter.maxLength = 120;
   filter.value = state.query;
   const resourceName = root.groupBy?.label ?? t("resource");

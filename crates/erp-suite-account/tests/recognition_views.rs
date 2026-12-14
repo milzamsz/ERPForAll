@@ -30,7 +30,7 @@ fn recurring_period_and_manual_deferral_run_views_render() -> Result<(), Box<dyn
                 include_str!("../../../addons/account/views/account_recurring_views.xml"),
             ),
         ],
-        11,
+        13,
     )
 }
 

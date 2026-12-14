@@ -6,6 +6,7 @@ import { decodeImpexFields, IMPEX_FORMATS, impexFormat } from "./impex-formats.j
 import { importDialog } from "./import-dialog.js";
 import { saveFile } from "./file-save.js";
 import { attachMenuDropdown } from "./menu-dropdown.js";
+import { icon, type IconName } from "./icons.js";
 import { t } from "./translate.js";
 import { ClientError, type RpcClient } from "./transport.js";
 
@@ -31,6 +32,7 @@ export interface ListDataMenuOptions {
   /** The list offers creating and changing records (its view's `create` and `edit`); Import also needs this. */
   readonly canImport: boolean;
   readonly wrapRows: { active: boolean; change(active: boolean): void };
+  readonly editLayout?: () => void;
   readonly deleteSelected?: () => void;
   /** Current list columns, in display order. */
   readonly visibleFields: () => readonly string[];
@@ -55,12 +57,13 @@ export function listDataMenu(options: ListDataMenuOptions): { node: HTMLElement;
   node.append(toggle, menu);
   let live = true, loaded = false, loading = false;
   let open: DialogHandle | undefined;
-  const item = (label: string, action: () => void, className: string): HTMLButtonElement => {
+  const item = (label: string, glyph: IconName, action: () => void, className: string): HTMLButtonElement => {
     const entry = button(label, () => { dropdown.close(true); action(); }, `dropdown-item ${className}`);
+    entry.prepend(icon(glyph));
     entry.setAttribute("role", "menuitem");
     return entry;
   };
-  const wrap = item(t("Wrap cell text"), () => {
+  const wrap = item(t("Wrap cell text"), "notepad-text", () => {
     const active = wrap.getAttribute("aria-checked") !== "true";
     options.wrapRows.change(active);
     wrap.setAttribute("aria-checked", String(active));
@@ -68,6 +71,12 @@ export function listDataMenu(options: ListDataMenuOptions): { node: HTMLElement;
   wrap.setAttribute("role", "menuitemcheckbox");
   wrap.setAttribute("aria-checked", String(options.wrapRows.active));
   menu.append(wrap);
+  const edit = options.editLayout;
+  if (edit) {
+    const entry = actionButton("Edit layout", () => { dropdown.close(true); edit(); }, "dropdown-item edit-layout-btn");
+    entry.setAttribute("role", "menuitem");
+    menu.append(entry);
+  }
   const remove = options.deleteSelected && actionButton("Delete", () => {
     if (!options.selectedIds().length) return;
     dropdown.close(true);
@@ -82,10 +91,10 @@ export function listDataMenu(options: ListDataMenuOptions): { node: HTMLElement;
   updateSelection();
   const fill = (granted: ImpexRights): void => {
     const files = [];
-    if (granted.import && options.canImport) files.push(item("Import records", () => {
+    if (granted.import && options.canImport) files.push(item(t("Import records"), "inbox", () => {
       open = importDialog({ ...options, templateFields: options.visibleFields() });
     }, "list-import-btn list-file-action"));
-    if (granted.export) files.push(item("Export", () => { open = openExport(options); }, "list-export-btn list-file-action"));
+    if (granted.export) files.push(item(t("Export"), "download", () => { open = openExport(options); }, "list-export-btn list-file-action"));
     for (const file of files) menu.insertBefore(file, remove ?? null);
     dropdown.refresh();
   };

@@ -309,3 +309,21 @@ test("a failed read of the home action leaves the grid with a notice", async () 
   expect(address().pathname).toBe("/erp");
   expect(root.textContent).toContain("Your home action could not be opened");
 });
+
+test("screen controls follow live views, explicit list selections and authorized menu destinations", async () => {
+  server();
+  const probe = probeSystray();
+  const root = await boot("/erp/action-20?id=5&view_type=form&cids=1");
+  const env = probe()!;
+  const list = env.screenActions!().find(item => item.id === "view_list")!;
+  expect(list.invoke()).toBe(true);
+  await vi.waitFor(() => expect(root.querySelector(".list-row-select")).not.toBeNull());
+  expect(list.invoke()).toBe(false);
+  root.querySelector<HTMLInputElement>(".list-row-select")!.click();
+  expect(env.screenSelection!()).toEqual([5]);
+  expect(env.findMenus!("restricted")).toEqual([]);
+  env.findMenus!("Archive")[0]!.open();
+  await vi.waitFor(() => expect(address().pathname).toBe("/erp/action-21"));
+  expect(address().searchParams.get("cids")).toBe("1");
+  expect(env.screenSelection!()).toEqual([]);
+});

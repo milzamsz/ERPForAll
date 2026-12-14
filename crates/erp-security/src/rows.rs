@@ -1037,7 +1037,8 @@ pub struct PolicyRowsBuilder {
 }
 
 impl PolicyRowsBuilder {
-    pub(crate) fn has_vault_catalog(mut self, has: bool) -> Self {
+    /// Record whether the snapshot was read with the vault catalog installed.
+    pub fn has_vault_catalog(mut self, has: bool) -> Self {
         self.rows.has_vault_catalog = has;
         self
     }

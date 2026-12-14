@@ -1334,7 +1334,7 @@ async fn ordinary_creator() -> (Harness, i64, i64, i64) {
         .await
         .unwrap();
     policy.attach(h.registry()).unwrap();
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     users_support::user_types_and_admin(&mut tx).await;
     let usd = erp_testkit::fixtures::seed_currency_in(&mut tx)
         .await

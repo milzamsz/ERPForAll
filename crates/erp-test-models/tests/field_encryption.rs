@@ -917,7 +917,6 @@ async fn owner_cutover_and_rotation_cover_multiple_columns_and_an_empty_value() 
         .unwrap();
     let orm = h.orm().rebuild(Arc::new(registry)).build().unwrap();
     let mut owner = orm.begin(SUPERUSER_ID).await.unwrap();
-    owner.batch("CREATE TABLE ir_vault(name text PRIMARY KEY,epoch bigint NOT NULL,active boolean NOT NULL); CREATE SEQUENCE erp_vault_change").await.unwrap();
     owner.init_models(&[]).await.unwrap();
     let id = owner
         .env()
@@ -965,7 +964,10 @@ async fn owner_cutover_and_rotation_cover_multiple_columns_and_an_empty_value() 
     read.rollback().await.unwrap();
     drop(read);
     owner
-        .execute("INSERT INTO ir_vault VALUES($1,1,true)", &[&vault])
+        .execute(
+            "INSERT INTO ir_vault(name,epoch,active,recovery) VALUES($1,1,true,''::bytea)",
+            &[&vault],
+        )
         .await
         .unwrap();
     owner.reseal_vault(None, &first()).await.unwrap();

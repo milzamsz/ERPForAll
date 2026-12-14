@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Daily Campaign Performance Grid"
+category = "Hidden"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+author = "ERPForAll"
+depends = ["base", "mass_mailing", "web_grid"]
+auto_install = true
+data = ["views/views.xml"]

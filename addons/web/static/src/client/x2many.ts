@@ -298,11 +298,12 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
             outcome = await runLineOnchange(environment, subview, rowFormFields, sent, [columnName], rowContext);
           } catch (error) {
             if (!environment.signal?.aborted && !bridge?.signal?.aborted) {
-              environment.report?.(error);
+              // Preserve the edited draft, but let the owner cancel any queued save.
               const latestBridge = getInlineEdit(subview, field.name);
               const latestChange = latestBridge?.latestChange ?? bridge?.latestChange ?? change;
               const latestList = latestBridge?.latestItems ?? bridge?.latestItems ?? liveItems;
               latestChange(latestList);
+              throw error;
             }
             return;
           }
@@ -340,6 +341,9 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           void tracked.catch(() => {});
           bridge.pendingOnchange = tracked;
         }
+        // The parent change comes only once this onchange answers: a Save clicked meanwhile waits for it.
+        environment.hold?.(work, `${rKey}:${columnName}`, value =>
+          lineList(value).some((line, i) => rowIdentity(line, i) === rKey));
         void work.catch(error => { if (!environment.signal?.aborted) environment.report?.(error); });
       };
 
@@ -393,6 +397,9 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
             if (column.kind === "text" && primary instanceof HTMLTextAreaElement) primary.rows = 1;
           }
           cell.classList.add("x2many-cell-editing");
+          // The field help stays the control's accessible description but is hidden in the row (it would overflow
+          // the cell); sighted users get it as the cell's tooltip.
+          if (inlineField.options?.help) cell.title = inlineField.options.help;
           if (numeric) cell.classList.add("x2many-inline-number");
           cell.append(control.node);
           cellStops.push(control.dispose);

@@ -1,5 +1,7 @@
 # How Settings affects business workflows
 
+[Guided setup](install.md#guided-setup-and-database-manager) installs applications for a new workspace. To diagnose a missing function, check the [installed modules and connectors](../addons/README.md), then the company setting and the user's role. For example, a monthly quota grid requires CRM and Period Grid, plus permission to open Sales Quotas.
+
 An administrator can start with ordinary sales, purchasing, receipts and invoicing, then enable individual capabilities as operations grow. Existing installations keep their stored settings. Enabling a capability makes it available to users who already have the required access. It does not grant a new accounting, warehouse or purchasing role.
 
 | Area | What the setting controls |

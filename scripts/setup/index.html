@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Workspace setup · ERPForAll</title>
+    <link rel="stylesheet" href="/setup.css" />
+    <script defer src="/setup.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a href="/" class="brand" aria-label="ERPForAll home"
+          ><img src="/logo.svg" alt="ERPForAll" width="133" height="36"
+        /></a>
+        <nav aria-label="Manager">
+          <button id="new">New workspace</button><button id="manage">Databases</button>
+        </nav>
+        <span class="local"><i></i> Local setup</span>
+      </div>
+    </header>
+    <main>
+      <p id="notice" role="alert" hidden></p>
+      <div id="screen"><p role="status">Checking local services…</p></div>
+      <section id="job" aria-live="polite" hidden>
+        <div class="pulse"></div>
+        <h2>Preparing your workspace</h2>
+        <p>Keep this page open. Progress appears here as each step finishes.</p>
+        <ol></ol>
+      </section>
+    </main>
+    <dialog>
+      <form id="dialog">
+        <h2></h2>
+        <p></p>
+        <div></div>
+        <footer><button type="button" id="cancel">Cancel</button><button class="primary"></button></footer>
+      </form>
+    </dialog>
+  </body>
+</html>

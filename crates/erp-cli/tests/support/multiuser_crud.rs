@@ -274,6 +274,14 @@ pub struct ModelCase {
 impl ModelCase {
     /// The groups a model-level denial of `op` names, in the order of the message.
     fn groups(&self, op: Op) -> &'static [&'static str] {
+        // The archive custodian can create company-scoped archived parties only.
+        // It appears in create denials but grants neither update nor deletion.
+        if self.model == "res.partner" && matches!(op, Op::Create) {
+            return &[
+                "Private Archived Party Custodian",
+                "Settings Administration",
+            ];
+        }
         match self.policy {
             Policy::InternalReadOnly { groups }
             | Policy::CompanyScoped { groups, .. }

@@ -58,8 +58,8 @@ test("clear drops every entry, and a request that finishes afterwards is not sto
   expect(await cache.read("k", async () => "new")).toBe("new");
 });
 
-test("technical, user and group writes invalidate metadata; business writes do not", () => {
-  for (const model of ["ir.ui.view", "ir.actions.act_window", "ir.ui.menu", "ir.config.setting", "ir.module.module", "res.users", "res.groups"]) {
+test("technical, user, group and layout writes invalidate metadata while business writes preserve it", () => {
+  for (const model of ["ir.ui.view", "ir.actions.act_window", "ir.ui.menu", "ir.config.setting", "ir.module.module", "res.users", "res.groups", "view.editor.revision"]) {
     expect(invalidatesMetadata(model)).toBe(true);
   }
   for (const model of ["res.partner", "res.company", "acceptance_notes.note", "irregular.model"]) {

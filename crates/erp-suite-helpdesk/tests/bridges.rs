@@ -54,7 +54,9 @@ fn customer_sees_only_their_own_released_followups_and_retries_reopen_the_same_d
             true,
         )
         .await;
-        let mut setup = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = xid(&mut setup, "base", "main_company").await;
         let ticket_id = xid(&mut setup, "helpdesk", "ticket_damaged_delivery").await;
         common::ensure_admin(&mut setup, company).await;

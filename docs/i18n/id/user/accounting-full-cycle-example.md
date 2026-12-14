@@ -1,0 +1,105 @@
+---
+schema: 1
+id: user/accounting-full-cycle-example
+title: "Contoh Full Cycle Akuntansi: Record-to-Report End-to-End"
+description: "Ikuti satu siklus periode Akuntansi lengkap dari entri jurnal manual dan pembalikannya, faktur pelanggan dengan pembayaran parsial/penuh, nota kredit, tagihan pemasok, rekonsiliasi bank, hingga verifikasi laporan keuangan."
+audience: "functional"
+kind: "tutorial"
+module: "account"
+version: "next"
+lang: "id"
+source_hash: "ffd8963157a56b3fe830459a3d4689fa580e9ed898e81b7f4c3f269ae973739f"
+models: []
+rpc: []
+spec_ids: []
+---
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
+# Contoh Full Cycle Akuntansi: Record-to-Report End-to-End
+
+Studi kasus ini memeragakan siklus **Record-to-Report** lengkap di ERPForAll—dimulai dari entri jurnal manual dan pembalikannya, berlanjut ke faktur Piutang (AR), pelunasan parsial/penuh, dan nota kredit, tagihan Utang (AP) dan pembayaran pemasok, rekonsiliasi rekening koran bank, hingga verifikasi akhir pada Neraca Saldo, Neraca, Laba Rugi, Buku Besar, Arus Kas, dan Laporan Pajak.
+
+<a id="scenario-overview"></a>
+## Skenario Periode dan Daftar Dokumen
+
+| Tahap Siklus | Referensi Dokumen | Nominal & Ketentuan Utama |
+| --- | --- | --- |
+| **1. Jurnal Manual & Balik** | `GEN/2026/11/0003` → Balik `GEN/2026/11/0004` | `$100.00` (Dr `511000 Purchased Supplies` / Cr `101200 Petty Cash`, lalu dibalik) |
+| **2. Faktur Pelanggan + Cicil/Lunas** | `INV/2026/00025` (`PT Sinar Abadi Elektronik`) | `2 × $150.00` + `VAT 11%` (`$33.00`) = `$333.00` → Parsial `$100.00` (`PBNK1/2026/00028`) + Pelunasan `$233.00` (`PBNK1/2026/00029`) |
+| **3. Nota Kredit Pelanggan** | `RINV/2026/00003` | Pembalikan penuh `$333.00` merujuk `INV/2026/00025` |
+| **4. Tagihan & Pembayaran Pemasok** | `BILL/2026/11/0021` (`Baja Sentosa Abadi`) | `1 × $200.00` = `$200.00` → Lunas penuh (`PAID`, sisa `$0.00`) |
+| **5. Rekening Koran & Rekonsiliasi** | Bank Statement (`Main Bank`, `$100.00`) → `BNK1/2026/00012` | Baris direkonsiliasi ke Counterpart Account (`RECONCILED`, statement otomatis diposting) |
+| **6. Laporan Tutup Buku** | `Trial Balance`, `Balance Sheet`, `P&L`, `General Ledger`, `Cash Flow`, `Tax Report` | Terverifikasi seimbang (`Debit = Kredit`), drill-down, dan diekspor ke PDF & XLSX |
+
+<a id="step-1-manual-je"></a>
+## Langkah 1: Memposting dan Membalik Jurnal Manual (`GEN/2026/11/0003`)
+
+1. Buka **Accounting → More → Accounting → Journal Entries** lalu klik **New**.
+2. Isi **Journal** (`Miscellaneous Operations`), **Date**, **Company**, dan **Reference** (`Penyesuaian Perlengkapan Bulanan`).
+3. Tambahkan **Journal Items** seimbang:
+   * Debit `511000 Purchased Supplies` **`$100.00`**
+   * Kredit `101200 Petty Cash` **`$100.00`**
+4. Klik **Save** lalu **Post** (`GEN/2026/11/0003`).
+5. Klik **Reverse Entry** untuk membentuk dan memposting jurnal pembalik **`GEN/2026/11/0004`** (Dr `101200 Petty Cash` `$100.00` / Cr `511000 Purchased Supplies` `$100.00`), sehingga dampak bersih `$0.00` dengan jejak audit lengkap.
+
+![Entri jurnal manual terposting GEN/2026/11/0003 dengan baris debit/kredit seimbang dan tombol Reverse Entry.](../../../assets/user-manual/accounting/posted-journal-entry.webp)
+
+<a id="step-2-ar-invoice-partial-full"></a>
+## Langkah 2: Menerbitkan Faktur Pelanggan, Pembayaran Parsial/Penuh, dan Nota Kredit
+
+1. Buka **Accounting → Customers → Invoices → New**, pilih `PT Sinar Abadi Elektronik`, tambahkan `2` unit @ `$150.00` dengan pajak `VAT 11% (Sales)` (`$33.00` → total **`$333.00`**), klik **Save**, lalu **Confirm** (`INV/2026/00025`).
+2. **Pembayaran Parsial (`$100.00`)**: Klik **Register Payment**, pilih `Main Bank`, isi **Amount** = **`$100.00`** (selisih **`$233.00`** dibiarkan **Keep open**), lalu klik **Create Payment** (`PBNK1/2026/00028`). Verifikasi **Amount Due = `$233.00`**.
+3. **Pembayaran Pelunasan (`$233.00`)**: Klik **Register Payment** lagi, konfirmasi **`$233.00`**, lalu klik **Create Payment** (`PBNK1/2026/00029`). Status **`INV/2026/00025`** berubah menjadi **PAID** (`Amount Due = $0.00`, `2 Payments`).
+4. **Nota Kredit (`RINV/2026/00003`)**: Klik **Credit Note**, isi alasan pembalikan, lalu konfirmasi untuk memposting **`RINV/2026/00003`** (`$333.00`).
+
+![Faktur Pelanggan terposting INV/2026/00025 menampilkan $300.00 dasar pajak, $33.00 VAT 11%, dan total $333.00.](../../../assets/user-manual/accounting/customer-invoice-posted.webp)
+
+![Dialog Register Payment mencatat pembayaran parsial $100.00 dengan sisa $233.00 tetap terbuka.](../../../assets/user-manual/accounting/register-payment-partial.webp)
+
+![Faktur lunas INV/2026/00025 menampilkan lencana PAID, Amount Due $0.00, dan tombol pintar 2 Payments.](../../../assets/user-manual/accounting/customer-invoice-paid.webp)
+
+<a id="step-3-ap-vendor-bill"></a>
+## Langkah 3: Mencatat dan Melunasi Tagihan Pemasok (`BILL/2026/11/0021`)
+
+1. Buka **Accounting → Vendors → Bills → New**, pilih `Baja Sentosa Abadi`, isi **Bill Date** dan **Reference**, tambahkan `1` baris @ `$200.00`, klik **Save**, lalu **Confirm** (`BILL/2026/11/0021`).
+2. Klik **Register Payment**, bayar `$200.00` dari `Main Bank`, dan pastikan tagihan berubah menjadi **PAID** dengan sisa `$0.00`.
+
+![Tagihan Pemasok terposting BILL/2026/11/0021 untuk Baja Sentosa Abadi ($200.00) siap dibayar.](../../../assets/user-manual/accounting/vendor-bill-posted.webp)
+
+<a id="step-4-bank-reconciliation"></a>
+## Langkah 4: Merekonsiliasi Rekening Koran Bank (`BNK1/2026/00012`)
+
+1. Buka **Accounting → More → Accounting → Bank Statements → New**, pilih `Main Bank`, tambahkan baris transaksi `$100.00`, lalu klik **Save** (pastikan **Computed Balance = `$100.00`**).
+2. Buka **Accounting → More → Accounting → Bank Reconciliation**, pilih baris `$100.00` belum terekon, tentukan faktur/tagihan terbuka atau **Counterpart Account**, lalu klik **Reconcile**.
+3. Pastikan baris berubah menjadi **RECONCILED** dan menautkan langsung ke jurnal bank **`BNK1/2026/00012`**.
+
+![Baris rekening koran terekon menampilkan lencana RECONCILED dan entri jurnal bank BNK1/2026/00012.](../../../assets/user-manual/accounting/bank-reconciled-line.webp)
+
+<a id="step-5-verify-financial-statements"></a>
+## Langkah 5: Tutup Buku, Audit, dan Ekspor Laporan Keuangan
+
+Buka **Accounting → More → Reporting** untuk memverifikasi seluruh posting telah masuk rapi ke laporan keuangan:
+
+1. **Trial Balance**: Pastikan **Total Debit = Total Kredit** (selisih bersih `$0.00` di seluruh akun).
+2. **Balance Sheet & Profit and Loss**: Aktifkan perbandingan **Previous period** dan **Unfold all lines**; pastikan Aset = Liabilitas + Ekuitas serta Laba Bersih cocok dengan Laba Tahun Berjalan.
+3. **General Ledger**: Buka `101100 Main Bank Account` lalu klik **Records behind** pada angka mana pun untuk drill-down langsung ke baris jurnal sumbernya, kemudian kembali lewat breadcrumb.
+4. **Cash Flow Statement, Partner Ledger, Aged Receivable/Payable & Tax Report**: Rekonsiliasi likuiditas akhir, periksa saldo piutang/utang mitra, dan cocokkan total pajak keluaran vs masukan.
+5. Klik **PDF** dan **XLSX** untuk mengarsipkan paket laporan audit, lalu kunci periode di **Accounting → More → Configuration → Fiscal Periods**.
+
+![General Ledger terbuka pada akun 101100 Main Bank Account memungkinkan drill-down satu klik ke baris jurnal pendukung.](../../../assets/user-manual/accounting/general-ledger.webp)
+
+<a id="full-cycle-journal-table"></a>
+## Tabel Ringkasan Pencatatan Ganda (Double-Entry)
+
+| Langkah | Dokumen | Akun Debit | Akun Kredit | Nominal |
+| --- | --- | --- | --- | ---: |
+| 1a. Jurnal Manual | `GEN/2026/11/0003` | `511000 Purchased Supplies` | `101200 Petty Cash` | `$100.00` |
+| 1b. Jurnal Balik | `GEN/2026/11/0004` | `101200 Petty Cash` | `511000 Purchased Supplies` | `$100.00` |
+| 2a. Faktur Pelanggan | `INV/2026/00025` | `Piutang Usaha` (`$333.00`) | `Pendapatan` (`$300.00`) + `PPN Keluaran` (`$33.00`) | `$333.00` |
+| 2b. Bayar Parsial + Lunas | `PBNK1/2026/00028` & `00029` | `Main Bank` (`$100 + $233`) | `Piutang Usaha` (`$333.00`) | `$333.00` |
+| 2c. Nota Kredit | `RINV/2026/00003` | `Pendapatan` (`$300`) + `PPN Keluaran` (`$33`) | `Piutang Usaha` (`$333.00`) | `$333.00` |
+| 3a. Tagihan Pemasok | `BILL/2026/11/0021` | `Beban / Persediaan` | `Utang Usaha` | `$200.00` |
+| 3b. Bayar Pemasok | Pembayaran (`PAID`) | `Utang Usaha` | `Main Bank` | `$200.00` |
+| 4. Rekonsiliasi Bank | `BNK1/2026/00012` | `101100 Main Bank Account` | `Akun Lawan / Kliring` | `$100.00` |
+
+Lanjutkan ke [Contoh Full Cycle Budget Control (AVC), Controlling & Depresiasi Aset Tetap](accounting-budget-depreciation-full-cycle-example.md) untuk studi kasus kontrol anggaran, penyusutan aset, dan kapitalisasi CIP.

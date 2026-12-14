@@ -55,7 +55,7 @@ async fn user_with_alias_and_priority(
     alias: &str,
     priority: i32,
 ) -> i64 {
-    let mut tx = h.begin().await.unwrap();
+    let mut tx = h.begin_audited().await.unwrap();
     let id = create(
         &mut tx,
         "res.users",

@@ -686,7 +686,15 @@ impl ProductProduct {
                 .collect();
             let keys = crate::barcode::prepare(tx, this.env(), &families, &[], &vals_list).await?;
             let mirrored = crate::barcode::single_mirrors(tx, &families).await?;
-            let records: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+            // A variant created without a template creates its template through the delegation;
+            // the template must not add its own default variant, or the product gets two.
+            let target = if vals_list.iter().any(|v| !v.contains("product_tmpl_id")) {
+                this.as_records()
+                    .with_context([("create_product_product", Value::Bool(false))])
+            } else {
+                this.as_records().clone()
+            };
+            let records: Records = sup.call(tx, &target, (vals_list,)).await?;
             crate::barcode::drop_stale_mirrors(tx, &mirrored).await?;
             crate::packaging_lifecycle::register_units(
                 &records,

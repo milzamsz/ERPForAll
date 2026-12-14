@@ -56,3 +56,10 @@
     align-items: center;
   }
 }
+
+.ai-insight-panel { overflow-wrap: anywhere; }
+.ai-insight-panel h2 { letter-spacing: -.02em; line-height: 1.35; }
+.ai-insight-table { max-height: 52dvh; overscroll-behavior: contain; }
+.ai-insight-table thead th { position: sticky; top: 0; z-index: 1; }
+.ai-insight-table tbody tr:hover { background: var(--selected); color: var(--selected-text); }
+.ai-insight-panel :is(button, input, select):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }

@@ -103,8 +103,8 @@ export function createCanvasStage(
   const blankState = document.createElement("div");
   blankState.className = "canvas-blank-state"; blankState.tabIndex = -1;
   const blankTitle = document.createElement("h3");
-  blankTitle.textContent = "What would you like to create?";
-  const intro = document.createElement("p"); intro.textContent = "Choose a starting point or describe an output in the conversation.";
+  blankTitle.textContent = "Choose a format";
+  const intro = document.createElement("p"); intro.textContent = "Start with a template and refine the request in chat.";
   const suggestionList = document.createElement("div"); suggestionList.className = "canvas-suggestion-list";
   const suggestions = [
     {kind:"chart",label:"Analyze a trend",detail:"Plot revenue over time",prompt:"Chart monthly sales from the ERP by currency and include the records behind the trend."},
@@ -119,8 +119,16 @@ export function createCanvasStage(
     chip.type = "button"; chip.className = "canvas-suggestion-chip"; chip.dataset["kind"] = item.kind;
     label.textContent = item.label; detail.textContent = item.detail;
     const copy = document.createElement("span"); copy.append(label,detail);
-    chip.append(icon(artifactFormat(item.kind)[1]),copy,icon("chevron-right"));
-    chip.onclick = () => onPromptSelect(item.prompt);
+    const preview = document.createElement("span");
+    preview.className = "studio-preview";
+    preview.setAttribute("aria-hidden", "true");
+    preview.append(...Array.from({length: item.kind === "pivot" ? 15 : 6}, () => document.createElement("i")));
+    chip.append(icon(artifactFormat(item.kind)[1]),copy,icon("chevron-right"),preview);
+    chip.onclick = () => {
+      if (!dialog.open) { onPromptSelect(item.prompt); return; }
+      dialog.addEventListener("close", () => onPromptSelect(item.prompt), { once: true });
+      dialog.close();
+    };
     suggestionList.append(chip);
   }
   if (!onPromptSelect) intro.textContent = "Ask the assistant to create a report, document or plan.";

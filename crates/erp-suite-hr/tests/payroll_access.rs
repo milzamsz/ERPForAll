@@ -213,11 +213,12 @@ async fn check() {
         .await
         .unwrap()
         .get(0);
-    let mut tx = outcome
-        .orm
-        .begin_with(SUPERUSER_ID, Context::new().with_company_id(company))
-        .await
-        .unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture_with(
+        &outcome.orm,
+        erp_orm::BeginOptions::new(SUPERUSER_ID).context(Context::new().with_company_id(company)),
+    )
+    .await
+    .unwrap();
 
     let user = async |tx: &mut Transaction, name: &str, module: &str, group: &str| {
         let group: i64 = client
@@ -258,6 +259,7 @@ async fn check() {
     )
     .await;
     tx.commit().await.unwrap();
+    drop(tx);
     let implications = async || -> i64 {
         client
             .query_one(
@@ -307,7 +309,10 @@ async fn check() {
     // ... and holds its amounts in clear columns: the upgrade turns them into envelope columns
     client
         .batch_execute(
-            "ALTER TABLE hr_payslip ALTER COLUMN net_amount TYPE numeric USING NULL; \
+            "DROP TRIGGER erp_vault_net_amount ON hr_payslip; \
+             DROP TRIGGER erp_vault_amount ON hr_payslip_line; \
+             DROP TRIGGER erp_vault_calculation ON hr_payslip_line; \
+             ALTER TABLE hr_payslip ALTER COLUMN net_amount TYPE numeric USING NULL; \
              ALTER TABLE hr_payslip_line ALTER COLUMN amount TYPE numeric USING NULL; \
              ALTER TABLE hr_payslip_line ALTER COLUMN calculation TYPE text USING NULL",
         )
@@ -374,6 +379,7 @@ async fn check() {
     let approved = batch(&mut tx, "January", "regular").await;
     let open = batch(&mut tx, "January supplement", "adjustment").await;
     tx.commit().await.unwrap();
+    drop(tx);
     let mut tx = orm
         .begin_with(SUPERUSER_ID, Context::new().with_company_id(company))
         .await
@@ -459,6 +465,8 @@ async fn check() {
         "concurrent approvals of the same employee/year must revalidate"
     );
     contender.rollback().await.unwrap();
+    drop(contender);
+    drop(tx);
     // A freshly retried request explains the stale withholding basis to the operator.
     let mut tx = orm
         .begin_with(SUPERUSER_ID, Context::new().with_company_id(company))
@@ -475,6 +483,7 @@ async fn check() {
         .unwrap_err();
     assert!(err.to_string().contains("since computation"), "{err}");
     tx.commit().await.unwrap();
+    drop(tx);
     let revision: i32 = client
         .query_one(
             "SELECT max(revision) FROM hr_payroll_employee_year WHERE company_id=$1",
@@ -487,7 +496,9 @@ async fn check() {
         revision, 1,
         "a rejected approval must leave all revisions unchanged"
     );
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let currency = tx
         .env()
         .records("res.company")
@@ -507,6 +518,7 @@ async fn check() {
     .await
     .ids()[0];
     tx.commit().await.unwrap();
+    drop(tx);
     let mut tx = orm
         .begin_with(SUPERUSER_ID, Context::new().with_company_id(foreign))
         .await
@@ -528,6 +540,7 @@ async fn check() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    drop(tx);
     let registry = Arc::clone(orm.registry());
     let policy = PolicySource::build(Arc::clone(&registry), db.pool().clone())
         .await
@@ -700,6 +713,7 @@ async fn check() {
         .unwrap_err();
     assert_eq!(err.kind(), erp_fields::ErrorKind::Access, "{err}");
     tx.rollback().await.unwrap();
+    drop(tx);
 
     // Load a fresh policy after enabling protection, as a serving registry does on its
     // policy-generation signal. The replacement row predates activation.
@@ -821,6 +835,7 @@ async fn check() {
     assert_eq!(err.kind(), erp_fields::ErrorKind::Access, "{err}");
     assert!(err.to_string().contains("hr.employee.wage"), "{err}");
     script_tx.rollback().await.unwrap();
+    drop(script_tx);
     let mut tx = protected
         .begin_opts(erp_orm::BeginOptions::for_principal(administrator.clone()))
         .await
@@ -848,6 +863,7 @@ async fn check() {
         .await
         .unwrap();
     tx.rollback().await.unwrap();
+    drop(tx);
     check_vault_role_revocation(&db, &protected, company).await;
 }
 
@@ -858,7 +874,9 @@ async fn check_vault_role_revocation(db: &TestDb, orm: &Orm, company: i64) {
         "SELECT res_id FROM ir_model_data WHERE module='hr' AND name='group_hr_compensation' AND model='res.groups'", &[]
     ).await.unwrap().get(0);
     let target = RecId::from_real(compensation).unwrap();
-    let mut editor = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut editor = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let group = create(
         &mut editor,
         "res.groups",

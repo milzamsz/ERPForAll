@@ -28,7 +28,9 @@ pub(super) async fn people(db: &TestDb, orm: &Orm) -> (i64, i64, i64, i64, i64) 
         xid(db, "hr", "group_hr_user").await,
         xid(db, "base", "group_user").await,
     ];
-    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let vals = ["att-admin", "att-worker", "att-officer", "att-other"]
         .into_iter()
         .zip(groups)

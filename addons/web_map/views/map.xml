@@ -2,12 +2,18 @@
   <record id="partner_map" model="ir.ui.view">
     <field name="name">res.partner.map</field>
     <field name="model">res.partner</field>
-    <field name="arch" type="xml"><map latitude="map_latitude" longitude="map_longitude"/></field>
+    <field name="arch" type="xml"><map latitude="map_latitude" longitude="map_longitude" located="map_located"/></field>
+  </record>
+  <record id="contacts_map" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="contacts.action_contacts"/>
+    <field name="view_id" ref="partner_map"/>
+    <field name="view_mode">map</field>
+    <field name="sequence" eval="30"/>
   </record>
   <record id="contact_map_action" model="ir.actions.act_window">
     <field name="name">Contact Map</field>
     <field name="res_model">res.partner</field>
-    <field name="view_mode">map,form</field>
+    <field name="view_mode">map,list,form</field>
     <field name="domain">[('map_located', '=', True)]</field>
   </record>
   <record id="partner_map_coordinates" model="ir.ui.view">

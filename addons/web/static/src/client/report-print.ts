@@ -8,7 +8,7 @@ import { saveFile } from "./file-save.js";
 import { ClientError, type CallOptions, type RpcClient } from "./transport.js";
 
 /** A report the Print menu offers for a model (`report.job.erp_print_reports`). */
-export interface PrintableReport { readonly report: string; readonly name: string }
+export interface PrintableReport { readonly report: string; readonly name: string; render?(ids: readonly number[]): Promise<void> }
 
 export interface PrintServices {
   readonly rpc: RpcClient;
@@ -77,6 +77,7 @@ export async function loadPrintReports(rpc: RpcClient, model: string, options: C
  */
 export async function printRecords(services: PrintServices, report: PrintableReport, model: string, ids: readonly number[]): Promise<DialogHandle | undefined> {
   if (!ids.length) throw new ClientError("validation", "Select at least one record to print.");
+  if (report.render) { await report.render(ids); return; }
   const answer = object(await services.rpc.call(MODEL, "erp_print", { report: report.report, res_model: model, res_ids: [...ids] }, { write: true }), "the print request");
   const preview = previewAsked(answer);
   if (answer["mode"] === "sync") {

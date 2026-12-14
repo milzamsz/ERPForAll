@@ -47,7 +47,7 @@ fn schedules(o: &Options, kind: &str) -> Result<Domain> {
 
 // A refund recognizes on the opposite side of the income or expense account. The stored
 // installments are magnitudes: offsetting them here keeps the subtotal tied to the ledger.
-fn reversed(kind: &str) -> Result<Domain> {
+async fn reversed(cx: &mut ReportCx<'_>, kind: &str, visible: &Domain) -> Result<Domain> {
     let balance = Domain::field("balance")?;
     let (opposite_balance, account, account_types) = if kind == "deferred_revenue" {
         (
@@ -72,6 +72,32 @@ fn reversed(kind: &str) -> Result<Domain> {
         "in",
         account_types
     ]]))?);
+    // Limit the sign test to source items referenced by the visible schedules.
+    // For a large population keep the original database semi-join instead of
+    // transferring an unbounded list of ledger ids.
+    let limit = cx.bounds().max_screen_lines;
+    let groups = cx
+        .env()
+        .records(ENTRY)?
+        ._read_group(
+            cx.tx(),
+            ReadGroup::new(visible.clone())
+                .groupby(["origin_line_id"])
+                .aggregates(["__count"])
+                .limit(limit as u64 + 1),
+        )
+        .await?;
+    let opposite_balance = if groups.len() <= limit {
+        let ids: Vec<_> = groups
+            .column(0)
+            .iter()
+            .filter_map(GroupValue::record_id)
+            .map(|id| id.get())
+            .collect();
+        Domain::from_json(&json!([["id", "in", ids]]))? & opposite_balance
+    } else {
+        opposite_balance
+    };
     let source = Domain::field("origin_line_id")?;
     Ok(source.any(opposite_balance) | (source.eq(false) & opposite_account))
 }
@@ -259,6 +285,102 @@ fn complete(
     Expansion::new(lines)
 }
 
+/// Authorize schedules by kind and resolve posted dates once per batch. Neither
+/// the supplied parent ids nor the planned installment dates prove recognition.
+async fn period_pages(
+    cx: &mut ReportCx<'_>,
+    report: &ReportDef,
+    o: &Options,
+    lines: &[LineId],
+    pg: ExpandPage,
+    cur: (i64, u32),
+) -> Result<Vec<Expansion>> {
+    if pg.limit == 0 || pg.limit > cx.bounds().max_screen_lines as u64 {
+        return Err(Error::validation("Invalid deferral report page size."));
+    }
+    let mut ids = Vec::with_capacity(lines.len());
+    let mut grouped = BTreeMap::<&str, Vec<i64>>::new();
+    for line in lines {
+        let Target::Schedule(kind, id) = locate(report, line)? else {
+            return Err(inaccessible());
+        };
+        ids.push(id);
+        grouped.entry(kind).or_default().push(id);
+    }
+    let entries = cx.env().records(ENTRY)?;
+    let mut offsets = BTreeSet::new();
+    for (kind, keys) in grouped {
+        let selected = Domain::from_json(&json!([["id", "in", keys]]))?;
+        let visible = selected & schedules(o, kind)?;
+        if entries.search_count(cx.tx(), &visible, None).await? != keys.len() as u64 {
+            return Err(inaccessible());
+        }
+        let reverse = reversed(cx, kind, &visible).await?;
+        offsets.extend(entries.search(cx.tx(), &(visible & reverse)).await?.ids());
+    }
+    let periods = cx.env().records(PERIOD)?;
+    let domain = Domain::from_json(&json!([["entry_id", "in", ids]]))?;
+    let pages = super::partner_ledger::group_pages(
+        cx,
+        periods.clone(),
+        &domain,
+        ("entry_id", &ids),
+        "date, sequence, id",
+        pg,
+        &["id", "date", "sequence", "amount"],
+    )
+    .await?;
+    let mut selected = Vec::new();
+    for row in pages.iter().flat_map(|page| &page.rows) {
+        let Value::Int(id) = row.dict().ok_or_else(inaccessible)?.get("id")? else {
+            return Err(inaccessible());
+        };
+        selected.push(id);
+    }
+    let on_page = Domain::from_json(&json!([["id", "in", selected]]))?;
+    let recognized: BTreeSet<_> = periods
+        .search(cx.tx(), &(on_page & recognized_period(o)?))
+        .await?
+        .ids()
+        .into_iter()
+        .collect();
+    let mut result = Vec::with_capacity(lines.len());
+    for ((line, id), page) in lines.iter().zip(ids).zip(pages) {
+        let is_reversed = offsets.contains(&id);
+        let mut out = Vec::with_capacity(page.rows.len());
+        for row in page.rows {
+            let row = row.dict().ok_or_else(inaccessible)?;
+            let (Value::Int(pid), Value::Date(date), Value::Int(seq), Value::Decimal(total)) = (
+                row.get("id")?,
+                row.get("date")?,
+                row.get("sequence")?,
+                row.get("amount")?,
+            ) else {
+                return Err(Error::internal("Incomplete recognition period."));
+            };
+            let total = if is_reversed { -total } else { total };
+            let recognized = recognized.contains(&pid);
+            let mut l = Line::new(
+                line.child(Segment::group("period_id", PERIOD, &pid.to_string())),
+                format!("Period {seq} · Due {date}"),
+                LineKind::Detail,
+                cells(
+                    report,
+                    cur,
+                    total,
+                    if recognized { total } else { Decimal::ZERO },
+                ),
+            );
+            if recognized {
+                l.caret = vec!["entry"];
+            }
+            out.push(l);
+        }
+        result.push(complete(out, line, report, pg.offset, page.count));
+    }
+    Ok(result)
+}
+
 impl ReportProvider for Deferrals {
     fn spec(&self) -> &ProviderSpec {
         &SPEC
@@ -301,7 +423,7 @@ impl ReportProvider for Deferrals {
             let root = LineId::root(report.id);
             for (kind, label) in KINDS {
                 let visible = schedules(o, kind)?;
-                let reverse = reversed(kind)?;
+                let reverse = reversed(cx, kind, &visible).await?;
                 let regular = subtotal(cx, o, visible.clone() & !reverse.clone()).await?;
                 let offsets = subtotal(cx, o, visible & reverse).await?;
                 if regular.is_none() && offsets.is_none() {
@@ -343,10 +465,11 @@ impl ReportProvider for Deferrals {
                     if !entries.is_empty() {
                         let ids = entries.ids();
                         let page_domain = Domain::from_json(&json!([["id", "in", ids]]))?;
+                        let reverse = reversed(cx, kind, &page_domain).await?;
                         offsets.extend(
                             cx.env()
                                 .records(ENTRY)?
-                                .search(cx.tx(), &(page_domain & reversed(kind)?))
+                                .search(cx.tx(), &(page_domain & reverse))
                                 .await?
                                 .ids(),
                         );
@@ -401,77 +524,34 @@ impl ReportProvider for Deferrals {
                     }
                     count
                 }
-                Target::Schedule(kind, id) => {
-                    schedule(cx, o, kind, id).await?;
-                    let is_reversed = cx
-                        .env()
-                        .records(ENTRY)?
-                        .search_count(
-                            cx.tx(),
-                            &(Domain::field("id")?.eq(id) & reversed(kind)?),
-                            Some(1),
-                        )
+                Target::Schedule(_, _) => {
+                    return period_pages(cx, report, o, std::slice::from_ref(line), pg, cur)
                         .await?
-                        != 0;
-                    let (periods, count) = page(
-                        cx,
-                        PERIOD,
-                        &Domain::field("entry_id")?.eq(id),
-                        "date, sequence, id",
-                        pg,
-                    )
-                    .await?;
-                    let on_page = Domain::from_json(&json!([["id", "in", periods.ids()]]))?;
-                    let recognized: BTreeSet<_> = cx
-                        .env()
-                        .records(PERIOD)?
-                        .search(cx.tx(), &(on_page & recognized_period(o)?))
-                        .await?
-                        .ids()
-                        .into_iter()
-                        .collect();
-                    for row in periods
-                        .read_rows(cx.tx(), &["id", "date", "sequence", "amount"], Load::Raw)
-                        .await?
-                        .iter()
-                    {
-                        let (
-                            Value::Int(pid),
-                            Value::Date(date),
-                            Value::Int(seq),
-                            Value::Decimal(total),
-                        ) = (
-                            row.get("id")?,
-                            row.get("date")?,
-                            row.get("sequence")?,
-                            row.get("amount")?,
-                        )
-                        else {
-                            return Err(Error::internal("Incomplete recognition period."));
-                        };
-                        let total = if is_reversed { -total } else { total };
-                        let recognized = recognized.contains(&pid);
-                        let mut l = Line::new(
-                            line.child(Segment::group("period_id", PERIOD, &pid.to_string())),
-                            format!("Period {seq} · Due {date}"),
-                            LineKind::Detail,
-                            cells(
-                                report,
-                                cur,
-                                total,
-                                if recognized { total } else { Decimal::ZERO },
-                            ),
-                        );
-                        if recognized {
-                            l.caret = vec!["entry"];
-                        }
-                        out.push(l);
-                    }
-                    count
+                        .pop()
+                        .ok_or_else(inaccessible);
                 }
                 Target::Period(..) => return Err(inaccessible()),
             };
             Ok(complete(out, line, report, offset, count))
+        })
+    }
+    fn expand_many<'a>(
+        &'a self,
+        cx: &'a mut ReportCx<'_>,
+        report: &'a ReportDef,
+        o: &'a Options,
+        lines: &'a [LineId],
+        pg: ExpandPage,
+    ) -> BoxFuture<'a, Result<Option<Vec<Expansion>>>> {
+        Box::pin(async move {
+            if !lines
+                .iter()
+                .all(|line| matches!(locate(report, line), Ok(Target::Schedule(..))))
+            {
+                return Ok(None);
+            }
+            let cur = company_currency(cx, o.companies[0]).await?;
+            period_pages(cx, report, o, lines, pg, cur).await.map(Some)
         })
     }
     fn drill<'a>(

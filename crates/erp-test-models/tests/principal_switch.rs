@@ -145,6 +145,12 @@ async fn world_with(impersonate: bool) -> World {
     let h = harness().await;
     let client = connect(&h).await;
     let internal = group(&client, "Internal User", "base.group_user").await;
+    group(
+        &client,
+        "Private party custodian",
+        "base.group_private_party_custodian",
+    )
+    .await;
     let system = group(&client, "Administrator", "base.group_system").await;
     let company = fixture_company(&client).await;
     let partners = one(

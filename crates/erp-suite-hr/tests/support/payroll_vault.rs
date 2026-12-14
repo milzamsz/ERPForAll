@@ -239,8 +239,9 @@ fn dump_restore(source: &TestDb, destination: &TestDb) {
 }
 pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     let client = db.client().await.unwrap();
-    let mut setup = orm.begin(SUPERUSER_ID).await.unwrap();
-    setup.install_audit_schema().await.unwrap();
+    let mut setup = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let group = async |module: &str, name: &str| -> i64 {
         client.query_one("SELECT res_id FROM ir_model_data WHERE module=$1 AND name=$2 AND model='res.groups'",&[&module,&name]).await.unwrap().get(0)
     };
@@ -284,10 +285,11 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
         .await
         .unwrap();
     setup.commit().await.unwrap();
+    drop(setup);
     client.execute("INSERT INTO ir_access_protection(id,enabled,fence) VALUES(1,true,false) ON CONFLICT(id) DO UPDATE SET enabled=true",&[]).await.unwrap();
     // PostgreSQL's predefined writer can modify application records but does not own
     // them. Verify founding and rotation on the same restricted connection as the session.
-    client.batch_execute("GRANT USAGE ON SCHEMA public TO pg_write_all_data; GRANT SELECT ON ALL TABLES IN SCHEMA public TO pg_write_all_data; GRANT SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA public TO pg_write_all_data").await.unwrap();
+    client.batch_execute("GRANT USAGE ON SCHEMA public TO pg_write_all_data; GRANT EXECUTE ON FUNCTION public.erp_node_feature_snapshot(text), public.erp_node_feature_protect(text,integer,uuid,bytea,bigint,boolean) TO pg_write_all_data; GRANT SELECT ON ALL TABLES IN SCHEMA public TO pg_write_all_data; GRANT SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA public TO pg_write_all_data").await.unwrap();
     let a = auth(db, orm, true).await;
     let owner = login(&a, "vault-steward").await;
     let member = login(&a, "vault-member").await;
@@ -313,6 +315,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
             .is_err()
     );
     no_ddl.rollback().await.unwrap();
+    drop(no_ddl);
     let before = amount(&a, os, slip).await.unwrap();
     assert_eq!(
         amount(&a, admin.session().secret(), slip).await.unwrap(),
@@ -406,6 +409,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
         .tx;
     assert!(can_rotate().await);
     ordinary.rollback().await.unwrap();
+    drop(ordinary);
     for commit in [true, false] {
         let mut shell = a
             .begin_session(ms, CredentialOptions::new().read_only("web.bootstrap"))
@@ -436,6 +440,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     let mut current = a.begin_session(ms, CredentialOptions::new()).await.unwrap();
     current.tx.rollback().await.unwrap();
     let rotated = a.rotate(&current.session, ms).await.unwrap().unwrap();
+    drop(current);
     assert_eq!(amount(&a, &rotated, slip).await.unwrap(), before);
     let waiting = jobs::compute_and_queue_again(db, &a, &rotated, os, company).await;
     manage(&a, os, args("revoke", json!({"target":invitee}))).await;

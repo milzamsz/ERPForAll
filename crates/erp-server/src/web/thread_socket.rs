@@ -78,14 +78,30 @@ struct Subscription {
     csrf: String,
     model: String,
     id: i64,
+    /// The active company.
     company: i64,
+    /// Every company the page reads with (the active one may be listed too); a subscription without it reads with
+    /// the active company only. The session refuses a company the user may not use, as it does for `cids`.
+    #[serde(default)]
+    companies: Vec<i64>,
 }
+
+/// The most companies a subscription may name.
+const MAX_SUBSCRIPTION_COMPANIES: usize = 256;
+
 impl Subscription {
     fn parse(text: &str) -> Option<Self> {
         let sub: Self = serde_json::from_str(text).ok()?;
+        let mut seen = std::collections::BTreeSet::new();
         if sub.kind != "subscribe"
             || sub.id <= 0
             || sub.company <= 0
+            || sub.companies.len() > MAX_SUBSCRIPTION_COMPANIES
+            || !sub
+                .companies
+                .iter()
+                .all(|&company| company > 0 && seen.insert(company))
+            || (seen.len() == MAX_SUBSCRIPTION_COMPANIES && !seen.contains(&sub.company))
             || sub.model.is_empty()
             || !sub
                 .model
@@ -95,6 +111,19 @@ impl Subscription {
             return None;
         }
         Some(sub)
+    }
+
+    /// The companies the observation reads with: the active company first, then the other listed ones in order.
+    fn allowed_companies(&self) -> Vec<erp_fields::Value> {
+        std::iter::once(self.company)
+            .chain(
+                self.companies
+                    .iter()
+                    .copied()
+                    .filter(|&c| c != self.company),
+            )
+            .map(erp_fields::Value::Int)
+            .collect()
     }
 }
 
@@ -324,7 +353,7 @@ impl SocketSession {
         }
         let context = erp_orm::Context::from_pairs([(
             "allowed_company_ids",
-            erp_fields::Value::list([erp_fields::Value::Int(sub.company)]),
+            erp_fields::Value::list(sub.allowed_companies()),
         )]);
         let mut tx = self
             .auth
@@ -520,4 +549,67 @@ async fn too_large(socket: &mut WebSocket, limit: Duration) {
         })),
     )
     .await;
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    fn ids(sub: &Subscription) -> Vec<i64> {
+        sub.allowed_companies()
+            .into_iter()
+            .map(|value| match value {
+                erp_fields::Value::Int(id) => id,
+                other => panic!("unexpected company value {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_subscription_reads_with_the_active_company_first_then_the_other_selected() {
+        let sub = Subscription::parse(
+            r#"{"type":"subscribe","model":"project.task","id":7,"company":2,"companies":[1,2,3],"csrf":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(ids(&sub), [2, 1, 3]);
+        let only = Subscription::parse(
+            r#"{"type":"subscribe","model":"project.task","id":7,"company":2,"csrf":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(ids(&only), [2]);
+    }
+
+    #[test]
+    fn the_company_limit_includes_the_active_company_even_if_it_was_not_listed() {
+        let subscription = |company: i64| {
+            let text = serde_json::json!({
+                "type": "subscribe", "model": "project.task", "id": 7, "company": company,
+                "companies": (1..=256).collect::<Vec<_>>(), "csrf": "x",
+            })
+            .to_string();
+            Subscription::parse(&text)
+        };
+        assert_eq!(ids(&subscription(256).unwrap()).len(), 256);
+        assert!(subscription(257).is_none());
+    }
+
+    #[test]
+    fn a_subscription_with_a_bad_company_list_is_refused() {
+        for companies in ["[0]", "[-1]", "[1,1]", "[\"1\"]"] {
+            let text = format!(
+                r#"{{"type":"subscribe","model":"project.task","id":7,"company":2,"companies":{companies},"csrf":"x"}}"#
+            );
+            assert!(
+                Subscription::parse(&text).is_none(),
+                "{companies} must be refused"
+            );
+        }
+        let many: Vec<i64> = (1..=257).collect();
+        let text = serde_json::json!({
+            "type": "subscribe", "model": "project.task", "id": 7, "company": 2,
+            "companies": many, "csrf": "x",
+        })
+        .to_string();
+        assert!(Subscription::parse(&text).is_none());
+    }
 }

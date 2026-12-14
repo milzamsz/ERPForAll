@@ -185,6 +185,7 @@ fn base_registers_its_policy_and_membership_models() {
         kinds,
         BTreeMap::from([
             ("ir.access", SourceKind::Policy),
+            ("ir.access.protection", SourceKind::Policy),
             ("ir.capability", SourceKind::Policy),
             ("ir.field.access", SourceKind::Policy),
             ("ir.model", SourceKind::Policy),

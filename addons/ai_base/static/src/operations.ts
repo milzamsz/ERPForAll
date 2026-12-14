@@ -54,9 +54,14 @@ export function renderOperations(host: HTMLElement, items: readonly Operation[] 
   for (const item of items ?? []) {
     const row = document.createElement("div");
     row.className = "ai-operation";
+    row.dataset["state"] = item.status;
     const label = document.createElement("span");
     label.setAttribute("role", "status");
-    label.textContent = item.name + " · " + item.status.replaceAll("_", " ");
+    const name = document.createElement("strong");
+    name.textContent = item.name;
+    const state = document.createElement("span");
+    state.textContent = item.status.replaceAll("_", " ");
+    label.append(name, " · ", state);
     row.append(label);
     const addButton = (name: string, fn: (button: HTMLButtonElement) => void) => {
       const button = document.createElement("button");

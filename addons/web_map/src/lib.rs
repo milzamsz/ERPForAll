@@ -37,7 +37,9 @@ pub struct PartnerLocation {
     pub map_longitude: Decimal,
 }
 
-fn coordinates<'a>(input: &'a CheckedViewInput<'_>) -> ViewResult<[&'a str; 2]> {
+fn coordinates<'a>(
+    input: &'a CheckedViewInput<'_>,
+) -> ViewResult<(&'a str, &'a str, Option<&'a str>)> {
     let fail = |s: &str| ViewError::InvalidDescription(s.to_owned());
     let root = input
         .root()
@@ -46,7 +48,7 @@ fn coordinates<'a>(input: &'a CheckedViewInput<'_>) -> ViewResult<[&'a str; 2]> 
         return Err(fail("A map needs one <map> root with no children."));
     }
     for (key, _) in root.attributes() {
-        if !matches!(key, "string" | "latitude" | "longitude") {
+        if !matches!(key, "string" | "latitude" | "longitude" | "located") {
             return Err(fail(&format!("Unsupported map attribute '{key}'.")));
         }
     }
@@ -68,7 +70,15 @@ fn coordinates<'a>(input: &'a CheckedViewInput<'_>) -> ViewResult<[&'a str; 2]> 
     if pair[0] == pair[1] {
         return Err(fail("Latitude and longitude must use distinct fields."));
     }
-    Ok(pair)
+    let located = root.attr("located");
+    if let Some(name) = located
+        && !input
+            .field_spec(name)
+            .is_some_and(|f| f.has_column() && matches!(f.ty, FieldType::Boolean))
+    {
+        return Err(fail("The map location flag must be a stored boolean."));
+    }
+    Ok((pair[0], pair[1], located))
 }
 
 fn validate(input: &CheckedViewInput<'_>, budget: &DescriptionBudget) -> ViewResult<()> {
@@ -80,7 +90,7 @@ fn build(
     input: &CheckedViewInput<'_>,
     output: DescriptionValueBuilder<'_>,
 ) -> ViewResult<DescriptionValue> {
-    let [lat, lon] = coordinates(input)?;
+    let (lat, lon, located) = coordinates(input)?;
     output.object(|root| {
         root.set("root", |slot| slot.integer(0))?;
         root.set("nodes", |nodes| {
@@ -88,7 +98,11 @@ fn build(
                 node.variant("map", |value| {
                     value.object(|map| {
                         map.set("latitude", |v| v.field_handle(input.root_model(), lat))?;
-                        map.set("longitude", |v| v.field_handle(input.root_model(), lon))
+                        map.set("longitude", |v| v.field_handle(input.root_model(), lon))?;
+                        if let Some(name) = located {
+                            map.set("located", |v| v.field_handle(input.root_model(), name))?;
+                        }
+                        Ok(())
                     })
                 })
             })

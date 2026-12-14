@@ -5,7 +5,9 @@ use super::*;
 fn unbooked_empty_originals_keep_the_payer_absent() {
     run(|| async {
         let (db, installed) = installed(&["hr_expense"], true).await;
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = external(&mut tx, "base", "main_company").await;
         ensure_admin(&mut tx, company).await;
         let currency = external(&mut tx, "base", "USD").await;

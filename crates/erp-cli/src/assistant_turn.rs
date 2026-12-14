@@ -6,6 +6,7 @@ pub(crate) mod category_revenue;
 mod company_sales_chart;
 mod configured_tools;
 mod ranking;
+mod screen;
 mod selection;
 mod tool_retry;
 
@@ -144,6 +145,7 @@ impl WebAssistant for TextAssistant {
             let mut policy = ledger::tab_history(tx).await?;
             policy["workspace_action_id"] = json!(conversation::workspace_action(tx).await?);
             policy["saved_sessions"] = json!(true);
+            policy["screen_actions"] = json!(true);
             Ok(policy)
         })
     }
@@ -274,9 +276,18 @@ impl TextAssistant {
             .map_err(|_| Error::validation("Invalid assistant correction limit."))?;
             let (history_turns, history_bytes, history_message_bytes) =
                 ledger::history_bounds(&mut begun.tx).await?;
-            let request_id = conversation.map(|turn| turn.request_id);
+            let request_id = conversation.as_ref().map(|turn| turn.request_id);
+            let controls = conversation
+                .as_ref()
+                .map_or(&[][..], |turn| turn.screen_actions.as_slice());
+            let screen_tool = screen::spec(controls)?;
+            let indonesian = begun
+                .tx
+                .env()
+                .lang()
+                .is_some_and(|lang| lang.starts_with("id"));
             let mut previous_read = None;
-            let ai_session = if let Some(turn) = conversation {
+            let ai_session = if let Some(turn) = &conversation {
                 if let Some(id) = turn.session_id {
                     previous_read = conversation::previous_read(&mut begun.tx, id).await?;
                     history = serde_json::from_value(json!(
@@ -358,6 +369,7 @@ impl TextAssistant {
                 tools.push(selection::spec()?);
             }
             tools.extend(assistant_business::specs()?);
+            tools.extend(screen_tool);
 
             let policy = erp_addon_ai_base::capabilities::effective(&mut begun.tx).await?;
             tools.retain(|t| policy.enabled("tool", t.name().as_str()));
@@ -478,6 +490,7 @@ impl TextAssistant {
             let mut visual_notices = Vec::new();
             let mut operation_slots = assistant_business::Slots::default();
             let mut operations = Vec::new();
+            let mut proposed = None;
             let mut pending_id = None;
             let business = assistant_business::Business {
                 authority: Some(&authority),
@@ -674,6 +687,9 @@ Answer the user's question now in plain text using only the results already veri
                             break 'rounds;
                         }
                         let single_call = tool_calls.len() == 1;
+                        if !single_call && tool_calls.iter().any(|call| call.name() == screen::NAME) {
+                            return Err(Error::validation("Suggest a screen control separately from other tools."));
+                        }
                         if !single_call { rejected_read.reset(); }
                         if tool_calls.is_empty() {
                             if !current_turn_text.trim().is_empty() {
@@ -777,6 +793,20 @@ Answer the user's question now in plain text using only the results already veri
                                         }
                                         Ok(result)
                                     }.await,
+                                    screen::NAME => {
+                                        match screen::proposal(effective, controls, single_call && operations.is_empty()) {
+                                            Ok(action) => {
+                                                proposed = Some(action);
+                                                final_text = if indonesian {
+                                                    "Pilih tombol untuk melanjutkan di layar ini."
+                                                } else {
+                                                    "Select the button to continue on this screen."
+                                                }.into();
+                                                break 'attempts;
+                                            }
+                                            Err(error) => Err(error),
+                                        }
+                                    }
                                     "render_canvas" => {
                                         visuals.render(effective).and_then(|()| canvas::render_canvas(effective))
                                     }
@@ -915,6 +945,9 @@ Answer the user's question now in plain text using only the results already veri
                         "tool_calls": tool_count
                     }
                 });
+                if let Some(action) = proposed {
+                    resp["screen_action"] = json!(action);
+                }
                 if !operations.is_empty() {
                     resp["operations"] = Json::Array(operations);
                 }

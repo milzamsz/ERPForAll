@@ -23,7 +23,9 @@ pub(super) async fn check(
     source["portal_named_only"] = true.into();
     let statement = serde_json::json!({"source_key":"private-job-id","unit":"Hours","total":"1.125","display_total":"01:08",
         "rows":[{"source_key":"private-time-id","worker":"Public technician","description":"Visit","date":"2021-06-04","quantity":"1.125","display_quantity":"01:08"}]});
-    let mut setup = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut setup = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let currency = xid(&mut setup, "base", "USD").await;
     let second = create(
         &mut setup,

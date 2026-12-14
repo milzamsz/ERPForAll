@@ -4449,3 +4449,64 @@ test("New waits for the focused field change and lets the user cancel leaving th
   expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.value).toBe("Keep this edit");
   expect(log.saved).toEqual([]);
 });
+
+test("Edit layout opens the authorized editor for the active stored view without sending a record", async () => {
+  const base = pagedFetch(5, { unlink: [], offsets: [] });
+  const sources: unknown[] = [];
+  registerClientAction("view_editor.studio", { create: async env => {
+    sources.push(env.sourceView);
+    return { dispose() {} };
+  } });
+  const fetch = vi.fn(async (path: string, init: RequestInit) => {
+    if (path.endsWith("erp_load_web_menus")) return Response.json({
+      wire_major: 1, registry_version: "r1", roots: [10, 11], nodes: [
+        { module: null, id: 10, parent_id: null, label: "Notes", action_id: 20, action_kind: "window", children: [], icon: null },
+        { module: "view_editor", id: 11, parent_id: null, label: "Editor", action_id: 30, action_kind: "client", children: [], icon: null }
+      ]
+    });
+    if (path.endsWith("erp_load_web_client_action")) {
+      const body = JSON.parse(String(init.body));
+      expect(body.ids).toEqual([30]);
+      return Response.json({ wire_major: 1, result: { kind: "client", id: 30, name: "Editor", tag: "view_editor.studio", params: {} } });
+    }
+    if (path.endsWith("/onchange")) return Response.json({ value: {} });
+    return base(path, init);
+  });
+  vi.stubGlobal("fetch", fetch);
+  for (const [type, id] of [["list", 2], ["form", 1]] as const) {
+    history.replaceState(null, "", "/erp/action-20" + (type === "list" ? "" : "?id=5&view_type=form"));
+    const root = host();
+    app = new HumanApp(root, bootstrap);
+    await app.start();
+    root.querySelector<HTMLButtonElement>(type === "list" ? ".list-data-toggle-btn" : ".record-menu-btn")!.click();
+    const edit = root.querySelector<HTMLButtonElement>(".edit-layout-btn")!;
+    expect(edit.textContent).toBe("Edit layout");
+    if (type === "form") {
+      const input = root.querySelector<HTMLInputElement>('input[name="name"]')!;
+      input.value = "Pending";
+      input.dispatchEvent(new Event("change"));
+      await vi.waitFor(() => expect(input.disabled).toBe(false));
+      edit.click();
+      await vi.waitFor(() => expect(document.querySelector("dialog")?.textContent).toContain("Unsaved changes"));
+      [...document.querySelectorAll("dialog button")].find(b => b.textContent === "Cancel")!.dispatchEvent(new MouseEvent("click"));
+      await vi.waitFor(() => expect(document.querySelector("dialog")).toBeNull());
+      expect(root.querySelector<HTMLInputElement>('input[name="name"]')!.value).toBe("Pending");
+      expect(sources).toHaveLength(1);
+      root.querySelector<HTMLButtonElement>(".record-menu-btn")!.click();
+    }
+    edit.click();
+    if (type === "form") {
+      await vi.waitFor(() => expect(document.querySelector("dialog")).not.toBeNull());
+      [...document.querySelectorAll("dialog button")].find(b => b.textContent === "Discard")!.dispatchEvent(new MouseEvent("click"));
+    }
+    await vi.waitFor(() => expect(sources.at(-1)).toEqual({ model: "test.note", type, id }));
+    app.dispose();
+    root.remove();
+  }
+  expect(fetch.mock.calls.some(([path]) => path.endsWith("web_save"))).toBe(false);
+  vi.stubGlobal("fetch", base);
+  history.replaceState(null, "", "/erp/action-20");
+  app = new HumanApp(host(), bootstrap);
+  await app.start();
+  expect(document.querySelector(".edit-layout-btn")).toBeNull();
+});

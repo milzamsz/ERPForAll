@@ -18,6 +18,18 @@ pub struct Floor {
     pub config_id: Option<RecId>,
     #[field(integer, default = 10)]
     pub sequence: i32,
+    /// Save capacity changes with the plan in the same ORM transaction.
+    #[field(
+        one2many,
+        comodel = "pos.restaurant.table",
+        inverse_name = "floor_id",
+        copy = false,
+        string = "Dining Tables"
+    )]
+    pub table_ids: Vec<RecId>,
+    /// Shared table positions. The floor manager access rule governs edits.
+    #[field(char, size = 24000, string = "Floor Layout")]
+    pub table_layout: Option<Arc<str>>,
 }
 
 #[model(name="pos.restaurant.table",description="Dining Table",order="floor_id, name",

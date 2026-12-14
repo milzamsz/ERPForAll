@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://erpforall.dev/schemas/releases.v1.json",
+  "title": "ERPForAll Documentation Releases Schema v1",
+  "description": "Global /releases.json schema for client-side status banner and release switcher (ADR 0043 \u00a72).",
+  "type": "object",
+  "required": [
+    "schema",
+    "latest_stable",
+    "releases"
+  ],
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1,
+      "description": "Required integer, exactly 1."
+    },
+    "latest_stable": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Latest stable release version (e.g. '0.3.0'), or null if pre-release."
+    },
+    "releases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "version",
+          "status",
+          "manifest_path"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^(?:next|(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "development",
+              "supported",
+              "unsupported",
+              "lts"
+            ]
+          },
+          "manifest_path": {
+            "type": "string"
+          },
+          "release_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "banner_notice": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "description": "List of available documentation releases."
+    }
+  },
+  "additionalProperties": false
+}

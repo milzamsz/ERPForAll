@@ -638,7 +638,7 @@ impl Fixture {
         signal_tx.commit().await.unwrap();
         set_param(&h, "base.login_cooldown_after", "100").await;
         set_param(&h, "base.login_cooldown_after_login", "2").await;
-        let mut tx = h.begin().await.unwrap();
+        let mut tx = h.begin_audited().await.unwrap();
         let uid = create(
             &mut tx,
             "res.users",

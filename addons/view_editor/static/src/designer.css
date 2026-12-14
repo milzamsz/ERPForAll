@@ -1,0 +1,964 @@
+/*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+.ve-studio {
+  --ve-line: color-mix(in srgb, var(--text) 13%, transparent);
+  --ve-desk: color-mix(in srgb, var(--text) 4%, var(--surface-subtle));
+  --ve-wash: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  --ve-shade: color-mix(in srgb, var(--text) 6%, var(--surface));
+  --ve-dot: color-mix(in srgb, var(--text) 11%, transparent);
+  background: var(--surface);
+  color: var(--text);
+  font:
+    13px/1.42 -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  text-align: start;
+  isolation: isolate;
+  height: calc(100dvh - 8rem);
+  min-height: 370px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ve-line);
+  outline: none;
+  overflow: hidden;
+  position: relative;
+}
+.ve-studio * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.ve-studio :is(h1, h2, h3, h4, p) {
+  margin: 0;
+  color: inherit;
+  line-height: 1.35;
+  letter-spacing: normal;
+}
+.ve-studio :is(h1, h2, h3, h4, strong, b) {
+  font-weight: 600;
+}
+.ve-studio h1 {
+  font-size: 23px;
+  letter-spacing: -0.65px;
+}
+.ve-studio h2 {
+  font-size: 18px;
+}
+.ve-studio h3 {
+  font-size: 14px;
+}
+.ve-studio h4 {
+  margin: 6px 0 0;
+  padding: 15px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--ve-line);
+}
+.ve-studio small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.ve-studio svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.ve-studio :is(button, input, select) {
+  font: inherit;
+  color: inherit;
+  box-shadow: none;
+  margin: 0;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.ve-studio :is(button, input, select):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.ve-studio :is(input, select) {
+  width: 100%;
+  border-radius: 7px;
+  border: 1px solid var(--ve-line);
+  background-color: var(--surface);
+  padding: 7px 10px;
+  min-height: 35px;
+}
+.ve-studio .ve-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  padding: 6px 11px;
+  min-height: 34px;
+  min-width: 34px;
+  border-radius: 7px;
+  border: 1px solid var(--ve-line);
+  background: var(--surface);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s,
+    color 0.14s;
+}
+.ve-studio .ve-btn:has(> svg:only-child) {
+  padding: 6px;
+}
+.ve-studio .ve-btn:hover:not(:disabled) {
+  background: var(--ve-shade);
+}
+.ve-studio .ve-btn[hidden] {
+  display: none;
+}
+.ve-studio .ve-btn:disabled {
+  cursor: default;
+  opacity: 0.48;
+}
+.ve-studio .ve-btn.ve-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+}
+.ve-studio .ve-btn.ve-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 91%, var(--text));
+}
+.ve-studio .ve-btn.ve-link {
+  color: var(--accent);
+  border-color: transparent;
+}
+.ve-studio .ve-active,
+.ve-studio .ve-active:hover:not(:disabled) {
+  background: var(--ve-wash);
+  color: var(--accent);
+  border-color: transparent;
+}
+.ve-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.ve-content {
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ve-studio[aria-busy] .ve-content::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: linear-gradient(90deg, var(--ve-wash), var(--accent), var(--ve-wash));
+  animation: ve-load 1s ease-in-out infinite;
+  z-index: 6;
+}
+@keyframes ve-load {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+.ve-caption {
+  display: grid;
+  gap: 1px;
+  line-height: 1.38;
+  text-align: start;
+}
+.ve-caption strong {
+  font-size: 14px;
+}
+.ve-caption :is(strong, small),
+.ve-foot span,
+.ve-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ve-badge,
+.ve-chip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-radius: 5px;
+  padding: 3px 8px;
+  white-space: nowrap;
+  background: var(--ve-shade);
+  color: var(--muted);
+}
+.ve-badge.published,
+.ve-badge.draft,
+.ve-chip {
+  color: var(--accent);
+  background: var(--ve-wash);
+}
+.ve-badge.draft {
+  border: 1px dashed currentColor;
+}
+.ve-studio .ve-brand {
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--ve-line);
+}
+.ve-brand > svg,
+.ve-studio .ve-result > svg:first-child {
+  background: var(--ve-wash);
+  color: var(--accent);
+  border-radius: 9px;
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+}
+.ve-library {
+  padding: 30px clamp(16px, 5vw, 90px);
+  overflow: auto;
+  min-height: 0;
+  max-width: 1340px;
+  width: 100%;
+  margin-inline: auto;
+}
+.ve-library > .ve-row:first-child {
+  margin-bottom: 17px;
+  justify-content: flex-start;
+  gap: 16px;
+}
+.ve-count {
+  font-size: 12px;
+  color: var(--muted);
+}
+.ve-library-tools {
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.ve-library-tools input {
+  max-width: 330px;
+}
+.ve-results {
+  border: 1px solid var(--ve-line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.ve-studio .ve-result {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1.4fr) minmax(0, 1fr) 78px 92px 20px;
+  gap: 16px;
+  justify-items: start;
+  text-align: start;
+  padding: 13px 18px;
+}
+.ve-studio .ve-result + .ve-result {
+  border-top: 1px solid var(--ve-line);
+}
+.ve-result .ve-caption,
+.ve-model {
+  width: 100%;
+}
+.ve-model,
+.ve-result > svg:last-child {
+  color: var(--muted);
+}
+.ve-top,
+.ve-bar,
+.ve-foot {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--ve-line);
+  flex-shrink: 0;
+}
+.ve-top > .ve-row:first-child {
+  gap: 13px;
+}
+.ve-top > .ve-row:last-child {
+  flex-shrink: 0;
+}
+.ve-bar {
+  padding-block: 7px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+}
+.ve-bar > .ve-row:first-child {
+  justify-self: start;
+}
+.ve-bar > .ve-row:last-child {
+  justify-self: end;
+}
+.ve-studio .ve-bar .ve-btn {
+  border-color: transparent;
+  min-height: 30px;
+  min-width: 30px;
+}
+.ve-modes {
+  border-radius: 8px;
+  background: var(--ve-shade);
+  gap: 1px;
+  padding: 3px;
+}
+.ve-studio .ve-modes button {
+  background: transparent;
+  color: var(--muted);
+}
+.ve-studio .ve-modes .ve-active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+.ve-foot {
+  border: 0;
+  border-top: 1px solid var(--ve-line);
+  color: var(--muted);
+  font-size: 11.5px;
+  padding-block: 7px;
+}
+.ve-foot svg {
+  width: 14px;
+  height: 14px;
+}
+.ve-workspace {
+  display: grid;
+  grid-template-columns: clamp(212px, 18vw, 290px) minmax(0, 1fr) clamp(252px, 21vw, 310px);
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.ve-workspace.ve-previewing {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ve-left,
+.ve-right {
+  background: var(--surface);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+}
+.ve-left {
+  display: flex;
+  flex-direction: column;
+  border-inline-end: 1px solid var(--ve-line);
+  overflow: hidden;
+  padding-inline: 12px;
+}
+.ve-left > .ve-row,
+.ve-right > .ve-row {
+  margin-bottom: 16px;
+}
+.ve-left .ve-row {
+  padding-inline: 4px;
+}
+.ve-right {
+  border-inline-start: 1px solid var(--ve-line);
+}
+.ve-tree {
+  overflow: auto;
+  min-height: 0;
+  padding-top: 12px;
+  scroll-padding: 8px;
+}
+.ve-studio .ve-item {
+  justify-content: flex-start;
+  border: 0;
+  padding-inline: calc(5px + var(--depth) * 12px) 7px;
+  width: 100%;
+  font-size: 12.5px;
+  white-space: normal;
+  text-align: start;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  margin-block: 1px;
+}
+.ve-item svg {
+  color: var(--muted);
+  width: 15px;
+  height: 15px;
+}
+.ve-studio .ve-item.ve-chosen,
+.ve-studio .ve-item.ve-chosen svg {
+  background: var(--ve-wash);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ve-dot {
+  flex: none;
+  margin-inline-start: auto;
+  background: var(--accent);
+  height: 6px;
+  width: 6px;
+  border-radius: 50%;
+}
+.ve-properties {
+  display: grid;
+  gap: 13px;
+}
+.ve-properties > .ve-caption {
+  background: var(--ve-shade);
+  border-radius: 9px;
+  padding: 12px 14px;
+}
+.ve-properties .ve-control {
+  display: grid;
+  gap: 5px;
+  flex: 1;
+}
+.ve-control > span,
+.ve-properties > .ve-row > span {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.ve-properties > .ve-row > strong {
+  font-size: 12px;
+}
+.ve-studio select:disabled {
+  opacity: 0.76;
+  background-color: var(--ve-shade);
+}
+.ve-desk {
+  background-color: var(--ve-desk);
+  background-image: radial-gradient(var(--ve-dot) 0.8px, transparent 0.8px);
+  background-size: 15px 15px;
+  overflow: auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+  padding: clamp(14px, 2vw, 34px);
+  scroll-padding: 18px;
+  container-type: inline-size;
+}
+.ve-paper {
+  background: var(--surface);
+  border: 1px solid var(--ve-line);
+  border-radius: 12px;
+  margin: auto;
+  max-width: 1140px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+.ve-paper.ve-wizard {
+  max-width: 600px;
+  margin-block: clamp(16px, 7vh, 90px);
+}
+.ve-paper.ve-narrow {
+  max-width: 390px;
+}
+.ve-paperbar {
+  padding: 17px 22px;
+  gap: 11px;
+  border-bottom: 1px solid var(--ve-line);
+  font-size: 15px;
+}
+.ve-paperbar > svg {
+  color: var(--accent);
+  width: 18px;
+  height: 18px;
+}
+.ve-paperbar small {
+  margin-inline-start: auto;
+}
+.ve-node {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ve-node-form {
+  padding: 18px;
+}
+.ve-node-form,
+.ve-node-sheet,
+.ve-node-page,
+.ve-node-aside {
+  display: grid;
+  gap: 12px;
+}
+.ve-node-page {
+  padding-top: 14px;
+}
+.ve-node-header,
+.ve-node-footer {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ve-node-footer {
+  border-top: 1px solid var(--ve-line);
+  padding-top: 16px;
+}
+.ve-node-action {
+  border: 1px solid var(--ve-line);
+  font-weight: 500;
+  padding: 7px 12px;
+  border-radius: 6px;
+}
+.ve-node-action:first-child {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+}
+.ve-node-title .ve-label {
+  font-size: 18px;
+  font-weight: 600;
+}
+.ve-node-title .ve-value {
+  display: none;
+}
+.ve-node-group {
+  padding: 10px;
+  border: 1px dashed var(--ve-line);
+  border-radius: 8px;
+}
+.ve-section {
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 3px 3px 9px;
+  color: var(--accent);
+}
+.ve-node-form > .ve-node-group,
+.ve-node-page > .ve-node-group,
+.ve-node-sheet > .ve-node-group {
+  grid-column: 1 !important;
+}
+.ve-tracks {
+  display: grid;
+  gap: 6px 10px;
+  grid-template-columns: repeat(var(--tracks), minmax(0, 1fr));
+  align-items: start;
+  container-type: inline-size;
+}
+.ve-tracks > .ve-node-group {
+  max-width: 100%;
+}
+.ve-node-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 9px;
+  border-radius: 6px;
+}
+.ve-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ve-label svg {
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+.ve-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  flex: 1.55;
+  min-height: 28px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--ve-line);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ve-value:has(:is(.ve-switch, .ve-chip, [data-icon="square-check-big"], b)) {
+  justify-content: flex-start;
+  border: 0;
+  flex-wrap: wrap;
+}
+.ve-switch {
+  display: block;
+  width: 32px;
+  height: 18px;
+  background: var(--accent);
+  border-radius: 20px;
+  padding: 3px;
+}
+.ve-switch::after {
+  content: "";
+  display: block;
+  margin-inline-start: auto;
+  height: 12px;
+  width: 12px;
+  border-radius: 50%;
+  background: var(--on-accent);
+}
+.ve-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  border-bottom: 1px solid var(--ve-line);
+  overflow-x: auto;
+  padding: 2px;
+}
+.ve-studio .ve-tab {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 4px 4px 0 0;
+  border-bottom: 2px solid transparent;
+}
+.ve-studio .ve-tab.ve-current {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.ve-node-actions,
+.ve-node-system,
+.ve-node-chatter,
+.ve-hint {
+  padding: 14px;
+  color: var(--muted);
+  text-align: center;
+  background: var(--surface-subtle);
+  border-radius: 7px;
+}
+.ve-paper .ve-editable {
+  cursor: pointer;
+  position: relative;
+}
+.ve-paper .ve-editable:hover {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+.ve-paper .ve-chosen,
+.ve-studio .ve-tab.ve-chosen {
+  background: var(--ve-wash);
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
+.ve-grip {
+  flex-shrink: 0;
+  cursor: grab;
+  touch-action: none;
+  display: inline-block;
+  background: radial-gradient(currentColor 1.1px, transparent 1.25px) center/5px 5px;
+  background-clip: content-box;
+  box-sizing: content-box;
+  padding: 3px;
+  margin-inline: -3px;
+  width: 10px;
+  height: 15px;
+  color: var(--muted);
+  opacity: 0.5;
+}
+.ve-grip:active {
+  cursor: grabbing;
+}
+.ve-grip:hover {
+  opacity: 1;
+}
+.ve-target {
+  outline: none !important;
+  box-shadow: inset 0 3px var(--accent) !important;
+  background: var(--ve-wash) !important;
+}
+.ve-table {
+  display: flex;
+  overflow-x: auto;
+}
+.ve-index,
+.ve-column {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-inline-end: 1px solid var(--ve-line);
+  position: relative;
+}
+.ve-index {
+  width: 42px;
+  text-align: center;
+  color: var(--muted);
+}
+.ve-table :is(b, span):not(.ve-grip) {
+  padding: 12px 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--ve-line);
+  height: 44px;
+}
+.ve-table b {
+  background: var(--ve-shade);
+}
+.ve-table .ve-column > .ve-grip {
+  position: absolute;
+  top: 10px;
+  inset-inline-start: 7px;
+  z-index: 1;
+}
+.ve-table .ve-column:has(.ve-grip) > b {
+  padding-inline-start: 27px;
+}
+.ve-resize {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.ve-resize:hover,
+.ve-resize:active {
+  border-inline-end: 3px solid var(--accent);
+}
+.ve-hidden {
+  opacity: 0.6;
+}
+.ve-proof .ve-node-group {
+  border-color: transparent;
+}
+.ve-message:not(:empty) {
+  padding: 10px 16px;
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+.ve-dialog {
+  width: min(440px, 92vw);
+  padding: 20px;
+  border: 1px solid var(--ve-line);
+  color: var(--text);
+  background: var(--surface);
+  border-radius: 14px;
+  box-shadow: var(--shadow-dialog);
+}
+.ve-dialog::backdrop {
+  background: color-mix(in srgb, var(--text) 25%, transparent);
+}
+.ve-dialog p {
+  margin: 14px 0 20px;
+  color: var(--muted);
+}
+.ve-dialog > .ve-row:last-child {
+  justify-content: flex-end;
+}
+.ve-studio .ve-version {
+  width: 100%;
+  justify-content: flex-start;
+  margin-bottom: 6px;
+}
+.ve-studio .ve-mobile-btn {
+  display: none;
+}
+.ve-narrow .ve-tracks {
+  grid-template-columns: 1fr;
+}
+.ve-narrow .ve-node-group {
+  grid-column: 1 !important;
+}
+.ve-narrow .ve-node-field {
+  flex-wrap: wrap;
+}
+.ve-narrow .ve-value {
+  flex-basis: 100%;
+}
+@container (max-width:520px) {
+  .ve-node-form {
+    padding: 10px;
+  }
+  .ve-tracks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ve-node-group {
+    grid-column: 1 !important;
+  }
+}
+@container (max-width:300px) {
+  .ve-node-field {
+    flex-wrap: wrap;
+  }
+  .ve-value {
+    flex-basis: 100%;
+  }
+}
+@media (max-width: 1000px) {
+  .ve-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ve-left,
+  .ve-right {
+    display: none;
+    position: absolute;
+    inset-block: 0;
+    z-index: 3;
+    width: min(85%, 320px);
+    box-shadow: var(--shadow-menu);
+  }
+  .ve-right {
+    inset-inline-end: 0;
+  }
+  .ve-left {
+    inset-inline-start: 0;
+  }
+  .ve-studio[data-panel="structure"] .ve-left {
+    display: flex;
+  }
+  .ve-studio[data-panel="properties"] .ve-right {
+    display: block;
+  }
+  .ve-studio .ve-mobile-btn {
+    display: inline-flex;
+  }
+  .ve-library-tools input {
+    max-width: none;
+  }
+}
+@media (max-width: 680px) {
+  .ve-top,
+  .ve-bar,
+  .ve-foot {
+    padding: 7px 9px;
+  }
+  .ve-top .ve-row {
+    gap: 3px !important;
+  }
+  .ve-studio :is(.ve-save, .ve-preview, .ve-top .ve-primary) {
+    font-size: 0;
+    gap: 0;
+    min-width: 34px;
+    padding: 7px;
+  }
+  .ve-top .ve-badge,
+  .ve-foot > span:nth-child(2),
+  .ve-result .ve-model,
+  .ve-result .ve-badge {
+    display: none;
+  }
+  .ve-studio .ve-result {
+    grid-template-columns: 34px minmax(0, 1fr) 50px 18px;
+    gap: 10px;
+    padding-inline: 10px;
+  }
+  .ve-library-tools > .ve-row {
+    gap: 3px;
+    flex-wrap: wrap;
+  }
+  .ve-studio .ve-library-tools .ve-btn {
+    padding-inline: 7px;
+    font-size: 12px;
+  }
+  .ve-library-tools svg {
+    display: none;
+  }
+  .ve-desk {
+    padding: 10px;
+  }
+  .ve-node-field .ve-grip {
+    width: 16px;
+  }
+  .ve-paperbar {
+    padding: 13px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ve-studio .ve-btn {
+    transition: none;
+  }
+  .ve-studio[aria-busy] .ve-content::after {
+    animation: none;
+  }
+}
+.ve-studio .ve-item:not(:has(.ve-grip)) {
+  padding-inline-start: calc(24px + var(--depth) * 12px);
+}
+.ve-table .ve-column > span > svg {
+  margin-inline-start: 8px;
+  vertical-align: middle;
+}
+.ve-table .ve-column > span > .ve-value {
+  padding: 0;
+  height: 20px;
+  min-height: 20px;
+  border: 0;
+}
+.ve-studio .ve-moving {
+  opacity: 0.6;
+  cursor: grabbing;
+}
+.ve-studio .ve-target.ve-after {
+  box-shadow: inset 0 -3px var(--accent) !important;
+}
+.ve-studio :is(.ve-column, .ve-tab).ve-target {
+  box-shadow: inset 3px 0 var(--accent) !important;
+}
+.ve-studio :is(.ve-column, .ve-tab).ve-target.ve-after {
+  box-shadow: inset -3px 0 var(--accent) !important;
+}
+.ve-resize[data-width]::before {
+  content: attr(data-width);
+  position: absolute;
+  inset-inline-end: 4px;
+  top: 7px;
+  padding: 4px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: 5px;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  z-index: 2;
+}
+.ve-studio .ve-hidden > b {
+  text-decoration: line-through;
+}
+.ve-paper .ve-editable:focus-within {
+  outline-color: var(--accent);
+}
+.ve-node-field:has(.ve-grip) .ve-grip {
+  opacity: 0.28;
+}
+.ve-node-field:is(.ve-chosen, :hover) .ve-grip {
+  opacity: 0.85;
+}
+.ve-studio .ve-desk,
+.ve-studio .ve-tree,
+.ve-studio .ve-right {
+  scrollbar-width: thin;
+}
+.ve-studio .ve-badge.draft {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.ve-studio .ve-badge.draft::before {
+  content: "";
+  height: 6px;
+  width: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  margin-inline-end: 6px;
+}
+@media (pointer: coarse) {
+  .ve-studio .ve-grip {
+    padding: 10px 7px;
+    margin-inline: -5px;
+  }
+  .ve-resize {
+    width: 15px;
+  }
+  .ve-studio :is(.ve-btn, input, select) {
+    min-height: 40px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ve-studio :is(.ve-node-field, .ve-section, .ve-grip) {
+    transition:
+      background-color 0.14s,
+      opacity 0.14s;
+  }
+  .ve-studio .ve-dialog[open] {
+    animation: ve-enter 0.16s ease-out;
+  }
+  @keyframes ve-enter {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+}

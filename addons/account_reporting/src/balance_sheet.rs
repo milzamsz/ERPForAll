@@ -23,6 +23,11 @@ async fn admit(cx: &mut ReportCx<'_>, options: &Options) -> Result<()> {
             ["date", "<=", format!("{y:04}-{m:02}-{d:02}")],
             ["account_id", "!=", false]
         ]);
+        let off = Domain::from_json(&source)?
+            & Domain::field("account_id.account_type")?.eq("off_balance");
+        if items.search_count(cx.tx(), &off, Some(1)).await? == 0 {
+            continue;
+        }
         let ordinary = Domain::from_json(&source)?
             & Domain::from_json(&json!([["account_id.account_type", "!=", "off_balance"]]))?;
         // Start with the off-balance leg. Ordinary entries then need no counterpart lookup.
@@ -111,6 +116,24 @@ impl ReportProvider for BalanceSheet {
                 .await?;
             admit(cx, options).await?;
             Ok(result)
+        })
+    }
+    fn expand_many<'a>(
+        &'a self,
+        cx: &'a mut ReportCx<'_>,
+        report: &'a ReportDef,
+        options: &'a Options,
+        lines: &'a [LineId],
+        page: ExpandPage,
+    ) -> BoxFuture<'a, Result<Option<Vec<Expansion>>>> {
+        Box::pin(async move {
+            // All siblings use the same source and periods in this read transaction.
+            admit(cx, options).await?;
+            let pages = DefinitionProvider
+                .expand_many(cx, report, options, lines, page)
+                .await?;
+            admit(cx, options).await?;
+            Ok(pages)
         })
     }
     fn drill<'a>(

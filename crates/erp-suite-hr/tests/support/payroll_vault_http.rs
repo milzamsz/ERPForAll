@@ -18,12 +18,13 @@ pub(super) async fn check(auth: &Arc<Auth>, secret: &SessionSecret, slip: i64) {
         ("runtime", "postgres://runtime:dummy@127.0.0.1/test"),
         ("owner", "postgres://owner:dummy@127.0.0.1/test"),
         ("proxy", proxy.as_str()),
+        ("field-keys", super::super::SEALED_TEST_KEYS),
     ] {
         let file = root.join(name);
         fs::write(&file, value).unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    fs::write(root.join("server.toml"), "database='test'\ndatabase_url_file='runtime'\nowner_database_url_file='owner'\nbind='127.0.0.1:0'\npublic_origin='https://erp.example.test'\nproxy_mode='authenticated'\ntrusted_proxies=['127.0.0.1']\nproxy_token_file='proxy'\naddons_path=['addons']\nassets_manifest='manifest.json'\n").unwrap();
+    fs::write(root.join("server.toml"), "database='test'\ndatabase_url_file='runtime'\nowner_database_url_file='owner'\nbind='127.0.0.1:0'\npublic_origin='https://erp.example.test'\nproxy_mode='authenticated'\ntrusted_proxies=['127.0.0.1']\nproxy_token_file='proxy'\nfield_key_file='field-keys'\naddons_path=['addons']\nassets_manifest='manifest.json'\n").unwrap();
     let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let mut assets = Vec::new();
     for (ext, mime) in [
@@ -52,7 +53,11 @@ pub(super) async fn check(auth: &Arc<Auth>, secret: &SessionSecret, slip: i64) {
     );
     app.set_login_available(true);
     let router = app.router("127.0.0.1".parse().unwrap());
-    let cookie = format!("session_id=test.{}", secret.to_cookie().as_str());
+    let prefs = auth.browser_tokens().await.unwrap().issue().unwrap();
+    let cookie = format!(
+        "session_id=test.{}; prefs={prefs}",
+        secret.to_cookie().as_str()
+    );
     let request = |method, path| {
         Request::builder()
             .method(method)

@@ -141,6 +141,8 @@ fn big(body: impl std::future::Future<Output = ()> + Send + 'static) {
         .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                // HTTP turns run on workers, outside the fixture thread's larger stack.
+                .thread_stack_size(16 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap()

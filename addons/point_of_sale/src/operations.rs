@@ -408,8 +408,10 @@ impl PosSession {
                     "Schedule only the assignment, dates and opening cash. Operational totals are maintained by the shift.",
                 ));
             }
-            let cid = relation(v.get("config_id").cloned().unwrap_or(Cell::Null))?;
-            let cfg = this.env().records("pos.config")?.browse([cid])?;
+            let Some(Cell::Id(cid)) = v.get("config_id") else {
+                return Err(invalid("Select a register to schedule the shift."));
+            };
+            let cfg = this.env().records("pos.config")?.browse([*cid])?;
             let env = scope(&cfg, tx, true).await?;
             safe.insert(
                 "company_id".into(),

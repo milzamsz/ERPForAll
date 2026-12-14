@@ -65,7 +65,9 @@ fn has_wire_name(value: &Json, name: &str, object_button: bool) -> bool {
 }
 
 async fn check_installed_views(db: &TestDb, installed: &Orm) {
-    let mut setup = installed.begin(SUPERUSER_ID).await.expect("setup");
+    let mut setup = erp_testkit::begin_audited_fixture(installed, SUPERUSER_ID)
+        .await
+        .expect("setup");
     let company: i64 = setup
         .query("SELECT id FROM res_company ORDER BY id LIMIT 1", &[])
         .await

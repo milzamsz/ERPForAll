@@ -61,7 +61,9 @@ async fn restore(tx: &mut Transaction, original: &Json) -> erp_fields::Result<i6
 fn completed_expense_evidence_binds_existing_books_and_keeps_the_receipt_private() {
     run(|| async {
         let (db, orm) = installed(&["hr_expense"], true).await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company = external(&mut tx, "base", "main_company").await;
         ensure_admin(&mut tx, company).await;
         let ctx = Context::new().with_company_id(company);

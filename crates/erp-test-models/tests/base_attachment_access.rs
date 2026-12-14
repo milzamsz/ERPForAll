@@ -109,6 +109,12 @@ async fn world() -> World {
         let _ = connection.await;
     });
     let internal = group(&client, "Internal User", "base.group_user").await;
+    group(
+        &client,
+        "Private party custodian",
+        "base.group_private_party_custodian",
+    )
+    .await;
     let system = group(&client, "Administrator", "base.group_system").await;
     let partners = model(&client, "res.partner").await;
     let attachments_model = model(&client, "ir.attachment").await;

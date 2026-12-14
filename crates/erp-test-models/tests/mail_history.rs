@@ -208,6 +208,12 @@ async fn world() -> World {
     .unwrap();
     let client = connect(&h).await;
     let g_user = group(&client, "Internal User", "base.group_user").await;
+    group(
+        &client,
+        "Private party custodian",
+        "base.group_private_party_custodian",
+    )
+    .await;
     let g_system = group(&client, "Administrator", "base.group_system").await;
     for (model, ops) in [
         (NOTE, "crud"),

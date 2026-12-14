@@ -1,0 +1,245 @@
+{
+  "schema": 1,
+  "comment": "Sidebar and landing-page groups for the documentation site. Every page in docs/manifest.json appears in exactly one group; scripts/doc_site_assemble.py refuses the build otherwise. Labels are short sidebar names; the page title stays the heading.",
+  "start": [
+    {"page": "user/operations-guide", "label": "User Manual: Daily operations", "summary": "Navigate Accounting, Purchasing, Inventory, Sales, Point of Sale, Project, HR, and Workspace workflows end to end."},
+    {"page": "user/accounting-setup-and-ledger", "label": "Accounting & Finance", "summary": "Set up Chart of Accounts, journals, invoicing, bank reconciliation, reports, controlling, and consolidation."},
+    {"page": "developer/installation/postgresql-providers", "label": "Set up PostgreSQL", "summary": "Install PostgreSQL 18 locally or pick a managed provider."},
+    {"page": "developer/addon-guide/models", "label": "Declare your first model", "summary": "Models, fields, defaults, computed values and method overrides."},
+    {"page": "developer/addon-guide/modules", "label": "Install and upgrade", "summary": "Install, upgrade and uninstall your addon with the erp command."},
+    {"page": "developer/addon-guide/odoo-compatibility", "label": "Odoo compatibility", "summary": "How Odoo concepts correspond to ERPForAll, and where they differ."}
+  ],
+  "groups": [
+    {
+      "id": "user-getting-started",
+      "label": "User Manual: Getting Started",
+      "description": "Navigate ERPForAll, configure settings, Discuss, outbound email, Approvals, data import/export, AI Assistant, and shared Contacts and Products. EN & ID editions.",
+      "items": [
+        {"page": "user/operations-guide", "label": "Daily operations guide"},
+        {"page": "user/configure-your-workspace", "label": "Settings, Discuss, email & AI"},
+        {"page": "user/master-data-contacts-products", "label": "Contacts & products"},
+        {"page": "user/approvals-workflows-and-inbox", "label": "Approvals & activity inbox"},
+        {"page": "user/data-import-and-export", "label": "Data import & export"}
+      ]
+    },
+    {
+      "id": "user-accounting",
+      "label": "User Manual: Accounting & Finance",
+      "description": "Accounting setup, AR/AP, bank reconciliation, all 17 reports and menus, controlling, budgets (AVC), assets & depreciation, consolidation, and full-cycle examples.",
+      "items": [
+        {"page": "user/accounting-setup-and-ledger", "label": "Setup, CoA & journal entries"},
+        {"page": "user/record-and-settle-invoices", "label": "Invoices, bills & payments"},
+        {"page": "user/accounting-bank-reconciliation", "label": "Bank reconciliation"},
+        {"page": "user/read-financial-reports", "label": "Financial reports & export"},
+        {"page": "user/accounting-controlling-budgets-assets", "label": "Controlling, budgets & assets"},
+        {"page": "user/accounting-consolidation", "label": "Multi-company consolidation"},
+        {"page": "user/accounting-menus-and-reports-reference", "label": "All Accounting menus & 17 reports"},
+        {"page": "user/accounting-full-cycle-example", "label": "Full-cycle example (Record-to-Report)"},
+        {"page": "user/accounting-budget-depreciation-full-cycle-example", "label": "Full-cycle example (AVC & Depreciation)"}
+      ]
+    },
+    {
+      "id": "user-purchasing",
+      "label": "User Manual: Purchasing",
+      "description": "Procure-to-Pay workflows from Purchase Requests with budget reservations, RFQs, and agreements to partial receipts, 3-way matched bills, returns, and analytics.",
+      "items": [
+        {"page": "user/purchase-requests-and-budget-reservations", "label": "Purchase requests & budget"},
+        {"page": "user/buy-and-receive", "label": "Purchasing, receipts & billing"},
+        {"page": "user/purchasing-agreements-and-controls", "label": "Agreements, alternatives & reports"},
+        {"page": "user/purchasing-full-cycle-example", "label": "Full-cycle example (Procure-to-Pay)"}
+      ]
+    },
+    {
+      "id": "user-inventory",
+      "label": "User Manual: Inventory & Warehouse",
+      "description": "Warehouse receipts, deliveries, backorders, cycle counts, scrap, lots and serials, routes, landed costs, quality control, fleet vehicles, barcodes, and a full-cycle worked example.",
+      "items": [
+        {"page": "user/manage-warehouse", "label": "Warehouse, counts & replenishment"},
+        {"page": "user/inventory-traceability-and-routes", "label": "Lots, routes & landed costs"},
+        {"page": "user/inventory-quality-and-delivery", "label": "Quality control, fleet & barcodes"},
+        {"page": "user/inventory-full-cycle-example", "label": "Full-cycle example (Receive-to-Ship)"},
+        {"page": "user/stock-receipt-admission", "label": "Validate a company-owned receipt"},
+        {"page": "user/report-barcodes", "label": "Barcodes in printed reports"}
+      ]
+    },
+    {
+      "id": "user-sales",
+      "label": "User Manual: CRM & Sales",
+      "description": "CRM Overview, lead scoring, opportunity pipelines, forecasts, quotations, pricelists, deliveries, invoicing, returns, sales analytics, and a worked example.",
+      "items": [
+        {"page": "user/crm-leads-and-pipeline", "label": "CRM leads, pipeline & forecasts"},
+        {"page": "user/work-with-customers", "label": "Quotations, delivery & invoicing"},
+        {"page": "user/sales-pricing-and-analytics", "label": "Pricelists, margins & analytics"},
+        {"page": "user/sales-full-cycle-example", "label": "Full-cycle example (Order-to-Cash)"}
+      ]
+    },
+    {
+      "id": "user-pos",
+      "label": "User Manual: Point of Sale & Retail",
+      "description": "Retail registers, cashier shifts, web terminal checkout, cash reconciliation, restaurant floor plans, kitchen tickets, split bills, versioned promotions, member cards, and vouchers.",
+      "items": [
+        {"page": "user/pos-registers-and-terminals", "label": "Registers, shifts & terminal"},
+        {"page": "user/pos-restaurant-tables-and-kitchen", "label": "Restaurant tables & kitchen"},
+        {"page": "user/pos-promotions-and-membership", "label": "Promotions, cards & vouchers"}
+      ]
+    },
+    {
+      "id": "user-project",
+      "label": "User Manual: Project Management",
+      "description": "Project Overview KPIs, projects with independent workflow stages, Kanban task boards, subtasks, tags, deadline calendars, chatter, and multi-company visibility.",
+      "items": [
+        {"page": "user/project-management-and-tasks", "label": "Overview, projects, boards & tasks"}
+      ]
+    },
+    {
+      "id": "user-hr",
+      "label": "User Manual: Human Resources",
+      "description": "Employee directory, org chart, departments, contracts, skills and resumes, self-service attendance, shift scheduling (Calendar & Gantt), and workforce analytics.",
+      "items": [
+        {"page": "user/hr-employees-and-org-chart", "label": "Directory, profiles & org chart"},
+        {"page": "user/hr-contracts-skills-and-analytics", "label": "Contracts, skills & analytics"},
+        {"page": "user/hr-attendance-and-shift-scheduling", "label": "Attendance & shift schedule"}
+      ]
+    },
+    {
+      "id": "get-started",
+      "label": "Get started",
+      "description": "Set up a database, learn the erp command and ship a first addon.",
+      "items": [
+        {"page": "developer/installation/postgresql-providers", "label": "PostgreSQL setup"},
+        {"page": "developer/addon-guide/cli", "label": "The erp command"},
+        {"page": "developer/addon-guide/server-lifecycle", "label": "Server lifecycle"},
+        {"page": "developer/addon-guide/modules", "label": "Install, upgrade, uninstall"},
+        {"page": "developer/installation/background-jobs", "label": "Background jobs"},
+        {"page": "developer/installation/sql-object-roles", "label": "SQL-object roles"},
+        {"page": "developer/installation/attachment-store", "label": "Attachment store"},
+        {"page": "developer/installation/transient-vacuum", "label": "Transient record cleanup"},
+        {"page": "developer/addon-guide/data-only-addon", "label": "A data-only addon"},
+        {"page": "developer/addon-guide/two-addon-tutorial", "label": "Two-addon tutorial"},
+        {"page": "developer/addon-guide/odoo-compatibility", "label": "Odoo compatibility"}
+      ]
+    },
+    {
+      "id": "models-data",
+      "label": "Models and data",
+      "description": "Declare models and fields, and control how records are stored, keyed and migrated.",
+      "items": [
+        {"page": "developer/addon-guide/models", "label": "Models and fields"},
+        {"page": "developer/addon-guide/search-methods", "label": "Nonstored field search"},
+        {"page": "developer/addon-guide/translated-fields", "label": "Translated fields"},
+        {"page": "developer/addon-guide/company-dependent-fields", "label": "Company-dependent fields"},
+        {"page": "developer/addon-guide/binary-image-fields", "label": "Binary and image fields"},
+        {"page": "developer/addon-guide/tracking", "label": "Field tracking"},
+        {"page": "developer/addon-guide/money-currency", "label": "Money and currencies"},
+        {"page": "developer/addon-guide/country", "label": "Countries and localization"},
+        {"page": "developer/addon-guide/uom", "label": "Units of measure"},
+        {"page": "developer/addon-guide/barcodes", "label": "Barcode parsing"},
+        {"page": "developer/addon-guide/product", "label": "Product catalog"},
+        {"page": "developer/addon-guide/sales-team", "label": "Sales teams"},
+        {"page": "developer/addon-guide/sale-orders", "label": "Sales orders"},
+        {"page": "developer/addon-guide/stock-read-models", "label": "Stock read models (proposal)"},
+        {"page": "developer/addon-guide/stock-quant-engine", "label": "Stock quant engine"},
+        {"page": "developer/addon-guide/stock-tracking-change", "label": "Changing a product's tracking"},
+        {"page": "developer/addon-guide/mail", "label": "Chatter storage"},
+        {"page": "developer/addon-guide/attachments", "label": "Attachments"},
+        {"page": "developer/addon-guide/store-wire", "label": "Store wire"},
+        {"page": "developer/addon-guide/store-topic", "label": "Add a store topic"},
+        {"page": "developer/addon-guide/sequences", "label": "Sequences"},
+        {"page": "developer/addon-guide/keys-upsert-versions", "label": "Keys, upsert and versions"},
+        {"page": "developer/addon-guide/generated-columns", "label": "Generated columns"},
+        {"page": "developer/addon-guide/index-kinds", "label": "Index kinds"},
+        {"page": "developer/addon-guide/exclusions", "label": "Exclusion constraints"},
+        {"page": "developer/addon-guide/query-ast", "label": "Saved queries"},
+        {"page": "developer/addon-guide/migrations", "label": "Migrations"},
+        {"page": "developer/addon-guide/accounting-mappings", "label": "Accounting mappings (proposal)"},
+        {"page": "developer/addon-guide/accounting-addons", "label": "Accounting addon set"},
+        {"page": "developer/addon-guide/purchase-orders", "label": "Purchase orders"},
+        {"page": "developer/addon-guide/accounting-numbering", "label": "Journal entry numbering"},
+        {"page": "developer/addon-guide/accounting-fiscal-periods", "label": "Fiscal periods and lock statuses"},
+        {"page": "developer/addon-guide/account-ledger-config", "label": "Accounting ledger configuration"},
+        {"page": "developer/addon-guide/account-invoices", "label": "Invoices, bills and their taxes"},
+        {"page": "developer/addon-guide/account-moves", "label": "Journal entries in draft"},
+        {"page": "developer/addon-guide/account-payment-terms", "label": "Payment terms"},
+        {"page": "developer/addon-guide/account-reconciliation", "label": "Reconciliation of journal items"},
+        {"page": "developer/addon-guide/account-payments", "label": "Payments and payment methods"},
+        {"page": "developer/addon-guide/account-taxes", "label": "Tax definitions"},
+        {"page": "developer/addon-guide/fiscal-positions", "label": "Fiscal-position rules"},
+        {"page": "developer/addon-guide/localization-packs", "label": "Localization pack format"}
+      ]
+    },
+    {
+      "id": "addons",
+      "label": "Addons and packaging",
+      "description": "Load data, extend other addons, expose methods and package your addon.",
+      "items": [
+        {"page": "developer/addon-guide/data-files", "label": "XML and CSV data files"},
+        {"page": "developer/addon-guide/data-functions", "label": "Functions and deletes in data"},
+        {"page": "developer/addon-guide/expressions", "label": "Python expressions in data"},
+        {"page": "developer/addon-guide/cross-addon-extension", "label": "Extending other addons"},
+        {"page": "developer/addon-guide/settings", "label": "Declared settings"},
+        {"page": "developer/addon-guide/rpc", "label": "Methods over RPC"},
+        {"page": "developer/addon-guide/luau-scripts", "label": "Luau scripts"},
+        {"page": "developer/addon-guide/wasm-addons", "label": "WASM addons"},
+        {"page": "developer/addon-guide/erpaddon-package", "label": "The .erpaddon package"},
+        {"page": "developer/addon-guide/human-lifecycle-engine", "label": "Lifecycle engine"},
+        {"page": "developer/addon-guide/demo-data", "label": "Demo data"},
+        {"page": "developer/addon-guide/load-demo-data", "label": "Load demo data"},
+        {"page": "developer/addon-guide/ai-providers", "label": "AI providers and tool calling"},
+        {"page": "developer/addon-guide/ai-configuration", "label": "AI provider configuration"}
+      ]
+    },
+    {
+      "id": "security",
+      "label": "Security and access",
+      "description": "Decide who can read and change which records and fields, across companies.",
+      "items": [
+        {"page": "developer/addon-guide/security", "label": "Security overview"},
+        {"page": "developer/addon-guide/access-rules", "label": "Access rules"},
+        {"page": "developer/addon-guide/access", "label": "Record access"},
+        {"page": "developer/addon-guide/field-access", "label": "Field access"},
+        {"page": "developer/addon-guide/capabilities", "label": "Capabilities"},
+        {"page": "developer/addon-guide/auth", "label": "Authentication"},
+        {"page": "developer/addon-guide/audit", "label": "The audit trail"},
+        {"page": "developer/installation/login-selection-rollout", "label": "Login selection rollout"},
+        {"page": "developer/addon-guide/bootstrap-identities", "label": "Bootstrap identities"},
+        {"page": "developer/addon-guide/company-consistency", "label": "Multi-company"},
+        {"page": "developer/addon-guide/user-company-scope", "label": "User and company links"},
+        {"page": "developer/addon-guide/html-sanitize-report", "label": "HTML sanitising reports"},
+        {"page": "developer/installation/html-field-admission", "label": "HTML field admission rollout"}
+      ]
+    },
+    {
+      "id": "web-client",
+      "label": "Views and web client",
+      "description": "Build forms, lists, menus and wizards, and extend the web client.",
+      "items": [
+        {"page": "developer/addon-guide/views", "label": "Views and inheritance"},
+        {"page": "developer/addon-guide/actions-menus", "label": "Actions and menus"},
+        {"page": "developer/addon-guide/report-documents", "label": "Printed business documents"},
+        {"page": "developer/addon-guide/human-form-layout", "label": "Form layout"},
+        {"page": "developer/addon-guide/pivot-view", "label": "Pivot view"},
+        {"page": "developer/addon-guide/calendar-view", "label": "Calendar view"},
+        {"page": "developer/addon-guide/graph-view", "label": "Graph view"},
+        {"page": "developer/addon-guide/kanban-view", "label": "Kanban view"},
+        {"page": "developer/addon-guide/dashboard-cards", "label": "Dashboard cards"},
+        {"page": "developer/addon-guide/dashboard-headers", "label": "Dashboard headers"},
+        {"page": "developer/addon-guide/client-actions", "label": "Client actions"},
+        {"page": "developer/addon-guide/dynamic-reports", "label": "Dynamic reports"},
+        {"page": "developer/addon-guide/pdf-post-processing", "label": "PDF page operations"},
+        {"page": "developer/addon-guide/jobs", "label": "Background jobs"},
+        {"page": "developer/addon-guide/wizard-dialogs", "label": "Wizard dialogs"},
+        {"page": "developer/addon-guide/templates", "label": "Client templates"},
+        {"page": "developer/addon-guide/ui-assets", "label": "Client asset bundles"},
+        {"page": "developer/addon-guide/client-extensions", "label": "Registries and patches"},
+        {"page": "developer/addon-guide/human-client-extensions", "label": "Human client extensions"},
+        {"page": "developer/addon-guide/messaging-store", "label": "Messaging store"},
+        {"page": "developer/addon-guide/mail-thread-view", "label": "Thread, message and composer"},
+        {"page": "developer/addon-guide/expression-host-values", "label": "Host values in expressions"},
+        {"page": "developer/addon-guide/expression-transport", "label": "Expression transport"},
+        {"page": "developer/addon-guide/restricted-card-host", "label": "Restricted card host types"},
+        {"page": "developer/addon-guide/accessibility", "label": "Accessibility"},
+        {"page": "developer/addon-guide/component-testing", "label": "Component tests"}
+      ]
+    }
+  ]
+}

@@ -216,7 +216,9 @@ async fn scenario() {
     .unwrap();
     let system = system(db.pool().clone(), root);
     let installed = Box::pin(system.load()).await.unwrap().orm;
-    let mut admin = installed.begin(SUPERUSER_ID).await.unwrap();
+    let mut admin = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+        .await
+        .unwrap();
     let company = admin
         .query("SELECT id FROM res_company ORDER BY id LIMIT 1", &[])
         .await
