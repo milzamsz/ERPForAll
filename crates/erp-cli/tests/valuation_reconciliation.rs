@@ -175,10 +175,10 @@ async fn user(tx: &mut Transaction, login: &str, company: i64, groups: &[(&str, 
 // ----------------------------------------------------------------------------------------------
 
 struct W {
-    db: TestDb,
     orm: Orm,
     company: i64,
     today: Date,
+    tz: &'static str,
     unit: i64,
     books: bill_books::Books,
     asset: i64,
@@ -195,8 +195,6 @@ struct W {
     ops: UserId,
     reader: UserId,
     clerk: UserId,
-    outsider: UserId,
-    other_company: i64,
     inventory_report: i64,
     clearing_report: i64,
     ar_report: i64,
@@ -206,21 +204,12 @@ struct W {
     profit_report: i64,
 }
 
-async fn setup() -> W {
+async fn setup() -> (TestDb, W) {
     let (db, orm) = installed().await;
     let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
         .await
         .unwrap();
     let company = bill_books::main_company(&mut tx).await;
-    let books = bill_books::books(&mut tx, company).await;
-    let asset = bill_books::account(&mut tx, company, "140000", "asset_current").await;
-    let grni = bill_books::account(&mut tx, company, "210500", "liability_current").await;
-    let cogs = bill_books::account(&mut tx, company, "500000", "expense").await;
-    let adj = bill_books::account(&mut tx, company, "510000", "expense").await;
-    let var = bill_books::account(&mut tx, company, "520000", "expense").await;
-    let nrv_allowance = bill_books::account(&mut tx, company, "149100", "asset_current").await;
-    let nrv_expense = bill_books::account(&mut tx, company, "530000", "expense").await;
-    let journal = bill_books::journal(&mut tx, company, "STJ", "general", None).await;
     let unit = bill_books::xml_id(&mut tx, "uom", "product_uom_unit").await;
     let env = tx.env().with_company(company).unwrap();
     let product = env
@@ -247,34 +236,89 @@ async fn setup() -> W {
     let product = product.ids()[0];
     // the first user created must be an administrator
     let _admin = user(&mut tx, "recon-admin", company, &[("base", "group_system")]).await;
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // Stock validation and current-only reports read their own clocks. Use the same business
+    // day for both, choosing a zone where the next midnight is at least twelve hours away.
+    let now = DateTime::now();
+    let tz = if now.time().0 < 12 {
+        "UTC"
+    } else {
+        "Etc/GMT+12"
+    };
+    let today = Date::context_today_at(tz, now).unwrap();
+    let w = company_books(orm, company, product, unit, today, tz).await;
+    (db, w)
+}
+
+async fn other_company(w: &W) -> i64 {
+    let mut tx = erp_testkit::begin_audited_fixture(&w.orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let other = bill_books::other_company(&mut tx, w.company).await;
+    tx.commit().await.unwrap();
+    other
+}
+
+/// The world of `setup` and a second company of the same stack, with its own books, periods,
+/// published book, stock and users. Its records are built by the same helpers as company A's.
+async fn setup_pair() -> (TestDb, W, W) {
+    let (db, w) = setup().await;
+    let other = other_company(&w).await;
+    let peer = company_books(w.orm.clone(), other, w.product, w.unit, w.today, w.tz).await;
+    (db, w, peer)
+}
+
+async fn company_books(
+    orm: Orm,
+    company: i64,
+    product: i64,
+    unit: i64,
+    today: Date,
+    tz: &'static str,
+) -> W {
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    tx.env()
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+        .write(&mut tx, RawVals::new().set_cell("tz", text(tz)))
+        .await
+        .unwrap();
+    let books = bill_books::books(&mut tx, company).await;
+    let asset = bill_books::account(&mut tx, company, "140000", "asset_current").await;
+    let grni = bill_books::account(&mut tx, company, "210500", "liability_current").await;
+    let cogs = bill_books::account(&mut tx, company, "500000", "expense").await;
+    let adj = bill_books::account(&mut tx, company, "510000", "expense").await;
+    let var = bill_books::account(&mut tx, company, "520000", "expense").await;
+    let nrv_allowance = bill_books::account(&mut tx, company, "149100", "asset_current").await;
+    let nrv_expense = bill_books::account(&mut tx, company, "530000", "expense").await;
+    let journal = bill_books::journal(&mut tx, company, "STJ", "general", None).await;
+    let login = |role: &str| format!("recon-{company}-{role}");
     let manager = [
         ("account", "group_account_manager"),
         ("stock", "group_stock_manager"),
         ("purchase", "group_purchase_manager"),
     ];
-    let a = user(&mut tx, "recon-manager-a", company, &manager).await;
-    let b = user(&mut tx, "recon-manager-b", company, &manager).await;
-    let ops = user(&mut tx, "recon-operator", company, &manager).await;
+    let a = user(&mut tx, &login("manager-a"), company, &manager).await;
+    let b = user(&mut tx, &login("manager-b"), company, &manager).await;
+    let ops = user(&mut tx, &login("operator"), company, &manager).await;
     let reader = user(
         &mut tx,
-        "recon-reader",
+        &login("reader"),
         company,
         &[("account", "group_account_readonly")],
     )
     .await;
     let clerk = user(
         &mut tx,
-        "recon-clerk",
+        &login("clerk"),
         company,
         &[("stock", "group_stock_user")],
-    )
-    .await;
-    let other = bill_books::other_company(&mut tx, company).await;
-    let outsider = user(
-        &mut tx,
-        "recon-outsider",
-        other,
-        &[("account", "group_account_readonly")],
     )
     .await;
     let inventory_report = bill_books::xml_id(&mut tx, "valuation", "report_inventory_gl").await;
@@ -291,7 +335,6 @@ async fn setup() -> W {
     tx.commit().await.unwrap();
     drop(tx);
 
-    let today = Date::today();
     let (year, month, _) = today.ymd();
     let calendar = FiscalCalendar::new(FiscalYearEnd::new(31, 12).unwrap(), 12).unwrap();
     ensure_periods_with(
@@ -332,10 +375,10 @@ async fn setup() -> W {
     .unwrap();
 
     let w = W {
-        db,
         orm,
         company,
         today,
+        tz,
         unit,
         books,
         asset,
@@ -352,8 +395,6 @@ async fn setup() -> W {
         ops,
         reader,
         clerk,
-        outsider,
-        other_company: other,
         inventory_report,
         clearing_report,
         ar_report,
@@ -698,25 +739,25 @@ async fn write_down(w: &W, amount: &str) {
 // ----------------------------------------------------------------------------------------------
 
 /// Signed (debit minus credit) balance of `account` over posted entries dated on or before `date`.
-async fn gl(tx: &mut Transaction, account: i64, date: Date) -> Decimal {
+async fn gl(tx: &mut Transaction, w: &W, account: i64, date: Date) -> Decimal {
     tx.query(
         "SELECT COALESCE(SUM(l.balance),0) FROM account_move_line l \
          JOIN account_move m ON m.id=l.move_id \
-         WHERE l.account_id=$1 AND m.state='posted' AND m.date <= $2",
-        &[&account, &date],
+         WHERE l.account_id=$1 AND m.state='posted' AND m.date <= $2 AND m.company_id=$3",
+        &[&account, &date, &w.company],
     )
     .await
     .unwrap()[0]
         .get(0)
 }
 
-/// `(quantity, value)` of the cost pools of `product`, summed over every pool.
-async fn pool(tx: &mut Transaction, product: i64) -> (Decimal, Decimal) {
+/// `(quantity, value)` across this company's pools for the shared product.
+async fn pool(tx: &mut Transaction, w: &W) -> (Decimal, Decimal) {
     let row = &tx
         .query(
             "SELECT COALESCE(SUM(quantity),0), COALESCE(SUM(value),0) \
-             FROM stock_cost_pool WHERE product_id=$1",
-            &[&product],
+             FROM stock_cost_pool WHERE product_id=$1 AND company_id=$2",
+            &[&w.product, &w.company],
         )
         .await
         .unwrap()[0];
@@ -847,20 +888,23 @@ fn worked_example_reconciles_stock_to_gl_and_clearing_at_one_date() {
 }
 
 async fn worked_example() {
-    let w = setup().await;
+    let (db, w) = setup().await;
     let mut tx = su(&w).await;
     // E1/E2: receive 10, bill 8, ship 4, return 1.
     let (order, _) = receive(&mut tx, &w, "10", "100000").await;
     let po_line = order_line(&mut tx, order).await;
-    assert_eq!(pool(&mut tx, w.product).await, (dec("10"), dec("1000000")));
+    assert_eq!(pool(&mut tx, &w).await, (dec("10"), dec("1000000")));
     bill(&mut tx, &w, order, "8").await;
     let delivery = ship(&mut tx, &w, "4").await;
+    assert_eq!(pool(&mut tx, &w).await, (dec("6"), dec("600000")));
+    assert_eq!(gl(&mut tx, &w, w.asset, w.today).await, dec("600000"));
+    assert_eq!(gl(&mut tx, &w, w.grni, w.today).await, dec("-200000"));
     return_some(&mut tx, delivery, "1").await;
     // The stock ledger, the inventory account and the cost of sales.
-    assert_eq!(pool(&mut tx, w.product).await, (dec("7"), dec("700000")));
-    assert_eq!(gl(&mut tx, w.asset, w.today).await, dec("700000"));
-    assert_eq!(gl(&mut tx, w.cogs, w.today).await, dec("300000"));
-    assert_eq!(gl(&mut tx, w.grni, w.today).await, dec("-200000"));
+    assert_eq!(pool(&mut tx, &w).await, (dec("7"), dec("700000")));
+    assert_eq!(gl(&mut tx, &w, w.asset, w.today).await, dec("700000"));
+    assert_eq!(gl(&mut tx, &w, w.cogs, w.today).await, dec("300000"));
+    assert_eq!(gl(&mut tx, &w, w.grni, w.today).await, dec("-200000"));
     assert_eq!(unbalanced_entries(&mut tx).await, 0);
     tx.commit().await.unwrap();
     drop(tx);
@@ -952,10 +996,10 @@ async fn worked_example() {
     assert_eq!(amount(&line, 5), dec("0"), "oldest open receipt");
     // The clearing total is the credit balance of the clearing account.
     let open = grouped_sum(&clearing, "purchase_line_id", 2);
-    assert_eq!(open, -gl(&mut tx, w.grni, w.today).await);
+    assert_eq!(open, -gl(&mut tx, &w, w.grni, w.today).await);
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -970,7 +1014,7 @@ fn a_seeded_difference_is_reported_with_its_ledger_evidence() {
 }
 
 async fn seeded_difference() {
-    let w = setup().await;
+    let (db, w) = setup().await;
     let mut tx = su(&w).await;
     receive(&mut tx, &w, "10", "100000").await;
     // A hand-written entry on the inventory account, outside the cost ledger.
@@ -994,7 +1038,7 @@ async fn seeded_difference() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(gl(&mut tx, w.asset, w.today).await, dec("1050000"));
+    assert_eq!(gl(&mut tx, &w, w.asset, w.today).await, dec("1050000"));
     assert_eq!(unbalanced_entries(&mut tx).await, 0);
     tx.commit().await.unwrap();
     drop(tx);
@@ -1061,16 +1105,15 @@ async fn seeded_difference() {
     );
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
 // the period-end cut-off
 // ----------------------------------------------------------------------------------------------
 
-/// The inventory-to-GL report at `date`: the received 1,000,000 is on the balance sheet in the
-/// stock ledger and the general ledger, nothing differs, and no other row differs either.
-async fn inventory_asset_agrees(tx: &mut Transaction, w: &W, date: Date) {
+/// Both sides of the report carry only this company's inventory, with no difference on any row.
+async fn inventory_asset_agrees(tx: &mut Transaction, w: &W, date: Date, expected: Decimal) {
     let options = options_for(
         tx,
         w.inventory_report,
@@ -1082,14 +1125,22 @@ async fn inventory_asset_agrees(tx: &mut Transaction, w: &W, date: Date) {
     let asset = group_row(&inventory, "asset_account_id", "account.account", w.asset);
     assert_eq!(
         amount(&asset, column(&options, "source")),
-        dec("1000000"),
+        expected,
         "stock ledger at {date}"
     );
     assert_eq!(
         amount(&asset, column(&options, "ledger")),
-        dec("1000000"),
+        expected,
         "general ledger at {date}"
     );
+    for label in ["source", "ledger"] {
+        assert_eq!(
+            grouped_sum(&inventory, "asset_account_id", column(&options, label)),
+            expected,
+            "company {} {label} at {date}",
+            w.company
+        );
+    }
     assert_eq!(
         amount(&asset, column(&options, "difference")),
         Decimal::ZERO,
@@ -1109,7 +1160,7 @@ fn goods_received_before_the_month_end_stay_unbilled_until_the_bill() {
 }
 
 async fn period_end() {
-    let w = setup().await;
+    let (db, w) = setup().await;
     let end = month_end(w.today);
     let after = day(end, 1);
     let days_open = end.days() - w.today.days();
@@ -1119,8 +1170,8 @@ async fn period_end() {
     let po_line = order_line(&mut tx, order).await;
     // The bill arrives after the closing date.
     bill_on(&mut tx, &w, order, "8", after).await;
-    assert_eq!(gl(&mut tx, w.grni, end).await, dec("-1000000"));
-    assert_eq!(gl(&mut tx, w.grni, after).await, dec("-200000"));
+    assert_eq!(gl(&mut tx, &w, w.grni, end).await, dec("-1000000"));
+    assert_eq!(gl(&mut tx, &w, w.grni, after).await, dec("-200000"));
     tx.commit().await.unwrap();
     drop(tx);
 
@@ -1148,11 +1199,11 @@ async fn period_end() {
     assert_eq!(amount(&line, 5), Decimal::from(i64::from(days_open)));
     assert_eq!(
         grouped_sum(&clearing, "purchase_line_id", 2),
-        -gl(&mut tx, w.grni, end).await
+        -gl(&mut tx, &w, w.grni, end).await
     );
     // The stock ledger itself is unaffected by an unbilled receipt: the received 1,000,000 is on
     // the balance sheet in both books at the month end.
-    inventory_asset_agrees(&mut tx, &w, end).await;
+    inventory_asset_agrees(&mut tx, &w, end, dec("1000000")).await;
 
     // The next day the bill is in and only the 2 unshipped, unbilled units remain.
     let opts = options_for(
@@ -1176,14 +1227,14 @@ async fn period_end() {
     assert_eq!(amount(&line, 5), Decimal::from(i64::from(days_open) + 1));
     assert_eq!(
         grouped_sum(&clearing, "purchase_line_id", 2),
-        -gl(&mut tx, w.grni, after).await
+        -gl(&mut tx, &w, w.grni, after).await
     );
     // The bill clears the clearing account, not the inventory account: both books still carry the
     // received 1,000,000 and nothing differs.
-    inventory_asset_agrees(&mut tx, &w, after).await;
+    inventory_asset_agrees(&mut tx, &w, after, dec("1000000")).await;
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1197,11 +1248,13 @@ fn aged_receivable_and_payable_tie_to_open_items_and_control_accounts() {
 }
 
 async fn aged_partners() {
-    let w = setup().await;
+    let (db, w) = setup().await;
     let mut tx = su(&w).await;
     let (order, _) = receive(&mut tx, &w, "10", "100000").await;
     bill(&mut tx, &w, order, "8").await;
-    bill_books::posted_invoice(
+    // Receivable: a 600,000 invoice, 250,000 of it paid, and a 150,000 invoice dated after the
+    // cut-off, which the as-of report must leave out. Residual at the cut-off: 350,000.
+    let invoice = bill_books::posted_invoice(
         &mut tx,
         &w.books,
         "out_invoice",
@@ -1210,90 +1263,134 @@ async fn aged_partners() {
         w.today,
     )
     .await;
+    bill_books::posted_invoice(
+        &mut tx,
+        &w.books,
+        "out_invoice",
+        w.books.customer,
+        "150000",
+        day(w.today, 1),
+    )
+    .await;
+    // The 250,000 payment is a credit on the receivable, matched against the invoice.
+    let payment = bill_books::posted_entry(
+        &mut tx,
+        &w.books,
+        w.books.receivable,
+        w.books.bank,
+        Some(w.books.customer),
+        "-250000",
+        w.today,
+    )
+    .await;
+    let rec_items = bill_books::items_on(&mut tx, &[&invoice], w.books.receivable).await;
+    let pay_items = bill_books::items_on(&mut tx, &[&payment], w.books.receivable).await;
+    let both = rec_items.union(&pay_items).unwrap();
+    bill_books::try_call(&both, &mut tx, "reconcile")
+        .await
+        .unwrap();
+    // Up to today the ledger holds the 600,000 invoice and the 250,000 payment; the invoice
+    // dated tomorrow is outside the cut-off.
     assert_eq!(
-        gl(&mut tx, w.books.receivable, w.today).await,
-        dec("600000")
+        gl(&mut tx, &w, w.books.receivable, w.today).await,
+        dec("350000")
     );
-    assert_eq!(gl(&mut tx, w.books.payable, w.today).await, dec("-800000"));
+    assert_eq!(
+        gl(&mut tx, &w, w.books.payable, w.today).await,
+        dec("-800000")
+    );
     tx.commit().await.unwrap();
     drop(tx);
 
     let mut tx = w.orm.begin(w.reader).await.unwrap();
+    // The report is current-only: the as-of date is today, passed explicitly, and a past date is
+    // refused by name rather than answered with today's residuals.
+    let as_of = json!({"date": {"mode": "single", "preset": "today", "to": iso(w.today)}});
+    let opts = options_for(&mut tx, w.ar_report, w.company, as_of.clone()).await;
+    assert_eq!(
+        opts["date"]["to"],
+        iso(w.today).as_str(),
+        "the resolved as-of date"
+    );
+    let env = tx.env();
+    let past = runtime::report_lines(
+        &env,
+        &mut tx,
+        &json!({"report": w.ar_report, "companies": [w.company],
+                "date": {"preset": "custom", "to": iso(day(w.today, -1))}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(past.kind(), ErrorKind::Validation, "{past:?}");
+    assert!(
+        past.message().contains("reads current stock or balances"),
+        "{}",
+        past.message()
+    );
     for (report, account, expected) in [
-        (w.ar_report, w.books.receivable, "600000"),
+        (w.ar_report, w.books.receivable, "350000"),
         (w.ap_report, w.books.payable, "800000"),
     ] {
-        let opts = options_for(&mut tx, report, w.company, json!({})).await;
+        let opts = options_for(&mut tx, report, w.company, as_of.clone()).await;
         let shown = lines(&mut tx, &opts).await;
         let lines = rows(&shown);
         let total = column(&opts, "total");
-        let shown_total = grouped_sum(&lines, "partner_id", total);
-        assert_eq!(shown_total, dec(expected), "the report total");
-        let open: Decimal = tx
+        assert_eq!(
+            grouped_sum(&lines, "partner_id", total),
+            dec(expected),
+            "the report total"
+        );
+        // The subledger residual is the open residual of each item, not its gross balance.
+        let residual: Decimal = tx
             .query(
-                "SELECT COALESCE(SUM(ABS(l.balance)),0) FROM account_move_line l \
+                "SELECT COALESCE(SUM(COALESCE(o.amount_residual, l.balance)),0) \
+                 FROM account_move_line l \
+                 JOIN account_move m ON m.id=l.move_id \
                  JOIN account_journal j ON j.id=l.journal_id \
-                 WHERE l.account_id=$1 AND l.parent_state='posted' \
+                 LEFT JOIN account_open_item o ON o.line_id=l.id \
+                 WHERE l.account_id=$1 AND m.state='posted' AND m.date <= $2 \
                    AND l.full_reconcile_id IS NULL AND j.journal_group_id IS NULL \
-                   AND l.balance<>0",
-                &[&account],
+                   AND COALESCE(o.amount_residual, l.balance)<>0",
+                &[&account, &w.today],
             )
             .await
             .unwrap()[0]
             .get(0);
-        assert_eq!(open, dec(expected), "the open items of the subledger");
-        let control = gl(&mut tx, account, w.today).await.abs();
-        assert_eq!(control, dec(expected), "the control account balance");
+        assert_eq!(
+            residual.abs(),
+            dec(expected),
+            "the open residual of the subledger"
+        );
+        assert_eq!(
+            gl(&mut tx, &w, account, w.today).await.abs(),
+            dec(expected),
+            "the control account"
+        );
     }
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
 // financial statements
 // ----------------------------------------------------------------------------------------------
 
-/// The balance sheet and the profit and loss equal the trial balance of the same company and date.
-#[test]
-fn statements_tie_to_the_trial_balance() {
-    run(statements);
-}
-
-async fn statements() {
-    let w = setup().await;
-    let mut tx = su(&w).await;
-    let (order, _) = receive(&mut tx, &w, "10", "100000").await;
-    bill(&mut tx, &w, order, "8").await;
-    let delivery = ship(&mut tx, &w, "4").await;
-    bill_books::posted_invoice(
-        &mut tx,
-        &w.books,
-        "out_invoice",
-        w.books.customer,
-        "600000",
-        w.today,
-    )
-    .await;
-    return_some(&mut tx, delivery, "1").await;
-    assert_eq!(unbalanced_entries(&mut tx).await, 0);
-    tx.commit().await.unwrap();
-    drop(tx);
-
-    let (year, _, _) = w.today.ymd();
-    let start = bill_books::d(year, 1, 1);
-    let mut tx = w.orm.begin(w.reader).await.unwrap();
-
-    // The trial balance, per account.
+/// The trial balance of `w`'s company from `start`, summed per account class.
+async fn trial_sums(
+    tx: &mut Transaction,
+    w: &W,
+    start: Date,
+) -> std::collections::BTreeMap<&'static str, Decimal> {
     let opts = options_for(
-        &mut tx,
+        tx,
         w.trial_report,
         w.company,
         json!({"date": range(start, w.today), "comparison": {"mode": "none"}}),
     )
     .await;
     let closing = column(&opts, "closing");
-    let shown = lines(&mut tx, &opts).await;
+    let shown = lines(tx, &opts).await;
     let mut sums: std::collections::BTreeMap<&'static str, Decimal> =
         std::collections::BTreeMap::new();
     for row in &rows(&shown) {
@@ -1314,6 +1411,69 @@ async fn statements() {
             .unwrap_or_else(|| panic!("account type {kind}"));
         *sums.entry(class).or_default() += amount(row, closing);
     }
+    sums
+}
+
+/// The balance sheet and the profit and loss equal the trial balance of the same company and date.
+#[test]
+fn statements_tie_to_the_trial_balance() {
+    run(statements);
+}
+
+async fn statements() {
+    let (db, w, peer) = setup_pair().await;
+    let mut tx = su(&w).await;
+    let (order, _) = receive(&mut tx, &w, "10", "100000").await;
+    bill(&mut tx, &w, order, "8").await;
+    let delivery = ship(&mut tx, &w, "4").await;
+    bill_books::posted_invoice(
+        &mut tx,
+        &w.books,
+        "out_invoice",
+        w.books.customer,
+        "600000",
+        w.today,
+    )
+    .await;
+    return_some(&mut tx, delivery, "1").await;
+    assert_eq!(unbalanced_entries(&mut tx).await, 0);
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // Company B books its own stock and sale in the same stack: none of company A's reports may
+    // include them, and company B's reports carry exactly them.
+    let mut tx = su(&peer).await;
+    let (order, _) = receive(&mut tx, &peer, "4", "50000").await;
+    bill(&mut tx, &peer, order, "4").await;
+    bill_books::posted_invoice(
+        &mut tx,
+        &peer.books,
+        "out_invoice",
+        peer.books.customer,
+        "999000",
+        peer.today,
+    )
+    .await;
+    assert_eq!(pool(&mut tx, &peer).await, (dec("4"), dec("200000")));
+    assert_eq!(
+        gl(&mut tx, &peer, peer.asset, peer.today).await,
+        dec("200000")
+    );
+    assert_eq!(unbalanced_entries(&mut tx).await, 0);
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = su(&w).await;
+    assert_eq!(pool(&mut tx, &w).await, (dec("7"), dec("700000")));
+    assert_eq!(gl(&mut tx, &w, w.asset, w.today).await, dec("700000"));
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let (year, _, _) = w.today.ymd();
+    let start = bill_books::d(year, 1, 1);
+    let mut tx = w.orm.begin(w.reader).await.unwrap();
+
+    // The trial balance, per account.
+    let sums = trial_sums(&mut tx, &w, start).await;
     let tb = |class: &str| sums.get(class).copied().unwrap_or_default();
     assert_eq!(tb("asset"), dec("1300000"), "trial balance assets");
     assert_eq!(
@@ -1371,7 +1531,62 @@ async fn statements() {
     assert_eq!(net, dec("300000"));
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+
+    // Company B's trial balance, balance sheet and profit and loss hold only its own postings:
+    // the receivable and the stock of 4 at 50,000, the payable of the bill, and its sale of 999,000.
+    let mut tx = peer.orm.begin(peer.reader).await.unwrap();
+    let peer_sums = trial_sums(&mut tx, &peer, start).await;
+    let peer_tb = |class: &str| peer_sums.get(class).copied().unwrap_or_default();
+    assert_eq!(
+        peer_tb("asset"),
+        dec("1199000"),
+        "company B trial balance assets"
+    );
+    assert_eq!(
+        -peer_tb("liability"),
+        dec("200000"),
+        "company B trial balance liabilities"
+    );
+    assert_eq!(
+        -(peer_tb("income") + peer_tb("expense")),
+        dec("999000"),
+        "company B trial balance earnings"
+    );
+    assert_eq!(
+        peer_sums.values().copied().sum::<Decimal>(),
+        Decimal::ZERO,
+        "company B's trial balance closes at zero"
+    );
+    let opts = options_for(
+        &mut tx,
+        peer.position_report,
+        peer.company,
+        json!({"date": single(peer.today)}),
+    )
+    .await;
+    let shown = lines(&mut tx, &opts).await;
+    let position = rows(&shown);
+    assert_eq!(amount(&named(&position, "Assets"), 0), dec("1199000"));
+    assert_eq!(amount(&named(&position, "Liabilities"), 0), dec("200000"));
+    assert_eq!(
+        amount(&named(&position, "Unallocated Earnings"), 0),
+        dec("999000")
+    );
+    let opts = options_for(
+        &mut tx,
+        peer.profit_report,
+        peer.company,
+        json!({"date": range(start, peer.today), "comparison": {"mode": "none"}}),
+    )
+    .await;
+    let shown = lines(&mut tx, &opts).await;
+    assert_eq!(
+        amount(&named(&rows(&shown), "Net Profit"), 0),
+        dec("999000")
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1386,7 +1601,7 @@ fn an_nrv_allowance_is_netted_against_the_inventory_account() {
 }
 
 async fn nrv_allowance() {
-    let w = setup().await;
+    let (db, w) = setup().await;
     let mut tx = su(&w).await;
     receive(&mut tx, &w, "10", "100000").await;
     tx.commit().await.unwrap();
@@ -1394,8 +1609,11 @@ async fn nrv_allowance() {
     write_down(&w, "800000").await;
 
     let mut tx = su(&w).await;
-    assert_eq!(gl(&mut tx, w.nrv_allowance, w.today).await, dec("-200000"));
-    assert_eq!(gl(&mut tx, w.nrv_expense, w.today).await, dec("200000"));
+    assert_eq!(
+        gl(&mut tx, &w, w.nrv_allowance, w.today).await,
+        dec("-200000")
+    );
+    assert_eq!(gl(&mut tx, &w, w.nrv_expense, w.today).await, dec("200000"));
     assert_eq!(unbalanced_entries(&mut tx).await, 0);
     tx.commit().await.unwrap();
     drop(tx);
@@ -1430,7 +1648,7 @@ async fn nrv_allowance() {
     }
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1444,7 +1662,7 @@ fn reconciliation_requires_accounting_access_in_the_selected_company() {
 }
 
 async fn access() {
-    let w = setup().await;
+    let (db, w) = setup().await;
 
     // A warehouse user without an accounting group is refused.
     let mut tx = w.orm.begin(w.clerk).await.unwrap();
@@ -1462,7 +1680,19 @@ async fn access() {
     tx.rollback().await.unwrap();
 
     // An accountant of another company cannot read this company's reconciliation.
-    let mut tx = w.orm.begin(w.outsider).await.unwrap();
+    let other = other_company(&w).await;
+    let mut tx = erp_testkit::begin_audited_fixture(&w.orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let outsider = user(
+        &mut tx,
+        "recon-outsider",
+        other,
+        &[("account", "group_account_readonly")],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    let mut tx = w.orm.begin(outsider).await.unwrap();
     let env = tx.env();
     let refused = runtime::report_lines(
         &env,
@@ -1499,13 +1729,13 @@ async fn access() {
     let mut tx = w.orm.begin(SUPERUSER_ID).await.unwrap();
     let env = tx.env().with_context([(
         "allowed_company_ids",
-        Value::list([Value::Int(w.company), Value::Int(w.other_company)]),
+        Value::list([Value::Int(w.company), Value::Int(other)]),
     )]);
     let refused = runtime::report_lines(
         &env,
         &mut tx,
         &json!({"report": w.inventory_report,
-                "companies": [w.company, w.other_company]}),
+                "companies": [w.company, other]}),
     )
     .await
     .unwrap_err();
@@ -1527,7 +1757,7 @@ async fn access() {
     assert!(!inventory.is_empty());
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1541,7 +1771,7 @@ async fn access() {
 /// either direction. The day a movement belongs to for period reporting is a policy question;
 /// this test records the desired agreement: both cut the same day.
 #[test]
-#[ignore = "BUG: stock card value cut-off uses the caller time zone"]
+#[ignore = "BUG P2-C11: stock card value cut-off uses the caller time zone (ocloudpro/ocloud-erpforall-addons#61)"]
 fn stock_card_value_cutoff_uses_the_caller_time_zone() {
     run(stock_card_value_cutoff);
 }
@@ -1614,7 +1844,7 @@ struct Cutoff {
 /// `caller_tz`, and `ahead` says whether the caller's calendar day is the later one. Both zones
 /// are fixed extremes, so the receipt's two calendar days always differ whatever the UTC hour.
 async fn cutoff_direction(company_tz: &str, caller_tz: &str, ahead: bool) -> Cutoff {
-    let w = setup().await;
+    let (db, w) = setup().await;
     let mut tx = w.orm.begin(SUPERUSER_ID).await.unwrap();
     tx.env()
         .records("res.company")
@@ -1759,7 +1989,7 @@ async fn cutoff_direction(company_tz: &str, caller_tz: &str, ahead: bool) -> Cut
 
     tx.commit().await.unwrap();
     drop(tx);
-    w.db.cleanup().await.unwrap();
+    db.cleanup().await.unwrap();
     Cutoff {
         direction: if ahead {
             "caller ahead"
