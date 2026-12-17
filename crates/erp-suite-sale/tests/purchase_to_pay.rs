@@ -234,27 +234,39 @@ async fn text_of(tx: &mut Transaction, records: &Records, field: &str) -> String
     }
 }
 
-/// The record a button opens: a browser action of the named model at `res_id`.
+/// Browse the record named by the button's form action as the caller.
+async fn opened_record(tx: &mut Transaction, records: &Records, method: &'static str) -> Records {
+    let value: Value = records
+        .call(tx, method, ())
+        .await
+        .unwrap_or_else(|error| panic!("{method}: {error}"));
+    let (model, id): (&str, i64) = match &value {
+        Value::Json(action) => (
+            action["res_model"].as_str().unwrap(),
+            action["res_id"].as_i64().unwrap(),
+        ),
+        Value::Map(action) => match (action.get("res_model"), action.get("res_id")) {
+            (Some(Value::Str(model)), Some(Value::Int(id))) => (model, *id),
+            _ => panic!("{method}: expected a form action with res_model and res_id"),
+        },
+        _ => panic!("{method}: unexpected action value"),
+    };
+    rec(records.env(), model, id)
+}
+
+/// Follow the RFQ wizard with the request's default vendor and full remaining quantity.
 async fn document(
     tx: &mut Transaction,
     records: &Records,
     method: &'static str,
     model: &str,
 ) -> Records {
-    let value: Value = records
-        .call(tx, method, ())
-        .await
-        .unwrap_or_else(|error| panic!("{method}: {error}"));
-    let env = records.env().clone();
-    let id = match &value {
-        Value::Json(action) => action["res_id"].as_i64().unwrap(),
-        Value::Map(action) => match action.get("res_id") {
-            Some(Value::Int(id)) => *id,
-            _ => panic!("{method}: the action has no res_id"),
-        },
-        _ => panic!("{method}: unexpected action value"),
-    };
-    rec(&env, model, id)
+    let mut opened = opened_record(tx, records, method).await;
+    if method == "action_create_rfq" && opened.spec().name == "purchase.request.rfq" {
+        opened = opened_record(tx, &opened, "action_confirm").await;
+    }
+    assert_eq!(opened.spec().name, model, "{method}");
+    opened
 }
 
 struct Books {
