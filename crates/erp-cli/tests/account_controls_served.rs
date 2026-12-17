@@ -489,6 +489,14 @@ async fn world(fixture: &NativeFixture) -> World {
     };
     let a_lines = lines(a_inv);
     let b_lines = lines(b_inv);
+    assert!(
+        !a_lines.is_empty(),
+        "company A invoice {a_inv} has no lines"
+    );
+    assert!(
+        !b_lines.is_empty(),
+        "company B invoice {b_inv} has no lines"
+    );
 
     // (key, login, company, groups): every role class of the matrix, in both companies.
     let specs: [(&str, &str, i64, &[&str]); 22] = [
@@ -897,6 +905,14 @@ async fn each_role_does_only_what_its_accounting_group_allows_in_its_own_company
         refused(&r, &format!("{key}: post of an own draft"), MARK_A);
     }
     // read-only accounting and the auditor read, and change nothing
+    let expected_lines = setup(
+        w.port,
+        &w.admin,
+        &[w.a],
+        "account.move.line",
+        "search_read",
+        json!({"domain": [["move_id", "=", w.a_inv]], "fields": ["id", "name"], "order": "id"}),
+    );
     for key in ["readonly", "auditor"] {
         let who = w.who(key);
         let r = w.call(
@@ -911,9 +927,10 @@ async fn each_role_does_only_what_its_accounting_group_allows_in_its_own_company
             who,
             "account.move.line",
             "read",
-            json!({"ids": w.a_lines, "fields": ["name"]}),
+            json!({"ids": w.a_lines, "fields": ["id", "name"]}),
         );
-        succeeded(&r, &format!("{key}: read of own items"));
+        let items = ok(&r, &format!("{key}: read of own items"));
+        assert_eq!(items, expected_lines, "{key}: own line ids and names");
         let r = w.call(
             who,
             "account.move",
@@ -1076,21 +1093,37 @@ async fn attachments_and_invoice_print_follow_the_documents_company() {
             &format!("/erp/report/{format}/account.report_invoice/{}", w.a_inv),
         )
     };
+    let name = w.stored("account.move", w.a_inv, "name");
+    let number = name.as_str().expect("posted invoice number");
+    assert!(!number.is_empty(), "missing number for invoice {}", w.a_inv);
     let pdf = print("pdf", "accountant");
     assert_eq!(pdf.status, 200, "accountant prints an own invoice");
     assert_eq!(pdf.headers["content-type"][0], "application/pdf");
     assert!(pdf.body.starts_with(b"%PDF"), "a PDF document");
+    let document = lopdf::Document::load_mem(&pdf.body).unwrap();
+    let mut page = document.extract_text(&[1]).unwrap();
+    page.retain(|c| !c.is_whitespace());
+    assert!(page.contains(number), "PDF missing {number}: {page}");
     let html = print("html", "accountant");
     assert_eq!(html.status, 200, "accountant previews an own invoice");
     assert!(html.headers["content-type"][0].starts_with("text/html"));
+    let preview = std::str::from_utf8(&html.body).unwrap();
+    assert!(preview.contains(number), "HTML missing {number}: {preview}");
     for key in ["db-accountant", "sales"] {
-        let refusal = print("pdf", key);
-        assert_eq!(refusal.status, 403, "{key} prints company A's invoice");
-        assert!(!refusal.body.starts_with(b"%PDF"));
-        assert!(!String::from_utf8_lossy(&refusal.body).contains(MARK_A));
-        // A page load refused as 403 is the navigation error page: the status and its title.
-        let text = String::from_utf8_lossy(&refusal.body);
-        assert!(text.contains("Access is restricted"), "{key}: {text:?}");
+        for format in ["pdf", "html"] {
+            let refusal = print(format, key);
+            let text = String::from_utf8_lossy(&refusal.body);
+            assert_eq!(refusal.status, 403, "{key} {format}: {text:?}");
+            assert!(!refusal.body.starts_with(b"%PDF"), "{key} {format}");
+            for marker in [MARK_A, number, "Controls Customer A"] {
+                assert!(!text.contains(marker), "{key} {format} leaked {marker}");
+            }
+            // A refused page load shows the native navigation error page.
+            assert!(
+                text.contains("Access is restricted"),
+                "{key} {format}: {text:?}"
+            );
+        }
     }
     fixture.cleanup().await;
 }
