@@ -1,0 +1,15 @@
+[package]
+name = "erp-addon-account-dividend"
+description = "Dated shareholder registers, dividend entitlements and accounting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+erp-sdk.workspace = true
+erp-addon-account.workspace = true
+erp-addon-base.workspace = true
+
+[lints]
+workspace = true

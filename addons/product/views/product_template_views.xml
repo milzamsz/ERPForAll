@@ -56,6 +56,10 @@
                   <field name="list_price"/>
                   <field name="standard_price"/>
                   <field name="uom_id"/>
+                  <field name="uom_root_id" invisible="1"/>
+                  <field name="uom_ids" widget="many2many_tags" string="Additional Units"
+                         invisible="not uom_id" domain="[('id', 'child_of', uom_root_id), ('id', '!=', uom_id)]"
+                         options="{'no_create': True}"/>
                   <field name="active"/>
                 </group>
               </group>

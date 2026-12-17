@@ -8,9 +8,12 @@ mod mapping;
 mod matcher;
 mod partner;
 mod tax;
+pub(crate) mod tax_line;
+pub use tax_line::backfill_fiscal_tax_lines;
 mod validation;
 pub(crate) use company::{FENCE_REFUSED, reject_fence_value};
 use erp_sdk::{Operation, ValueMap, prelude::*};
+pub(crate) use validation::fence as fence_tax_change;
 
 /// A company-owned rule for selecting tax and account substitutions.
 ///
@@ -79,6 +82,20 @@ pub struct FiscalPosition {
         column2 = "account_tax_id"
     )]
     pub tax_ids: Vec<RecId>,
+    /// Ordered replacements specific to this position.
+    #[field(
+        one2many,
+        comodel = "account.fiscal.position.tax",
+        inverse_name = "position_id",
+        string = "Tax Mapping"
+    )]
+    pub tax_mapping_ids: Vec<RecId>,
+    /// Positions converted on upgrade no longer fall back to the old relation, even after clearing all rows.
+    #[field(boolean, default = false, readonly = true, copy = false)]
+    pub tax_mapping_migrated: bool,
+    /// A human-readable review of the effective substitutions.
+    #[field(text, compute = "_compute_tax_summary", string = "Tax Mapping Summary")]
+    pub tax_mapping_summary: Option<Arc<str>>,
     /// Explicit account substitutions.
     #[field(
         one2many,
@@ -208,7 +225,32 @@ impl FiscalPosition {
     ) -> Result<i64> {
         mapping::account(this.as_records(), tx, account_id).await
     }
-    #[compute(depends = ["tax_ids.original_tax_ids", "tax_ids.active"])]
+    #[constrains("company_id")]
+    async fn _check_tax_company(
+        this: &RecordSet<FiscalPosition>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        tax_line::validate(tx, &this.ids(), &[]).await
+    }
+
+    #[compute(depends = ["tax_map", "tax_mapping_ids.tax_src_id.name", "tax_mapping_ids.tax_dest_id.name"])]
+    async fn _compute_tax_summary(
+        this: &RecordSet<FiscalPosition>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, FiscalPosition>,
+    ) -> Result<()> {
+        for (i, rec) in this.iter().enumerate() {
+            let summary = mapping::tax_summary(rec.as_records(), tx).await?;
+            out.set(
+                i,
+                FiscalPosition::TAX_MAPPING_SUMMARY,
+                Some(Arc::from(summary)),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[compute(depends = ["tax_ids.original_tax_ids", "tax_ids.active", "tax_mapping_migrated", "tax_mapping_ids.tax_src_id", "tax_mapping_ids.tax_dest_id", "tax_mapping_ids.tax_dest_id.active"])]
     async fn _compute_tax_map(
         this: &RecordSet<FiscalPosition>,
         tx: &mut Transaction,
@@ -291,4 +333,60 @@ pub(super) fn text(cell: Cell) -> Result<String> {
             "Expected optional text, got {other:?}"
         ))),
     }
+}
+
+/// Propose the product's company taxes for a draft purchase or invoice line.
+/// Explicit taxes (including an empty selection) skip this step at the caller.
+///
+/// # Errors
+/// Propagates company, partner and tax access failures and invalid mapping results.
+pub async fn product_taxes(
+    tx: &mut Transaction,
+    product: &Records,
+    sale: bool,
+    partner: Option<i64>,
+) -> Result<Vec<RecId>> {
+    let env = product.env();
+    let company = env
+        .company_id()?
+        .ok_or_else(|| Error::validation("Select a company for product taxes."))?;
+    let field = if sale {
+        "taxes_id"
+    } else {
+        "supplier_taxes_id"
+    };
+    let proposed = product.related(tx, field).await?.ids();
+    if proposed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = env
+        .records("account.tax")?
+        .search(
+            tx,
+            &Domain::and([
+                Domain::condition("id", Operator::In, proposed)?,
+                Domain::condition("company_id", Operator::ParentOf, company)?,
+            ]),
+        )
+        .await?
+        .ids();
+    if !ids.is_empty()
+        && let Some(partner) = partner
+    {
+        let positions = env.records("account.fiscal.position")?;
+        let position: Option<i64> = positions
+            .call(tx, "_get_fiscal_position", (partner, None::<i64>))
+            .await?;
+        if let Some(position) = position {
+            ids = positions
+                .browse([position])?
+                .call(tx, "map_tax", (ids,))
+                .await?;
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            RecId::from_real(id).ok_or_else(|| Error::internal("Invalid mapped product tax."))
+        })
+        .collect()
 }

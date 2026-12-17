@@ -13,9 +13,10 @@ use erp_orm::{BeginOptions, Command, Context, OperationIdentity, Orm, RawVals, S
 use erp_sdk::{Domain, SearchOptions};
 use erp_testkit::{TemplateDb, TestDb, deadpool_postgres::Pool};
 
-fn system(pool: Pool) -> ModuleSystem {
+pub(super) fn system(pool: Pool) -> ModuleSystem {
     let native = [
         &erp_addon_base::ADDON,
+        &erp_addon_approvals::ADDON,
         &erp_addon_web::ADDON,
         &erp_addon_mail::ADDON,
         &erp_addon_uom::ADDON,
@@ -145,7 +146,7 @@ fn installation_failure(error: impl std::error::Error) -> String {
     message
 }
 pub async fn demo() -> (TestDb, Orm) {
-    let db = TemplateDb::builder("erp-suite-pos:retail-demo:v6")
+    let db = TemplateDb::builder("erp-suite-pos:retail-demo:v7")
         .pool_size(8) // Parallel cashier, stock, policy resolver and durable worker transactions.
         .clone_or_init(|pool| async move {
             let system = system(pool);

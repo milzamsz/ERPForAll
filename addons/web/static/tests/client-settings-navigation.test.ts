@@ -6,7 +6,14 @@ import { configureClientTemplates } from "../src/client/registry.js";
 const bootstrap = { wire_major: 1, registry_version: "r1", asset_version: "a1", identity: { uid: 2, name: "Operator", internal: true }, companies: [{ id: 1, name: "One" }], current_company_id: 1, allowed_company_ids: [1], active_company_ids: [1], locale: { lang: "en_US", tz: "UTC", date_format: "%m/%d/%Y", time_format: "%H:%M:%S" }, csrf: { logout: "fixture" } };
 const form = { identity: { kind: "stored", id: 1 }, type: "form", schema_major: 1, renderer: "web.form", root: 0, nodes: [{ kind: "form", record_mode: "service", children: [1] }, { kind: "widget", widget: "web.settings", options: { scope_kinds: ["global"], app: null }, modifiers: { readonly: null, required: null, invisible: null } }] };
 const settingsViews = { wire_major: 1, registry_version: "r1", description_version: "d1", model: "ir.config.setting", fields: { "ir.config.setting": {} }, notices: [], views: [form] };
-const recordViews = { ...settingsViews, model: "res.company", fields: { "res.company": {} }, views: [{ ...form, nodes: [{ kind: "form", record_mode: "record", children: [] }] }] };
+const companyViews = (existingOnly: boolean) => ({
+  ...settingsViews, model: "res.company",
+  fields: { "res.company": { name: { type: "char", label: "Name", required: true, readonly: false, relation: null, relation_field: null, selection: null } } },
+  views: [{ ...form, nodes: [
+    { kind: "form", record_mode: "record", create: !existingOnly, delete: !existingOnly, children: [1] },
+    { kind: "field", force_save: false, field: { model: "res.company", name: "name" }, widget: "char", options: {}, modifiers: { readonly: null, required: null, invisible: null }, label: "Name" }
+  ] }]
+});
 let app: HumanApp | undefined;
 beforeEach(() => {
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value(this: HTMLDialogElement) { this.open = true; } });
@@ -14,8 +21,9 @@ beforeEach(() => {
   configureClientTemplates([{ name: "web.HumanControlPanel", render: () => { const root = document.createElement("section"); root.setAttribute("data-control-panel", ""); for (const key of ["breadcrumbs", "search", "actions", "extension", "tools"]) { const child = document.createElement("div"); child.setAttribute(`data-control-${key}`, ""); root.append(child); } return root; } }]);
 });
 afterEach(() => { app?.dispose(); app = undefined; document.body.replaceChildren(); vi.unstubAllGlobals(); vi.restoreAllMocks(); history.replaceState(null, "", "/"); });
-async function start(target: unknown, options: { deny?: boolean; dirty?: boolean; writeGate?: Promise<void>; failMenuRefresh?: boolean; ambiguous?: boolean; duplicateRoots?: boolean; childOnly?: boolean } = {}) {
+async function start(target: unknown, options: { existingOnly?: boolean; deny?: boolean; dirty?: boolean; writeGate?: Promise<void>; failMenuRefresh?: boolean; ambiguous?: boolean; duplicateRoots?: boolean; childOnly?: boolean } = {}) {
   history.replaceState(null, "", "/erp/action-21?view_type=form");
+  const recordViews = companyViews(options.existingOnly === true);
   const log: { method: string; body: Record<string, unknown> }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>, method = path.split("/").at(-1)!;
@@ -34,7 +42,7 @@ async function start(target: unknown, options: { deny?: boolean; dirty?: boolean
       : method === "get_views" ? recordViews
       : method === "erp_describe" ? { wire_major: 1, registry_version: "r1", scope: body["scope"], declarations: options.dirty ? [{ key: "base.flag", label: "Enabled", app: "base", block: "Users", sequence: 1, kind: "boolean", choices: null, writable: true }] : [], items: [{ kind: "link", key: "base.go", label: "Update Info", app: "base", block: "Companies", sequence: 20, target }] }
       : method === "erp_read_values" || method === "erp_write_values" ? { wire_major: 1, scope: body["scope"], revision: "r1", values: options.dirty ? [{ key: "base.flag", value: false, source: "stored" }] : [] }
-      : method === "web_read" ? [{ id: 9, display_name: "One" }]
+      : method === "web_read" ? [{ id: 9, name: "One", display_name: "One" }]
       : method === "default_get" ? {}
       : method === "onchange" ? { value: {} } : [];
     return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
@@ -53,10 +61,65 @@ test("Settings record links use the ordinary authorized action loader and record
   expect(log.some(call => call.method === "erp_write_values")).toBe(false);
 });
 
+test("a form-only Settings link returns to Settings without starting a new company", async () => {
+  const { root, link, log } = await start({ kind: "action", id: 7, res_id: 9 }, { existingOnly: true });
+  link().click();
+  await vi.waitFor(() => expect(entryUrl().searchParams.get("id")).toBe("9"));
+  const name = root.querySelector<HTMLInputElement>('input[name="name"]')!;
+  name.value = "Temporary";
+  name.dispatchEvent(new Event("change"));
+  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.disabled).toBe(false));
+  root.querySelector<HTMLButtonElement>(".status-btn-discard")!.click();
+  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.value).toBe("One"));
+  expect(entryUrl().searchParams.get("id")).toBe("9");
+  const back = root.querySelector<HTMLButtonElement>(".breadcrumb-back")!;
+  expect(back.textContent).toBe("Settings");
+  back.click();
+  await vi.waitFor(() => expect(root.querySelector(".settings-form")).not.toBeNull());
+  expect(entryUrl().pathname).toBe("/erp/action-21");
+  expect(log.filter(call => ["default_get", "web_save", "create", "write", "erp_write_values"].includes(call.method))).toEqual([]);
+  expect(document.querySelector("dialog[open]")).toBeNull();
+});
+
+test("discarding a new form-only Settings target returns to the caller without requesting a list", async () => {
+  const { root, link, log } = await start({ kind: "action", id: 7, res_id: null });
+  link().click();
+  await vi.waitFor(() => expect(entryUrl().pathname).toBe("/erp/action-7"));
+  expect(root.querySelector(".breadcrumb-current")?.textContent).toBe("New");
+  root.querySelector<HTMLButtonElement>(".status-btn-discard")!.click();
+  await vi.waitFor(() => expect(root.querySelector(".settings-form")).not.toBeNull());
+  expect(entryUrl().pathname).toBe("/erp/action-21");
+  expect(log.filter(call => call.method === "default_get")).toHaveLength(1);
+  expect(log.some(call => call.method === "web_save")).toBe(false);
+  expect(document.querySelector("dialog[open]")).toBeNull();
+});
+
 test("Settings menu links use the authorized first actionable descendant", async () => {
   const { link } = await start({ kind: "menu", id: 2 }); link().click();
   await vi.waitFor(() => expect(entryUrl().pathname).toContain("action-7"));
   expect(entryUrl().search).toContain("menu=3");
+});
+
+test("a standalone form with no list or caller discards to Apps", async () => {
+  const { root, link } = await start({ kind: "menu", id: 2 });
+  link().click();
+  await vi.waitFor(() => expect(entryUrl().pathname).toBe("/erp/action-7"));
+  expect(root.querySelector(".breadcrumb-back")).toBeNull();
+  root.querySelector<HTMLButtonElement>(".status-btn-discard")!.click();
+  await vi.waitFor(() => expect(entryUrl().pathname).toBe("/erp"));
+  expect(document.querySelector("dialog[open]")).toBeNull();
+});
+
+test("deleting a record in a form-only action returns to its caller", async () => {
+  const { root, link, log } = await start({ kind: "action", id: 7, res_id: 9 });
+  link().click();
+  await vi.waitFor(() => expect(entryUrl().searchParams.get("id")).toBe("9"));
+  root.querySelector<HTMLButtonElement>(".form-delete-btn")!.click();
+  await vi.waitFor(() => expect(document.querySelector("dialog[open]")).not.toBeNull());
+  [...document.querySelectorAll<HTMLButtonElement>("dialog[open] button")].find(button => button.textContent === "Delete")!.click();
+  await vi.waitFor(() => expect(root.querySelector(".settings-form")).not.toBeNull());
+  expect(log.filter(call => call.method === "unlink").map(call => call.body["ids"])).toEqual([[9]]);
+  expect(document.querySelector("dialog[open]")).toBeNull();
 });
 
 test("dirty cancellation preserves Settings and edits before any target action load", async () => {

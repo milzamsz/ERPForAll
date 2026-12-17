@@ -24,6 +24,8 @@ pub mod report;
 pub mod request;
 mod request_drill;
 mod request_exposure;
+mod request_rfq;
+mod request_tracking;
 pub mod requisition;
 mod res_groups;
 pub mod rfq_send;

@@ -35,6 +35,7 @@ impl WorkflowPolicy {
         sup: Super,
     ) -> Result<Records> {
         let created: Records = sup.call(tx, this.as_records(), (values,)).await?;
+        crate::routing::validate_policies(tx, &created).await?;
         crate::workflow::sync_policies(tx, &created, true).await?;
         Ok(created)
     }
@@ -49,6 +50,7 @@ impl WorkflowPolicy {
         let archive_changes = values.get("active").is_some();
         sup.call(tx, this.as_records(), (values,)).await?;
         if archive_changes {
+            crate::routing::validate_policies(tx, this.as_records()).await?;
             crate::workflow::sync_policies(tx, this.as_records(), false).await?;
         }
         Ok(())
@@ -202,6 +204,13 @@ fn recipient_ids(value: Option<&Value>, label: &str) -> Result<BTreeSet<i64>> {
     Ok(ids)
 }
 
+fn optional_text<'a>(map: &'a ValueMap, key: &str) -> Result<&'a str> {
+    match map.get(key) {
+        None | Some(Value::False | Value::Bool(false)) => Ok(""),
+        Some(Value::Str(s)) => Ok(s.trim()),
+        _ => Err(Error::validation(format!("Expected text for {key}."))),
+    }
+}
 fn parse_workflow(value: &Value) -> Result<Workflow> {
     let body = document(
         value,
@@ -214,6 +223,12 @@ fn parse_workflow(value: &Value) -> Result<Workflow> {
             "model",
             "method",
             "review_steps",
+            "review_mode",
+            "auto_execute",
+            "auto_cancel",
+            "applies_when",
+            "requester_authority",
+            "acknowledge_extra",
         ],
         "The workflow",
     )?;
@@ -261,12 +276,28 @@ fn parse_workflow(value: &Value) -> Result<Workflow> {
             "Add between 1 and {MAX_STEPS} review steps."
         )));
     }
+    let mode =
+        identity(body.get("review_mode"), "Review mode")?.unwrap_or_else(|| Arc::from("native"));
+    if mode.as_ref() == "additional"
+        && !matches!(body.get("acknowledge_extra"), Some(Value::Bool(true)))
+    {
+        return Err(Error::validation(
+            "Confirm the additional native review before publishing.",
+        ));
+    }
+    let authority = identity(body.get("requester_authority"), "Requester authority")?
+        .unwrap_or_else(|| Arc::from("independent"));
+    let condition = optional_text(body, "applies_when")?;
     let mut configured = Vec::<Json>::with_capacity(steps.len());
     let mut users = BTreeSet::new();
     let mut groups = BTreeSet::new();
     for (index, step) in steps.iter().enumerate() {
         let label = format!("Step {}", index + 1);
-        let step = document(step, &["name", "user_ids", "group_ids"], &label)?;
+        let step = document(
+            step,
+            &["name", "user_ids", "group_ids", "include_when", "covers"],
+            &label,
+        )?;
         let title = name(step.get("name"), &format!("{label} name"))?;
         let user_ids = recipient_ids(step.get("user_ids"), &format!("{label} users"))?;
         let group_ids = recipient_ids(step.get("group_ids"), &format!("{label} groups"))?;
@@ -278,12 +309,42 @@ fn parse_workflow(value: &Value) -> Result<Workflow> {
         }
         users.extend(user_ids.iter().copied());
         groups.extend(group_ids.iter().copied());
-        configured
-            .push(json!({"name": title.as_ref(), "user_ids": user_ids, "group_ids": group_ids}));
+        let mut stored = json!({"name":title.as_ref(),"user_ids":user_ids,"group_ids":group_ids});
+        let when = optional_text(step, "include_when")?;
+        if !when.is_empty() && when != "[]" {
+            stored["include_when"] = crate::conditions::parse(when)?;
+        }
+        let covers = optional_text(step, "covers")?;
+        if !covers.is_empty() {
+            let list = if covers.starts_with('[') {
+                covers.to_owned()
+            } else {
+                format!("[{covers}]")
+            };
+            stored["covers"] = crate::conditions::parse(&list)?;
+        }
+        configured.push(stored);
     }
+    let enabled = |key: &str| match body.get(key) {
+        None | Some(Value::False | Value::Bool(false)) => Ok(Cell::Bool(false)),
+        Some(Value::Bool(true)) => Ok(Cell::Bool(true)),
+        _ => Err(Error::validation(format!("Expected a boolean for {key}."))),
+    };
     let text = |value: Option<Arc<str>>| value.map_or(Cell::Null, Cell::Str);
     let values = RawVals::new()
         .set_cell("name", Cell::Str(title))
+        .set_cell("review_mode", Cell::Str(mode))
+        .set_cell("auto_execute", enabled("auto_execute")?)
+        .set_cell("auto_cancel", enabled("auto_cancel")?)
+        .set_cell("requester_authority", Cell::Str(authority))
+        .set_cell(
+            "applies_when",
+            if condition.is_empty() || condition == "[]" {
+                Cell::Null
+            } else {
+                Cell::Str(Arc::from(condition))
+            },
+        )
         .set_cell("principal_kind", text(principal))
         .set_cell("effect", text(effect))
         .set_cell("active", Cell::Bool(active))

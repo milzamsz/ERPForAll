@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The Detailed Operations page of a transfer: its move lines (the other side of
+//! Detailed Operations on a transfer: its move lines (the other side of
 //! `stock.move.line.picking_id`). No column; line writes keep the move line model's own checks.
 use crate::picking::StockPicking;
 use erp_sdk::prelude::*;

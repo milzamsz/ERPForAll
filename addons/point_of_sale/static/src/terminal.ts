@@ -762,7 +762,7 @@ export async function terminal(
     queueCoordinator?.dispose();
     queueCoordinator = null;
 
-    decorate = await printLayouts()?.receipt(env.rpc, reg.company_id[0]).catch(() => {
+    decorate = await printLayouts()?.receipt(env.rpc, reg.company_id[0], env.editorLocale.lang).catch(() => {
       env.notice(t("Custom receipt unavailable. Using the standard layout."));
       return undefined;
     });

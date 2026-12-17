@@ -15,6 +15,13 @@ erp_sdk::addon!(
     depends = ["base", "product", "stock"]
 );
 
+erp_sdk::sequence_documents!(
+    "quality_control",
+    ("quality.point", "quality.point", "name"),
+    ("quality.check", "quality.check", "name"),
+    ("quality.alert", "quality.alert", "name"),
+);
+
 fn db_err(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Quality control data could not be read.").with_source(e)
 }

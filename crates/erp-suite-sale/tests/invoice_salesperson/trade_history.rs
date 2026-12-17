@@ -45,6 +45,13 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
             ),
             (
                 "purchase.order",
+                "purchase",
+                f.vendor,
+                "product_qty",
+                "__export__",
+            ),
+            (
+                "purchase.order",
                 "draft",
                 f.vendor,
                 "product_qty",
@@ -140,6 +147,55 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
                     .await
                     .is_err()
             );
+            if state == "purchase" && namespace == "__export__" {
+                // The imported key above belongs to another order in this company.
+                for (field, value) in [
+                    ("external_id", Value::str(format!("__import__.{key}"))),
+                    ("company_id", Value::Int(f.company + 1)),
+                ] {
+                    let mut different = data.clone();
+                    different.insert(field.into(), value);
+                    assert!(
+                        import
+                            .call::<_, i64>(
+                                &mut tx,
+                                "restore_service_order",
+                                (Value::Map(std::sync::Arc::new(different)),)
+                            )
+                            .await
+                            .is_err()
+                    );
+                }
+                assert_eq!(order.cell(&mut tx, "state").await.unwrap(), text("draft"));
+                assert_eq!(
+                    order.cell(&mut tx, "date_approve").await.unwrap(),
+                    Cell::Null
+                );
+                order
+                    .write_base(
+                        &mut tx,
+                        RawVals::new().set_cell("date_approve", Cell::DateTime(stamp)),
+                    )
+                    .await
+                    .unwrap();
+                let err = import
+                    .call::<_, i64>(
+                        &mut tx,
+                        "restore_service_order",
+                        (Value::Map(std::sync::Arc::new(data.clone())),),
+                    )
+                    .await
+                    .expect_err("an existing approval cannot be overwritten");
+                assert!(err.to_string().contains("local approval history"));
+                assert_eq!(
+                    order.cell(&mut tx, "date_approve").await.unwrap(),
+                    Cell::DateTime(stamp)
+                );
+                order
+                    .write_base(&mut tx, RawVals::new().set_cell("date_approve", Cell::Null))
+                    .await
+                    .unwrap();
+            }
             let mut bad_amount = data.clone();
             bad_amount.insert("amount_total".into(), Value::str("3000"));
             assert!(
@@ -239,14 +295,15 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
                     Cell::Decimal(Decimal::new(75, 2))
                 );
                 if state == "purchase" {
-                    tx.execute("INSERT INTO ir_model_data(module,name,model,res_id,noupdate) VALUES('__export__','original_service_line','purchase.order.line',$1,true)", &[&line_id]).await.unwrap();
+                    let line_name = format!("original_service_line_{line_id}");
+                    tx.execute("INSERT INTO ir_model_data(module,name,model,res_id,noupdate) VALUES('__export__',$1,'purchase.order.line',$2,true)", &[&line_name, &line_id]).await.unwrap();
                     let mut update = erp_sdk::ValueMap::from([
                         ("company_id".into(), Value::Int(f.company)),
                         ("receipt_id".into(), Value::Int(receipt)),
                         ("order_ref".into(), Value::str(format!("{namespace}.{key}"))),
                         (
                             "line_ref".into(),
-                            Value::str("__export__.original_service_line"),
+                            Value::str(format!("__export__.{line_name}")),
                         ),
                         ("previous_digest".into(), Value::str("a".repeat(64))),
                         ("source_digest".into(), Value::str("b".repeat(64))),
@@ -292,6 +349,28 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
                         order_lines.cell(&mut tx, "qty_received").await.unwrap(),
                         Cell::Decimal(Decimal::ONE)
                     );
+                    let proof = import.browse([receipt]).unwrap();
+                    assert_eq!(
+                        proof.cell(&mut tx, "source_digest").await.unwrap(),
+                        Cell::Str("a".repeat(64).into())
+                    );
+                    assert_eq!(
+                        proof.cell(&mut tx, "name").await.unwrap(),
+                        Cell::Str(format!("{namespace}.{key}").into())
+                    );
+                    if namespace == "__export__" {
+                        tx.execute("INSERT INTO ir_model_data(module,name,model,res_id,noupdate) VALUES('__import__','conflicting_original','purchase.order',$1,true)", &[&ids]).await.unwrap();
+                        let err = import
+                            .call::<_, i64>(&mut tx, "restore_service_order", packet(&data))
+                            .await
+                            .expect_err("ambiguous export");
+                        assert!(err.to_string().contains("single external identity"));
+                        let err = import
+                            .call::<_, i64>(&mut tx, "advance_service_receipt", packet(&update))
+                            .await
+                            .expect_err("ambiguous export on advance");
+                        assert!(err.to_string().contains("single external identity"));
+                    }
                     update.insert("previous_quantity".into(), Value::str("0.7"));
                     assert!(
                         import

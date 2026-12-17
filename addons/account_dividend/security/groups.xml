@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp noupdate="1">
+  <record id="group_dividend_officer" model="res.groups">
+    <field name="name">Dividend Officer</field>
+    <field name="implied_ids" eval="[Command.link(ref('account.group_account_user'))]"/>
+    <field name="implied_by_ids" eval="[Command.link(ref('account.group_account_manager'))]"/>
+  </record>
+</erp>

@@ -9,12 +9,14 @@ mod auth_support;
 use auth_support::*;
 use erp_sdk::{ErrorKind, UserId};
 use erp_security::auth::{IdentityCheck, PasswordReset};
+use erp_testkit::fixtures::password as fresh_password;
 
 /// The access manager `reset-manager` of the world's one company ([`company_scope`]: users the
 /// test creates afterwards share that company, so the reset's company scope admits them).
-async fn manager(w: &World) -> i64 {
+async fn manager(w: &World) -> (i64, String) {
     company_scope(&w.h).await;
-    let uid = user_with_password(&w.h, "reset-manager", "actor-old").await;
+    let manager_password = fresh_password();
+    let uid = user_with_password(&w.h, "reset-manager", &manager_password).await;
     let mut tx = w.h.begin_audited().await.unwrap();
     let grp = named_group(&mut tx, "base.group_erp_manager", "Access Administration").await;
     records(&tx, "res.users", &[uid])
@@ -25,18 +27,24 @@ async fn manager(w: &World) -> i64 {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    uid
+    (uid, manager_password)
 }
 
 #[tokio::test]
 async fn manager_resets_multiple_users_and_retains_its_cookie_when_selected() {
     let w = world().await;
-    let actor = manager(&w).await;
-    let a = user_with_password(&w.h, "reset-a", "target-old-a").await;
-    let b = user_with_password(&w.h, "reset-b", "target-old-b").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
-    let actor_other = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
-    let target = login(&w.auth, "reset-a", "target-old-a").await.unwrap();
+    let (actor, manager_password) = manager(&w).await;
+    let a_password = fresh_password();
+    let a = user_with_password(&w.h, "reset-a", &a_password).await;
+    let b_password = fresh_password();
+    let b = user_with_password(&w.h, "reset-b", &b_password).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
+    let actor_other = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
+    let target = login(&w.auth, "reset-a", &a_password).await.unwrap();
     let secret = cookie(&current);
     let changes = [
         PasswordReset::new(UserId::new(a).unwrap(), "new-a").unwrap(),
@@ -53,7 +61,7 @@ async fn manager_resets_multiple_users_and_retains_its_cookie_when_selected() {
     );
     assert_eq!(stored_hash(&w.h, a).await, before);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     assert_eq!(
@@ -80,7 +88,7 @@ async fn manager_resets_multiple_users_and_retains_its_cookie_when_selected() {
         a
     );
     assert_eq!(
-        login(&w.auth, "reset-b", "target-old-b")
+        login(&w.auth, "reset-b", &b_password)
             .await
             .unwrap()
             .uid()
@@ -101,12 +109,15 @@ async fn manager_resets_multiple_users_and_retains_its_cookie_when_selected() {
 async fn confirmation_does_not_grant_an_ordinary_user_reset_authority() {
     let w = world().await;
     manager(&w).await;
-    let uid = user_with_password(&w.h, "ordinary-reset", "old").await;
-    let target = user_with_password(&w.h, "ordinary-target", "unchanged").await;
-    let current = login(&w.auth, "ordinary-reset", "old").await.unwrap();
+    let uid_password = fresh_password();
+    let uid = user_with_password(&w.h, "ordinary-reset", &uid_password).await;
+    let target = user_with_password(&w.h, "ordinary-target", &fresh_password()).await;
+    let current = login(&w.auth, "ordinary-reset", &uid_password)
+        .await
+        .unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "old", IN_PROCESS)
+        .confirm_identity(&secret, &uid_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, target).await;
@@ -145,12 +156,14 @@ fn reset_input_does_not_debug_a_secret_and_rejects_excess_bytes() {
 #[tokio::test]
 async fn invalid_batch_never_partially_changes_a_target() {
     let w = world().await;
-    manager(&w).await;
-    let uid = user_with_password(&w.h, "reset-valid", "before").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (_, manager_password) = manager(&w).await;
+    let uid = user_with_password(&w.h, "reset-valid", &fresh_password()).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, uid).await;
@@ -213,14 +226,17 @@ async fn one_session_end_hook_failure_rolls_back_the_whole_batch() {
         erp_security::auth::HashPoolConfig::DEFAULT,
     )
     .await;
-    manager(&w).await;
-    let a = user_with_password(&w.h, "rollback-a", "before-a").await;
-    let b = user_with_password(&w.h, "rollback-b", "before-b").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
-    let target = login(&w.auth, "rollback-b", "before-b").await.unwrap();
+    let (_, manager_password) = manager(&w).await;
+    let a = user_with_password(&w.h, "rollback-a", &fresh_password()).await;
+    let b_password = fresh_password();
+    let b = user_with_password(&w.h, "rollback-b", &b_password).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
+    let target = login(&w.auth, "rollback-b", &b_password).await.unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let mut tx = w.h.begin().await.unwrap();
@@ -260,11 +276,13 @@ async fn one_session_end_hook_failure_rolls_back_the_whole_batch() {
 #[tokio::test]
 async fn revoked_actor_during_hashing_cannot_publish_any_reset() {
     let w = world().await;
-    manager(&w).await;
-    let target = user_with_password(&w.h, "race-target", "before").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (_, manager_password) = manager(&w).await;
+    let target = user_with_password(&w.h, "race-target", &fresh_password()).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     w.auth
-        .confirm_identity(&cookie(&current), "actor-old", IN_PROCESS)
+        .confirm_identity(&cookie(&current), &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, target).await;
@@ -297,10 +315,15 @@ async fn manager_confirmation_and_revocation_are_shared_by_two_services() {
     let mut tx = w.h.begin().await.unwrap();
     tx.install_signal().await.unwrap();
     tx.commit().await.unwrap();
-    let actor = manager(&w).await;
-    let target = user_with_password(&w.h, "node-target", "before").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
-    let target_session = login(&w.auth, "node-target", "before").await.unwrap();
+    let (actor, manager_password) = manager(&w).await;
+    let target_password = fresh_password();
+    let target = user_with_password(&w.h, "node-target", &target_password).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
+    let target_session = login(&w.auth, "node-target", &target_password)
+        .await
+        .unwrap();
     let node = node_with(
         &w.h,
         4,
@@ -309,7 +332,7 @@ async fn manager_confirmation_and_revocation_are_shared_by_two_services() {
     .await;
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     assert_eq!(
@@ -334,12 +357,14 @@ async fn manager_confirmation_and_revocation_are_shared_by_two_services() {
 #[tokio::test]
 async fn final_rpc_policy_gate_can_refuse_without_any_password_effect() {
     let w = world().await;
-    let actor = manager(&w).await;
-    let target = user_with_password(&w.h, "gate-target", "before").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (actor, manager_password) = manager(&w).await;
+    let target = user_with_password(&w.h, "gate-target", &fresh_password()).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, target).await;
@@ -366,12 +391,14 @@ async fn final_rpc_policy_gate_can_refuse_without_any_password_effect() {
 #[tokio::test]
 async fn target_session_admission_refuses_excess_and_accepts_exact_boundary() {
     let w = world().await;
-    manager(&w).await;
-    let target = user_with_password(&w.h, "session-target", "before").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (_, manager_password) = manager(&w).await;
+    let target = user_with_password(&w.h, "session-target", &fresh_password()).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let mut tx = w.h.begin().await.unwrap();
@@ -454,13 +481,18 @@ async fn an_applied_reset_with_lost_commit_answer_is_unknown_and_not_replayed() 
         erp_security::auth::HashPoolConfig::DEFAULT,
     )
     .await;
-    manager(&w).await;
-    let target = user_with_password(&w.h, "unknown-target", "before").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
-    let target_session = login(&w.auth, "unknown-target", "before").await.unwrap();
+    let (_, manager_password) = manager(&w).await;
+    let target_password = fresh_password();
+    let target = user_with_password(&w.h, "unknown-target", &target_password).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
+    let target_session = login(&w.auth, "unknown-target", &target_password)
+        .await
+        .unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, target).await;
@@ -522,8 +554,9 @@ impl erp_rpc::RpcHost for RpcHost {
 #[tokio::test]
 async fn rpc_without_browser_credential_has_no_managed_password_authority() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "no-http", "old").await;
-    let signed = login(&w.auth, "no-http", "old").await.unwrap();
+    let uid_password = fresh_password();
+    let uid = user_with_password(&w.h, "no-http", &uid_password).await;
+    let signed = login(&w.auth, "no-http", &uid_password).await.unwrap();
     let begun = w
         .auth
         .begin_session(
@@ -574,12 +607,14 @@ async fn rpc_without_browser_credential_has_no_managed_password_authority() {
 #[tokio::test]
 async fn removed_manager_authority_during_hash_work_refuses_the_reset() {
     let w = world().await;
-    let actor = manager(&w).await;
-    let target = user_with_password(&w.h, "authority-target", "before").await;
-    let signed = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (actor, manager_password) = manager(&w).await;
+    let target = user_with_password(&w.h, "authority-target", &fresh_password()).await;
+    let signed = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, target).await;
@@ -614,11 +649,13 @@ async fn removed_manager_authority_during_hash_work_refuses_the_reset() {
 #[tokio::test]
 async fn selected_user_admission_accepts_one_hundred_and_refuses_one_hundred_one() {
     let w = world().await;
-    let actor = manager(&w).await;
-    let signed = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (actor, manager_password) = manager(&w).await;
+    let signed = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let mut tx = w.h.begin().await.unwrap();
@@ -676,13 +713,15 @@ async fn configured_reset_byte_limit_applies_before_whitespace_normalization() {
         erp_security::auth::HashPoolConfig::DEFAULT,
     )
     .await;
-    manager(&w).await;
-    let target = user_with_password(&w.h, "byte-target", "before").await;
+    let (_, manager_password) = manager(&w).await;
+    let target = user_with_password(&w.h, "byte-target", &fresh_password()).await;
     let before = stored_hash(&w.h, target).await;
-    let signed = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let signed = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let padded = format!("new{}", " ".repeat(64));
@@ -707,13 +746,17 @@ async fn configured_reset_byte_limit_applies_before_whitespace_normalization() {
 #[tokio::test]
 async fn whitespace_only_lines_change_nothing_and_non_ascii_passwords_work() {
     let w = world().await;
-    manager(&w).await;
-    let blank = user_with_password(&w.h, "reset-blank", "blank-old").await;
-    let wide = user_with_password(&w.h, "reset-wide", "wide-old").await;
-    let current = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+    let (_, manager_password) = manager(&w).await;
+    let blank_password = fresh_password();
+    let blank = user_with_password(&w.h, "reset-blank", &blank_password).await;
+    let wide_password = fresh_password();
+    let wide = user_with_password(&w.h, "reset-wide", &wide_password).await;
+    let current = login(&w.auth, "reset-manager", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&current);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let before = stored_hash(&w.h, blank).await;
@@ -731,8 +774,8 @@ async fn whitespace_only_lines_change_nothing_and_non_ascii_passwords_work() {
         IdentityCheck::Verified
     );
     assert_eq!(stored_hash(&w.h, blank).await, before);
-    assert!(login(&w.auth, "reset-blank", "blank-old").await.is_ok());
-    assert!(login(&w.auth, "reset-wide", "wide-old").await.is_err());
+    assert!(login(&w.auth, "reset-blank", &blank_password).await.is_ok());
+    assert!(login(&w.auth, "reset-wide", &wide_password).await.is_err());
     assert_eq!(
         login(&w.auth, "reset-wide", unicode)
             .await
@@ -747,9 +790,10 @@ async fn whitespace_only_lines_change_nothing_and_non_ascii_passwords_work() {
 #[tokio::test]
 async fn own_change_ends_the_old_password_and_other_sessions_and_keeps_the_cookie() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "own-change", "own-old").await;
-    let current = login(&w.auth, "own-change", "own-old").await.unwrap();
-    let other = login(&w.auth, "own-change", "own-old").await.unwrap();
+    let uid_password = fresh_password();
+    let uid = user_with_password(&w.h, "own-change", &uid_password).await;
+    let current = login(&w.auth, "own-change", &uid_password).await.unwrap();
+    let other = login(&w.auth, "own-change", &uid_password).await.unwrap();
     let secret = cookie(&current);
     assert_eq!(
         w.auth
@@ -759,7 +803,7 @@ async fn own_change_ends_the_old_password_and_other_sessions_and_keeps_the_cooki
         IdentityCheck::Required
     );
     w.auth
-        .confirm_identity(&secret, "own-old", IN_PROCESS)
+        .confirm_identity(&secret, &uid_password, IN_PROCESS)
         .await
         .unwrap();
     let unicode = "pässwörd-日本語-🔑";
@@ -776,7 +820,7 @@ async fn own_change_ends_the_old_password_and_other_sessions_and_keeps_the_cooki
         (error.kind(), error.message()),
         (ErrorKind::SessionExpired, "user is not connected")
     );
-    assert!(login(&w.auth, "own-change", "own-old").await.is_err());
+    assert!(login(&w.auth, "own-change", &uid_password).await.is_err());
     assert_eq!(
         login(&w.auth, "own-change", unicode)
             .await
@@ -800,11 +844,13 @@ async fn company_of(w: &World, uid: i64) -> i64 {
 }
 
 /// The signed-in, identity-confirmed session of `reset-manager`.
-async fn confirmed_manager(w: &World) -> erp_security::auth::SessionSecret {
-    let signed = login(&w.auth, "reset-manager", "actor-old").await.unwrap();
+async fn confirmed_manager(w: &World, manager_password: &str) -> erp_security::auth::SessionSecret {
+    let signed = login(&w.auth, "reset-manager", manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, manager_password, IN_PROCESS)
         .await
         .unwrap();
     secret
@@ -828,16 +874,16 @@ async fn unknown_user_answer(
 #[tokio::test]
 async fn manager_with_two_companies_resets_portal_users_of_either() {
     let w = world().await;
-    let actor = manager(&w).await;
+    let (actor, manager_password) = manager(&w).await;
     let portal = base_group(&w.h, "group_portal").await;
-    let in_a = user_in_groups(&w.h, "portal-a", "before-a", &[portal]).await;
-    let in_b = user_in_groups(&w.h, "portal-b", "before-b", &[portal]).await;
+    let in_a = user_in_groups(&w.h, "portal-a", &fresh_password(), &[portal]).await;
+    let in_b = user_in_groups(&w.h, "portal-b", &fresh_password(), &[portal]).await;
     let a = company_of(&w, actor).await;
     let b = add_company(&w.h, "Second company").await;
     set_companies(&w.h, actor, &[a, b]).await;
     set_companies(&w.h, in_a, &[a]).await;
     set_companies(&w.h, in_b, &[b]).await;
-    let secret = confirmed_manager(&w).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     for (target, login_name) in [(in_a, "portal-a"), (in_b, "portal-b")] {
         let changes = [PasswordReset::new(UserId::new(target).unwrap(), "after").unwrap()];
         assert_eq!(
@@ -863,12 +909,12 @@ async fn manager_with_two_companies_resets_portal_users_of_either() {
 #[tokio::test]
 async fn manager_cannot_reset_a_hidden_portal_user_and_the_answer_matches_an_unknown_user() {
     let w = world().await;
-    manager(&w).await;
+    let (_, manager_password) = manager(&w).await;
     let portal = base_group(&w.h, "group_portal").await;
-    let far = user_in_groups(&w.h, "portal-far", "far-before", &[portal]).await;
+    let far = user_in_groups(&w.h, "portal-far", &fresh_password(), &[portal]).await;
     let other = add_company(&w.h, "Other company").await;
     set_companies(&w.h, far, &[other]).await;
-    let secret = confirmed_manager(&w).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     let reference = unknown_user_answer(&w, &secret).await;
     let before = stored_hash(&w.h, far).await;
     let jobs = w.pool.stats().jobs;
@@ -891,11 +937,11 @@ async fn manager_cannot_reset_a_hidden_portal_user_and_the_answer_matches_an_unk
 #[tokio::test]
 async fn final_transaction_rechecks_company_visibility_after_locks() {
     let w = world().await;
-    manager(&w).await;
+    let (_, manager_password) = manager(&w).await;
     let portal = base_group(&w.h, "group_portal").await;
-    let target = user_in_groups(&w.h, "portal-moved", "before", &[portal]).await;
+    let target = user_in_groups(&w.h, "portal-moved", &fresh_password(), &[portal]).await;
     let other = add_company(&w.h, "Other company").await;
-    let secret = confirmed_manager(&w).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     let reference = unknown_user_answer(&w, &secret).await;
     let before = stored_hash(&w.h, target).await;
     let release = hold_permits(w.pool, w.pool.config().permits()).await;
@@ -922,10 +968,10 @@ async fn final_transaction_rechecks_company_visibility_after_locks() {
 #[tokio::test]
 async fn final_transaction_rechecks_a_settings_administrator_target() {
     let w = world().await;
-    manager(&w).await;
-    let target = user_with_password(&w.h, "promoted-target", "before").await;
+    let (_, manager_password) = manager(&w).await;
+    let target = user_with_password(&w.h, "promoted-target", &fresh_password()).await;
     let system = base_group(&w.h, "group_system").await;
-    let secret = confirmed_manager(&w).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     let before = stored_hash(&w.h, target).await;
     let release = hold_permits(w.pool, w.pool.config().permits()).await;
     let auth = std::sync::Arc::new(w.auth);
@@ -965,12 +1011,15 @@ async fn settings_administrator_may_reset_another_settings_administrator() {
     // binds base.group_erp_manager, which the reset's authority check names
     manager(&w).await;
     let system = base_group(&w.h, "group_system").await;
-    user_in_groups(&w.h, "settings-actor", "actor-old", &[system]).await;
-    let target = user_in_groups(&w.h, "settings-target", "before", &[system]).await;
-    let signed = login(&w.auth, "settings-actor", "actor-old").await.unwrap();
+    let manager_password = fresh_password();
+    user_in_groups(&w.h, "settings-actor", &manager_password, &[system]).await;
+    let target = user_in_groups(&w.h, "settings-target", &fresh_password(), &[system]).await;
+    let signed = login(&w.auth, "settings-actor", &manager_password)
+        .await
+        .unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "actor-old", IN_PROCESS)
+        .confirm_identity(&secret, &manager_password, IN_PROCESS)
         .await
         .unwrap();
     let changes = [PasswordReset::new(UserId::new(target).unwrap(), "after").unwrap()];
@@ -999,12 +1048,13 @@ async fn confirmed_settings_administrator(
     companies: &[i64],
 ) -> erp_security::auth::SessionSecret {
     let system = base_group(&w.h, "group_system").await;
-    let uid = user_in_groups(&w.h, login_name, "settings-old", &[system]).await;
+    let uid_password = fresh_password();
+    let uid = user_in_groups(&w.h, login_name, &uid_password, &[system]).await;
     set_companies(&w.h, uid, companies).await;
-    let signed = login(&w.auth, login_name, "settings-old").await.unwrap();
+    let signed = login(&w.auth, login_name, &uid_password).await.unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "settings-old", IN_PROCESS)
+        .confirm_identity(&secret, &uid_password, IN_PROCESS)
         .await
         .unwrap();
     secret
@@ -1015,12 +1065,13 @@ async fn confirmed_settings_administrator(
 #[tokio::test]
 async fn manager_cannot_reset_an_internal_user_of_another_company() {
     let w = world().await;
-    let actor = manager(&w).await;
+    let (actor, manager_password) = manager(&w).await;
     let a = company_of(&w, actor).await;
     let internal = base_group(&w.h, "group_user").await;
-    let target = user_in_groups(&w.h, "internal-b", "b-before", &[internal]).await;
+    let target = user_in_groups(&w.h, "internal-b", &fresh_password(), &[internal]).await;
     let system = base_group(&w.h, "group_system").await;
-    let settings = user_in_groups(&w.h, "settings-a", "settings-old", &[system]).await;
+    let settings_password = fresh_password();
+    let settings = user_in_groups(&w.h, "settings-a", &settings_password, &[system]).await;
     let b = add_company(&w.h, "Company B").await;
     set_companies(&w.h, actor, &[a]).await;
     set_companies(&w.h, target, &[b]).await;
@@ -1032,7 +1083,7 @@ async fn manager_cannot_reset_an_internal_user_of_another_company() {
         .get(0);
     tx.rollback().await.unwrap();
     assert!(!share, "the target is an internal user");
-    let secret = confirmed_manager(&w).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     let reference = unknown_user_answer(&w, &secret).await;
     let before = stored_hash(&w.h, target).await;
     let jobs = w.pool.stats().jobs;
@@ -1050,10 +1101,12 @@ async fn manager_cannot_reset_an_internal_user_of_another_company() {
         "an internal target of another company is refused before hashing"
     );
     set_companies(&w.h, settings, &[a]).await;
-    let signed = login(&w.auth, "settings-a", "settings-old").await.unwrap();
+    let signed = login(&w.auth, "settings-a", &settings_password)
+        .await
+        .unwrap();
     let secret = cookie(&signed);
     w.auth
-        .confirm_identity(&secret, "settings-old", IN_PROCESS)
+        .confirm_identity(&secret, &settings_password, IN_PROCESS)
         .await
         .unwrap();
     assert_eq!(
@@ -1077,7 +1130,7 @@ async fn manager_cannot_reset_an_internal_user_of_another_company() {
 #[tokio::test]
 async fn superuser_row_is_refused_as_a_reset_target_for_every_actor() {
     let w = world().await;
-    let actor = manager(&w).await;
+    let (actor, manager_password) = manager(&w).await;
     let a = company_of(&w, actor).await;
     let root = erp_orm::SUPERUSER_ID.get();
     let mut tx = w.h.begin().await.unwrap();
@@ -1091,7 +1144,7 @@ async fn superuser_row_is_refused_as_a_reset_target_for_every_actor() {
     tx.commit().await.unwrap();
     let before = stored_hash(&w.h, root).await;
     let changes = [PasswordReset::new(erp_orm::SUPERUSER_ID, "root-after").unwrap()];
-    let manager_secret = confirmed_manager(&w).await;
+    let manager_secret = confirmed_manager(&w, &manager_password).await;
     let settings_secret = confirmed_settings_administrator(&w, "settings-actor", &[a]).await;
     for (actor, secret) in [
         ("access manager", manager_secret),
@@ -1116,10 +1169,10 @@ async fn superuser_row_is_refused_as_a_reset_target_for_every_actor() {
 #[tokio::test]
 async fn preflight_refuses_a_settings_administrator_target_for_a_plain_manager() {
     let w = world().await;
-    manager(&w).await;
+    let (_, manager_password) = manager(&w).await;
     let system = base_group(&w.h, "group_system").await;
-    let target = user_in_groups(&w.h, "settings-target", "before", &[system]).await;
-    let secret = confirmed_manager(&w).await;
+    let target = user_in_groups(&w.h, "settings-target", &fresh_password(), &[system]).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     let before = stored_hash(&w.h, target).await;
     let jobs = w.pool.stats().jobs;
     let changes = [PasswordReset::new(UserId::new(target).unwrap(), "after").unwrap()];
@@ -1147,15 +1200,15 @@ async fn preflight_refuses_a_settings_administrator_target_for_a_plain_manager()
 #[tokio::test]
 async fn the_actor_among_the_targets_carries_no_refused_target_through() {
     let w = world().await;
-    let actor = manager(&w).await;
+    let (actor, manager_password) = manager(&w).await;
     let portal = base_group(&w.h, "group_portal").await;
     let system = base_group(&w.h, "group_system").await;
-    let far = user_in_groups(&w.h, "portal-far", "far-before", &[portal]).await;
-    let admin = user_in_groups(&w.h, "settings-target", "admin-before", &[system]).await;
-    let near = user_in_groups(&w.h, "portal-near", "near-before", &[portal]).await;
+    let far = user_in_groups(&w.h, "portal-far", &fresh_password(), &[portal]).await;
+    let admin = user_in_groups(&w.h, "settings-target", &fresh_password(), &[system]).await;
+    let near = user_in_groups(&w.h, "portal-near", &fresh_password(), &[portal]).await;
     let other = add_company(&w.h, "Other company").await;
     set_companies(&w.h, far, &[other]).await;
-    let secret = confirmed_manager(&w).await;
+    let secret = confirmed_manager(&w, &manager_password).await;
     let reference = unknown_user_answer(&w, &secret).await;
     let actor_before = stored_hash(&w.h, actor).await;
     let reset = |target: i64| {

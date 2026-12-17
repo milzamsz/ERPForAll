@@ -396,8 +396,8 @@ async fn acceptance() {
         .await
         .unwrap();
     let reviewer_login = "fixture-admin";
-    let reviewer_password = "fixture-administrator-password";
-    native_http::private(&dir.path().join("password"), reviewer_password);
+    let reviewer_password = erp_testkit::fixtures::password();
+    native_http::private(&dir.path().join("password"), &reviewer_password);
     let init = Command::new(env!("CARGO_BIN_EXE_erp"))
         .args(["db", "init", "--config"])
         .arg(&config)
@@ -413,7 +413,7 @@ async fn acceptance() {
     native_http::login_rollout::prepare(&db, &role).await;
     let stderr = dir.path().join("server.stderr");
     let server = start(&config, &stderr, port, "first");
-    let admin = login(port, db.name(), reviewer_login, reviewer_password);
+    let admin = login(port, db.name(), reviewer_login, &reviewer_password);
     let call = |cookies: &str, path: &str, body: Value| {
         native_http::json_post(port, cookies, path, &body.to_string())
     };
@@ -483,6 +483,7 @@ async fn acceptance() {
     };
     let in_main = partner("Content Main Record", main);
     let in_second = partner("Content Second Record", second);
+    let reader_password = erp_testkit::fixtures::password();
     for (login_name, companies, group) in [
         ("content-reader-one", vec![main], user_group),
         ("content-reader-two", vec![main, second], user_group),
@@ -494,7 +495,7 @@ async fn acceptance() {
                 &admin,
                 "/erp/json/2/res.users/create",
                 json!({"vals_list":[{
-                    "name":login_name, "login":login_name, "password":"fixture-content-reader",
+                    "name":login_name, "login":login_name, "password":&reader_password,
                     "partner_id":own, "company_id":main, "company_ids":[[6,0,companies]],
                     "group_ids":[[6,0,[group]]], "lang":"en_US", "tz":"UTC"
                 }]}),
@@ -502,19 +503,9 @@ async fn acceptance() {
             login_name,
         );
     }
-    let one = login(
-        port,
-        db.name(),
-        "content-reader-one",
-        "fixture-content-reader",
-    );
-    let two = login(
-        port,
-        db.name(),
-        "content-reader-two",
-        "fixture-content-reader",
-    );
-    let portal = login(port, db.name(), "content-portal", "fixture-content-reader");
+    let one = login(port, db.name(), "content-reader-one", &reader_password);
+    let two = login(port, db.name(), "content-reader-two", &reader_password);
+    let portal = login(port, db.name(), "content-portal", &reader_password);
     let uid = async |login_name: &str| -> i64 {
         client
             .query_one(
@@ -905,12 +896,12 @@ async fn acceptance() {
         "a bad key cannot fall back to the cookie"
     );
     let key_reply = native_http::request(port, "POST", "/erp/session/api-key", &[("content-type","application/json")],
-        &json!({"db":db.name(), "login":"content-reader-one", "password":"fixture-content-reader","device_name":"attachment test"}).to_string());
+        &json!({"db":db.name(), "login":"content-reader-one", "password":&reader_password,"device_name":"attachment test"}).to_string());
     assert_eq!(key_reply.status, 200, "device key issue status");
     let issued: Value = serde_json::from_str(&key_reply.body).unwrap();
     let authorization = format!("Bearer {}", issued["api_key"].as_str().unwrap());
     let delegate = native_http::request(port, "POST", "/erp/session/api-key", &[("content-type","application/json")],
-        &json!({"db":db.name(), "login":"content-reader-one", "password":"fixture-content-reader","device_name":"assistant test", "audience":"mcp"}).to_string());
+        &json!({"db":db.name(), "login":"content-reader-one", "password":&reader_password,"device_name":"assistant test", "audience":"mcp"}).to_string());
     assert_eq!(delegate.status, 200);
     let delegation: Value = serde_json::from_str(&delegate.body).unwrap();
     let agent_authorization = format!("Bearer {}", delegation["api_key"].as_str().unwrap());
@@ -1094,7 +1085,7 @@ async fn acceptance() {
             "port":port, "database":db.name(), "owner":one, "second_reader":two, "reviewer":admin,
             "login":"content-reader-one", "second_login":"content-reader-two",
             "reviewer_login":reviewer_login, "reviewer_password":reviewer_password, "reviewer_user":admin_id,
-            "password":"fixture-content-reader", "user":one_id, "company":main,
+            "password":&reader_password, "user":one_id, "company":main,
             "second_company":second, "second_user":second_user, "main_partner":in_main,
             "server_binary": env!("CARGO_BIN_EXE_erp"), "server_config": &config
         });

@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="holding_list" model="ir.ui.view">
+    <field name="name">account.share.holding.list</field>
+    <field name="model">account.share.holding</field>
+    <field name="arch" type="xml">
+      <list editable="bottom">
+        <field name="partner_id"/><field name="holder_company_id"/>
+        <field name="percentage" sum="Total share"/><field name="withholding_pct"/>
+      </list>
+    </field>
+  </record>
+  <record id="holding_form" model="ir.ui.view">
+    <field name="name">account.share.holding.form</field>
+    <field name="model">account.share.holding</field>
+    <field name="arch" type="xml">
+      <form string="Shareholder"><sheet>
+        <group>
+          <field name="partner_id"/><field name="holder_company_id"/>
+          <field name="percentage"/><field name="withholding_pct"/>
+        </group>
+      </sheet></form>
+    </field>
+  </record>
+  <record id="register_list" model="ir.ui.view">
+    <field name="name">account.share.register.list</field>
+    <field name="model">account.share.register</field>
+    <field name="arch" type="xml">
+      <list>
+        <field name="name"/><field name="company_id"/><field name="effective_date"/>
+        <field name="confirmed_by_id"/><field name="state" widget="badge"/>
+      </list>
+    </field>
+  </record>
+  <record id="register_form" model="ir.ui.view">
+    <field name="name">account.share.register.form</field>
+    <field name="model">account.share.register</field>
+    <field name="arch" type="xml">
+      <form string="Shareholder Register">
+        <header>
+          <button name="action_confirm" type="object" string="Confirm Register" class="btn-primary" groups="account.group_account_manager" invisible="state != 'draft'" confirm="Confirm the ownership split? Future changes require a new dated register."/>
+          <field name="state" widget="statusbar" statusbar_visible="draft,active"/>
+        </header>
+        <sheet>
+          <div class="oe_title"><h1><field name="name" readonly="state != 'draft'"/></h1></div>
+          <group>
+            <field name="company_id" readonly="state != 'draft'"/>
+            <field name="effective_date" readonly="state != 'draft'"/>
+            <field name="confirmed_by_id" readonly="1" invisible="state == 'draft'"/>
+          </group>
+          <group string="Direct owners · total share must equal 100%">
+            <field name="holding_ids" readonly="state != 'draft'"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="register_action" model="ir.actions.act_window">
+    <field name="name">Shareholder Registers</field><field name="res_model">account.share.register</field>
+    <field name="view_mode">list,form</field><field name="view_id" ref="register_list"/>
+    <field name="group_ids" eval="[Command.link(ref('group_dividend_officer'))]"/>
+  </record>
+  <record id="dividend_list" model="ir.ui.view">
+    <field name="name">account.dividend.list</field><field name="model">account.dividend</field>
+    <field name="arch" type="xml">
+      <list>
+        <field name="name"/><field name="company_id"/><field name="record_date"/>
+        <field name="declaration_date"/><field name="payment_date"/><field name="currency_id"/>
+        <field name="gross_amount"/><field name="tax_amount"/><field name="net_amount"/>
+        <field name="state" widget="badge"/>
+      </list>
+    </field>
+  </record>
+  <record id="dividend_form" model="ir.ui.view">
+    <field name="name">account.dividend.form</field><field name="model">account.dividend</field>
+    <field name="arch" type="xml">
+      <form string="Dividend Resolution">
+        <header>
+          <button name="action_submit" type="object" string="Calculate &amp; Submit" class="btn-primary" invisible="state != 'draft'"/>
+          <button name="action_approve" type="object" string="Approve" class="btn-primary" groups="account.group_account_manager" invisible="state != 'review'"/>
+          <button name="action_post" type="object" string="Post Journal" class="btn-primary" groups="account.group_account_manager" invisible="state != 'approved'" confirm="Post the approved dividend to the issuing company's ledger?"/>
+          <button name="action_approval_history" type="object" string="Approval history" invisible="not approval_visible"/>
+          <button name="action_return" type="object" string="Return to Draft" invisible="state != 'review' and state != 'approved'" confirm="Clear this calculation and its approval?"/>
+          <button name="action_reverse" type="object" string="Reverse Journal" groups="account.group_account_manager" invisible="state != 'posted'" confirm="Post a reversing entry for this dividend?"/>
+          <field name="state" widget="statusbar" statusbar_visible="draft,review,approved,posted,reversed"/>
+        </header>
+        <sheet>
+          <field name="approval_visible" invisible="1"/>
+          <div class="oe_title"><h1><field name="name" readonly="state != 'draft'"/></h1></div>
+          <group>
+            <group string="Proposed distribution">
+              <field name="company_id" readonly="state != 'draft'"/><field name="currency_id" readonly="1"/>
+              <field name="gross_amount" readonly="state != 'draft'"/>
+              <field name="register_id" invisible="state == 'draft'" readonly="1"/>
+            </group>
+            <group string="Dates">
+              <field name="record_date" readonly="state != 'draft'"/>
+              <field name="declaration_date" readonly="state != 'draft'"/>
+              <field name="payment_date" readonly="state != 'draft'"/>
+            </group>
+          </group>
+          <notebook>
+            <page name="entitlements" string="Entitlements">
+              <group>
+                <group><field name="group_amount" readonly="1"/><field name="external_amount" readonly="1"/></group>
+                <group><field name="tax_amount" readonly="1"/><field name="net_amount" readonly="1"/></group>
+              </group>
+              <field name="line_ids" readonly="1"/>
+            </page>
+            <page name="ledger" string="Accounting">
+              <group>
+                <field name="journal_id" readonly="state != 'draft'" domain="[('type','=','general')]"/>
+                <field name="equity_account_id" readonly="state != 'draft'" domain="[('account_type','=','equity')]"/>
+                <field name="payable_account_id" readonly="state != 'draft'" domain="[('account_type','in',['liability_current','liability_payable'])]"/>
+                <field name="tax_account_id" readonly="state != 'draft'" domain="[('account_type','=','liability_current')]"/>
+              </group>
+              <group string="Approval and journal history">
+                <field name="submitted_by_id" readonly="1"/><field name="approved_by_id" readonly="1"/>
+                <field name="move_id" readonly="1"/><field name="reversal_id" readonly="1"/>
+              </group>
+            </page>
+            <page name="exposure" string="Group Ownership">
+              <group><field name="exposure" readonly="1"/></group>
+            </page>
+          </notebook>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="dividend_action" model="ir.actions.act_window">
+    <field name="name">Dividend Resolutions</field><field name="res_model">account.dividend</field>
+    <field name="view_mode">list,form</field><field name="view_id" ref="dividend_list"/>
+    <field name="group_ids" eval="[Command.link(ref('group_dividend_officer'))]"/>
+  </record>
+  <record id="line_list" model="ir.ui.view">
+    <field name="name">account.dividend.line.list</field><field name="model">account.dividend.line</field>
+    <field name="arch" type="xml">
+      <list create="0" edit="0" delete="0">
+        <field name="dividend_id"/><field name="partner_id"/><field name="holder_company_id"/>
+        <field name="percentage"/><field name="currency_id"/><field name="gross_amount"/>
+        <field name="withholding_pct"/><field name="tax_amount"/><field name="net_amount"/>
+      </list>
+    </field>
+  </record>
+  <record id="line_form" model="ir.ui.view">
+    <field name="name">account.dividend.line.form</field><field name="model">account.dividend.line</field>
+    <field name="arch" type="xml">
+      <form string="Dividend Entitlement" create="0" edit="0" delete="0">
+        <sheet><group>
+          <field name="dividend_id"/><field name="company_id"/><field name="partner_id"/><field name="holder_company_id"/>
+          <field name="percentage"/><field name="currency_id"/><field name="gross_amount"/>
+          <field name="withholding_pct"/><field name="tax_amount"/><field name="net_amount"/>
+        </group></sheet>
+      </form>
+    </field>
+  </record>
+  <record id="line_pivot" model="ir.ui.view">
+    <field name="name">account.dividend.line.pivot</field><field name="model">account.dividend.line</field>
+    <field name="arch" type="xml">
+      <pivot string="Posted Dividends">
+        <field name="currency_id" type="row"/><field name="company_id" type="row"/>
+        <field name="partner_id" type="col"/><field name="gross_amount" type="measure"/>
+      </pivot>
+    </field>
+  </record>
+  <record id="line_action" model="ir.actions.act_window">
+    <field name="name">Posted Dividends</field><field name="res_model">account.dividend.line</field>
+    <field name="view_mode">list,pivot,form</field><field name="view_id" ref="line_list"/>
+    <field name="domain">[('dividend_id.state','=','posted')]</field>
+    <field name="group_ids" eval="[Command.link(ref('group_dividend_officer'))]"/>
+  </record>
+  <menuitem id="dividend_menu" name="Dividends" parent="account.menu_finance" groups="group_dividend_officer" sequence="69"/>
+  <menuitem id="registers" name="Shareholder Registers" parent="dividend_menu" action="register_action" groups="group_dividend_officer" sequence="10"/>
+  <menuitem id="resolutions" name="Dividend Resolutions" parent="dividend_menu" action="dividend_action" groups="group_dividend_officer" sequence="20"/>
+  <menuitem id="analysis" name="Posted Dividends" parent="dividend_menu" action="line_action" groups="group_dividend_officer" sequence="30"/>
+  <record id="dividend_menu" model="ir.ui.menu"><field name="web_icon">lucide:chart-pie</field></record>
+  <record id="registers" model="ir.ui.menu"><field name="web_icon">lucide:users</field></record>
+  <record id="resolutions" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-check</field></record>
+  <record id="analysis" model="ir.ui.menu"><field name="web_icon">lucide:hand-coins</field></record>
+</erp>

@@ -54,9 +54,19 @@ pub(super) async fn prepare(env: &Env, tx: &mut Transaction, id: i64) -> Result<
             if part.is_zero() {
                 continue;
             }
-            tx.execute("INSERT INTO stock_cost_adjustment(name,company_id,product_id,site_id,date,kind,quantity,amount,receipt_id,landed_document_id,reason,state,submitted_by,create_uid,write_uid,create_date,write_date,value_change,target_book_id,landed_line_id)
-                VALUES($1,$2,$3,$4,$5,'landed_cost',0,$6,$7,$8,$9,'submitted',$10,$10,$10,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC',0,$11,$12)",
+            let rows=tx.query("INSERT INTO stock_cost_adjustment(name,company_id,product_id,site_id,date,kind,quantity,amount,receipt_id,landed_document_id,reason,state,submitted_by,create_uid,write_uid,create_date,write_date,value_change,target_book_id,landed_line_id)
+                VALUES($1,$2,$3,$4,$5,'landed_cost',0,$6,$7,$8,$9,'submitted',$10,$10,$10,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC',0,$11,$12) RETURNING id",
                 &[&format!("{name} · #{origin}"),&company,&product,&site,&date,&part,&origin,&id,&format!("Landed cost {name}, cost line #{line}, stock move #{movement}"),&env.uid(),&book,&line]).await?;
+            let request: i64 = rows[0].try_get(0).map_err(db)?;
+            // Stock managers can validate the landed document without accessing the
+            // ledger. Limit elevation to this generated row, retaining the submitter UID.
+            crate::reviews::submit(
+                tx,
+                &env.sudo(true)
+                    .records("stock.cost.adjustment")?
+                    .browse([request])?,
+            )
+            .await?;
             total += 1;
         }
         if !primary
@@ -121,7 +131,7 @@ pub(super) async fn withdraw(env: &Env, tx: &mut Transaction, id: i64) -> Result
         .browse([id])?
         .check_access(tx, Operation::Write)
         .await?;
-    let rows=tx.query("SELECT state,submitted_by FROM stock_cost_adjustment WHERE landed_document_id=$1 ORDER BY id FOR UPDATE",&[&id]).await?;
+    let rows=tx.query("SELECT state,submitted_by,id FROM stock_cost_adjustment WHERE landed_document_id=$1 ORDER BY id FOR UPDATE",&[&id]).await?;
     if rows.is_empty() {
         return Err(Error::validation("No pending cost requests to withdraw."));
     }
@@ -133,6 +143,14 @@ pub(super) async fn withdraw(env: &Env, tx: &mut Transaction, id: i64) -> Result
                 "Only the preparer can withdraw all unposted requests for this landed cost.",
             ));
         }
+        let request: i64 = r.try_get(2).map_err(db)?;
+        crate::reviews::cancel(
+            tx,
+            &env.sudo(true)
+                .records("stock.cost.adjustment")?
+                .browse([request])?,
+        )
+        .await?;
     }
     if tx.execute("UPDATE stock_landed_cost SET state='draft',has_cost_requests=false,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1 AND state='awaiting_cost'",&[&id,&env.uid()]).await?!=1{return Err(Error::validation("Only a landed cost awaiting approval can be withdrawn."));}
     tx.execute(

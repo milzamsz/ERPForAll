@@ -17,7 +17,6 @@ use erp_testkit::TestDb;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
-const PASSWORD: &str = "payslip-test-user-password";
 struct Host;
 impl erp_rpc::RpcHost for Host {
     fn language_active(&self, code: &str) -> erp_fields::Result<bool> {
@@ -63,11 +62,11 @@ async fn call(
     (response.status(), json)
 }
 
-async fn principal(auth: &Auth, login: &str) -> erp_orm::Principal {
+async fn principal(auth: &Auth, login: &str, password: &str) -> erp_orm::Principal {
     let session = auth
         .authenticate(LoginRequest::new(
             login,
-            PASSWORD,
+            password,
             ClientAddr::InProcess("hr-company-access-test"),
         ))
         .await
@@ -192,6 +191,32 @@ const SYSTEM_AND_MANAGER: &str = "s.module='base' AND s.name='group_system' \
      AND s.model='res.groups' AND m.module='hr_payroll' AND m.name='group_payroll_manager' \
      AND m.model='res.groups'";
 
+async fn set_payroll_review(tx: &mut Transaction, company: i64, enabled: bool) {
+    use erp_addon_base::ir_config_setting::{read_values, write_values};
+    use erp_sdk::views::wire::{SettingsScope, WireId};
+    let env = tx.env().with_company(company).unwrap();
+    let scope = || SettingsScope::Company {
+        company_id: WireId::try_from(u64::try_from(company).unwrap()).unwrap(),
+    };
+    let key = "approvals.payroll";
+    let current = read_values(&env, tx, scope(), vec![key.into()])
+        .await
+        .unwrap();
+    let revision = erp_sdk::serde_json::json!(current)["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    write_values(
+        &env,
+        tx,
+        scope(),
+        revision,
+        vec![(key.into(), erp_fields::Value::Bool(enabled))],
+    )
+    .await
+    .unwrap();
+}
+
 async fn check() {
     let db = TestDb::builder().pool_size(10).create().await.unwrap();
     let system = system_for_pool(db.pool().clone());
@@ -220,6 +245,7 @@ async fn check() {
     .await
     .unwrap();
 
+    let password = erp_testkit::fixtures::password();
     let user = async |tx: &mut Transaction, name: &str, module: &str, group: &str| {
         let group: i64 = client
             .query_one(
@@ -234,7 +260,7 @@ async fn check() {
             "res.users",
             named(name, company)
                 .set_cell("login", Cell::Str(name.into()))
-                .set_cell("password", Cell::Str(PASSWORD.into()))
+                .set_cell("password", Cell::Str(password.as_str().into()))
                 .set_commands(
                     "group_ids",
                     [Command::Set(vec![RecId::from_real(group).unwrap()])],
@@ -248,6 +274,13 @@ async fn check() {
         .ids()[0]
     };
     user(&mut tx, "payroll-fixture-admin", "base", "group_system").await;
+    user(
+        &mut tx,
+        "payroll-reviewer",
+        "hr_payroll",
+        "group_payroll_manager",
+    )
+    .await;
     user(&mut tx, "legacy-hr-officer", "hr", "group_hr_user").await;
     user(&mut tx, "legacy-hr-manager", "hr", "group_hr_manager").await;
     let own = user(&mut tx, "payroll-owner", "base", "group_user").await;
@@ -340,10 +373,12 @@ async fn check() {
     assert!(outcome.post_commit.is_clean(), "{:?}", outcome.post_commit);
     assert_eq!(implications().await, 0);
     let orm = Box::pin(system.load()).await.unwrap().orm;
-    let mut tx = orm
-        .begin_with(SUPERUSER_ID, Context::new().with_company_id(company))
-        .await
-        .unwrap();
+    let mut tx = erp_testkit::begin_audited_fixture_with(
+        &orm,
+        erp_orm::BeginOptions::new(SUPERUSER_ID).context(Context::new().with_company_id(company)),
+    )
+    .await
+    .unwrap();
     let first = Cell::Date(Date::from_ymd(2026, 1, 1).unwrap());
     let last = Cell::Date(Date::from_ymd(2026, 1, 31).unwrap());
     seed_company(
@@ -376,8 +411,48 @@ async fn check() {
         r.call::<_, ()>(tx, "action_compute", ()).await.unwrap();
         r.ids()[0]
     };
+    // A withdrawal closes the shared request without publishing a payroll revision.
+    set_payroll_review(&mut tx, company, true).await;
+    let trial = batch(&mut tx, "Review and reset", "adjustment").await;
+    // Turning the setting off affects new batches only. The pending review is preserved.
+    set_payroll_review(&mut tx, company, false).await;
+    let review = tx
+        .query(
+            "SELECT id,document_title FROM ir_approval_request
+             WHERE target_model='hr.payslip.run' AND document_id=$1 AND state='pending'",
+            &[&trial],
+        )
+        .await
+        .unwrap();
+    assert_eq!(review.len(), 1);
+    assert_eq!(
+        review[0].get::<_, String>(1),
+        format!("Payroll batch #{trial}")
+    );
+    tx.env()
+        .records("hr.payslip.run")
+        .unwrap()
+        .browse([trial])
+        .unwrap()
+        .call::<_, ()>(&mut tx, "action_reset", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.query(
+            "SELECT FROM ir_approval_request WHERE id=$1 AND state='cancelled'",
+            &[&review[0].get::<_, i64>(0)]
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
     let approved = batch(&mut tx, "January", "regular").await;
     let open = batch(&mut tx, "January supplement", "adjustment").await;
+    assert!(tx.query(
+        "SELECT FROM ir_approval_request WHERE target_model='hr.payslip.run' AND document_id=ANY($1)",
+        &[&vec![approved,open]],
+    ).await.unwrap().is_empty());
     tx.commit().await.unwrap();
     drop(tx);
     let mut tx = orm
@@ -560,9 +635,9 @@ async fn check() {
     )
     .await
     .unwrap();
-    let me = principal(&auth, "payroll-owner").await;
-    let officer = principal(&auth, "payroll-officer").await;
-    let administrator = principal(&auth, "payroll-fixture-admin").await;
+    let me = principal(&auth, "payroll-owner", &password).await;
+    let officer = principal(&auth, "payroll-officer", &password).await;
+    let administrator = principal(&auth, "payroll-fixture-admin", &password).await;
     let service = RpcService::new(secured.clone(), Host, RpcConfig::default());
     // a system administrator without a payroll role prepares no batch and reads no rule
     for (model, fields) in [
@@ -573,7 +648,7 @@ async fn check() {
         ("hr.employee.version", vec!["wage"]),
     ] {
         for login in ["legacy-hr-officer", "legacy-hr-manager", "payroll-officer"] {
-            let entitled = principal(&auth, login).await;
+            let entitled = principal(&auth, login, &password).await;
             let (status, rows) = call(
                 &service,
                 &entitled,

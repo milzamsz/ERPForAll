@@ -20,6 +20,11 @@ erp_sdk::addon!(
     depends = ["base", "product", "barcodes_gs1_nomenclature", "stock"]
 );
 
+erp_sdk::sequence_documents!(
+    "stock_barcode",
+    ("stock.barcode.session", "stock.barcode.session", "name"),
+);
+
 mod count;
 mod scope;
 mod transfer;

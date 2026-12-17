@@ -21,14 +21,20 @@ from urllib.request import Request, urlopen
 REPO = "IndoERP/ERPForAll"
 API = f"https://api.github.com/repos/{REPO}/releases"
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
-NATIVE = re.compile(r"erpforall-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:linux-amd64|macos-arm64)\.tar\.gz")
+NATIVE = re.compile(r"erpforall-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:linux|macos)-(?:amd64|arm64)\.tar\.gz")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RECEIPT = ".erpforall-release.json"
 
 
 def native_platform():
     host = (platform.system(), platform.machine())
-    supported = {("Linux", "x86_64"): "linux-amd64", ("Darwin", "arm64"): "macos-arm64"}
+    supported = {
+        ("Linux", "x86_64"): "linux-amd64",
+        ("Linux", "aarch64"): "linux-arm64",
+        ("Linux", "arm64"): "linux-arm64",
+        ("Darwin", "arm64"): "macos-arm64",
+        ("Darwin", "x86_64"): "macos-amd64",
+    }
     if host not in supported:
         raise ValueError(f"No native binary for {host[0]} {host[1]}")
     return supported[host]

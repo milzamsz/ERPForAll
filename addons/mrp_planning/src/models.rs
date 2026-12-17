@@ -173,6 +173,14 @@ pub struct MrpSupplyRule {
 #[model(name = "mrp.supply.proposal", description = "Supply Proposal", check_company_auto = true, company_access = direct(field = "company_id", branch = "exact", empty = "deny"), rec_name = "product_id", order = "need_date, id", constraints = [("_supply","CHECK (quantity > 0 AND quantity < 'Infinity' AND start_date <= need_date AND ((sourcing='make' AND bom_id IS NOT NULL) OR (sourcing='buy' AND vendor_id IS NOT NULL)))","A proposal must identify positive supply and its source."),("_approval","CHECK ((state='proposed' AND production_id IS NULL AND purchase_id IS NULL) OR (state='approved' AND ((sourcing='make' AND production_id IS NOT NULL AND purchase_id IS NULL) OR (sourcing='buy' AND purchase_id IS NOT NULL AND production_id IS NULL))))","An approved proposal must link exactly its own supply document.")])]
 pub struct MrpSupplyProposal {
     #[field(
+        boolean,
+        compute = "_approval_visible",
+        compute_sudo = false,
+        readonly = true,
+        copy = false
+    )]
+    pub approval_visible: bool,
+    #[field(
         many2one,
         comodel = "mrp.plan",
         index = true,

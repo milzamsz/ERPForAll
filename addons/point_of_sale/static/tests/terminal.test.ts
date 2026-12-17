@@ -1,6 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { afterEach, expect, test, vi } from "vitest";
-import { type ClientActionEnvironment } from "@erpforall/client";
+import { registerPrintLayouts, type ClientActionEnvironment } from "@erpforall/client";
 import { RpcClient } from "../../../web/static/src/client/transport.js";
 import { MockDeviceBridge } from "../src/devices.js";
 import { MemoryPosStorage, partitionKey } from "../src/storage.js";
@@ -18,6 +18,15 @@ afterEach(() => {
 });
 
 const partition = partitionKey({ origin: location.origin, userId: 5, companyId: 10, configId: 7, sessionId: 31 });
+
+// A print layout provider that only records the arguments the terminal hands it: the receipt decorator stays
+// undefined, so every path in this file behaves exactly as without a provider (QA wiring check, not behaviour).
+const receiptCalls: unknown[][] = [];
+registerPrintLayouts({
+  source: "qa-locale-probe",
+  reports: async () => [],
+  receipt: (...args: unknown[]) => { receiptCalls.push(args); return Promise.resolve(undefined); },
+});
 
 async function openTestShift(options: {
   submit?: () => Response;
@@ -209,6 +218,11 @@ async function tenderJakartaSale(shift: Awaited<ReturnType<typeof openTestShift>
 test("Jakarta end-to-end shift flow: open shift, scan 2x, member + DEMO10, exact cash, double-click guard, print & close", async () => {
   const shift = await openTestShift();
   const { host, findBtn, flush, bridge, handle } = shift;
+  // Wiring: entering the session hands the environment's application language (not the browser's) to the
+  // custom-receipt provider, next to the company of the register. Fails if the locale forwarding is dropped.
+  const receiptCall = receiptCalls.at(-1)!;
+  expect(receiptCall[1]).toBe(10);
+  expect(receiptCall[2]).toBe("en_US");
   await tenderJakartaSale(shift);
   const recv = findBtn("Receive Rp90,000");
   recv.click();

@@ -24,6 +24,16 @@ pub(super) async fn prepare(
     mut vals: RawVals,
     existing: Option<&Records>,
 ) -> Result<RawVals> {
+    if vals.contains("tax_mapping_migrated")
+        || model
+            .env()
+            .context()
+            .contains("default_tax_mapping_migrated")
+    {
+        return Err(Error::validation(
+            "The fiscal tax migration marker is managed by the tax mapping table.",
+        ));
+    }
     for name in ["company_id", "zip_from", "zip_to", "foreign_vat"] {
         if !vals.contains(name) {
             let cell = if let Some(rec) = existing {
@@ -113,7 +123,7 @@ pub(super) async fn prepare(
     }
     Ok(vals)
 }
-pub(super) async fn fence(
+pub(crate) async fn fence(
     records: &Records,
     tx: &mut Transaction,
     proposed: &[RawVals],

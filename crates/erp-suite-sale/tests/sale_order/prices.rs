@@ -129,6 +129,7 @@ fn line_prices_come_from_the_pricelist_or_the_product_and_a_manual_price_stays()
         let world = world(&mut tx).await;
         let dozen = xmlid(&mut tx, "uom", "product_uom_dozen").await;
         let chair = product(&mut tx, "Chair", "100", &[]).await;
+        allow_packaging(&mut tx, chair, dozen).await;
         let company = tx
             .env()
             .records("res.company")
@@ -769,6 +770,7 @@ fn a_quantity_in_dozens_crosses_a_pricelist_minimum_in_units() {
         let world = world(&mut tx).await;
         let dozen = xmlid(&mut tx, "uom", "product_uom_dozen").await;
         let chair = product(&mut tx, "Bulk chair", "100", &[]).await;
+        allow_packaging(&mut tx, chair, dozen).await;
         let company = tx
             .env()
             .records("res.company")

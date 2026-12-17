@@ -25,8 +25,6 @@ mod http;
 mod jobs;
 
 const NAME: &str = "hr_payroll.payroll";
-const PASSWORD: &str = "synthetic-vault-login-password";
-const PHRASE: &str = "synthetic separate vault passphrase";
 
 async fn auth(db: &TestDb, orm: &Orm, runtime_role: bool) -> Arc<Auth> {
     let pool = if runtime_role {
@@ -55,10 +53,10 @@ async fn auth(db: &TestDb, orm: &Orm, runtime_role: bool) -> Arc<Auth> {
             .unwrap(),
     )
 }
-async fn login(auth: &Auth, name: &str) -> Login {
+async fn login(auth: &Auth, name: &str, password: &str) -> Login {
     auth.authenticate(LoginRequest::new(
         name,
-        PASSWORD,
+        password,
         ClientAddr::InProcess("vault-custody-test"),
     ))
     .await
@@ -78,13 +76,19 @@ fn args(action: &str, extra: Value) -> Value {
         .extend(extra.as_object().unwrap().clone());
     v
 }
-async fn add_user(tx: &mut Transaction, company: i64, name: &str, group: i64) -> i64 {
+async fn add_user(
+    tx: &mut Transaction,
+    company: i64,
+    name: &str,
+    group: i64,
+    password: &str,
+) -> i64 {
     create(
         tx,
         "res.users",
         named(name, company)
             .set_cell("login", Cell::Str(name.into()))
-            .set_cell("password", Cell::Str(PASSWORD.into()))
+            .set_cell("password", Cell::Str(password.into()))
             .set_commands(
                 "group_ids",
                 [Command::Set(vec![RecId::from_real(group).unwrap()])],
@@ -247,7 +251,9 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     };
     let steward = group("hr_payroll", "group_payroll_manager").await;
     let member = group("hr_payroll", "group_payroll_user").await;
-    let manager = add_user(&mut setup, company, "vault-steward", steward).await;
+    let password = erp_testkit::fixtures::password();
+    let phrase = erp_testkit::fixtures::password();
+    let manager = add_user(&mut setup, company, "vault-steward", steward, &password).await;
     let finance = group("hr_payroll_account", "group_payroll_finance").await;
     setup
         .env()
@@ -264,9 +270,16 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
         )
         .await
         .unwrap();
-    let invitee = add_user(&mut setup, company, "vault-member", member).await;
+    let invitee = add_user(&mut setup, company, "vault-member", member, &password).await;
     let outsider = group("base", "group_system").await;
-    let admin_id = add_user(&mut setup, company, "vault-ordinary-admin", outsider).await;
+    let admin_id = add_user(
+        &mut setup,
+        company,
+        "vault-ordinary-admin",
+        outsider,
+        &password,
+    )
+    .await;
     // This administrator is granted model-level payroll read permission but has never
     // been invited into the vault. Exercise the key boundary even when role checks pass.
     setup
@@ -291,9 +304,9 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     // them. Verify founding and rotation on the same restricted connection as the session.
     client.batch_execute("GRANT USAGE ON SCHEMA public TO pg_write_all_data; GRANT EXECUTE ON FUNCTION public.erp_node_feature_snapshot(text), public.erp_node_feature_protect(text,integer,uuid,bytea,bigint,boolean) TO pg_write_all_data; GRANT SELECT ON ALL TABLES IN SCHEMA public TO pg_write_all_data; GRANT SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA public TO pg_write_all_data").await.unwrap();
     let a = auth(db, orm, true).await;
-    let owner = login(&a, "vault-steward").await;
-    let member = login(&a, "vault-member").await;
-    let admin = login(&a, "vault-ordinary-admin").await;
+    let owner = login(&a, "vault-steward", &password).await;
+    let member = login(&a, "vault-member", &password).await;
+    let admin = login(&a, "vault-ordinary-admin", &password).await;
     let os = owner.session().secret();
     let ms = member.session().secret();
     let slip: i64 = client
@@ -324,21 +337,21 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     let fail = a
         .vault(
             admin.session().secret(),
-            request(args("found", json!({"passphrase":PHRASE}))),
+            request(args("found", json!({"passphrase":phrase}))),
         )
         .await;
     assert!(fail.is_err());
-    let expired = login(&a, "vault-steward").await;
+    let expired = login(&a, "vault-steward", &password).await;
     client.execute("UPDATE erp_session SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1::text::uuid",&[&expired.session().id().to_text()]).await.unwrap();
     assert!(
         a.vault(
             expired.session().secret(),
-            request(args("found", json!({"passphrase":PHRASE})))
+            request(args("found", json!({"passphrase":phrase})))
         )
         .await
         .is_err()
     );
-    let founded = manage(&a, os, args("found", json!({"passphrase":PHRASE}))).await;
+    let founded = manage(&a, os, args("found", json!({"passphrase":phrase}))).await;
     assert!(
         founded["recovery_code"]
             .as_str()
@@ -355,7 +368,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     let invitation = manage(&a, os, args("invite", json!({"target":invitee}))).await;
     let redeem = args(
         "redeem",
-        json!({"code":invitation["code"],"passphrase":PHRASE}),
+        json!({"code":invitation["code"],"passphrase":phrase}),
     );
     manage(&a, ms, redeem.clone()).await;
     assert!(a.vault(ms, request(redeem)).await.is_err());
@@ -374,7 +387,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
         .await
         .is_err()
     );
-    manage(&a, ms, args("open", json!({"passphrase":PHRASE}))).await;
+    manage(&a, ms, args("open", json!({"passphrase":phrase}))).await;
     http::check(&a, ms, slip).await;
     // The authenticated shell opens a read-only credential transaction on the primary.
     // Its fence prevents concurrent custody changes until that transaction ends.
@@ -451,7 +464,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
         os,
         args(
             "recover",
-            json!({"code":founded["recovery_code"],"passphrase":PHRASE}),
+            json!({"code":founded["recovery_code"],"passphrase":phrase}),
         ),
     )
     .await;
@@ -461,13 +474,13 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
             os,
             request(args(
                 "recover",
-                json!({"code":founded["recovery_code"],"passphrase":PHRASE})
+                json!({"code":founded["recovery_code"],"passphrase":phrase})
             ))
         )
         .await
         .is_err()
     );
-    let rotate = args("rotate", json!({"passphrase":PHRASE}));
+    let rotate = args("rotate", json!({"passphrase":phrase}));
     let queued = manage(&a, os, rotate.clone()).await;
     let repeated = manage(&a, os, rotate).await;
     assert_eq!(queued["job_id"], repeated["job_id"]);
@@ -504,7 +517,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
         .await
         .unwrap();
     let restored_auth = auth(&restored, orm, false).await;
-    let new_login = login(&restored_auth, "vault-steward").await;
+    let new_login = login(&restored_auth, "vault-steward", &password).await;
     let fresh = new_login.session().secret();
     assert_eq!(
         amount(&restored_auth, fresh, slip)
@@ -516,7 +529,7 @@ pub(super) async fn check(db: &TestDb, orm: &Orm, company: i64) {
     manage(
         &restored_auth,
         fresh,
-        args("open", json!({"passphrase":PHRASE})),
+        args("open", json!({"passphrase":phrase})),
     )
     .await;
     assert_eq!(amount(&restored_auth, fresh, slip).await.unwrap(), before);

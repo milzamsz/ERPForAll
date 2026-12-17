@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <menuitem id="order_workflows" name="Approval Workflows" parent="sale.menu_sale_config"
+            action="approvals.workflows_window" groups="base.group_system" sequence="15"/>
+  <record id="order_workflows" model="ir.ui.menu"><field name="web_icon">lucide:workflow</field></record>
+  <record id="order_review" model="ir.ui.view">
+    <field name="name">sale.order.approval</field>
+    <field name="model">sale.order</field>
+    <field name="inherit_id" ref="sale.view_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='action_confirm']" position="after">
+        <button name="action_approval_history" string="Approval History" type="object" invisible="not has_review"/>
+        <button name="action_withdraw_approval" string="Withdraw Approval" type="object"
+                invisible="not can_withdraw_review" confirm="Withdraw this review and keep its history?"/>
+      </xpath>
+      <xpath expr="//group[@name='sale_header']" position="before">
+        <field name="has_review" invisible="1"/>
+        <field name="can_withdraw_review" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="order_approval_search" model="ir.ui.view">
+    <field name="name">sale.order.approval.search</field>
+    <field name="model">sale.order</field>
+    <field name="inherit_id" ref="sale.view_sales_order_filter"/>
+    <field name="arch" type="xml">
+      <xpath expr="//search" position="inside">
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </xpath>
+    </field>
+  </record>
+</erp>

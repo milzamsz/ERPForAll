@@ -180,6 +180,26 @@ impl AccountBudgetAmendment {
     }
 
     #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountBudgetAmendment>,
+        tx: &mut Transaction,
+        mut vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        for vals in &mut vals_list {
+            if let Some(state) = vals.get("state")
+                && !matches!(state, Cell::Str(value) if value.as_ref() == "draft")
+            {
+                return Err(Error::user(
+                    "Create a draft budget amendment before submitting it.",
+                ));
+            }
+            vals.insert("state".into(), Cell::Str("draft".into()));
+        }
+        sup.call(tx, this.as_records(), (vals_list,)).await
+    }
+
+    #[method(override)]
     async fn write(
         this: &RecordSet<AccountBudgetAmendment>,
         tx: &mut Transaction,
@@ -813,6 +833,28 @@ pub struct AccountBudgetAmendmentLine {
     pub note: Option<Arc<str>>,
 }
 
+// The line owner may come from a nested command or a context default. Serialize line
+// mutations with submission and approval against the actual, immutable parent.
+async fn require_draft_amendment(tx: &mut Transaction, lines: &Records) -> Result<()> {
+    if lines.env().su() || lines.is_empty() {
+        return Ok(());
+    }
+    let parents = lines.related(tx, "amendment_id").await?;
+    parents.check_access(tx, Operation::Write).await?;
+    parents.lock_for_update(tx, true).await?;
+    if parents
+        .cells(tx, "state")
+        .await?
+        .iter()
+        .any(|state| !matches!(state, Cell::Str(value) if value.as_ref() == "draft"))
+    {
+        return Err(Error::user(
+            "Only draft budget amendment lines can be created, edited or removed.",
+        ));
+    }
+    Ok(())
+}
+
 #[methods(AccountBudgetAmendmentLine, addon = "account")]
 impl AccountBudgetAmendmentLine {
     #[method(override)]
@@ -822,32 +864,12 @@ impl AccountBudgetAmendmentLine {
         vals_list: Vec<RawVals>,
         sup: Super,
     ) -> Result<Records> {
-        if !this.env().su() {
-            let doc_ids: Vec<i64> = vals_list
-                .iter()
-                .filter_map(|v| match v.get("amendment_id") {
-                    Some(Cell::Id(id)) => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            if !doc_ids.is_empty() {
-                let locked: i64 = tx
-                    .query(
-                        "SELECT count(*)::int8 FROM account_budget_amendment \
-                         WHERE id = ANY($1::int8[]) AND state <> 'draft'",
-                        &[&doc_ids],
-                    )
-                    .await?[0]
-                    .try_get(0)
-                    .map_err(db)?;
-                if locked > 0 {
-                    return Err(Error::user(
-                        "Cannot add lines to a submitted, approved, or cancelled budget amendment.",
-                    ));
-                }
-            }
-        }
-        sup.call(tx, this.as_records(), (vals_list,)).await
+        tx.savepoint(async move |tx| {
+            let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+            require_draft_amendment(tx, &created).await?;
+            Ok(created)
+        })
+        .await
     }
 
     #[method(override)]
@@ -857,24 +879,12 @@ impl AccountBudgetAmendmentLine {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        if !this.as_records().is_empty() && !this.env().su() {
-            let ids = this.as_records().ids();
-            let locked: i64 = tx
-                .query(
-                    "SELECT count(*)::int8 FROM account_budget_amendment_line l \
-                     JOIN account_budget_amendment a ON a.id = l.amendment_id \
-                     WHERE l.id = ANY($1::int8[]) AND a.state <> 'draft'",
-                    &[&ids],
-                )
-                .await?[0]
-                .try_get(0)
-                .map_err(db)?;
-            if locked > 0 {
-                return Err(Error::user(
-                    "Lines of a submitted, approved, or cancelled budget amendment cannot be modified.",
-                ));
-            }
+        if vals.contains("amendment_id") {
+            return Err(Error::user(
+                "Amendment lines cannot be transferred between amendments.",
+            ));
         }
+        require_draft_amendment(tx, this.as_records()).await?;
         sup.call(tx, this.as_records(), (vals,)).await
     }
 
@@ -884,24 +894,7 @@ impl AccountBudgetAmendmentLine {
         tx: &mut Transaction,
         sup: Super,
     ) -> Result<()> {
-        if !this.as_records().is_empty() && !this.env().su() {
-            let ids = this.as_records().ids();
-            let locked: i64 = tx
-                .query(
-                    "SELECT count(*)::int8 FROM account_budget_amendment_line l \
-                     JOIN account_budget_amendment a ON a.id = l.amendment_id \
-                     WHERE l.id = ANY($1::int8[]) AND a.state <> 'draft'",
-                    &[&ids],
-                )
-                .await?[0]
-                .try_get(0)
-                .map_err(db)?;
-            if locked > 0 {
-                return Err(Error::user(
-                    "Lines of a submitted, approved, or cancelled budget amendment cannot be deleted.",
-                ));
-            }
-        }
+        require_draft_amendment(tx, this.as_records()).await?;
         sup.call(tx, this.as_records(), ()).await
     }
 }

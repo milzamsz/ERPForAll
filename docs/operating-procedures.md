@@ -20,7 +20,7 @@ In the setup wizard, leave **Include sample data** off. For a [scripted Docker i
 
 ### Set up approval stages
 
-In **Approvals**, select the operation and company, arrange the stages, assign reviewers and publish the workflow. Exercise it with a demo requester and reviewer. For purchasing, configure the PO approval threshold and try quotations on either side of it in the same company. Check who can approve and which order waits for approval. Verify the operation-specific integration before relying on a workflow to block a sales confirmation or invoice posting.
+In **Settings → Approval Workflows**, select the operation and company, arrange the stages, assign reviewers and publish the workflow. Exercise it with a demo requester and reviewer. For purchasing, configure the PO approval threshold and try quotations on either side of it in the same company. Check who can approve and which order waits for approval. Verify the operation-specific integration before relying on a workflow to block a sales confirmation or invoice posting.
 
 ### Identify the active view
 

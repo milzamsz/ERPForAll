@@ -12,6 +12,13 @@ use erp_sdk::views::wire::{SettingsScope, WireId};
 
 use crate::USER_GROUP;
 
+erp_sdk::sequence_documents!(
+    "purchase",
+    ("purchase.order", "purchase.order", "name"),
+    ("purchase.request", "purchase.request", "name"),
+    ("purchase.requisition", "purchase.requisition", "name"),
+);
+
 /// Approval levels: `one_step` or `two_step` (S1).
 pub const APPROVAL_SETTING: &str = "purchase.po_double_validation";
 /// The order total from which a manager approves, in the company currency (S2).
@@ -78,6 +85,14 @@ fn setup_links() -> Result<Vec<PanelItemDecl>> {
             30,
         ),
         (
+            "Orders",
+            "purchase.document_numbering",
+            "Document numbering",
+            "base.technical_sequences_menu",
+            "base.group_system",
+            10,
+        ),
+        (
             "Vendor bills",
             "purchase.bill_payment_terms",
             "Payment terms",
@@ -97,12 +112,20 @@ fn setup_links() -> Result<Vec<PanelItemDecl>> {
     .collect()
 }
 
-const GROUP_TOGGLES: &[(&str, &str, &str, &str)] = &[(
-    "purchase.group_warning_purchase",
-    "Warnings",
-    "Orders",
-    crate::WARNING_GROUP,
-)];
+const GROUP_TOGGLES: &[(&str, &str, &str, &str)] = &[
+    (
+        "purchase.group_warning_purchase",
+        "Warnings",
+        "Orders",
+        crate::WARNING_GROUP,
+    ),
+    (
+        "purchase.group_uom",
+        "Multiple measurement units",
+        "Products",
+        "uom.group_uom",
+    ),
+];
 
 fn group_toggles() -> Result<Vec<PanelItemDecl>> {
     GROUP_TOGGLES
@@ -117,6 +140,12 @@ fn group_toggles() -> Result<Vec<PanelItemDecl>> {
 }
 
 const MODULES: &[(&str, &str, &str, &str)] = &[
+    (
+        "purchase.module_approvals",
+        "Enable approvals",
+        "Orders",
+        "purchase_approvals",
+    ),
     (
         "purchase.module_three_way_match",
         "Three-way bill matching",
@@ -524,6 +553,11 @@ mod tests {
                 ("Products", "product.menu_product_product", USER_GROUP),
                 ("Products", "uom.menu_uom_form_action", "base.group_system"),
                 (
+                    "Orders",
+                    "base.technical_sequences_menu",
+                    "base.group_system"
+                ),
+                (
                     "Vendor bills",
                     "account.menu_action_payment_term",
                     "account.group_account_readonly"
@@ -536,7 +570,7 @@ mod tests {
     fn module_toggles_declare_existing_addons_for_administrators() {
         use erp_sdk::settings::PanelItemKind;
         let items = panel_items().unwrap();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 10);
         let mut keys = std::collections::BTreeSet::new();
         for item in &items {
             assert!(keys.insert(item.key()), "duplicate key {}", item.key());
@@ -558,15 +592,26 @@ mod tests {
             .collect();
         assert_eq!(
             group_items,
-            [(
-                "purchase.group_warning_purchase",
-                "Orders",
-                "Warnings",
-                crate::WARNING_GROUP,
-                vec!["base.group_system".to_string()],
-                None,
-                100,
-            )]
+            [
+                (
+                    "purchase.group_warning_purchase",
+                    "Orders",
+                    "Warnings",
+                    crate::WARNING_GROUP,
+                    vec!["base.group_system".to_string()],
+                    None,
+                    100,
+                ),
+                (
+                    "purchase.group_uom",
+                    "Products",
+                    "Multiple measurement units",
+                    "uom.group_uom",
+                    vec!["base.group_system".to_string()],
+                    None,
+                    100,
+                )
+            ]
         );
         let toggles: Vec<_> = items
             .iter()
@@ -586,6 +631,15 @@ mod tests {
         assert_eq!(
             toggles,
             [
+                (
+                    "purchase.module_approvals",
+                    "Orders",
+                    "Enable approvals",
+                    "purchase_approvals",
+                    vec!["base.group_system".to_string()],
+                    None,
+                    200,
+                ),
                 (
                     "purchase.module_three_way_match",
                     "Invoicing",

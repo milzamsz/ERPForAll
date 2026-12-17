@@ -26,7 +26,7 @@ applications. The initial database includes the web client, Contacts and demo da
 The installer on `main` accepts `--modules` and `--without-demo`. For example, install a clean Contacts, CRM and Email Marketing workspace with Map and Period Grid on its own port.
 
 ```sh
-scripts/install.sh --docker --tag 1.0.0 --without-demo \
+scripts/install.sh --docker --tag 1.1.0 --without-demo \
   --modules web,contacts,crm,mass_mailing,web_map,web_grid \
   --state-dir "$HOME/.erpforall/campaigns" --port 8072
 ```
@@ -38,13 +38,13 @@ The script saves `modules` and `data-mode` alongside the other settings. A retry
 ## Pin the image and PostgreSQL version
 
 The default application image is the public
-`ghcr.io/indoerp/erpforall:1.0.0` for **Linux amd64**. Other architectures need
+`ghcr.io/indoerp/erpforall:1.1.0` for **Linux amd64**. Other architectures need
 Docker's amd64 emulation. A fresh installation resolves the tag once and saves
 the registry digest. Supply a GHCR tag (without the Git tag's leading `v`)
 or a full image reference to select a specific release:
 
 ```sh
-scripts/install.sh --docker --tag 1.0.0 --port 8070 --state-dir "$HOME/.erpforall/v1"
+scripts/install.sh --docker --tag 1.1.0 --port 8070 --state-dir "$HOME/.erpforall/v1"
 ```
 
 For a digest pin use `--image ghcr.io/indoerp/erpforall@sha256:<digest>`.
@@ -56,7 +56,7 @@ major (18 or later) for a new installation, pass its number independently of
 the ERP tag or digest:
 
 ```sh
-scripts/install.sh --docker --pg-version 19 --tag 1.0.0 --state-dir "$HOME/.erpforall/pg19" --port 8071
+scripts/install.sh --docker --pg-version 19 --tag 1.1.0 --state-dir "$HOME/.erpforall/pg19" --port 8071
 ```
 
 On startup the installer checks the major reported by the database. A rerun

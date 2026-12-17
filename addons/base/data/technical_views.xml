@@ -170,12 +170,41 @@
   <record id="technical_sequence_list" model="ir.ui.view">
     <field name="name">ir.sequence.technical.list</field>
     <field name="model">ir.sequence</field>
-    <field name="arch" type="xml"><list><field name="name"/><field name="code"/><field name="prefix"/><field name="padding"/><field name="number_next"/><field name="implementation"/><field name="active"/></list></field>
+    <field name="arch" type="xml"><list delete="0"><field name="name"/><field name="code"/><field name="company_id"/><field name="prefix"/><field name="suffix"/><field name="padding"/><field name="implementation"/><field name="active"/></list></field>
   </record>
   <record id="technical_sequence_form" model="ir.ui.view">
     <field name="name">ir.sequence.technical.form</field>
     <field name="model">ir.sequence</field>
-    <field name="arch" type="xml"><form record_mode="record"><field name="name"/><field name="code"/><field name="implementation"/><field name="prefix"/><field name="suffix"/><field name="padding"/><field name="number_next"/><field name="number_increment"/><field name="company_id"/><field name="use_date_range"/><field name="active"/></form></field>
+    <field name="arch" type="xml">
+      <form record_mode="record" delete="0">
+        <sheet>
+          <field name="id" invisible="1"/>
+          <div class="oe_title"><h1><field name="name" placeholder="Purchase orders"/></h1></div>
+          <group>
+            <group string="Document numbering">
+              <field name="code" readonly="id" placeholder="purchase.order"/>
+              <field name="company_id" readonly="id" placeholder="All companies"/>
+              <field name="active"/>
+              <field name="implementation" readonly="implementation == 'no_gap'" force_save="1"/>
+              <field name="wait_mode" invisible="implementation != 'no_gap'"/>
+            </group>
+            <group string="Format">
+              <field name="prefix" placeholder="PO/"/>
+              <field name="suffix" placeholder="Optional suffix"/>
+              <field name="padding"/>
+              <field name="number_increment" readonly="implementation == 'standard'"/>
+              <field name="number_next" invisible="implementation == 'standard'"/>
+              <field name="preview" readonly="1"/>
+            </group>
+          </group>
+          <group string="Date ranges">
+            <field name="use_date_range" readonly="implementation == 'standard'"/>
+            <field name="range_period" invisible="not use_date_range" readonly="implementation == 'standard'"/>
+          </group>
+          <field name="date_range_ids" nolabel="1" invisible="not use_date_range" readonly="implementation == 'standard'"/>
+        </sheet>
+      </form>
+    </field>
   </record>
   <record id="technical_sequence_search" model="ir.ui.view">
     <field name="name">ir.sequence.technical.search</field>
@@ -208,12 +237,15 @@
   <record id="technical_seq_range_list" model="ir.ui.view">
     <field name="name">ir.sequence.date_range.technical.list</field>
     <field name="model">ir.sequence.date_range</field>
-    <field name="arch" type="xml"><list><field name="sequence_id"/><field name="date_from"/><field name="date_to"/><field name="number_next"/></list></field>
+    <field name="arch" type="xml"><list delete="0"><field name="sequence_id"/><field name="date_from"/><field name="date_to"/><field name="number_next"/></list></field>
   </record>
   <record id="technical_seq_range_form" model="ir.ui.view">
     <field name="name">ir.sequence.date_range.technical.form</field>
     <field name="model">ir.sequence.date_range</field>
-    <field name="arch" type="xml"><form record_mode="record"><field name="sequence_id"/><field name="date_from"/><field name="date_to"/><field name="number_next"/></form></field>
+    <field name="arch" type="xml"><form record_mode="record" delete="0">
+      <group><field name="id" invisible="1"/><field name="sequence_id" readonly="id"/>
+        <field name="date_from" readonly="id"/><field name="date_to" readonly="id"/><field name="number_next"/></group>
+    </form></field>
   </record>
   <record id="technical_seq_range_search" model="ir.ui.view">
     <field name="name">ir.sequence.date_range.technical.search</field>

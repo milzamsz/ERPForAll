@@ -38,7 +38,7 @@ fn a_reviewed_change_finishes_in_the_requesters_browser() {
             f.native.port,
             &f.native.cookies,
             "/erp/module/install",
-            r#"{"modules":["approvals"]}"#,
+            r#"{"modules":["purchase_approvals"]}"#,
         ));
         let workflows = f.xmlid("approvals", "configuration_action");
         let unauthorized = f.rpc(
@@ -91,11 +91,50 @@ fn a_reviewed_change_finishes_in_the_requesters_browser() {
             }),
         ));
 
+        // A purchasing manager can cover the sole stage. Confirmation still runs as
+        // that manager in the web client and leaves an auditable skip, never a signature.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let item: i64 = runtime
+            .block_on(f.native.client.query_one(
+                "SELECT id FROM product_product WHERE product_tmpl_id=$1",
+                &[&product],
+            ))
+            .unwrap()
+            .get(0);
+        let vendor = success(&f.rpc(
+            Subject::Admin,
+            "res.partner",
+            "create",
+            json!({"vals_list":[{"name":"Contoh Supplies"}]}),
+        ))[0]
+            .as_i64()
+            .unwrap();
+        let order = success(&f.rpc(
+            Subject::Admin,
+            "purchase.order",
+            "create",
+            json!({"vals_list":[{"partner_id":vendor,"company_id":reviewer.company,
+               "order_line":[[0,0,{"product_id":item,"product_qty":2,"price_unit":25}]]}]}),
+        ))[0]
+            .as_i64()
+            .unwrap();
+        success(&f.rpc(Subject::Admin,"ir.approval.policy","erp_publish_workflow",json!({
+            "workflow":{"name":"Purchase authority","active":true,"company_id":reviewer.company,
+            "effect":"write","principal_kind":"user","model":"purchase.order","method":"button_confirm",
+            "review_mode":"workflow","requester_authority":"own",
+            "review_steps":[{"name":"Purchasing","group_ids":[f.xmlid("purchase","group_purchase_manager")],"user_ids":[]}]}
+        })));
+
         let mut browser = Command::new("bash").current_dir(root)
             .args(["-ec", "toolchain_env=$(scripts/web-toolchain.sh env); eval \"$toolchain_env\"; exec node web/scripts/browser-approval.mjs"])
             .stdin(Stdio::piped()).spawn().unwrap();
         let input = json!({"origin":format!("http://127.0.0.1:{}", f.native.port),
             "requester":sender.login, "reviewer":reviewer.login,
+            "purchaseAction":f.xmlid("purchase","purchase_form_action"),
+            "purchaseMenu":f.xmlid("purchase","menu_purchase_form_action"),"order":order,
             "configurationAction":f.xmlid("approvals","workflows_window"),
             "legacyConfigurationAction":workflows,
             "legacyRequestAction":f.xmlid("approvals","requests_action"),
@@ -113,6 +152,15 @@ fn a_reviewed_change_finishes_in_the_requesters_browser() {
             browser.wait().unwrap().success(),
             "compiled approval flow failed"
         );
+        let receipt=runtime.block_on(f.native.client.query_one(
+            "SELECT po.state,r.state,r.requester_id,r.skipped_steps ? '1',
+                NOT EXISTS(SELECT FROM ir_approval_decision d WHERE d.request_id=r.id)
+             FROM purchase_order po JOIN ir_approval_request r ON r.target_model='purchase.order' AND r.document_id=po.id
+             WHERE po.id=$1",&[&order])).unwrap();
+        assert_eq!(receipt.get::<_, &str>(0), "purchase");
+        assert_eq!(receipt.get::<_, &str>(1), "executed");
+        assert_eq!(receipt.get::<_, i64>(2), reviewer.id);
+        assert!(receipt.get::<_, bool>(3) && receipt.get::<_, bool>(4));
         let saved = success(&f.rpc(
             Subject::Admin,
             "res.users",

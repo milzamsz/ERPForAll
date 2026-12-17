@@ -3,10 +3,27 @@
   <record id="weekly" model="ir.actions.client"><field name="name">My Timesheet</field><field name="tag">hr_timesheet.weekly</field></record>
   <record id="week_list" model="ir.ui.view"><field name="name">hr.timesheet.week.list</field><field name="model">hr.timesheet.week</field>
     <field name="arch" type="xml"><list string="Weekly timesheets" create="0"><field name="week_start"/><field name="employee_id"/><field name="state"/><field name="company_id"/></list></field></record>
-  <record id="week_form" model="ir.ui.view"><field name="name">hr.timesheet.week.form</field><field name="model">hr.timesheet.week</field>
-    <field name="arch" type="xml"><form string="Weekly timesheet" create="0" edit="0"><header><button name="action_review" type="object" string="Open week" class="oe_highlight"/><field name="state" widget="statusbar"/></header>
-      <sheet><group><field name="employee_id"/><field name="week_start"/><field name="reason"/></group><notebook><page string="Time entries" name="entries"><field name="entry_ids"/></page>
-      <page string="Review history" name="reviews"><field name="review_ids"/></page></notebook></sheet></form></field></record>
+  <record id="week_form" model="ir.ui.view">
+    <field name="name">hr.timesheet.week.form</field>
+    <field name="model">hr.timesheet.week</field>
+    <field name="arch" type="xml">
+      <form string="Weekly timesheet" create="0" edit="0">
+        <header>
+          <button name="action_review" type="object" string="Open week" class="oe_highlight"/>
+          <button name="action_approval_history" type="object" string="Approval history" invisible="not approval_visible"/>
+          <field name="state" widget="statusbar"/>
+        </header>
+        <sheet>
+          <field name="approval_visible" invisible="1"/>
+          <group><field name="employee_id"/><field name="week_start"/><field name="reason"/></group>
+          <notebook>
+            <page string="Time entries" name="entries"><field name="entry_ids"/></page>
+            <page string="Review history" name="reviews"><field name="review_ids"/></page>
+          </notebook>
+        </sheet>
+      </form>
+    </field>
+  </record>
   <record id="hr_timesheet_week_pivot" model="ir.ui.view">
     <field name="name">hr.timesheet.week.pivot</field>
     <field name="model">hr.timesheet.week</field>
@@ -28,7 +45,7 @@
     </field>
   </record>
   <record id="week_action" model="ir.actions.act_window"><field name="name">Weekly Timesheets</field><field name="res_model">hr.timesheet.week</field><field name="view_mode">list,form,pivot,graph</field></record>
-  <record id="review_action" model="ir.actions.act_window"><field name="name">Awaiting My Approval</field><field name="res_model">hr.timesheet.week</field><field name="view_mode">list,form</field><field name="domain">[('state','=','submitted'),('employee_id.parent_id.user_id','=',uid)]</field></record>
+  <record id="review_action" model="ir.actions.act_window"><field name="name">Awaiting My Approval</field><field name="res_model">hr.timesheet.week</field><field name="view_mode">list,form</field><field name="domain">[('state','=','submitted'),('employee_id.user_id','!=',uid),'|',('pending_reviewer_id','=',uid),'&amp;',('pending_reviewer_id','=',False),('employee_id.parent_id.user_id','=',uid)]</field></record>
   <record id="entry_list" model="ir.ui.view"><field name="name">hr.timesheet.entry.list</field><field name="model">hr.timesheet.entry</field>
     <field name="arch" type="xml"><list string="Time entries" create="0"><field name="work_date"/><field name="employee_id"/><field name="project_id"/><field name="task_id"/><field name="name"/><field name="minutes"/><field name="billable"/><field name="state"/></list></field></record>
   <record id="entry_form" model="ir.ui.view"><field name="name">hr.timesheet.entry.form</field><field name="model">hr.timesheet.entry</field>

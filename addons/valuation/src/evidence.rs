@@ -93,9 +93,10 @@ impl StockEvidence {
         out: &mut Assign<'_, Voucher>,
     ) -> Result<()> {
         let ids = this.as_records().ids();
-        let visible = tx
-            .has_group(this.env(), "account.group_account_readonly")
-            .await?;
+        let visible = !ids.is_empty()
+            && tx
+                .has_group(this.env(), "account.group_account_readonly")
+                .await?;
         for (model, key, field) in [
             (
                 "stock.cost.distribution",
@@ -118,8 +119,13 @@ impl StockEvidence {
             } else {
                 BTreeMap::new()
             };
-            for (i, id) in ids.iter().enumerate() {
-                out.set(i, field, map.get(id).copied().unwrap_or_default())?;
+            // ids() skips new rows without an origin. Assignment indices never skip a row.
+            for (i, id) in this.as_records().rec_ids().iter().enumerate() {
+                let count = id
+                    .as_real()
+                    .or(id.origin())
+                    .and_then(|key| map.get(&key.get()));
+                out.set(i, field, count.copied().unwrap_or_default())?;
             }
         }
         Ok(())

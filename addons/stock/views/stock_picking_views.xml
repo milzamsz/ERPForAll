@@ -93,15 +93,13 @@
               <field name="return_id" readonly="1" invisible="not return_id"/>
             </group>
           </group>
+          <!-- Open transfers expose the same move-line editor above demand. -->
+          <field name="move_line_ids" string="Detailed Operations" invisible="state == 'draft'" readonly="state in ('draft', 'done', 'cancel')"/>
           <notebook>
             <!-- Products are added while the transfer is a draft, through the move list and form below; the
                  server gives each new move the transfer's company, locations and operation type. -->
             <page name="operations" string="Operations">
               <field name="move_ids" readonly="state != 'draft'"/>
-            </page>
-            <!-- the done quantity of an open transfer is set on its lines; done work is fixed -->
-            <page name="detailed_operations" string="Detailed Operations">
-              <field name="move_line_ids" readonly="state in ('draft', 'done', 'cancel')"/>
             </page>
             <page name="extra" string="Additional Info">
               <group>

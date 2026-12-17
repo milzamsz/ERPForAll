@@ -271,6 +271,12 @@ impl SaleOrder {
             if let Some(refusal) = refusal {
                 return Err(Error::validation(refusal));
             }
+            if !records
+                .call::<_, bool>(tx, "_confirmation_review_ready", ())
+                .await?
+            {
+                return Ok(());
+            }
             crate::bundle::seal(tx, records).await?;
             let values: Vals<SaleOrder> =
                 records.call(tx, "_prepare_confirmation_values", ()).await?;
@@ -359,6 +365,16 @@ impl SaleOrder {
             return Ok(());
         }
         locked.write_base(tx, lock_value(false)).await
+    }
+
+    /// Optional review happens after the state check, before sealing bundles or creating
+    /// any commitments, deliveries or invoices. All confirmation entry points use this hook.
+    #[method]
+    async fn _confirmation_review_ready(
+        _this: &RecordSet<SaleOrder>,
+        _tx: &mut Transaction,
+    ) -> Result<bool> {
+        Ok(true)
     }
 
     /// The first refusal of a confirmation, or `None`: in the base, an order that is neither a

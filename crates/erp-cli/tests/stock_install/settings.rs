@@ -875,6 +875,11 @@ fn inventory_settings_isolate_companies_and_describe_deferred_features() {
                 "menu_stock_operations_replenishment",
             ),
             ("stock.lot_user_access", "base", "settings_users_menu"),
+            (
+                "stock.document_numbering",
+                "base",
+                "technical_sequences_menu",
+            ),
         ] {
             let item = json["items"]
                 .as_array()

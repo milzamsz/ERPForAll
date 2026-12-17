@@ -158,7 +158,20 @@ pub(crate) async fn fill_create_taxes(
     let Some(company) = id_cell(vals.get("company_id"), "company_id")? else {
         return Ok(());
     };
+    let partner = match vals.get("partner_id") {
+        Some(cell) => id_cell(Some(cell), "partner_id")?,
+        None => match env.context().get("default_partner_id") {
+            None | Some(Value::False | Value::Bool(false)) => None,
+            Some(Value::Int(id)) if id > 0 => Some(id),
+            _ => {
+                return Err(Error::validation(
+                    "default_partner_id must be a partner id or false.",
+                ));
+            }
+        },
+    };
     let context = TaxContext {
+        partner,
         company,
         sale: is_sale(&kind),
     };
@@ -324,6 +337,7 @@ async fn invoice_journal(
 /// What decides the default taxes of a line: the entry's company and whether it is a sale
 /// document (customer taxes) or a purchase document (vendor taxes).
 pub(crate) struct TaxContext {
+    partner: Option<i64>,
     company: i64,
     sale: bool,
 }
@@ -379,7 +393,17 @@ async fn write_tax_context(
     let (Some(kind), [company]) = (types.first(), companies.as_slice()) else {
         return Err(Error::user("Change the lines of one invoice at a time."));
     };
+    let partner = if vals.contains("partner_id") {
+        id_cell(vals.get("partner_id"), "partner_id")?
+    } else {
+        let partners = records.cells(tx, "partner_id").await?;
+        if partners.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err(Error::user("Change the lines of one invoice at a time."));
+        }
+        id_cell(partners.first(), "partner_id")?
+    };
     Ok(TaxContext {
+        partner,
         company: *company,
         sale: is_sale(kind),
     })
@@ -406,20 +430,26 @@ pub(crate) async fn line_tax_context(
     let moves = lines.env().records("account.move")?.browse_ids(ids);
     let kinds = moves.cells(tx, "move_type").await?;
     let companies = moves.cells(tx, "company_id").await?;
-    let mut found: Vec<(i64, bool)> = Vec::new();
-    for (kind, company) in kinds.iter().zip(&companies) {
+    let partners = moves.cells(tx, "partner_id").await?;
+    let mut found = Vec::new();
+    for ((kind, company), partner) in kinds.iter().zip(&companies).zip(&partners) {
         let Some(kind) = text_of(Some(kind)).filter(|k| is_invoice(k)) else {
             continue;
         };
         let company = id_cell(Some(company), "company_id")?
             .ok_or_else(|| Error::invariant("an invoice has no company"))?;
-        found.push((company, is_sale(&kind)));
+        found.push((
+            company,
+            is_sale(&kind),
+            id_cell(Some(partner), "partner_id")?,
+        ));
     }
     found.sort_unstable();
     found.dedup();
     match found.as_slice() {
         [] => Ok(None),
-        [(company, sale)] => Ok(Some(TaxContext {
+        [(company, sale, partner)] => Ok(Some(TaxContext {
+            partner: *partner,
             company: *company,
             sale: *sale,
         })),
@@ -432,8 +462,7 @@ pub(crate) async fn line_tax_context(
 /// A line that names a product and gives no `tax_ids` takes the product's taxes of the entry's
 /// company: a new line, and an existing line whose product is changed (the
 /// former product's taxes would not fit). A given set, the empty one included, is kept as given;
-/// a line without a product takes none. Shortcut: no fiscal position mapping, because an invoice
-/// has no fiscal position field yet.
+/// a line without a product takes none. Product defaults follow the partner's fiscal position.
 async fn fill_taxes(
     tx: &mut Transaction,
     env: &Env,
@@ -479,41 +508,8 @@ pub(crate) async fn fill_line_taxes(
         return Ok(());
     };
     let company_env = env.with_company(context.company)?;
-    let field = if context.sale {
-        "taxes_id"
-    } else {
-        "supplier_taxes_id"
-    };
-    let proposed: Vec<i64> = match company_env
-        .records("product.product")?
-        .browse([product])?
-        .cell(tx, field)
-        .await?
-    {
-        Cell::Ids(ids) => ids
-            .iter()
-            .filter_map(|id| id.as_real().map(|id| id.get()))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let taxes: Vec<RecId> = if proposed.is_empty() {
-        Vec::new()
-    } else {
-        company_env
-            .records("account.tax")?
-            .search(
-                tx,
-                &Domain::and([
-                    Domain::condition("id", Operator::In, proposed)?,
-                    Domain::condition("company_id", Operator::ParentOf, context.company)?,
-                ]),
-            )
-            .await?
-            .ids()
-            .into_iter()
-            .filter_map(RecId::from_real)
-            .collect()
-    };
+    let product = company_env.records("product.product")?.browse([product])?;
+    let taxes = crate::fpos::product_taxes(tx, &product, context.sale, context.partner).await?;
     line.insert_commands("tax_ids".into(), vec![Command::Set(taxes)]);
     Ok(())
 }

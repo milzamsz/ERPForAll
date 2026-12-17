@@ -3,6 +3,26 @@ use erp_sdk::prelude::*;
 
 #[model(name="hr.timesheet.week", description="Weekly Timesheet",order="week_start desc, employee_id", company_access=direct(field="company_id", branch="exact", empty="deny"),constraints=[("_employee_week","UNIQUE(employee_id,week_start)","An employee already has a timesheet for this week.")])]
 pub struct Week {
+    #[field(
+        boolean,
+        compute = "_approval_visible",
+        compute_sudo = false,
+        copy = false,
+        readonly
+    )]
+    pub approval_visible: bool,
+    /// Searchable on submitted weeks without granting access to HR configuration.
+    /// Decisions always resolve the current reviewer from the employee.
+    #[field(
+        many2one,
+        comodel = "res.users",
+        readonly,
+        copy = false,
+        ondelete = "restrict",
+        index = true,
+        string = "Pending reviewer"
+    )]
+    pub pending_reviewer_id: Option<RecId>,
     #[field(char, required, string = "Week")]
     pub name: Option<Arc<str>>,
     #[field(date, required, index = true, string = "Week beginning")]

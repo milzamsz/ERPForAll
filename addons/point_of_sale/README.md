@@ -40,6 +40,14 @@ When demo data is enabled, the two example IDR registers are in Jakarta and Band
 3. Select **Open Shift** while connected. If you already have a shift open, choose **Resume Shift**. If the register is occupied or no shift is assigned to you, ask the manager to check the schedule.
 4. At closing, compare the counted cash with the expected amount and inspect the variance on **Dashboard**. [Example closing screen](../../docs/showcase/current/pos-close.jpg).
 
+## Review late receipts
+
+When a register sends an offline sale after its shift closes, the receipt stays under **Late Receipts**. It affects neither stock nor sales until a Retail Manager reconciles it to an open shift on the original register.
+
+To use the shared inbox, enable **Late point-of-sale receipts** for the company in Settings. Assign a Retail Manager other than the submitter. New late receipts then appear in **My approvals**. Approving there uses the same open shift offered by **Accept late receipt**. If no shift is open or the original quote cannot be reproduced, the review remains pending.
+
+Declining preserves the receipt and its evidence. The original cashier or a manager can use **Resubmit for review** after investigating. **Approval history** shows the decisions. Retrying a settled receipt returns the original result.
+
 ## JSON-2 v1
 
 Use the existing authenticated `POST /json/2/{model}/{method}` route with the caller's selected company. Record methods take `ids: [id]`. Use the framework's UUID `Idempotency-Key` header for a retried write. In addition, each register receipt has a stable business key scoped to its originating shift.

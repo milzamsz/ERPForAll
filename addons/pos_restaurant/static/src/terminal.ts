@@ -405,7 +405,7 @@ export async function restaurantTerminal(
       return;
     }
     const paramSession = readOptionalParamId(env.action.params, "session_id");
-    decorate = await printLayouts()?.receipt(env.rpc, register.company_id[0]).catch(() => {
+    decorate = await printLayouts()?.receipt(env.rpc, register.company_id[0], env.editorLocale.lang).catch(() => {
       env.notice(t("Custom receipt unavailable. Using the standard layout."));
       return undefined;
     });

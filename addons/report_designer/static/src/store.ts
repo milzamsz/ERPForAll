@@ -271,7 +271,7 @@ export class LayoutStore {
     return data;
   }
 }
-export async function reports(rpc: RpcClient, company: number, model: string): Promise<LayoutPrint[]> {
+export async function reports(rpc: RpcClient, company: number, model: string, locale: string): Promise<LayoutPrint[]> {
   if (model === "pos.receipt") return [];
   const store = new LayoutStore(rpc, company);
   const published = await store.list(model);
@@ -282,11 +282,11 @@ export async function reports(rpc: RpcClient, company: number, model: string): P
       const current = (await store.list(model)).find((item) => key(item) === key(r));
       if (!current) throw new Error("The designer has withdrawn this layout.");
       const doc = await store.open(current);
-      preview(doc.name, doc.layout, await store.records(doc, ids));
+      preview(doc.name, doc.layout, await store.records(doc, ids), locale);
     },
   }));
 }
-export async function receipt(rpc: RpcClient, company: number): Promise<ReceiptDecorator | undefined> {
+export async function receipt(rpc: RpcClient, company: number, locale: string): Promise<ReceiptDecorator | undefined> {
   const store = new LayoutStore(rpc, company);
   const published = await store.list("pos.receipt");
   if (!published.length) return undefined;
@@ -295,7 +295,7 @@ export async function receipt(rpc: RpcClient, company: number): Promise<ReceiptD
     const doc = designs.find((d) => Number(d.layout.paper) === width);
     if (doc) {
       try {
-        decorateReceipt(doc.layout, paper, data);
+        decorateReceipt(doc.layout, paper, data, locale);
       } catch {
         paper.dataset["layoutFallback"] = "true";
       } // Never lose the native receipt to a failed decoration.

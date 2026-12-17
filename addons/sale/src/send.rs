@@ -462,6 +462,12 @@ pub(super) async fn sign_locked_order(
     order.write_base(tx, vals).await?;
 
     let _: () = order.call(tx, "action_confirm", ()).await?;
+    if order.cell(tx, "state").await? != Cell::Str("sale".into()) {
+        // The caller's savepoint also removes this attempted signature.
+        return Err(Error::user(
+            "Use Confirm to submit the quotation for internal review before signing.",
+        ));
+    }
     let pay_note = pay_ref
         .filter(|s| !s.trim().is_empty())
         .map(|r| format!(" (Payment ref: {r})"))

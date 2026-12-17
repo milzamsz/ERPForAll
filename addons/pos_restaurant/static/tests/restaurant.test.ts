@@ -1,6 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { afterEach, expect, test, vi } from "vitest";
-import { type ClientActionEnvironment } from "@erpforall/client";
+import { registerPrintLayouts, type ClientActionEnvironment } from "@erpforall/client";
 import { RpcClient } from "../../../web/static/src/client/transport.js";
 import { MockDeviceBridge } from "../../../point_of_sale/static/src/devices.js";
 import {
@@ -13,6 +13,15 @@ import { restaurantTerminal } from "../src/terminal.js";
 
 afterEach(() => {
   document.body.replaceChildren();
+});
+
+// A print layout provider that only records the arguments the terminal hands it: the receipt decorator stays
+// undefined, so every path in this file behaves exactly as without a provider (QA wiring check, not behaviour).
+const receiptCalls: unknown[][] = [];
+registerPrintLayouts({
+  source: "qa-locale-probe",
+  reports: async () => [],
+  receipt: (...args: unknown[]) => { receiptCalls.push(args); return Promise.resolve(undefined); },
 });
 
 test.each(["IDR", "USD"])("Restaurant %s full lifecycle: table open, revision conflict recovery, send course, KDS ready/served, split bills & checkout", async (currency) => {
@@ -215,6 +224,12 @@ test.each(["IDR", "USD"])("Restaurant %s full lifecycle: table open, revision co
     expect(destination).toMatchObject({ tag: "pos_restaurant.terminal", params: { config_id: 7 } });
     handle.dispose(); handle = await mount(destination.params);
   }
+  // Wiring: bootstrap() hands the environment's application language (not the browser's) to the custom-receipt
+  // provider, next to the company of the register. Runs in both currencies; fails if forwarding is dropped.
+  await flush();
+  const receiptCall = receiptCalls.at(-1)!;
+  expect(receiptCall[1]).toBe(10);
+  expect(receiptCall[2]).toBe("en_US");
   // A failed refresh retains the last board and offers recovery without reloading the app.
   boardOffline = true;
   document.dispatchEvent(new Event("visibilitychange"));

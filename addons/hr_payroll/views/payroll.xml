@@ -11,10 +11,12 @@
         <header>
           <button name="action_compute" type="object" string="Compute payslips" class="btn-primary" invisible="state != 'draft'"/>
           <button name="action_approve" type="object" string="Approve payroll" class="btn-primary" groups="hr_payroll.group_payroll_manager" invisible="state != 'computed'"/>
+          <button name="action_approval_history" type="object" string="Approval history" invisible="not approval_visible"/>
           <button name="action_reset" type="object" string="Return to draft" invisible="state != 'computed'"/>
           <field name="state" widget="statusbar"/>
         </header>
         <sheet>
+          <field name="approval_visible" invisible="1"/>
           <group><field name="id" invisible="1"/><field name="name" readonly="state != 'draft'"/><field name="company_id" readonly="id"/><field name="kind" readonly="state != 'draft'"/><field name="structure_id" readonly="state != 'draft'"/><field name="date_from" readonly="state != 'draft'"/><field name="date_to" readonly="state != 'draft'"/><field name="approved_by" readonly="1" invisible="state != 'approved'"/></group>
           <notebook>
             <page string="Payslips"><field name="slip_ids" readonly="1" context="{'list_view_ref':'hr_payroll.slip_ids_sublist'}"/></page>
