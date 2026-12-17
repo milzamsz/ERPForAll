@@ -1289,6 +1289,17 @@ async fn aged_partners() {
     bill_books::try_call(&both, &mut tx, "reconcile")
         .await
         .unwrap();
+    // The signed balances net to 350,000 even without reconciliation. Check each allocation.
+    assert_eq!(
+        rec_items.cell(&mut tx, "amount_residual").await.unwrap(),
+        Cell::Decimal(dec("350000")),
+        "invoice residual"
+    );
+    assert_eq!(
+        pay_items.cell(&mut tx, "amount_residual").await.unwrap(),
+        Cell::Decimal(Decimal::ZERO),
+        "payment residual"
+    );
     // Up to today the ledger holds the 600,000 invoice and the 250,000 payment; the invoice
     // dated tomorrow is outside the cut-off.
     assert_eq!(
@@ -1302,25 +1313,31 @@ async fn aged_partners() {
     tx.commit().await.unwrap();
     drop(tx);
 
-    let mut tx = w.orm.begin(w.reader).await.unwrap();
+    let context = Context::new().with("tz", Value::str(w.tz));
+    let mut tx = w.orm.begin_with(w.reader, context).await.unwrap();
     // The report is current-only: the as-of date is today, passed explicitly, and a past date is
     // refused by name rather than answered with today's residuals.
     let as_of = json!({"date": {"mode": "single", "preset": "today", "to": iso(w.today)}});
-    let opts = options_for(&mut tx, w.ar_report, w.company, as_of.clone()).await;
+    let mut opts = options_for(&mut tx, w.ar_report, w.company, as_of.clone()).await;
     assert_eq!(
         opts["date"]["to"],
         iso(w.today).as_str(),
         "the resolved as-of date"
     );
+    opts["unfold_all"] = json!(true);
+    let details = rows(&lines(&mut tx, &opts).await);
+    let total = column(&opts, "total");
+    let invoice_row = group_row(&details, "id", "account.move.line", rec_items.ids()[0]);
+    let payment_row = group_row(&details, "id", "account.move.line", pay_items.ids()[0]);
+    assert_eq!(amount(&invoice_row, total), dec("350000"), "aged invoice");
+    assert_eq!(amount(&payment_row, total), Decimal::ZERO, "aged payment");
+
+    // Keep the accepted Today preset and change only the cutoff.
+    opts["date"]["to"] = json!(iso(day(w.today, -1)));
     let env = tx.env();
-    let past = runtime::report_lines(
-        &env,
-        &mut tx,
-        &json!({"report": w.ar_report, "companies": [w.company],
-                "date": {"preset": "custom", "to": iso(day(w.today, -1))}}),
-    )
-    .await
-    .unwrap_err();
+    let past = runtime::report_lines(&env, &mut tx, &opts)
+        .await
+        .unwrap_err();
     assert_eq!(past.kind(), ErrorKind::Validation, "{past:?}");
     assert!(
         past.message().contains("reads current stock or balances"),
