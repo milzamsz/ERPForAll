@@ -1164,6 +1164,15 @@ async fn own_company_body() {
             &format!("{role}: confirmation of an own payment"),
             MARK_B,
         );
+        assert_eq!(
+            w.text_of(&format!(
+                "SELECT state::text FROM account_payment WHERE id = {}",
+                w.a_pays[2]
+            ))
+            .await,
+            "draft",
+            "{role}: refused confirmation changed the payment"
+        );
         let r = w
             .rpc(
                 uid,
@@ -1291,10 +1300,25 @@ async fn own_company_body() {
                 "SELECT journal_id::int8 FROM account_sequence_chain WHERE id = {chain}"
             ))
             .await;
+        let never = format!(
+            "SELECT count(*)::int8 FROM account_sequence_chain WHERE journal_id = {journal} \
+             AND company_id = {} AND kind = 'document' AND period_key = 'never'",
+            w.a
+        );
+        assert_eq!(
+            w.scalar(&never).await,
+            0,
+            "{role}: a number chain exists before the create"
+        );
         let r = w
             .rpc(uid, "account.sequence.chain/create", json!({"vals_list": [{"journal_id": journal, "kind": "document", "period_key": "never", "company_id": w.a, "next_number": 1}]}))
             .await;
         refused(&r, &format!("{role}: create of a number chain"), MARK_B);
+        assert_eq!(
+            w.scalar(&never).await,
+            0,
+            "{role}: refused create left a number chain"
+        );
     }
     assert_eq!(
         w.scalar(&format!(
@@ -1893,6 +1917,19 @@ async fn attachment_body() {
             )
             .await;
         refused(&r, &format!("{role}: rename"), secret);
+        let original = if file == mine {
+            "own-invoice.txt"
+        } else {
+            "other-invoice.txt"
+        };
+        assert_eq!(
+            w.text_of(&format!(
+                "SELECT name::text FROM ir_attachment WHERE id = {file}"
+            ))
+            .await,
+            original,
+            "{role}: refused rename changed the attachment name"
+        );
         let r = w
             .rpc(uid, "ir.attachment/unlink", json!({"ids": [file]}))
             .await;
