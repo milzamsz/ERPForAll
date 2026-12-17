@@ -14,12 +14,11 @@
 //!   connections, and an unkeyed double post is refused;
 //! - attachments of finance documents and the invoice print follow the document's company.
 //!
-//! Role classes: the AR user, the accountant and the finance manager hold
-//! `account.group_account_user` or `account.group_account_manager`; the read-only and auditor
-//! classes hold `account.group_account_readonly`, the auditor also `base.group_auditor`; the
-//! sales, purchase and warehouse classes are modelled as internal users with no accounting group
-//! (those applications are not installed here); a company B accountant belongs to the other
-//! company. Export needs `base.group_allow_export`.
+//! Role classes use the groups of the sales, purchasing and warehouse users, the POS
+//! manager, the AR user and the AP clerk (both `account.group_account_user`), the accountant, the
+//! finance manager, the read-only and auditor classes, and the multi-company admin
+//! (`base.group_system`, which implies the accounting administrator). Export needs
+//! `base.group_allow_export` or `base.group_erp_manager`, which the admin inherits.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,10 +31,12 @@
 mod accounting;
 
 use accounting::*;
+use erp_modules::{AddonIndex, InitOptions, ModuleName, ModuleSystem};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{self, Value as Json, json};
 use erp_sdk::{Command, Context, ErrorKind, Orm, SUPERUSER_ID};
-use erp_testkit::TestDb;
+use erp_testkit::{TemplateDb, TestDb};
+use std::path::Path;
 
 /// Text that appears only on the documents of the other company; no reply may contain it.
 const MARK_A: &str = "CTL-REF-OF-COMPANY-A-5521";
@@ -51,10 +52,20 @@ impl erp_rpc::RpcHost for Host {
     }
 }
 
-/// One user per role class. `a_*` users belong to company A only, `b_*` users to company B only.
+/// Only the admin belongs to both companies. `db_*` users belong to company B, the rest to A.
 struct Users {
-    /// Sales, purchase and warehouse classes: internal users with no accounting group.
+    /// `sales_team.group_sale_salesman`.
     sales: i64,
+    /// `purchase.group_purchase_user`.
+    purchase: i64,
+    /// `stock.group_stock_user`.
+    warehouse: i64,
+    /// `account.group_account_user`: the AP clerk.
+    ap: i64,
+    /// `point_of_sale.group_manager`.
+    pos: i64,
+    /// `base.group_system` in companies A and B.
+    admin: i64,
     /// `account.group_account_readonly`.
     readonly: i64,
     /// the AR user: `account.group_account_user`.
@@ -72,6 +83,11 @@ struct Users {
     /// An accountant of company B with `base.group_allow_export`.
     db_exporter: i64,
     db_sales: i64,
+    db_purchase: i64,
+    db_warehouse: i64,
+    db_ar: i64,
+    db_ap: i64,
+    db_pos: i64,
     db_readonly: i64,
     db_manager: i64,
     db_auditor: i64,
@@ -214,8 +230,124 @@ async fn ids_of(tx: &mut Transaction, sql: &str, id: i64) -> Vec<i64> {
         .collect()
 }
 
+/// A fresh database with the accounting, sales, purchasing, stock and point-of-sale apps installed,
+/// so that the groups of every role exist. The books are built by the test.
+async fn install_retail() -> (TestDb, Orm) {
+    let db = TemplateDb::builder("erp-cli:account_controls_access:retail:v1")
+        .pool_size(8)
+        .clone_or_init(|pool| async move {
+            let system = retail_system(pool);
+            let init = Box::pin(system.initialize(InitOptions::new().with_skip_auto_install(true)))
+                .await
+                .map_err(|e| e.to_string())?;
+            if !init.post_commit.is_clean() {
+                return Err(format!(
+                    "initialize post_commit not clean: {:?}",
+                    init.post_commit
+                ));
+            }
+            // Membership installs a non-admin scheduler user. As on a served database, the
+            // first active administrator and the audit store must already exist at that point.
+            let mut tx = erp_testkit::begin_audited_fixture(&init.orm, SUPERUSER_ID)
+                .await
+                .map_err(|e| e.to_string())?;
+            let company = main_company(&mut tx).await;
+            let system_group = xml_id(&mut tx, "base", "group_system").await;
+            user(&mut tx, "ctl-admin", company, &[system_group]).await;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            drop(tx);
+            let env = init.orm.env(SUPERUSER_ID, Context::new());
+            let installed = Box::pin(system.button_immediate_install(
+                &env,
+                &[
+                    ModuleName::new("account").unwrap(),
+                    ModuleName::new("sale").unwrap(),
+                    ModuleName::new("purchase").unwrap(),
+                    ModuleName::new("stock").unwrap(),
+                    ModuleName::new("point_of_sale").unwrap(),
+                ],
+            ))
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+            if !installed.post_commit.is_clean() || !installed.data_notices.is_empty() {
+                return Err(format!(
+                    "retail install: {:?}, {:?}",
+                    installed.post_commit, installed.data_notices
+                ));
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap();
+    let loaded = Box::pin(retail_system(db.pool().clone()).load())
+        .await
+        .unwrap();
+    assert!(
+        loaded.post_commit_pending.is_empty(),
+        "{:?}",
+        loaded.post_commit_pending
+    );
+    (db, loaded.orm)
+}
+
+/// The module system of [`install_retail`]: the addons the groups above come from.
+fn retail_system(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
+    let mut index = AddonIndex::new(true);
+    index.add_dev_path(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons")
+            .canonicalize()
+            .unwrap(),
+    );
+    ModuleSystem::builder(pool, index)
+        .view_types(erp_addon_web::view_type_contributions())
+        .view_types(erp_addon_web_gantt::view_type_contributions())
+        .native_artifact_identities(identities())
+        .code([
+            &erp_addon_base::ADDON,
+            &erp_addon_web::ADDON,
+            &erp_addon_mail::ADDON,
+            &erp_addon_uom::ADDON,
+            &erp_addon_web_gantt::ADDON,
+            &erp_addon_hr::ADDON,
+            &erp_addon_product::ADDON,
+            &erp_addon_product_mail::ADDON,
+            &erp_addon_analytic::ADDON,
+            &erp_addon_report_designer::ADDON,
+            &erp_addon_view_editor::ADDON,
+            &erp_addon_reporting::ADDON,
+            &erp_addon_account::ADDON,
+            &erp_addon_account_mail::ADDON,
+            &erp_addon_account_reporting::ADDON,
+            &erp_addon_barcodes::ADDON,
+            &erp_addon_barcodes_gs1_nomenclature::ADDON,
+            &erp_addon_stock::ADDON,
+            &erp_addon_stock_account::ADDON,
+            &erp_addon_purchase::ADDON,
+            &erp_addon_purchase_mail::ADDON,
+            &erp_addon_purchase_stock::ADDON,
+            &erp_addon_stock_mail::ADDON,
+            &erp_addon_sales_team::ADDON,
+            &erp_addon_sale::ADDON,
+            &erp_addon_membership::ADDON,
+            &erp_addon_promotion::ADDON,
+            &erp_addon_point_of_sale::ADDON,
+        ])
+        .require_sql_objects([
+            &erp_addon_account::reconcile::history_guard::MANIFEST,
+            &erp_addon_account_reporting::schema::MANIFEST,
+            &erp_addon_stock::schema_guards::MANIFEST,
+            &erp_addon_stock_account::history_guards::MANIFEST,
+        ])
+        .require_sql_uninstall_guards([&erp_addon_account::reconcile::history_guard::UNINSTALL])
+        .require_core_tables(erp_addon_base::partner_hierarchy::core_tables())
+        .require_core_tables(erp_security::auth::core_tables())
+        .build()
+        .unwrap()
+}
+
 async fn world() -> World {
-    let (db, orm) = install().await;
+    let (db, orm) = install_retail().await;
     let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
         .await
         .unwrap();
@@ -303,16 +435,42 @@ async fn world() -> World {
     }
     let b_pay = draft_payment(&mut tx, b, b_bank, bb.customer, "70").await;
 
-    // the user rules ask for an administrator before other users are created
-    let system = xml_id(&mut tx, "base", "group_system").await;
-    user(&mut tx, "ctl-admin", a, &[system]).await;
+    // Give the bootstrap administrator both companies, keeping A as the default.
+    let admin: i64 = tx
+        .query(
+            "SELECT id::int8 FROM res_users WHERE login = 'ctl-admin'",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.env()
+        .records("res.users")
+        .unwrap()
+        .browse([admin])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_commands("company_ids", [Command::link(rec(b))]),
+        )
+        .await
+        .unwrap();
     let full = xml_id(&mut tx, "account", "group_account_user").await;
     let readonly = xml_id(&mut tx, "account", "group_account_readonly").await;
     let chief = xml_id(&mut tx, "account", "group_account_manager").await;
     let auditor = xml_id(&mut tx, "base", "group_auditor").await;
     let export = xml_id(&mut tx, "base", "group_allow_export").await;
+    let sales_group = xml_id(&mut tx, "sales_team", "group_sale_salesman").await;
+    let purchase_group = xml_id(&mut tx, "purchase", "group_purchase_user").await;
+    let stock_group = xml_id(&mut tx, "stock", "group_stock_user").await;
+    let pos_manager = xml_id(&mut tx, "point_of_sale", "group_manager").await;
     let u = Users {
-        sales: user(&mut tx, "ctl-sales", a, &[]).await,
+        sales: user(&mut tx, "ctl-sales", a, &[sales_group]).await,
+        purchase: user(&mut tx, "ctl-purchase", a, &[purchase_group]).await,
+        warehouse: user(&mut tx, "ctl-warehouse", a, &[stock_group]).await,
+        ap: user(&mut tx, "ctl-ap", a, &[full]).await,
+        pos: user(&mut tx, "ctl-pos", a, &[pos_manager]).await,
+        admin,
         readonly: user(&mut tx, "ctl-readonly", a, &[readonly]).await,
         ar: user(&mut tx, "ctl-ar", a, &[full]).await,
         accountant: user(&mut tx, "ctl-accountant", a, &[full]).await,
@@ -321,7 +479,12 @@ async fn world() -> World {
         exporter: user(&mut tx, "ctl-exporter", a, &[full, export]).await,
         db_accountant: user(&mut tx, "ctl-db-accountant", b, &[full]).await,
         db_exporter: user(&mut tx, "ctl-db-exporter", b, &[full, export]).await,
-        db_sales: user(&mut tx, "ctl-db-sales", b, &[]).await,
+        db_sales: user(&mut tx, "ctl-db-sales", b, &[sales_group]).await,
+        db_purchase: user(&mut tx, "ctl-db-purchase", b, &[purchase_group]).await,
+        db_warehouse: user(&mut tx, "ctl-db-warehouse", b, &[stock_group]).await,
+        db_ar: user(&mut tx, "ctl-db-ar", b, &[full]).await,
+        db_ap: user(&mut tx, "ctl-db-ap", b, &[full]).await,
+        db_pos: user(&mut tx, "ctl-db-pos", b, &[pos_manager]).await,
         db_readonly: user(&mut tx, "ctl-db-readonly", b, &[readonly]).await,
         db_manager: user(&mut tx, "ctl-db-manager", b, &[chief]).await,
         db_auditor: user(&mut tx, "ctl-db-auditor", b, &[auditor, readonly]).await,
@@ -452,6 +615,11 @@ impl World {
         .await
     }
 
+    async fn move_ref(&self, id: i64) -> String {
+        self.text_of(&format!("SELECT ref FROM account_move WHERE id = {id}"))
+            .await
+    }
+
     /// The sum of the next numbers of the number chains of company A: it grows by one per number
     /// handed out.
     async fn numbers_used(&self) -> i64 {
@@ -481,23 +649,20 @@ impl World {
 const ACCESS_ERROR: &str = "erp.exceptions.AccessError";
 const USER_ERROR: &str = "erp.exceptions.UserError";
 
-/// A refusal: a 4xx answer that carries nothing of `secret`.
+/// A refusal named `name` in the body, with the status that kind of error has (an access error is
+/// 403, a user error 422) and nothing of `secret` in the answer.
 #[track_caller]
-fn refused_any(reply: &Reply, what: &str, secret: &str) {
-    assert!(
-        (400..500).contains(&reply.status),
-        "{what} must be refused, got {reply:?}"
-    );
+fn refused_as(reply: &Reply, what: &str, secret: &str, name: &str) {
+    let status = match name {
+        ACCESS_ERROR => 403,
+        USER_ERROR => 422,
+        other => panic!("{what}: no status is fixed for the kind {other}"),
+    };
     assert!(
         !reply.text.contains(secret),
         "{what}: the refusal leaks the other company: {reply:?}"
     );
-}
-
-/// A refusal named `name` in the body.
-#[track_caller]
-fn refused_as(reply: &Reply, what: &str, secret: &str, name: &str) {
-    refused_any(reply, what, secret);
+    assert_eq!(reply.status, status, "{what}: {reply:?}");
     assert_eq!(
         reply.json["name"], name,
         "{what}: wrong kind of refusal: {reply:?}"
@@ -508,7 +673,6 @@ fn refused_as(reply: &Reply, what: &str, secret: &str, name: &str) {
 #[track_caller]
 fn refused(reply: &Reply, what: &str, secret: &str) {
     refused_as(reply, what, secret, ACCESS_ERROR);
-    assert_eq!(reply.status, 403, "{what}: {reply:?}");
 }
 
 #[track_caller]
@@ -776,14 +940,23 @@ async fn foreign_body() {
     assert!(a_moves.contains(&w.a_inv) && !a_moves.contains(&w.b_inv));
 
     let a_roles = [
+        ("sales, no accounting group", w.u.sales, false, false),
         (
-            "no accounting role (sales, purchase, warehouse)",
-            w.u.sales,
+            "purchasing, no accounting group",
+            w.u.purchase,
             false,
             false,
         ),
+        (
+            "warehouse, no accounting group",
+            w.u.warehouse,
+            false,
+            false,
+        ),
+        ("POS manager, no accounting group", w.u.pos, false, false),
         ("read-only accounting", w.u.readonly, true, false),
         ("AR user", w.u.ar, true, false),
+        ("AP clerk", w.u.ap, true, false),
         ("accountant", w.u.accountant, true, false),
         ("finance manager", w.u.manager, true, false),
         ("auditor", w.u.auditor, true, false),
@@ -802,13 +975,38 @@ async fn foreign_body() {
 
     // the other direction: every role class of company B against the documents of company A
     let b_roles = [
-        ("company B, no accounting role", w.u.db_sales, false, false),
+        (
+            "company B sales, no accounting group",
+            w.u.db_sales,
+            false,
+            false,
+        ),
+        (
+            "company B purchasing, no accounting group",
+            w.u.db_purchase,
+            false,
+            false,
+        ),
+        (
+            "company B warehouse, no accounting group",
+            w.u.db_warehouse,
+            false,
+            false,
+        ),
+        (
+            "company B POS manager, no accounting group",
+            w.u.db_pos,
+            false,
+            false,
+        ),
         (
             "company B, read-only accounting",
             w.u.db_readonly,
             true,
             false,
         ),
+        ("company B AR user", w.u.db_ar, true, false),
+        ("company B AP clerk", w.u.db_ap, true, false),
         ("company B accountant", w.u.db_accountant, true, false),
         ("company B finance manager", w.u.db_manager, true, false),
         ("company B auditor", w.u.db_auditor, true, false),
@@ -862,23 +1060,47 @@ fn each_role_does_only_what_its_accounting_group_allows_in_its_own_company() {
 
 async fn own_company_body() {
     let w = world().await;
+    let before = company_snapshot(&w, w.a).await;
     // no accounting group: the documents are out of reach even inside the company
-    let r = w
-        .rpc(
-            w.u.sales,
-            "account.move/read",
-            json!({"ids": [w.a_inv], "fields": ["name"]}),
-        )
-        .await;
-    refused(&r, "no accounting role: read of an own move", MARK_A);
-    let r = w
-        .rpc(
-            w.u.sales,
-            "account.move/create",
-            json!({"vals_list": [{"move_type": "entry"}]}),
-        )
-        .await;
-    refused(&r, "no accounting role: create", MARK_A);
+    for (role, uid) in [
+        ("sales", w.u.sales),
+        ("purchasing", w.u.purchase),
+        ("warehouse", w.u.warehouse),
+        ("POS manager", w.u.pos),
+    ] {
+        let r = w
+            .rpc(
+                uid,
+                "account.move/read",
+                json!({"ids": [w.a_inv], "fields": ["name"]}),
+            )
+            .await;
+        refused(&r, &format!("{role}: read of an own move"), MARK_A);
+        let r = w
+            .rpc(
+                uid,
+                "account.move/create",
+                json!({"vals_list": [{"move_type": "entry"}]}),
+            )
+            .await;
+        refused(&r, &format!("{role}: create"), MARK_A);
+        let r = w
+            .rpc(
+                uid,
+                "account.move/write",
+                json!({"ids": [w.a_drafts[4]], "vals": {"ref": "tampered"}}),
+            )
+            .await;
+        refused(&r, &format!("{role}: write on an own draft"), MARK_A);
+        let r = w
+            .rpc(
+                uid,
+                "account.move/action_post",
+                json!({"ids": [w.a_drafts[4]]}),
+            )
+            .await;
+        refused(&r, &format!("{role}: post of an own draft"), MARK_A);
+    }
 
     // read-only accounting and the auditor read, and change nothing
     for (role, uid) in [
@@ -958,15 +1180,9 @@ async fn own_company_body() {
             USER_ERROR,
         );
     }
+    assert_eq!(company_snapshot(&w, w.a).await, before);
     assert_eq!(w.move_state(w.a_drafts[4]).await, "draft");
-    assert_eq!(
-        w.text_of(&format!(
-            "SELECT ref FROM account_move WHERE id = {}",
-            w.a_drafts[4]
-        ))
-        .await,
-        format!("{MARK_A}-DRAFT-4")
-    );
+    assert_eq!(w.move_ref(w.a_drafts[4]).await, format!("{MARK_A}-DRAFT-4"));
 
     // AR, accountant and finance manager write and post their own company's drafts
     for (n, (role, uid)) in [
@@ -986,17 +1202,37 @@ async fn own_company_body() {
             )
             .await;
         succeeded(&r, &format!("{role}: write on an own draft"));
+        assert_eq!(
+            w.move_ref(draft).await,
+            format!("by-{n}"),
+            "{role}: the write is stored"
+        );
         let r = w
             .rpc(uid, "account.move/action_post", json!({"ids": [draft]}))
             .await;
         succeeded(&r, &format!("{role}: post of an own draft"));
         assert_eq!(w.move_state(draft).await, "posted", "{role}");
-        // a posted entry is not rewritten through the same door
+        assert_eq!(
+            w.move_ref(draft).await,
+            format!("by-{n}"),
+            "{role}: the posted entry keeps its reference"
+        );
+        // A posted entry cannot be deleted.
         let r = w
             .rpc(uid, "account.move/unlink", json!({"ids": [draft]}))
             .await;
-        refused_any(&r, &format!("{role}: delete of a posted entry"), MARK_B);
+        refused_as(
+            &r,
+            &format!("{role}: delete of a posted entry"),
+            MARK_B,
+            USER_ERROR,
+        );
+        assert!(
+            r.text.contains("You cannot delete the posted entry"),
+            "{role}: {r:?}"
+        );
         assert_eq!(w.move_state(draft).await, "posted", "{role}");
+        assert_eq!(w.move_ref(draft).await, format!("by-{n}"), "{role}");
     }
 
     // the exporter exports what it may read, and only that
@@ -1186,10 +1422,28 @@ async fn audit_body() {
         .await;
     succeeded(&paid, "payment confirmation");
     // a posted entry goes back to draft only under a company policy that is off by default
+    let before = company_snapshot(&w, w.a).await;
     let reset = w
         .rpc(who, "account.move/button_draft", json!({"ids": [new]}))
         .await;
-    assert!((400..500).contains(&reset.status), "{reset:?}");
+    refused_as(
+        &reset,
+        "reset to draft of a posted invoice",
+        MARK_B,
+        USER_ERROR,
+    );
+    assert!(
+        reset
+            .text
+            .contains("You cannot reset to draft the posted entry"),
+        "{reset:?}"
+    );
+    assert_eq!(
+        w.move_state(new).await,
+        "posted",
+        "the refused reset leaves the invoice posted"
+    );
+    assert_eq!(company_snapshot(&w, w.a).await, before);
     // another company's draft is out of reach
     let denied = w
         .rpc(
@@ -1199,6 +1453,7 @@ async fn audit_body() {
         )
         .await;
     refused(&denied, "write on the other company's draft", MARK_B);
+    assert_eq!(w.move_ref(w.b_draft).await, format!("{MARK_B}-DRAFT"));
     // a read leaves no row
     let read = w
         .rpc(
@@ -1354,12 +1609,20 @@ async fn replay_body() {
     assert_eq!(w.numbers_used().await, used + 1, "one number handed out");
     // without a key the second post is refused by name
     let unkeyed = w.rpc(who, "account.move/action_post", post.clone()).await;
-    assert!((400..500).contains(&unkeyed.status), "{unkeyed:?}");
+    refused_as(&unkeyed, "second post without a key", MARK_B, USER_ERROR);
     assert!(
         unkeyed.text.contains("cannot be posted again"),
         "{unkeyed:?}"
     );
     assert_eq!(w.numbers_used().await, used + 1);
+    assert_eq!(w.move_state(new).await, "posted");
+    assert_eq!(
+        w.text_of(&format!(
+            "SELECT name::text FROM account_move WHERE id = {new}"
+        ))
+        .await,
+        name
+    );
 
     // a payment confirmation
     let pay = json!({"ids": [w.a_pays[0]]});
@@ -1738,5 +2001,237 @@ async fn print_body() {
         assert!(!refusal.message().contains(MARK_A));
     }
     let _ = (&w.bb, &w.a_bank, &w.orm);
+    w.cleanup().await;
+}
+
+/// The multi-company admin holds the accounting administrator group, so it reads and posts as the
+/// accountant does in each company it is active in; the active companies of a request bound it.
+#[test]
+fn the_multi_company_admin_is_bounded_by_the_active_companies() {
+    big_stack(admin_body);
+}
+
+async fn admin_body() {
+    let w = world().await;
+    let who = w.u.admin;
+    let a_only = [w.a];
+    let b_only = [w.b];
+    let both = [w.a, w.b];
+    let read = |id: i64, companies: &[i64]| json!({"ids": [id], "fields": ["name", "ref"], "context": {"allowed_company_ids": companies}});
+    let list = |companies: &[i64]| json!({"domain": [], "fields": ["id"], "context": {"allowed_company_ids": companies}});
+
+    let r = w
+        .rpc(who, "account.move/read", read(w.a_inv, &a_only))
+        .await;
+    succeeded(&r, "admin active in A reads an A invoice");
+    assert!(r.text.contains(MARK_A), "{r:?}");
+    let r = w
+        .rpc(who, "account.move/read", read(w.b_inv, &a_only))
+        .await;
+    refused(&r, "admin active in A reads a B invoice", MARK_B);
+    let r = w
+        .rpc(who, "account.move/read", read(w.a_inv, &b_only))
+        .await;
+    refused(&r, "admin active in B reads an A invoice", MARK_A);
+    let r = w
+        .rpc(who, "account.move/read", read(w.b_inv, &b_only))
+        .await;
+    succeeded(&r, "admin active in B reads a B invoice");
+    assert!(r.text.contains(MARK_B), "{r:?}");
+
+    let a_moves = w
+        .column(&format!(
+            "SELECT id::int8 FROM account_move WHERE company_id = {} ORDER BY id",
+            w.a
+        ))
+        .await;
+    let b_moves = w
+        .column(&format!(
+            "SELECT id::int8 FROM account_move WHERE company_id = {} ORDER BY id",
+            w.b
+        ))
+        .await;
+    let r = w.rpc(who, "account.move/search_read", list(&a_only)).await;
+    succeeded(&r, "admin active in A lists moves");
+    assert_eq!(record_ids(&r), a_moves, "the list is company A's");
+    let r = w.rpc(who, "account.move/search_read", list(&both)).await;
+    succeeded(&r, "admin active in both lists moves");
+    let mut all = a_moves;
+    all.extend(b_moves);
+    all.sort_unstable();
+    assert_eq!(record_ids(&r), all, "the list is both companies'");
+
+    let r = w
+        .rpc(
+            who,
+            "account.move/write",
+            json!({"ids": [w.b_draft], "vals": {"ref": "tampered"}, "context": {"allowed_company_ids": a_only}}),
+        )
+        .await;
+    refused(&r, "admin active in A writes a B draft", MARK_B);
+    assert_eq!(w.move_ref(w.b_draft).await, format!("{MARK_B}-DRAFT"));
+    let r = w
+        .rpc(
+            who,
+            "account.move/action_post",
+            json!({"ids": [w.b_draft], "context": {"allowed_company_ids": a_only}}),
+        )
+        .await;
+    refused(&r, "admin active in A posts a B draft", MARK_B);
+    assert_eq!(
+        w.move_state(w.b_draft).await,
+        "draft",
+        "the B draft is untouched"
+    );
+    // Settings administration implies access administration, which allows export, but only
+    // of records readable in this request's selection.
+    for (active, inactive, own, other) in [
+        (w.a, w.b_inv, w.a_inv, MARK_B),
+        (w.b, w.a_inv, w.b_inv, MARK_A),
+    ] {
+        let export = |id: i64| json!({"ids": [id], "fields_to_export": ["ref"], "context": {"allowed_company_ids": [active]}});
+        let r = w
+            .rpc(who, "account.move/export_data", export(inactive))
+            .await;
+        refused(&r, "admin exports an inactive company's invoice", other);
+        let r = w.rpc(who, "account.move/export_data", export(own)).await;
+        succeeded(&r, "admin exports an active company's invoice");
+        assert!(r.text.contains(if active == w.a { MARK_A } else { MARK_B }));
+        assert!(!r.text.contains(other), "{r:?}");
+    }
+    let r = w
+        .rpc(
+            who,
+            "account.move/action_post",
+            json!({"ids": [w.a_drafts[0]], "context": {"allowed_company_ids": a_only}}),
+        )
+        .await;
+    succeeded(&r, "admin active in A posts an A draft");
+    assert_eq!(w.move_state(w.a_drafts[0]).await, "posted");
+    w.cleanup().await;
+}
+
+/// The AP clerk, a user of the AR group, books vendor bills in the own company and nowhere else.
+#[test]
+fn the_ap_clerk_books_vendor_bills_in_the_own_company_only() {
+    big_stack(ap_body);
+}
+
+async fn ap_body() {
+    let w = world().await;
+    let ap = w.u.ap;
+    let created = w
+        .rpc(
+            ap,
+            "account.move/create",
+            json!({"vals_list": [{
+                "move_type": "in_invoice",
+                "partner_id": w.ba.vendor,
+                "invoice_date": "2024-01-22",
+                "date": "2024-01-22",
+                "ref": "AP-BILL-1",
+                "invoice_line_ids": [[0, 0, {"name": "Supplies", "quantity": 1, "price_unit": 300}]]
+            }]}),
+        )
+        .await;
+    succeeded(
+        &created,
+        "AP clerk creates a vendor bill in the own company",
+    );
+    let bill = created.json[0].as_i64().expect("created id");
+    assert_eq!(w.move_state(bill).await, "draft");
+    for (role, uid) in [("purchasing", w.u.purchase), ("company B AP", w.u.db_ap)] {
+        let r = w
+            .rpc(uid, "account.move/action_post", json!({"ids": [bill]}))
+            .await;
+        refused(&r, &format!("{role}: post an A vendor bill"), "AP-BILL-1");
+        assert_eq!(w.move_state(bill).await, "draft", "{role}");
+    }
+    let posted = w
+        .rpc(ap, "account.move/action_post", json!({"ids": [bill]}))
+        .await;
+    succeeded(&posted, "AP clerk posts the own vendor bill");
+    assert_eq!(w.move_state(bill).await, "posted");
+    assert_eq!(w.move_ref(bill).await, "AP-BILL-1");
+    assert_eq!(
+        w.scalar(&format!(
+            "SELECT count(*) FROM account_move WHERE id = {bill} AND move_type = 'in_invoice' \
+             AND company_id = {} AND partner_id = {}",
+            w.a, w.ba.vendor
+        ))
+        .await,
+        1,
+        "the posted document is company A's vendor bill"
+    );
+
+    let r = w
+        .rpc(
+            ap,
+            "account.move/read",
+            json!({"ids": [w.b_inv], "fields": ["name"]}),
+        )
+        .await;
+    refused(&r, "AP clerk reads a B invoice", MARK_B);
+    let r = w
+        .rpc(
+            ap,
+            "account.move/write",
+            json!({"ids": [w.b_draft], "vals": {"ref": "tampered"}}),
+        )
+        .await;
+    refused(&r, "AP clerk writes a B draft", MARK_B);
+    assert_eq!(w.move_ref(w.b_draft).await, format!("{MARK_B}-DRAFT"));
+    let r = w
+        .rpc(
+            w.u.db_ap,
+            "account.move/action_post",
+            json!({"ids": [w.a_drafts[4]]}),
+        )
+        .await;
+    refused(&r, "company B AP clerk posts an A draft", MARK_A);
+    assert_eq!(w.move_state(w.a_drafts[4]).await, "draft");
+    assert_eq!(w.move_state(w.b_draft).await, "draft");
+    w.cleanup().await;
+}
+
+/// The POS manager lists the journals of its own company and no account entries.
+#[test]
+fn the_pos_manager_sees_the_journals_of_its_own_company_only() {
+    big_stack(pos_body);
+}
+
+async fn pos_body() {
+    let w = world().await;
+    let journals = |company: i64| {
+        format!("SELECT id::int8 FROM account_journal WHERE company_id = {company} ORDER BY id")
+    };
+    let a_journals = w.column(&journals(w.a)).await;
+    let b_journals = w.column(&journals(w.b)).await;
+    let r = w
+        .rpc(
+            w.u.pos,
+            "account.journal/search_read",
+            json!({"domain": [], "fields": ["id"]}),
+        )
+        .await;
+    succeeded(&r, "POS manager lists the journals");
+    let seen = record_ids(&r);
+    assert!(!seen.is_empty(), "the register's journals are listed");
+    assert!(
+        seen.iter().all(|id| a_journals.contains(id)),
+        "{seen:?} is not company A's {a_journals:?}"
+    );
+    assert!(
+        seen.iter().all(|id| !b_journals.contains(id)),
+        "{seen:?} holds a journal of company B"
+    );
+    let r = w
+        .rpc(
+            w.u.pos,
+            "account.move/search_read",
+            json!({"domain": [], "fields": ["id"]}),
+        )
+        .await;
+    refused(&r, "POS manager lists the entries", MARK_B);
     w.cleanup().await;
 }
