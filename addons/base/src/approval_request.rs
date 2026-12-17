@@ -1,6 +1,7 @@
 //! A reviewed RPC request. The requester retries their bound call after review. Execution,
 //! consuming the approval, and the idempotency receipt commit in that requester's transaction.
 
+pub mod automation;
 mod decision;
 mod queue;
 mod stages;
@@ -21,7 +22,11 @@ use crate::ir_approval_policy::{ApprovalCall, PolicyOutcome, current_effect, req
             "_state",
             "CHECK ((state = 'pending' AND decider_id IS NULL AND operation IS NULL) OR \
              (state IN ('approved','denied') AND decider_id IS NOT NULL AND operation IS NULL) OR \
-             (state='cancelled' AND document_id IS NOT NULL AND operation IS NULL) OR (state = 'executed' AND document_id IS NULL AND decider_id IS NOT NULL AND operation IS NOT NULL))",
+             (state='cancelled' AND document_id IS NOT NULL AND operation IS NULL) OR \
+             (state = 'executed' AND (document_id IS NULL OR document_policy_id IS NOT NULL) AND operation IS NOT NULL AND decider_id IS NOT NULL) OR \
+             (decider_id IS NULL AND skipped_at IS NOT NULL AND skipped_steps->>'1' IS NOT NULL \
+              AND skipped_steps->>(current_step::text) IS NOT NULL AND (revision_id IS NOT NULL OR document_policy_id IS NOT NULL) \
+              AND ((state='approved' AND document_id IS NOT NULL AND operation IS NULL) OR (state='executed' AND operation IS NOT NULL))))",
             "Invalid approval request state."
         ),
         ("_document_origin", "CHECK ((revision_id IS NOT NULL AND requester_id IS NOT NULL AND document_id IS NULL AND request_key IS NOT NULL AND binding IS NOT NULL AND expires_at IS NOT NULL) OR (revision_id IS NULL AND request_key IS NULL AND binding IS NULL AND expires_at IS NULL AND document_id IS NOT NULL AND document_id > 0 AND document_company_id IS NOT NULL AND document_title IS NOT NULL AND document_stages IS NOT NULL AND jsonb_typeof(document_stages)='array' AND jsonb_array_length(document_stages) BETWEEN 1 AND 16))", "Review requests require a technical policy or a business document."),
@@ -89,8 +94,18 @@ pub struct IrApprovalRequest {
     pub document_title: Option<Arc<str>>,
     #[field(json, readonly, groups = ".")]
     pub document_stages: Option<Json>,
+    #[field(
+        many2one,
+        comodel = "ir.approval.policy",
+        ondelete = "restrict",
+        readonly,
+        groups = "."
+    )]
+    pub document_policy_id: Option<RecId>,
     #[field(text, readonly, groups = ".")]
     pub cancellation_reason: Option<Arc<str>>,
+    #[field(char, readonly, groups = ".")]
+    pub automatic_action: Option<Arc<str>>,
 
     #[field(timestamptz, readonly, groups = ".")]
     pub revision_archived_at: Option<TimestampTz>,
@@ -98,6 +113,11 @@ pub struct IrApprovalRequest {
     pub companies: Option<Json>,
     #[field(json, required = true, groups = ".")]
     pub excluded: Option<Json>,
+    /// Frozen positions and reasons. Skips never create reviewer signatures.
+    #[field(json, readonly, groups = ".")]
+    pub skipped_steps: Option<Json>,
+    #[field(timestamptz, readonly, groups = ".")]
+    pub skipped_at: Option<TimestampTz>,
     #[field(integer, required, default = 1)]
     pub current_step: i32,
     #[field(char, required = true)]
@@ -114,7 +134,8 @@ pub async fn has_restrictions(tx: &mut Transaction) -> Result<bool> {
     let rows = tx
         .query(
             "SELECT EXISTS (SELECT FROM ir_approval_policy \
-             WHERE active AND principal_kind = 'user' AND outcome <> 'allow')",
+             WHERE active AND principal_kind = 'user' AND outcome <> 'allow' \
+             AND coalesce(review_mode,'native')='native')",
             &[],
         )
         .await?;
@@ -336,13 +357,30 @@ pub async fn admit(tx: &mut Transaction, call: Call<'_>) -> Result<Admission> {
             .map(|id| id.get())
             .collect::<Vec<_>>()
     );
+    let skipped = (!approvers.skipped.is_empty()).then(|| json!(approvers.skipped));
+    let first = approvers.first_step;
+    // An entirely covered route still creates a receipt. Its execution, idempotency
+    // record and the ordinary caller's write all commit or roll back together.
+    let covered_operation = if first.is_none() {
+        Some(
+            env.operation_identity()
+                .ok_or_else(shape)?
+                .operation()
+                .as_str(),
+        )
+    } else {
+        None
+    };
     let inserted = tx
         .query(
             "INSERT INTO ir_approval_request (requester_id, request_key, binding, payload, \
-             target_model, target_method, revision_id, companies, excluded, current_step, state, expires_at, revision_archived_at) \
-             SELECT $1, $2, $3, $4, $5, $6, p.id, $8, $9, 1, 'pending', \
-                    clock_timestamp() + interval '24 hours', p.last_archived_at \
-             FROM ir_approval_policy p WHERE p.id=$7 \
+             target_model, target_method, revision_id, companies, excluded, current_step, state, expires_at, revision_archived_at, \
+             skipped_steps, skipped_at, operation) \
+             SELECT $1, $2, $3, $4, $5, $6, p.id, $8, $9, coalesce($10::integer, jsonb_array_length(p.review_steps)), \
+                    CASE WHEN $10 IS NULL THEN 'executed' ELSE 'pending' END, \
+                    clock_timestamp() + interval '24 hours', p.last_archived_at, \
+                    $11::jsonb, CASE WHEN $11 IS NOT NULL THEN clock_timestamp() END, $12 \
+             FROM ir_approval_policy p WHERE p.id=$7 AND p.active \
              ON CONFLICT (requester_id, request_key) DO NOTHING RETURNING id",
             &[
                 &requester,
@@ -354,17 +392,23 @@ pub async fn admit(tx: &mut Transaction, call: Call<'_>) -> Result<Admission> {
                 &revision.get(),
                 &companies,
                 &excluded,
+                &first,
+                &skipped,
+                &covered_operation,
             ],
         )
         .await?;
     if let Some(row) = inserted.first() {
+        if first.is_none() {
+            return Ok(Admission::Dispatch);
+        }
         return Ok(Admission::Defer(pending(
             row.try_get(0).map_err(|_| shape())?,
         )));
     }
     let rows = tx
         .query(
-            "SELECT id, binding, payload, revision_id, companies, state, decider_id \
+            "SELECT id, binding, payload, revision_id, companies, state, skipped_steps \
              FROM ir_approval_request WHERE revision_id IS NOT NULL AND requester_id = $1 AND request_key = $2 FOR UPDATE",
             &[&requester, &key],
         )
@@ -374,6 +418,7 @@ pub async fn admit(tx: &mut Transaction, call: Call<'_>) -> Result<Admission> {
         || row.try_get::<_, &str>(2).map_err(|_| shape())? != payload
         || row.try_get::<_, i64>(3).map_err(|_| shape())? != revision.get()
         || row.try_get::<_, Json>(4).map_err(|_| shape())? != companies
+        || row.try_get::<_, Option<Json>>(6).map_err(|_| shape())? != skipped
     {
         return Err(changed());
     }
@@ -388,7 +433,7 @@ pub async fn admit(tx: &mut Transaction, call: Call<'_>) -> Result<Admission> {
         "approved" | "executed" => {
             let signatures = stages::read(tx, id, env.principal().subject()).await?;
             let excluded_now = requesters(&env)?;
-            if signatures.iter().any(|s| {
+            if signatures.iter().filter(|s| !s.skipped()).any(|s| {
                 s.approved != Some(true)
                     || !s.signer_eligible
                     || excluded_now.iter().any(|user| Some(user.get()) == s.signer)
@@ -566,11 +611,14 @@ async fn review(
             "This approval request has already been decided.",
         ));
     }
-    let last = usize::try_from(stage.position).map_err(|_| shape())? == review.steps.len();
-    let (state, next, decider) = match (approve, last) {
+    let following = review
+        .steps
+        .iter()
+        .find(|s| s.position > stage.position && !s.skipped());
+    let (state, next, decider) = match (approve, following) {
         (false, _) => ("denied", stage.position, Some(subject.get())),
-        (true, true) => ("approved", stage.position, Some(subject.get())),
-        (true, false) => ("pending", stage.position + 1, None),
+        (true, None) => ("approved", stage.position, Some(subject.get())),
+        (true, Some(s)) => ("pending", s.position, None),
     };
     // The audit insert draws from the guarded update. A conflict or failed insert rolls back
     // the advance, and a deadline passed while waiting produces no signature.

@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "@erpforall/client";
 export function utc(value: Date): string {
   return value.toISOString().slice(0, 19).replace("T", " ");
 }
@@ -94,18 +95,44 @@ export interface Agenda {
 export function overlaps(a: Date, b: Date, start: string, end: string): boolean {
   return instant(start) < b && instant(end) > a;
 }
+/** The old fixed 09:00–17:00 window. A search dialog starts here and may narrow or widen it for one search. */
+export const defaultSlotRange = { start: 9 * 60, end: 17 * 60 } as const;
+export interface SlotRange {
+  start: number;
+  end: number;
+}
 export function slots(
   day: string,
   zone: string,
   busy: readonly { start: string; end: string }[],
   minutes: number,
   now: Date,
+  range: SlotRange = defaultSlotRange,
 ): Date[] {
+  if (!Number.isInteger(minutes) || minutes <= 0)
+    throw new Error(t("The meeting duration must be a whole number of minutes greater than zero."));
+  const { start, end } = range;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end > 1440 || start >= end)
+    throw new Error(t("Pick a search start and end within one day, with the start before the end."));
+  // Both boundaries must exist locally; a skipped end would otherwise compare wall minutes only.
+  const first = dateAt(day, start, zone),
+    last = dateAt(day, end, zone);
+  // The wall span can be shorter or longer than the real one across a clock change, so only reject a
+  // duration that fits neither: otherwise a valid empty search would turn into an error.
+  if (minutes > Math.max(end - start, (last.getTime() - first.getTime()) / 60000))
+    throw new Error(t("The meeting duration is longer than the search range."));
   const result: Date[] = [];
-  for (let m = 9 * 60; m + minutes <= 17 * 60; m += 30) {
-    const begin = dateAt(day, m, zone),
-      end = new Date(begin.getTime() + minutes * 60000);
-    if (begin >= now && !busy.some((b) => overlaps(begin, end, b.start, b.end))) result.push(begin);
+  for (let m = start; m <= end; m += 30) {
+    let begin: Date;
+    try {
+      begin = dateAt(day, m, zone);
+    } catch {
+      continue; // A local time the clock skips inside the range is not a candidate start.
+    }
+    const slotEnd = new Date(begin.getTime() + minutes * 60000);
+    // Wall minutes hide the real span at a daylight-saving change, so compare instants.
+    if (begin < now || begin < first || slotEnd > last) continue;
+    if (!busy.some((b) => overlaps(begin, slotEnd, b.start, b.end))) result.push(begin);
   }
   return result;
 }

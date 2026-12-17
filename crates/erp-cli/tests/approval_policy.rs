@@ -786,13 +786,13 @@ async fn the_most_specific_revision_wins_for_every_pair_of_levels_body() {
     f.db.cleanup().await.unwrap();
 }
 
-/// the database index refuses it too, and active companies must agree)
+/// the database index refuses it too, and the strongest policy applies)
 #[test]
-fn equal_selectors_are_refused_and_companies_must_agree() {
-    run(equal_selectors_are_refused_and_companies_must_agree_body);
+fn equal_selectors_are_refused_and_the_strongest_policy_applies() {
+    run(equal_selectors_are_refused_and_the_strongest_policy_applies_body);
 }
 
-async fn equal_selectors_are_refused_and_companies_must_agree_body() {
+async fn equal_selectors_are_refused_and_the_strongest_policy_applies_body() {
     let f = fixture().await;
     let second = f.company("Second Company").await;
     let admin = f
@@ -905,20 +905,13 @@ async fn equal_selectors_are_refused_and_companies_must_agree_body() {
         Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
     );
 
-    // Two active companies selecting different revisions are refused, not resolved by order.
+    // No revision in one company does not conflict with the other company's policy.
     let call = partner_write(second);
-    let error = f
-        .resolve(admin, &[f.main, second], &call)
-        .await
-        .unwrap_err();
-    validation(
-        &error,
-        &format!(
-            "The companies of this call select different approval policy revisions \
-             (company {}: revision {replaced}, company {second}: no revision); call with one \
-             active company.",
-            f.main
-        ),
+    assert_eq!(
+        f.resolve(admin, &[f.main, second], &call).await.unwrap(),
+        PolicyOutcome::Allow {
+            revision: revision(replaced)
+        }
     );
     assert_eq!(
         f.resolve(admin, &[second], &call).await.unwrap(),
@@ -936,18 +929,11 @@ async fn equal_selectors_are_refused_and_companies_must_agree_body() {
         )
         .await
         .unwrap();
-    let error = f
-        .resolve(admin, &[f.main, second], &call)
-        .await
-        .unwrap_err();
-    validation(
-        &error,
-        &format!(
-            "The companies of this call select different approval policy revisions \
-             (company {}: revision {replaced}, company {second}: revision {everywhere}); call \
-             with one active company.",
-            f.main
-        ),
+    assert_eq!(
+        f.resolve(admin, &[f.main, second], &call).await.unwrap(),
+        PolicyOutcome::Allow {
+            revision: revision(everywhere)
+        }
     );
     f.archive(admin, replaced).await;
     assert_eq!(
@@ -1052,6 +1038,18 @@ async fn only_administrators_write_and_revisions_are_immutable_body() {
             .unwrap()
             .get(0);
     let cases: Vec<(RawVals, &str, String)> = vec![
+        (
+            policy("no document integration", "write", "approve")
+                .set_cell("review_mode", Cell::Str("workflow".into())),
+            "no document integration",
+            "requires the Approvals app for document review.".to_owned(),
+        ),
+        (
+            policy("native conditions", "write", "approve")
+                .set_cell("applies_when", Cell::Str("[]".into())),
+            "native conditions",
+            "requires a document workflow to evaluate conditions.".to_owned(),
+        ),
         (
             policy("no approver", "write", "approve"),
             "no approver",
@@ -1459,25 +1457,20 @@ async fn administrators_only_manage_the_revisions_of_their_companies_body() {
         .unwrap_err();
     validation(&error, UNAPPROVABLE);
 
-    // D-d: a caller active in A only, calling on a record of company B, meets B's revision
-    let error = f
-        .resolve(admin_a, &[], &partner_write(other))
-        .await
-        .unwrap_err();
-    validation(&error, UNAPPROVABLE);
-    // an administrator of both companies, who may read both revisions, sees why
-    let error = f
-        .resolve(admin_ab, &[f.main, other], &partner_write(f.main))
-        .await
-        .unwrap_err();
-    validation(
-        &error,
-        &format!(
-            "The companies of this call select different approval policy revisions (company {}: \
-             revision {a_own}, company {other}: revision {b_deny}); call with one active company.",
-            f.main
-        ),
-    );
+    // A denial wins even when a different company requires an approval.
+    for (admin, active, target) in [
+        (admin_a, vec![], other),
+        (admin_ab, vec![f.main, other], f.main),
+    ] {
+        assert_eq!(
+            f.resolve(admin, &active, &partner_write(target))
+                .await
+                .unwrap(),
+            PolicyOutcome::Deny {
+                revision: revision(a_own)
+            }
+        );
+    }
 
     // S5: the named user, the named group and the company of a revision cannot be deleted
     let client = f.db.client().await.unwrap();
@@ -1587,18 +1580,7 @@ async fn the_effect_of_a_call_comes_from_the_registry_body() {
     f.db.cleanup().await.unwrap();
 }
 
-/// The refusal of a widened call whose companies select different revisions.
-fn widened_conflict(low: i64, low_choice: &str, high: i64, high_choice: &str) -> String {
-    format!(
-        "The companies of this call select different approval policy revisions (company {low}: \
-         {low_choice}, company {high}: {high_choice}); this call is resolved for every company \
-         you are allowed in, so these revisions must agree."
-    )
-}
-
-/// are resolved for every company the caller is allowed in, so choosing the active company cannot
-/// pass over another company's revision (amendment 2026-11-13); a call on records that
-/// all carry a company keeps the active companies plus theirs)
+/// A widened call cannot avoid another active company's denial via the switcher.
 #[test]
 fn a_widened_call_meets_the_revisions_of_every_allowed_company() {
     run(a_widened_call_meets_the_revisions_of_every_allowed_company_body);
@@ -1638,8 +1620,6 @@ async fn a_widened_call_meets_the_revisions_of_every_allowed_company_body() {
         )
         .await
         .unwrap();
-    let a_conflict = widened_conflict(b, "no revision", a, &format!("revision {a_deny}"));
-
     let create = ApprovalCall::create("res.partner", "create", &[]).unwrap();
     let uncompanied = ApprovalCall::on_records("res.partner", "write", &[None]).unwrap();
     let mixed =
@@ -1654,18 +1634,15 @@ async fn a_widened_call_meets_the_revisions_of_every_allowed_company_body() {
         ("model-level", &model_level),
     ] {
         assert!(call.widened(), "{name}");
-        // active in B only, A's revision unreadable to the clerk: refused, never Unmanaged
-        let error = f.resolve(clerk_ab, &[b], call).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Validation, "{name}: {error}");
-        assert_eq!(error.message(), UNAPPROVABLE, "{name}");
-        // the administrator of both, active in A where it reads A's revision, sees why
-        let error = f.resolve(admin_ab, &[a], call).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Validation, "{name}: {error}");
-        assert_eq!(error.message(), a_conflict, "{name}");
-        // the administrator active in B only cannot read A's revision either
-        let error = f.resolve(admin_ab, &[b], call).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Validation, "{name}: {error}");
-        assert_eq!(error.message(), UNAPPROVABLE, "{name}");
+        for (uid, selected) in [(clerk_ab, b), (admin_ab, a), (admin_ab, b)] {
+            assert_eq!(
+                f.resolve(uid, &[selected], call).await.unwrap(),
+                PolicyOutcome::Deny {
+                    revision: revision(a_deny)
+                },
+                "{name}"
+            );
+        }
     }
     // Not widened: a call on records of B only resolves the active companies plus B.
     let on_b = partner_write(b);
@@ -1683,8 +1660,38 @@ async fn a_widened_call_meets_the_revisions_of_every_allowed_company_body() {
         }
     );
 
+    f.sql("UPDATE res_company SET active=false WHERE id=$1", &[&a])
+        .await;
+    assert_eq!(
+        f.resolve(clerk_ab, &[b], &uncompanied).await.unwrap(),
+        PolicyOutcome::Unmanaged
+    );
+    f.sql("UPDATE res_company SET active=true WHERE id=$1", &[&a])
+        .await;
     // A known company of the new records outside the caller's allowed companies is resolved too.
     f.archive(admin_a, a_deny).await;
+    let route = |company| {
+        approvers(
+            select(
+                policy("review", "write", "approve"),
+                Some(company),
+                Some("res.partner"),
+                Some("write"),
+            ),
+            &[admin_ab],
+            &[],
+        )
+    };
+    let id = f.create_unfenced(admin_a, route(a)).await.unwrap();
+    let (got, eligible) = approved_by(f.resolve(clerk_ab, &[b], &uncompanied).await.unwrap());
+    assert_eq!(got, revision(id));
+    assert_eq!(eligible, user_ids(&[admin_ab]));
+    let overlap = f.create(admin_ab, route(b)).await.unwrap_err();
+    assert!(
+        overlap.message().contains("Different approval routes"),
+        "{overlap}"
+    );
+    f.archive(admin_a, id).await;
     let c_deny = f
         .create_unfenced(
             admin_c,
@@ -1704,8 +1711,12 @@ async fn a_widened_call_meets_the_revisions_of_every_allowed_company_body() {
     );
     let into_c = ApprovalCall::create("res.partner", "create", &[company_id(c)]).unwrap();
     assert_eq!(into_c.target_companies(), &[company_id(c)]);
-    let error = f.resolve(clerk_ab, &[b], &into_c).await.unwrap_err();
-    validation(&error, UNAPPROVABLE);
+    assert_eq!(
+        f.resolve(clerk_ab, &[b], &into_c).await.unwrap(),
+        PolicyOutcome::Deny {
+            revision: revision(c_deny)
+        }
+    );
     // C's administrator, allowed in C only, meets C's revision for the same call
     assert_eq!(
         f.resolve(admin_c, &[], &into_c).await.unwrap(),
@@ -2302,4 +2313,49 @@ async fn approval_request_flow() {
     drop(service);
     let Fixture { db, .. } = f;
     db.cleanup().await.unwrap();
+}
+
+#[test]
+fn requester_authority_is_scoped_to_the_company_and_never_implied_by_impersonation() {
+    run(|| async {
+        let mut f = fixture().await;
+        let other = f.company("Other company").await;
+        let companies = [f.main, other];
+        let admin = f
+            .user("review-admin", &companies, &[f.group_user, f.group_system])
+            .await;
+        let manager = f.user("review-manager", &companies, &[f.group_user]).await;
+        let backup = f.user("review-backup", &companies, &[f.group_user]).await;
+        f.refresh().await;
+
+        let stages = Cell::Json(Arc::new(serde_json::json!([
+            {"name":"Manager","user_ids":[admin,manager,backup]}
+        ])));
+        for (company, mode) in [(None, "independent"), (Some(f.main), "own")] {
+            let values = select(
+                policy("Local authority", "write", "approve"),
+                company,
+                Some("res.partner"),
+                Some("write"),
+            )
+            .set_cell("review_steps", stages.clone())
+            .set_cell("requester_authority", Cell::Str(mode.into()));
+            f.create_unfenced(admin, values).await.unwrap();
+        }
+        let call = partner_write(f.main);
+        let (_, covered) = approved_by(f.resolve(manager, &[f.main], &call).await.unwrap());
+        assert!(covered.is_empty());
+        let (_, independent) = approved_by(
+            f.resolve(manager, &[other], &partner_write(other))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(independent, user_ids(&[admin, backup]));
+
+        let mut tx = f.begin(admin).await;
+        let delegated = with_companies(&tx.env().with_user(manager), &[f.main]);
+        let (_, required) = approved_by(resolve(&delegated, &mut tx, &call).await.unwrap());
+        tx.rollback().await.unwrap();
+        assert_eq!(required, user_ids(&[backup]));
+    });
 }

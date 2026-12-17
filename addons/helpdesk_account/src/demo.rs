@@ -53,7 +53,7 @@ impl Ticket {
                 ],
             )
             .await?;
-        invoice.call::<(), ()>(tx, "action_post", ()).await?;
+        invoice.call::<(), ()>(tx, "_post_required", ()).await?;
         ticket
             .write(
                 tx,
@@ -82,6 +82,9 @@ impl Ticket {
             .get("res_id")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| Error::invariant("Missing demo credit note."))?;
-        invoice.browse([credit])?.call(tx, "action_post", ()).await
+        invoice
+            .browse([credit])?
+            .call(tx, "_post_required", ())
+            .await
     }
 }

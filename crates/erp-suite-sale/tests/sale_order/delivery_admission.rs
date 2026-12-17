@@ -51,13 +51,7 @@ fn hidden_unit_ancestor_refuses_before_elevated_stock_creation() {
             .await
             .unwrap()
             .ids()[0];
-        product
-            .write(
-                &mut tx,
-                RawVals::new().set_commands("uom_ids", [Command::link(id(leaf))]),
-            )
-            .await
-            .unwrap();
+        allow_packaging(&mut tx, goods, leaf).await;
         let (order_id, line, reference) =
             order_with_product(&mut tx, &world, salesperson, goods, RawVals::new()).await;
         tx.env()

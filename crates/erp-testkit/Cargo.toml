@@ -24,6 +24,7 @@ futures-core = { workspace = true }
 # tool-call arguments of the scripted AI provider (`ai::ScriptedReply`)
 serde_json = { workspace = true }
 rustc-hash = { workspace = true }
+getrandom = { workspace = true }
 erp-alloc-budget = { workspace = true }
 
 [dev-dependencies]

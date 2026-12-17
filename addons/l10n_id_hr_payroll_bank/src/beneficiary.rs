@@ -278,7 +278,11 @@ struct BankRun {}
 #[methods(Run, addon = "l10n_id_hr_payroll_bank")]
 impl BankRun {
     #[method(override)]
-    async fn action_approve(this: &RecordSet<Run>, tx: &mut Transaction, sup: Super) -> Result<()> {
+    async fn _approve_computed(
+        this: &RecordSet<Run>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
         let run = this.as_records().ensure_one()?;
         run.check_access(tx, Operation::Write).await?;
         tx.savepoint(async |tx| {

@@ -536,6 +536,7 @@ async fn spec_sec_030_full_name_search() {
         .unwrap();
     let all_names = mapped(&mut tx, &all, "full_name").await;
     assert_eq!(all_names.len(), 9);
+    assert_eq!(mapped(&mut tx, &all, "display_name").await, all_names);
     let containing = |needle: &str| -> Vec<String> {
         all_names
             .iter()

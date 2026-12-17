@@ -935,6 +935,33 @@ async fn us_country(tx: &mut Transaction) -> i64 {
         .get(0)
 }
 
+// The shipped dozen is archived. Make it an explicit catalog option for conversion fixtures.
+async fn enable_dozens(tx: &mut Transaction) -> i64 {
+    let dozen = xmlid(tx, "uom", "product_uom_dozen").await;
+    let internal = xmlid(tx, "base", "group_user").await;
+    let feature = RecId::from_real(xmlid(tx, "uom", "group_uom").await).unwrap();
+    tx.env()
+        .records("res.groups")
+        .unwrap()
+        .browse([internal])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new().set_commands("implied_ids", [Command::link(feature)]),
+        )
+        .await
+        .unwrap();
+    tx.env()
+        .records("uom.uom")
+        .unwrap()
+        .browse([dozen])
+        .unwrap()
+        .write(tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+        .await
+        .unwrap();
+    dozen
+}
+
 fn line_vals(product: i64) -> RawVals {
     RawVals::new().set_cell("product_id", Cell::Id(product))
 }
@@ -949,7 +976,7 @@ fn order_lines_price_taxes_and_totals() {
             .unwrap();
         let main = xmlid(&mut tx, "base", "main_company").await;
         let unit = xmlid(&mut tx, "uom", "product_uom_unit").await;
-        let dozen = xmlid(&mut tx, "uom", "product_uom_dozen").await;
+        let dozen = enable_dozens(&mut tx).await;
         let us = us_country(&mut tx).await;
         let system = xmlid(&mut tx, "base", "group_system").await;
         let buyer_group = xmlid(&mut tx, "purchase", "group_purchase_user").await;
@@ -1018,6 +1045,7 @@ fn order_lines_price_taxes_and_totals() {
                 .set_cell("name", text("Bolt"))
                 .set_cell("standard_price", Cell::Decimal(dec("2.50")))
                 .set_cell("uom_id", Cell::Id(unit))
+                .set_commands("uom_ids", [Command::link(RecId::from_real(dozen).unwrap())])
                 .set_commands("supplier_taxes_id", [Command::Set(vec![tax_id])]),
         )
         .await;
@@ -1398,7 +1426,7 @@ async fn catalog(tx: &mut Transaction, main: i64) -> Catalog {
             .ids()[0]
     };
     let unit = xmlid(tx, "uom", "product_uom_unit").await;
-    let dozen = xmlid(tx, "uom", "product_uom_dozen").await;
+    let dozen = enable_dozens(tx).await;
     let us = us_country(tx).await;
     let tax_group = create(
         tx,
@@ -1433,6 +1461,7 @@ async fn catalog(tx: &mut Transaction, main: i64) -> Catalog {
             .set_cell("name", text("Bolt"))
             .set_cell("standard_price", Cell::Decimal(dec("2.50")))
             .set_cell("uom_id", Cell::Id(unit))
+            .set_commands("uom_ids", [Command::link(RecId::from_real(dozen).unwrap())])
             .set_commands("supplier_taxes_id", [Command::Set(vec![tax])]),
     )
     .await;

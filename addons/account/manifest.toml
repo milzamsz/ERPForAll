@@ -3,8 +3,9 @@ summary = "Journals, ledgers, taxes, invoices and payments"
 category = "Accounting"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.43.0"
+version = "1.45.0"
 required_migrations = [
+    "migrations/1.45/post-backfill_fiscal_tax_lines.sql",
     "migrations/1.17/post-procurement-ledger.sql",
     "migrations/1.20/post-backfill_partner_ranks.sql",
     "migrations/1.21/post-backfill_analytic_postings.sql",

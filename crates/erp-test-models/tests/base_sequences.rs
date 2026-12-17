@@ -724,7 +724,7 @@ async fn spec_base_042_invalid_prefix_format_raises_user_error() {
         "Bad Prefix",
         "test_bad_prefix",
         "standard",
-        Some("%u"),
+        None,
         None,
         0,
         1,
@@ -734,6 +734,13 @@ async fn spec_base_042_invalid_prefix_format_raises_user_error() {
     )
     .await;
 
+    // Simulate corrupt legacy data. The configuration form now refuses this value on save.
+    tx.execute(
+        "UPDATE ir_sequence SET prefix='%u' WHERE code='test_bad_prefix'",
+        &[],
+    )
+    .await
+    .unwrap();
     let env = tx.env();
     let err = sequence::next_by_code(&mut tx, &env, "test_bad_prefix", None)
         .await
@@ -760,7 +767,7 @@ async fn spec_base_043_invalid_suffix_placeholder_raises_user_error() {
         "test_bad_suffix",
         "standard",
         None,
-        Some("/%(invalid)s"),
+        None,
         0,
         1,
         1,
@@ -769,6 +776,13 @@ async fn spec_base_043_invalid_suffix_placeholder_raises_user_error() {
     )
     .await;
 
+    // Simulate corrupt legacy data. The configuration form now refuses this value on save.
+    tx.execute(
+        "UPDATE ir_sequence SET suffix='/%(invalid)s' WHERE code='test_bad_suffix'",
+        &[],
+    )
+    .await
+    .unwrap();
     let env = tx.env();
     let err = sequence::next_by_code(&mut tx, &env, "test_bad_suffix", None)
         .await
@@ -1012,6 +1026,13 @@ async fn test_use_date_range_creation_and_number_next() {
     )
     .await;
 
+    // A legacy record with no period selection still produces one yearly range.
+    tx.execute(
+        "UPDATE ir_sequence SET range_period=NULL WHERE id=$1",
+        &[&seq_id],
+    )
+    .await
+    .unwrap();
     let env = tx.env();
     let n1 = sequence::next_by_code(
         &mut tx,
@@ -1302,8 +1323,8 @@ async fn test_use_date_range_concurrent_insert_40001_serialization_error() {
         tx1.commit().await.unwrap();
     }
 
-    // 4. In tx2, whose snapshot predates tx1's commit, attempting to draw hits the
-    //    speculative date range insert conflict and surfaces as a 40001 Concurrency error.
+    // 4. A draw from tx2's earlier snapshot sees the concurrent range creation
+    //    as a 40001 Concurrency error on the parent row.
     let env2 = tx2.env();
     let err = sequence::next_by_code(&mut tx2, &env2, "date_range_40001", Some(target_date))
         .await
@@ -1462,7 +1483,7 @@ async fn test_padding_bounds() {
         "standard",
         None,
         None,
-        65,
+        0,
         1,
         1,
         None,
@@ -1470,6 +1491,13 @@ async fn test_padding_bounds() {
     )
     .await;
 
+    // Simulate corrupt legacy data. The configuration form now refuses this value on save.
+    tx.execute(
+        "UPDATE ir_sequence SET padding=65 WHERE code='overpadded'",
+        &[],
+    )
+    .await
+    .unwrap();
     let env = tx.env();
     let err = sequence::next_by_code(&mut tx, &env, "overpadded", None)
         .await
@@ -2095,6 +2123,9 @@ async fn a_user_without_read_access_on_ir_sequence_cannot_draw() {
         .await
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Access, "{err}");
+    let record = env.records("ir.sequence").unwrap().browse([id]).unwrap();
+    let err = sequence::standard_next(&mut tx, &record).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Access, "{err}");
     drop(tx);
 
     let mut tx = h.begin().await.unwrap();
@@ -2533,5 +2564,396 @@ async fn cached_gapless_counters_follow_native_draw_and_savepoint_rollback() {
         erp_fields::Cell::Int(30)
     );
     tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn numbering_admin_previews_and_converts_at_the_actual_counter_without_rewinding() {
+    use erp_fields::Cell;
+    use erp_orm::RawVals;
+    let policy = erp_testkit::DomainPolicy::builder(erp_testkit::Otherwise::Allow)
+        .build()
+        .unwrap();
+    let h = draw_harness(policy).await;
+    let mut tx = h.begin().await.unwrap();
+    let id = create_seq(
+        &mut tx,
+        "Configured",
+        "example.configured",
+        "standard",
+        Some("D/"),
+        None,
+        3,
+        1,
+        5,
+        Some(1),
+        false,
+    )
+    .await;
+    let env = tx.env();
+    assert_eq!(
+        sequence::draw_by_id(&mut tx, &env, id, None).await.unwrap(),
+        "D/005"
+    );
+    tx.commit().await.unwrap();
+    let mut tx = begin_seq_user(&h).await;
+    let env = tx.env();
+    let seq = env.records("ir.sequence").unwrap().browse([id]).unwrap();
+    assert_eq!(
+        seq.cell(&mut tx, "preview").await.unwrap(),
+        Cell::Str("D/006".into())
+    );
+    assert_eq!(sequence::standard_next(&mut tx, &seq).await.unwrap(), 6);
+    // Simulate the form changing implementation before save. The live counter
+    // replaces the original seed in the draft alone.
+    let draft = seq
+        .onchange(
+            &mut tx,
+            erp_sdk::ValueMap::from([
+                (
+                    "implementation".to_owned(),
+                    erp_fields::Value::str("no_gap"),
+                ),
+                ("number_next".to_owned(), erp_fields::Value::Int(5)),
+                ("wait_mode".to_owned(), erp_fields::Value::str("nowait")),
+            ]),
+            vec!["implementation".into()],
+            erp_orm::Spec::new()
+                .field("implementation")
+                .field("number_next")
+                .field("wait_mode"),
+        )
+        .await
+        .unwrap();
+    let erp_fields::Value::Map(draft) = draft else {
+        panic!("Expected an onchange result")
+    };
+    let Some(erp_fields::Value::Map(values)) = draft.get("value") else {
+        panic!("Expected onchange values")
+    };
+    assert_eq!(values.get("number_next"), Some(&erp_fields::Value::Int(6)));
+    assert_eq!(
+        values.get("wait_mode"),
+        Some(&erp_fields::Value::str("lock_timeout"))
+    );
+    assert_eq!(sequence::standard_next(&mut tx, &seq).await.unwrap(), 6);
+    assert_eq!(number_next(&mut tx, id).await, 5);
+    let vals = RawVals::new()
+        .set_cell("implementation", Cell::Str("no_gap".into()))
+        .set_cell("number_next", Cell::Int(5));
+    assert_eq!(
+        tx.savepoint(async |tx| seq.write(tx, vals).await)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Validation
+    );
+    seq.write(
+        &mut tx,
+        RawVals::new()
+            .set_cell("implementation", Cell::Str("no_gap".into()))
+            .set_cell("prefix", Cell::Str("NEW/".into()))
+            .set_cell("suffix", Cell::Str("-A".into()))
+            .set_cell("number_increment", Cell::Int(2)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sequence::draw_by_id(&mut tx, &env, id, None).await.unwrap(),
+        "NEW/006-A"
+    );
+    assert_eq!(
+        sequence::draw_by_id(&mut tx, &env, id, None).await.unwrap(),
+        "NEW/008-A"
+    );
+    for (field, value) in [
+        ("number_next", Cell::Int(9)),
+        ("number_increment", Cell::Int(0)),
+        ("padding", Cell::Int(-1)),
+        ("code", Cell::Str("foreign".into())),
+        ("company_id", Cell::Id(2)),
+        ("implementation", Cell::Str("standard".into())),
+    ] {
+        let err = tx
+            .savepoint(async |tx| seq.write(tx, RawVals::new().set_cell(field, value)).await)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Validation, "{field}: {err}");
+    }
+    assert_eq!(number_next(&mut tx, id).await, 10);
+    let log=tx.query("SELECT actor,old_value::jsonb->>'number_next',new_value::jsonb->>'prefix',create_date IS NOT NULL FROM ir_config_setting_audit WHERE setting_key=$1 AND subject_uid='2'", &[&format!("base.sequence.{id}")]).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].get::<_, String>(0), "user:2");
+    assert_eq!(log[0].get::<_, String>(1), "6");
+    assert_eq!(log[0].get::<_, String>(2), "NEW/");
+    assert!(log[0].get::<_, bool>(3));
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn numbering_admin_monthly_ranges_are_disjoint_and_protected() {
+    use erp_fields::Cell;
+    use erp_orm::RawVals;
+    let policy = erp_testkit::DomainPolicy::builder(erp_testkit::Otherwise::Allow)
+        .build()
+        .unwrap();
+    let h = draw_harness(policy).await;
+    let mut tx = begin_seq_user(&h).await;
+    let env = tx.env();
+    let vals = RawVals::new()
+        .set_cell("name", Cell::Str("Monthly".into()))
+        .set_cell("code", Cell::Str("example.monthly".into()))
+        .set_cell("company_id", Cell::Id(1))
+        .set_cell(
+            "prefix",
+            Cell::Str("%(range_year)s-%(range_month)s/".into()),
+        )
+        .set_cell("use_date_range", Cell::Bool(true))
+        .set_cell("range_period", Cell::Str("month".into()))
+        .set_cell("padding", Cell::Int(2));
+    let model = env.records("ir.sequence").unwrap();
+    let sequence = model.create(&mut tx, vec![vals.clone()]).await.unwrap();
+    let seq = sequence.int().unwrap();
+    assert_eq!(
+        sequence.cell(&mut tx, "implementation").await.unwrap(),
+        Cell::Str("no_gap".into())
+    );
+    assert!(
+        tx.savepoint(async |tx| model.create(tx, vec![vals]).await)
+            .await
+            .is_err()
+    );
+    let date = |m, d| Date::from_ymd(2028, m, d).unwrap();
+    for (day, expected) in [
+        (date(2, 1), "2028-02/01"),
+        (date(2, 29), "2028-02/02"),
+        (date(3, 1), "2028-03/01"),
+    ] {
+        assert_eq!(
+            sequence::draw_by_code(&mut tx, &env, "example.monthly", company(1), Some(day))
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let ranges = env.records("ir.sequence.date_range").unwrap();
+    let feb: i64 = tx
+        .query(
+            "SELECT id FROM ir_sequence_date_range WHERE sequence_id=$1 AND date_to=$2",
+            &[&seq, &date(2, 29)],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let feb = ranges.browse([feb]).unwrap();
+    assert!(
+        tx.savepoint(async |tx| feb
+            .write(tx, RawVals::new().set_cell("number_next", Cell::Int(1)))
+            .await)
+            .await
+            .is_err()
+    );
+    assert!(
+        tx.savepoint(async |tx| feb
+            .write(
+                tx,
+                RawVals::new().set_cell("date_to", Cell::Date(date(2, 28)))
+            )
+            .await)
+            .await
+            .is_err()
+    );
+    feb.write(
+        &mut tx,
+        RawVals::new().set_cell("number_next", Cell::Int(12)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sequence::draw_by_id(&mut tx, &env, seq, Some(date(2, 12)))
+            .await
+            .unwrap(),
+        "2028-02/12"
+    );
+    let overlapping = RawVals::new()
+        .set_cell("sequence_id", Cell::Id(seq))
+        .set_cell("date_from", Cell::Date(date(3, 31)))
+        .set_cell("date_to", Cell::Date(date(4, 2)));
+    assert!(ranges.create(&mut tx, vec![overlapping]).await.is_err());
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// Editing a series takes the same parent lock as draws from a PostgreSQL counter
+/// or an existing range. A transaction with a stale configuration must retry.
+#[tokio::test]
+async fn numbering_conversion_and_period_edits_reject_stale_draws() {
+    use erp_fields::Cell;
+    use erp_orm::RawVals;
+    let policy = erp_testkit::DomainPolicy::builder(erp_testkit::Otherwise::Allow)
+        .build()
+        .unwrap();
+    let h = draw_harness(policy).await;
+    let mut tx = h.begin().await.unwrap();
+    let env = tx.env();
+    let standard = create_seq(
+        &mut tx,
+        "Plain",
+        "old.plain",
+        "standard",
+        Some("OLD/"),
+        None,
+        0,
+        1,
+        1,
+        Some(1),
+        false,
+    )
+    .await;
+    let ranged = create_seq(
+        &mut tx,
+        "Dated",
+        "old.dated",
+        "no_gap",
+        Some("OLD/%(year)s/"),
+        None,
+        0,
+        1,
+        1,
+        Some(1),
+        true,
+    )
+    .await;
+    let day = Date::from_ymd(2029, 2, 1).unwrap();
+    assert_eq!(
+        sequence::draw_by_id(&mut tx, &env, standard, None)
+            .await
+            .unwrap(),
+        "OLD/1"
+    );
+    assert_eq!(
+        sequence::draw_by_id(&mut tx, &env, ranged, Some(day))
+            .await
+            .unwrap(),
+        "OLD/2029/1"
+    );
+    tx.commit().await.unwrap();
+
+    for (id, vals, expected) in [
+        (
+            standard,
+            RawVals::new()
+                .set_cell("implementation", Cell::Str("no_gap".into()))
+                .set_cell("prefix", Cell::Str("NEW/".into())),
+            "NEW/2",
+        ),
+        (
+            ranged,
+            RawVals::new().set_cell("prefix", Cell::Str("NEW/%(year)s/".into())),
+            "NEW/2029/2",
+        ),
+    ] {
+        let mut stale = h.begin().await.unwrap();
+        stale.query("SELECT 1", &[]).await.unwrap();
+        let mut admin = begin_seq_user(&h).await;
+        let series = admin
+            .env()
+            .records("ir.sequence")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        series.write(&mut admin, vals).await.unwrap();
+        admin.commit().await.unwrap();
+        let env = stale.env();
+        let err = sequence::draw_by_id(&mut stale, &env, id, Some(day))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Concurrency, "{err}");
+        assert_eq!(err.sqlstate(), Some("40001"));
+        stale.rollback().await.unwrap();
+
+        let mut fresh = h.begin().await.unwrap();
+        let env = fresh.env();
+        assert_eq!(
+            sequence::draw_by_id(&mut fresh, &env, id, Some(day))
+                .await
+                .unwrap(),
+            expected
+        );
+        // Even a system job cannot move an issued gapless series back to Standard.
+        let series = env.records("ir.sequence").unwrap().browse([id]).unwrap();
+        let err = series
+            .write(
+                &mut fresh,
+                RawVals::new().set_cell("implementation", Cell::Str("standard".into())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Validation, "{err}");
+        fresh.rollback().await.unwrap();
+    }
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn numbering_conversion_cannot_miss_a_concurrently_created_period() {
+    use erp_fields::Cell;
+    use erp_orm::RawVals;
+    let policy = erp_testkit::DomainPolicy::builder(erp_testkit::Otherwise::Allow)
+        .build()
+        .unwrap();
+    let h = draw_harness(policy).await;
+    let mut tx = h.begin().await.unwrap();
+    let id = create_seq(
+        &mut tx,
+        "Dated",
+        "example.ranged",
+        "standard",
+        Some("R/%(year)s/"),
+        None,
+        0,
+        2,
+        1,
+        Some(1),
+        true,
+    )
+    .await;
+    tx.commit().await.unwrap();
+    let mut stale = begin_seq_user(&h).await;
+    stale.query("SELECT 1", &[]).await.unwrap();
+    let mut issuer = h.begin().await.unwrap();
+    let env = issuer.env();
+    let day = Date::from_ymd(2028, 2, 29).unwrap();
+    assert_eq!(
+        sequence::draw_by_id(&mut issuer, &env, id, Some(day))
+            .await
+            .unwrap(),
+        "R/2028/1"
+    );
+    issuer.commit().await.unwrap();
+    let switch = RawVals::new().set_cell("implementation", Cell::Str("no_gap".into()));
+    let series = stale
+        .env()
+        .records("ir.sequence")
+        .unwrap()
+        .browse([id])
+        .unwrap();
+    let err = series.write(&mut stale, switch.clone()).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Concurrency, "{err}");
+    assert_eq!(err.sqlstate(), Some("40001"));
+    stale.rollback().await.unwrap();
+
+    let mut fresh = begin_seq_user(&h).await;
+    let env = fresh.env();
+    let series = env.records("ir.sequence").unwrap().browse([id]).unwrap();
+    series.write(&mut fresh, switch).await.unwrap();
+    assert_eq!(
+        sequence::draw_by_id(&mut fresh, &env, id, Some(day))
+            .await
+            .unwrap(),
+        "R/2028/3"
+    );
+    fresh.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

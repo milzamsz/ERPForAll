@@ -184,14 +184,23 @@ async function fetchActivityMenu(rpc: RpcClient, context: Record<string, unknown
   return parseActivityMenuData(raw);
 }
 
-async function fetchApprovalCount(rpc: RpcClient, context: Record<string, unknown> | undefined): Promise<number> {
-  const raw = await rpc.call(APPROVAL_MODEL, "erp_queue", { scope: "review", offset: 0, limit: 0, context: context ?? {} }, { background: true });
-  const answer = raw as { total?: unknown; items?: unknown } | null;
+type ApprovalUpdate = { id: number; step: number; status: "review" | "failed" | "approved" | "denied" };
+const approvalLabels = { review: "Needs your review", failed: "Automatic action failed", approved: "Approved", denied: "Declined" };
+
+async function fetchApprovalActivity(rpc: RpcClient, context: Record<string, unknown> | undefined) {
+  const raw = await rpc.call(APPROVAL_MODEL, "erp_queue", { scope: "activity", offset: 0, limit: 0, context: context ?? {} }, { background: true });
+  const answer = raw as { total?: unknown; items?: unknown; updates?: unknown } | null;
   if (typeof answer?.total !== "number" || !Number.isSafeInteger(answer.total) || answer.total < 0
       || !Array.isArray(answer.items) || answer.items.length !== 0) {
     throw new ClientError("server", "Invalid approval queue count.");
   }
-  return answer.total;
+  const updates = answer.updates ?? [];
+  if (!Array.isArray(updates) || updates.length > 10 || !updates.every(item => item && Number.isSafeInteger(item.id)
+      && item.id > 0 && Number.isSafeInteger(item.step) && item.step > 0 && item.step <= 16
+      && typeof item.status === "string" && Object.hasOwn(approvalLabels, item.status))) {
+    throw new ClientError("server", "Invalid approval activity.");
+  }
+  return { total: answer.total, updates: updates as ApprovalUpdate[] };
 }
 
 export interface ActivityMenuHandle {
@@ -270,6 +279,7 @@ export function renderActivityMenu(env: ActivityMenuEnvironment, initial?: Activ
 
   const first = initial === undefined ? undefined : "failure" in initial ? initial : { data: initial };
   let state: PanelState<ActivityMenuData> = first === undefined ? { kind: "loading" } : "data" in first ? { kind: "ready", data: first.data } : { kind: "failed" };
+  let approvalUpdates: ApprovalUpdate[] | undefined;
   let approvalState: PanelState<number> = { kind: openApprovals ? "loading" : "unavailable" };
   let notificationState: PanelState<number> = { kind: notifications ? "loading" : "unavailable" };
   let announced = false;
@@ -476,8 +486,18 @@ export function renderActivityMenu(env: ActivityMenuEnvironment, initial?: Activ
       body.append(section);
     }
     if (openApprovals && approvalState.kind !== "unavailable") {
-      paintSummary("approvals", "Approvals", "badge-check", approvalState, value => `${value} to review`,
+      paintSummary("approvals", "My approvals", "badge-check", approvalState, value => `${value} to review`,
         () => openDestination("approvals", openApprovals), () => { void refreshApprovals(); });
+      const open = env.openRecord;
+      if (open && approvalState.kind === "ready") {
+        for (const { id, status, step } of approvalUpdates ?? []) {
+          const button = el("button", `Request #${id} · Stage ${step} · ${approvalLabels[status]}`, "activity-menu-summary-control");
+          button.type = "button";
+          button.dataset["focusKey"] = `approval-${id}`;
+          button.addEventListener("click", () => openDestination("approvals", () => open("approval.request.view", id)));
+          body.append(button);
+        }
+      }
     }
     if (notifications && notificationState.kind !== "unavailable") {
       paintSummary("notifications", "Notifications", "inbox", notificationState, value => `${value >= 1000 ? "999+" : value} unread`,
@@ -529,9 +549,21 @@ export function renderActivityMenu(env: ActivityMenuEnvironment, initial?: Activ
       state = { kind: "failed" };
     }
   });
-  const readApprovals = makeRefresh(() => fetchApprovalCount(rpc, env.context), outcome => {
-    approvalState = "data" in outcome ? { kind: "ready", data: outcome.data } :
-      { kind: outcome.error instanceof ClientError && outcome.error.kind === "permission" ? "unavailable" : "failed" };
+  const readApprovals = makeRefresh(() => fetchApprovalActivity(rpc, env.context), outcome => {
+    if ("error" in outcome) {
+      approvalState = { kind: outcome.error instanceof ClientError && outcome.error.kind === "permission" ? "unavailable" : "failed" };
+      return;
+    }
+    approvalState = { kind: "ready", data: outcome.data.total };
+    if (approvalUpdates) {
+      for (const { id, step, status } of outcome.data.updates) {
+        if (!approvalUpdates.some(old => old.id === id && old.step === step && old.status === status)) {
+          env.messages?.notifications.add(`Request #${id} · ${approvalLabels[status]}`,
+            { level: status === "failed" || status === "denied" ? "warning" : "info" });
+        }
+      }
+    }
+    approvalUpdates = outcome.data.updates;
   });
   const readNotifications = notifications && makeRefresh(() => notifications.count(), outcome => {
     notificationState = "data" in outcome ? { kind: "ready", data: outcome.data } :

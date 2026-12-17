@@ -1,0 +1,5 @@
+id,name,model_id/id,group_id/id,operation,domain
+register_officer,Shareholder registers,model_account_share_register,group_dividend_officer,crud,
+share_officer,Registered shareholders,model_account_share_holding,group_dividend_officer,crud,
+dividend_officer,Dividend resolutions,model_account_dividend,group_dividend_officer,crud,
+entitlement_officer,Dividend entitlements,model_account_dividend_line,group_dividend_officer,r,

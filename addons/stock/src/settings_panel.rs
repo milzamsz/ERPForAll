@@ -92,6 +92,13 @@ const CONFIGURATION: &[(&str, &str, &str, &str, &str)] = &[
         "stock.group_production_lot",
     ),
     (
+        "stock.document_numbering",
+        "Document numbering",
+        "Operations",
+        "base.technical_sequences_menu",
+        "base.group_system",
+    ),
+    (
         "stock.lot_user_access",
         "Manage user access to lots and serial numbers",
         "Traceability",

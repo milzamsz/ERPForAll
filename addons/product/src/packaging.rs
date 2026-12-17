@@ -73,8 +73,61 @@ pub(crate) fn product_context(env: &Env) -> Result<(Option<i64>, Vec<i64>)> {
     Ok((single, ids.into_iter().collect()))
 }
 
+async fn check_packaging(tx: &mut Transaction, records: &Records, field: &str) -> Result<()> {
+    for row in records.iter() {
+        let extras = relation_ids(row.cell(tx, field).await?, field)?;
+        if extras.is_empty() {
+            continue;
+        }
+        let main = row.related(tx, "uom_id").await?.int()?;
+        let root = erp_addon_uom::models::load_unit(row.env(), tx, main)
+            .await?
+            .root();
+        for id in extras {
+            if erp_addon_uom::models::load_unit(row.env(), tx, id)
+                .await?
+                .root()
+                != root
+            {
+                return Err(Error::validation(
+                    "Additional units must be convertible to the product's inventory unit.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[methods(ProductTemplate, addon = "product")]
 impl ProductTemplate {
+    #[compute(depends = ["uom_id", "uom_id.parent_path"])]
+    async fn _compute_uom_root_id(
+        this: &RecordSet<ProductTemplate>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, ProductTemplate>,
+    ) -> Result<()> {
+        for (index, row) in this.iter().enumerate() {
+            let root = match row.get(tx, ProductTemplate::UOM_ID).await? {
+                Some(id) => RecId::from_real(
+                    erp_addon_uom::models::load_unit(this.env(), tx, id.get())
+                        .await?
+                        .root(),
+                ),
+                None => None,
+            };
+            out.set(index, ProductTemplate::UOM_ROOT_ID, root)?;
+        }
+        Ok(())
+    }
+
+    #[constrains("uom_id", "uom_ids")]
+    async fn _check_packaging_units(
+        this: &RecordSet<ProductTemplate>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        check_packaging(tx, this.as_records(), "uom_ids").await
+    }
+
     /// Available units of one template; empty input produces no units.
     #[method]
     async fn _get_available_uoms(
@@ -119,6 +172,14 @@ impl ProductTemplate {
 
 #[methods(ProductProduct, addon = "product")]
 impl ProductProduct {
+    #[constrains("extra_uom_ids", "uom_id")]
+    async fn _check_variant_packaging_units(
+        this: &RecordSet<ProductProduct>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        check_packaging(tx, this.as_records(), "extra_uom_ids").await
+    }
+
     /// Template units plus this variant's extra packaging when the global feature is enabled.
     #[method]
     async fn _get_available_uoms(
@@ -181,6 +242,116 @@ impl ProductProduct {
     }
 }
 
+async fn supplier_units(
+    tx: &mut Transaction,
+    product: &Records,
+    company: Option<i64>,
+) -> Result<Records> {
+    let mut units: Records = product.call(tx, "_get_available_uoms", ()).await?;
+    for seller in product.related(tx, "seller_ids").await?.iter() {
+        if let (Some(company), Cell::Id(owner)) = (company, seller.cell(tx, "company_id").await?)
+            && owner != company
+        {
+            continue;
+        }
+        // A seller for the template or this variant applies. Drafts may share an origin.
+        let specific = seller.related(tx, "product_id").await?;
+        if specific.is_empty()
+            || specific.rec_ids() == product.rec_ids()
+            || (!specific.origin().is_empty() && specific.origin().ids() == product.origin().ids())
+        {
+            units = units.union(&seller.related(tx, "uom_id").await?)?;
+        }
+    }
+    Ok(units)
+}
+
+/// Unit eligibility shared by the document picker and the server's line checks.
+#[derive(Clone, Copy)]
+pub enum OrderUnits {
+    /// Sales use the catalog units only.
+    Sale,
+    /// Requests and orders may also use vendor units for their own company.
+    Purchase,
+}
+
+impl OrderUnits {
+    /// # Errors
+    /// Propagates product, supplier and conversion metadata read failures.
+    pub async fn allowed(self, tx: &mut Transaction, line: &Records) -> Result<Vec<RecId>> {
+        let product = line.related(tx, "product_id").await?;
+        if product.is_empty() {
+            return Ok(Vec::new());
+        }
+        let main = product.related(tx, "uom_id").await?;
+        let mut allowed = main.rec_ids().to_vec();
+        let main = main.int()?;
+        if !feature_enabled(line.env(), tx).await? {
+            return Ok(allowed);
+        }
+        let units: Records = match self {
+            Self::Sale => product.call(tx, "_get_available_uoms", ()).await?,
+            Self::Purchase => {
+                let company = match line.cell(tx, "company_id").await? {
+                    Cell::Id(id) => id,
+                    _ => crate::defaults::env_company_id(line.env(), "the purchasing company")?,
+                };
+                supplier_units(tx, &product, Some(company)).await?
+            }
+        };
+        if units.len() > 1 {
+            // Legacy catalogs may still contain a unit from an incompatible hierarchy.
+            let root = erp_addon_uom::models::load_unit(line.env(), tx, main)
+                .await?
+                .root();
+            for unit in units.iter() {
+                let id = unit.int()?;
+                if id != main
+                    && unit.cell(tx, "active").await? == Cell::Bool(true)
+                    && erp_addon_uom::models::load_unit(line.env(), tx, id)
+                        .await?
+                        .root()
+                        == root
+                {
+                    allowed.extend_from_slice(unit.rec_ids());
+                }
+            }
+        }
+        Ok(allowed)
+    }
+
+    /// Check explicit alternatives without consulting any picker values sent by the client.
+    ///
+    /// # Errors
+    /// Refuses unlisted units or missing catalog data.
+    pub async fn check(self, tx: &mut Transaction, lines: &Records) -> Result<()> {
+        let field = match self {
+            Self::Sale => "product_uom_id",
+            Self::Purchase => "uom_id",
+        };
+        for line in lines.iter() {
+            let Cell::Id(unit) = line.cell(tx, field).await? else {
+                continue;
+            };
+            let product = line.related(tx, "product_id").await?;
+            if product.is_empty() || product.cell(tx, "uom_id").await? == Cell::Id(unit) {
+                continue;
+            }
+            if !self
+                .allowed(tx, &line)
+                .await?
+                .iter()
+                .any(|id| id.get() == unit)
+            {
+                return Err(Error::validation(
+                    "The selected unit is not available for this product. Choose the inventory unit or an allowed packaging.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[methods(ProductUom, addon = "product")]
 impl ProductUom {
     #[compute(depends = ["uom_id", "product_id.uom_id", "product_id.uom_ids", "product_id.extra_uom_ids", "product_id.seller_ids.uom_id", "product_id.seller_ids.product_id"], depends_context = ["active_model", "uid", "allowed_company_ids"])]
@@ -196,20 +367,7 @@ impl ProductUom {
             } else {
                 let product = row.as_records().related(tx, "product_id").await?;
                 if !product.is_empty() {
-                    units = product.call(tx, "_get_available_uoms", ()).await?;
-                    // Relations preserve draft origins; constructing an SQL domain from a
-                    // draft template/product id would incorrectly require a database id.
-                    for seller in product.related(tx, "seller_ids").await?.iter() {
-                        let specific = seller.related(tx, "product_id").await?;
-                        let same_origin = !specific.origin().is_empty()
-                            && specific.origin().ids() == product.origin().ids();
-                        if specific.is_empty()
-                            || specific.rec_ids() == product.rec_ids()
-                            || same_origin
-                        {
-                            units = units.union(&seller.related(tx, "uom_id").await?)?;
-                        }
-                    }
+                    units = supplier_units(tx, &product, None).await?;
                 }
             }
             out.set(index, ProductUom::ALLOWED_UOM_IDS, units.rec_ids().to_vec())?;

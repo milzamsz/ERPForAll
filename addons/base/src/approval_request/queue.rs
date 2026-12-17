@@ -19,7 +19,7 @@ pub(super) fn summary() -> String {
     'id', r.id, 'model', r.target_model, 'method', r.target_method,
     'requester_id', r.requester_id,
     'requester_name', coalesce(nullif(u.name, ''), 'User #' || r.requester_id),
-    'policy_name', p.name, 'companies', r.companies,
+    'policy_name', p.name, 'revision_id', p.id, 'companies', r.companies,
     'current_step', r.current_step, 'step_count', greatest(1, jsonb_array_length(nullif(p.review_steps,'null'))),
     'current_step_name', coalesce(p.review_steps -> (r.current_step - 1) ->> 'name', p.name),
     'expires_at', to_char({EXPIRY} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
@@ -71,6 +71,42 @@ pub(super) async fn queue(
     }
     let uid = principal.subject().get();
     let rows = match scope {
+        "activity" => {
+            if principal.actor().is_some() || principal.scope().is_some() {
+                return Err(concealed());
+            }
+            env.records("approval.request.view")?
+                .check_access(tx, erp_sdk::Operation::Read)
+                .await?;
+            let companies = tx
+                .companies(&env)
+                .await?
+                .iter()
+                .map(|c| c.get())
+                .collect::<Vec<_>>();
+            // The same rows power My approvals, the document filters and the clock.
+            // A signature, withdrawal or role change removes an assignment immediately.
+            tx.query("WITH visible AS (
+                    SELECT s.request_id,s.to_review,s.is_mine,s.is_reviewed,r.current_step,
+                           r.state,r.automatic_action
+                    FROM approval_request_scope s JOIN ir_approval_request r ON r.id=s.request_id
+                    WHERE s.viewer_id=$1 AND (s.document_company_id IS NULL OR s.document_company_id=ANY($2::bigint[]))
+                ), recent AS (
+                    (SELECT request_id,current_step,'review' AS status,NULL AS decided_at
+                     FROM visible WHERE to_review ORDER BY request_id DESC LIMIT 5)
+                    UNION ALL
+                    (SELECT v.request_id,v.current_step,
+                          CASE WHEN v.automatic_action LIKE 'Failed.%' THEN 'failed'
+                            WHEN d.approved THEN 'approved' ELSE 'denied' END,d.decided_at
+                     FROM visible v JOIN ir_approval_decision d ON d.request_id=v.request_id AND d.position=v.current_step
+                     WHERE d.decided_at IS NOT NULL AND v.state IN ('approved','denied','executed')
+                        AND (v.is_mine OR (v.is_reviewed AND v.automatic_action LIKE 'Failed.%'))
+                     ORDER BY d.decided_at DESC,v.request_id DESC LIMIT 5)
+                )
+                SELECT jsonb_build_object('total',count(*) FILTER (WHERE to_review),'items','[]'::jsonb,
+                    'updates',coalesce((SELECT jsonb_agg(jsonb_build_object('id',request_id,'step',current_step,'status',status)
+                       ORDER BY decided_at DESC NULLS FIRST,request_id DESC) FROM recent),'[]'::jsonb)) FROM visible", &[&uid,&companies]).await?
+        }
         "mine" => {
             let sql = page(
                 "visible AS (SELECT id, false AS can_decide FROM ir_approval_request WHERE requester_id = $1 AND revision_id IS NOT NULL)",

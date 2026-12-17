@@ -361,7 +361,7 @@ async fn served_node_offers_and_installs_account_and_stock() {
 /// Data an administrator creates through the JSON-2 API on a served node whose request role may
 /// not create objects in the schema, as on a deployment: an operation type made with a prefix gets
 /// gapless numbering and its transfer a number, while the types made by the install keep their
-/// standard sequences; no user creates a sequence through the API (access, first); an account is
+/// standard sequences. Administrators can configure numbering without DDL. An account is
 /// found by its code; a condition on a field that cannot be searched names it in plain words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn served_demo_data_under_a_request_role_without_schema_rights() {
@@ -448,39 +448,87 @@ async fn served_demo_data_under_a_request_role_without_schema_rights() {
         .get(0);
     assert_eq!(name, "DEMO/IN/00001");
 
-    // No user creates a sequence through the API, the administrator included (an `erp db init`
-    // administrator is a Settings user, not the superuser): users only read sequences, so the
-    // refusal is access, before the database. The named refusal of a standard sequence under such
-    // a role, met by server code acting as the superuser, is in `base_sequences.rs`.
-    let count_sql = "SELECT count(*) FROM ir_sequence";
-    let before: i64 = fixture
+    // A Settings administrator configures numbering without granting the server DDL.
+    let installed_series: i64 = fixture
         .client
-        .query_one(count_sql, &[])
+        .query_one(
+            "SELECT min(sequence_id)::int8 FROM stock_picking_type WHERE id <> $1",
+            &[&kind],
+        )
         .await
         .unwrap()
         .get(0);
-    for implementation in ["standard", "no_gap"] {
-        let refused = post(
+    let spec = serde_json::json!({"implementation": {}, "preview": {}, "number_next": {}});
+    let before = ok(
+        post(
+            "/erp/json/2/ir.sequence/web_read",
+            serde_json::json!({"ids":[installed_series],"specification":spec}),
+        ),
+        "preview installed series",
+    );
+    assert_eq!(before[0]["implementation"], "standard");
+    assert!(before[0]["preview"].is_string());
+    let converted = ok(
+        post(
+            "/erp/json/2/ir.sequence/web_save",
+            serde_json::json!({"ids":[installed_series],"vals":{"implementation":"no_gap"},
+                "specification":spec}),
+        ),
+        "convert installed series without DDL",
+    );
+    assert_eq!(converted[0]["implementation"], "no_gap");
+    assert_eq!(converted[0]["preview"], before[0]["preview"]);
+    let refused = post(
+        "/erp/json/2/ir.sequence/create",
+        serde_json::json!({"vals_list":[{"name":"By hand","implementation":"standard"}]}),
+    );
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert!(refused.body.contains("No gap"));
+    let configured = ok(
+        post(
             "/erp/json/2/ir.sequence/create",
-            serde_json::json!({"vals_list":[{"name":"By hand","implementation":implementation}]}),
-        );
-        assert_eq!(refused.status, 403, "{implementation}: {}", refused.body);
-        assert!(
-            refused.body.contains("erp.exceptions.AccessError")
-                && refused
-                    .body
-                    .contains("do not let you create 'Sequence' (ir.sequence) records"),
-            "{implementation}: {}",
-            refused.body
-        );
-    }
-    let after: i64 = fixture
-        .client
-        .query_one(count_sql, &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(after, before, "no sequence was made");
+            serde_json::json!({"vals_list":[{
+                "name":"By hand","code":"example.order","prefix":"EX/","padding":4
+            }]}),
+        ),
+        "create sequence",
+    )[0]
+    .as_i64()
+    .unwrap();
+    ok(
+        post(
+            "/erp/json/2/ir.sequence/write",
+            serde_json::json!({"ids":[configured],"vals":{"number_increment":2,"number_next":42}}),
+        ),
+        "configure sequence",
+    );
+    let preview = ok(
+        post(
+            "/erp/json/2/ir.sequence/read",
+            serde_json::json!({"ids":[configured],"fields":["preview","implementation"]}),
+        ),
+        "read preview",
+    );
+    assert_eq!(preview[0]["preview"], "EX/0042");
+    assert_eq!(preview[0]["implementation"], "no_gap");
+    let draft = ok(
+        post(
+            "/erp/json/2/ir.sequence/onchange",
+            serde_json::json!({"ids":[configured],
+                "values":{"prefix":"NEW/","suffix":"-A","padding":4,"number_next":42,
+                    "implementation":"no_gap","preview":"EX/0042"},
+                "field_names":["prefix","suffix"],
+                "fields_spec":{"prefix":{},"suffix":{},"padding":{},"number_next":{},
+                    "implementation":{},"preview":{}}}),
+        ),
+        "preview an unsaved format",
+    );
+    assert_eq!(draft["value"]["preview"], "NEW/0042-A");
+    let refused = post(
+        "/erp/json/2/ir.sequence/unlink",
+        serde_json::json!({"ids":[configured]}),
+    );
+    assert_eq!(refused.status, 403, "{}", refused.body);
 
     // an account by its code: a condition and a many2one search
     let account = ok(

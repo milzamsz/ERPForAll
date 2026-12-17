@@ -203,6 +203,14 @@ impl BillClearing {
                 .records("stock.cost.adjustment")?
                 .browse(obsolete.iter().copied())?;
             tx.invalidate_records(&records, Some(&["state"])).await?;
+            for &old in &obsolete {
+                crate::reviews::cancel_for(
+                    tx,
+                    &env.records("stock.cost.adjustment")?.browse([old])?,
+                    "Superseded by a revised purchase price difference",
+                )
+                .await?;
+            }
         }
         let bills=tx.query("SELECT sum(quantity),sum(value),min(account_id),max(account_id),max(recognition_date) FROM stock_cost_bill_clearing WHERE company_id=$1 AND purchase_line_id=$2",&[&company,&po]).await?;
         let billed: Decimal = bills[0].try_get(0).map_err(db)?;

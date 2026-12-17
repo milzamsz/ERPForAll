@@ -2,6 +2,11 @@
 //! Customer support tickets and their service commitments.
 erp_sdk::addon!(name = "helpdesk", depends = ["base", "web", "mail"]);
 
+erp_sdk::sequence_documents!(
+    "helpdesk",
+    ("helpdesk.ticket", "helpdesk.ticket", "reference"),
+);
+
 mod bridge;
 pub use bridge::BRIDGE_SQL;
 mod calendar;

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Purchase Approvals"
+summary = "Review orders and purchase requests in the shared inbox"
+category = "Supply Chain/Purchase"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+version = "1.1.0"
+depends = ["base", "purchase", "approvals"]
+exact_only = true
+data = ["views/review.xml"]

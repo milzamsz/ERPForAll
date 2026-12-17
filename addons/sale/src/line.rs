@@ -805,29 +805,29 @@ impl SaleOrderLine {
         Ok(())
     }
 
-    /// The units the line's product is sold.
-    #[compute(depends = ["product_id"])]
+    #[compute(depends = ["product_id", "product_id.uom_id", "product_id.uom_ids", "product_id.extra_uom_ids"], depends_context = ["uid", "allowed_company_ids"])]
     async fn _compute_allowed_uom_ids(
         this: &RecordSet<SaleOrderLine>,
         tx: &mut Transaction,
         out: &mut Assign<'_, SaleOrderLine>,
     ) -> Result<()> {
-        let products = this.mapped(tx, SaleOrderLine::PRODUCT_ID).await?;
-        let model = this.env().records("product.product")?;
-        for (index, product) in products.into_iter().enumerate() {
-            let units: Vec<RecId> = match product {
-                Some(product) => {
-                    let units: Records = model
-                        .browse_ids([product])
-                        .call(tx, "_get_available_uoms", ())
-                        .await?;
-                    units.rec_ids().to_vec()
-                }
-                None => Vec::new(),
-            };
+        for (index, line) in this.as_records().iter().enumerate() {
+            let units = erp_addon_product::packaging::OrderUnits::Sale
+                .allowed(tx, &line)
+                .await?;
             out.set(index, SaleOrderLine::ALLOWED_UOM_IDS, units)?;
         }
         Ok(())
+    }
+
+    #[constrains("product_id", "product_uom_id")]
+    async fn _check_order_unit(
+        this: &RecordSet<SaleOrderLine>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        erp_addon_product::packaging::OrderUnits::Sale
+            .check(tx, this.as_records())
+            .await
     }
 
     /// Manual, except for goods lines, whose method `_get_consu_qty_delivered_method` gives.

@@ -12,6 +12,9 @@ use erp_sdk::{Operation, ValueMap};
 use crate::counts::{as_field, count_by};
 use crate::{HIERARCHY_DEPTH_KEY, ORG_CHART_ROWS_KEY, count_parameter};
 
+mod review;
+pub use review::{ReviewKind, reviewer_for};
+
 fn too_deep(depth: usize) -> Error {
     Error::validation(format!(
         "The manager chain is deeper than {HIERARCHY_DEPTH_KEY} ({depth}) levels."
@@ -555,6 +558,34 @@ pub struct HrEmployee {
         string = "HR Responsible"
     )]
     pub hr_responsible_id: Option<RecId>,
+    // A deleted account must not silently reassign a pending review to the line manager.
+    #[field(
+        many2one,
+        comodel = "res.users",
+        ondelete = "restrict",
+        copy = false,
+        groups = "hr.group_hr_manager",
+        string = "Expense Reviewer"
+    )]
+    pub expense_reviewer_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.users",
+        ondelete = "restrict",
+        copy = false,
+        groups = "hr.group_hr_manager",
+        string = "Leave Reviewer"
+    )]
+    pub leave_reviewer_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.users",
+        ondelete = "restrict",
+        copy = false,
+        groups = "hr.group_hr_manager",
+        string = "Timesheet Reviewer"
+    )]
+    pub timesheet_reviewer_id: Option<RecId>,
     #[field(
         monetary,
         currency_field = "currency_id",
@@ -596,8 +627,39 @@ impl HrEmployee {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        let routes_changed = vals.contains("parent_id") || vals.contains("user_id");
+        let reviewers = [
+            "expense_reviewer_id",
+            "leave_reviewer_id",
+            "timesheet_reviewer_id",
+        ];
+        let assigning = reviewers.iter().any(|field| vals.contains(field));
+        let routes_changed = assigning
+            || vals.contains("parent_id")
+            || vals.contains("user_id")
+            || vals.contains("company_id");
         let employees = this.as_records();
+        // A bulk assignment may ask to fill empty slots only. Check the values after
+        // acquiring the write lock, using the caller's field and record permissions.
+        if assigning
+            && this.env().context().get("require_unassigned_reviewers") == Some(Value::Bool(true))
+        {
+            employees.check_access(tx, Operation::Write).await?;
+            employees.lock_for_update(tx, true).await?;
+            let fields = reviewers
+                .into_iter()
+                .filter(|name| vals.contains(name))
+                .collect::<Vec<_>>();
+            for current in employees.read(tx, &fields).await? {
+                if fields
+                    .iter()
+                    .any(|name| current.get(*name).is_none_or(Value::is_truthy))
+                {
+                    return Err(Error::lock(
+                        "A reviewer is already assigned. Refresh the employee before continuing.",
+                    ));
+                }
+            }
+        }
         let _: () = sup.call(tx, employees, (vals,)).await?;
         if routes_changed && employees.rec_ids().iter().all(|id| !id.is_new()) {
             tx.flush().await?;
@@ -741,6 +803,18 @@ impl HrEmployee {
             out.set(index, HrEmployee::CONTRACT_PERIOD_LABEL, label)?;
         }
         Ok(())
+    }
+
+    #[constrains(
+        "expense_reviewer_id",
+        "leave_reviewer_id",
+        "timesheet_reviewer_id",
+        "company_id",
+        "user_id",
+        "work_contact_id"
+    )]
+    async fn _check_reviewers(this: &RecordSet<HrEmployee>, tx: &mut Transaction) -> Result<()> {
+        review::check_assignments(tx, &this.ids()).await
     }
 
     #[constrains("work_contact_id")]

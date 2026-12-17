@@ -6,6 +6,8 @@
 use erp_sdk::CompanyId;
 use erp_sdk::prelude::*;
 
+erp_sdk::sequence_documents!("sale", ("sale.order", "sale.order", "name"),);
+
 use crate::order::SEQUENCE_CODE;
 
 /// The next order number of `company` on `date` (the order date; today when `None`).

@@ -173,6 +173,16 @@ fn hr_employee_declares_its_fields() {
     assert_eq!(field("work_phone").ty.type_name(), "char");
     assert_eq!(field("department_id").ty.type_name(), "many2one");
     assert_eq!(field("parent_id").ty.type_name(), "many2one");
+    for name in [
+        "expense_reviewer_id",
+        "leave_reviewer_id",
+        "timesheet_reviewer_id",
+    ] {
+        let reviewer = field(name);
+        assert_eq!(reviewer.ty.type_name(), "many2one");
+        assert!(!reviewer.required && !reviewer.copy);
+        assert_eq!(reviewer.groups, Some("hr.group_hr_manager"));
+    }
     assert_eq!(field("child_ids").ty.type_name(), "one2many");
     assert_eq!(field("image_1920").ty.type_name(), "binary");
     assert_eq!(field("image_128").ty.type_name(), "binary");

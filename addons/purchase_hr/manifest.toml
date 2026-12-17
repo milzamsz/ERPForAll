@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Purchase Request Departments"
+summary = "Record the requesting department from the employee directory"
+category = "Supply Chain/Purchase"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+version = "1.0.0"
+depends = ["base", "purchase", "hr"]
+auto_install = true
+exact_only = true
+data = ["views/request.xml"]

@@ -1,6 +1,6 @@
 name = "Calendar"
 summary = "Personal and team agendas, meeting invitations, availability and calendar sync"
-version = "1.0.0"
+version = "1.0.1"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 category = "Productivity"

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { chromium } from "playwright";
 let input = "";
 for await (const part of process.stdin) input += part;
-const { origin, requester, reviewer, password, finalReviewer, finalPassword, configurationAction, configurationMenu, legacyRequestAction, legacyConfigurationAction } = JSON.parse(input);
+const { origin, purchaseAction, purchaseMenu, order, requester, reviewer, password, finalReviewer, finalPassword, configurationAction, configurationMenu, legacyRequestAction, legacyConfigurationAction } = JSON.parse(input);
 const browser = await chromium.launch({
   executablePath: process.env.CHROME_BIN ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome"),
   headless: true,
@@ -110,7 +110,7 @@ try {
 
   const clock = approver.locator(".activity-menu-trigger");
   await clock.click();
-  const approvals = approver.getByLabel("Approvals, 1 to review", { exact: true });
+  const approvals = approver.getByLabel("My approvals, 1 to review", { exact: true });
   await approvals.waitFor();
   if (screenshots) await approver.screenshot({ path: join(screenshots, "approval-clock.png") });
   await approvals.click();
@@ -132,7 +132,7 @@ try {
   await pending.getByText("Waiting for a reviewer. Stage 2 of 2 · Compliance").waitFor();
 
   await compliance.locator(".activity-menu-trigger").click();
-  await compliance.getByLabel("Approvals, 1 to review", { exact: true }).click();
+  await compliance.getByLabel("My approvals, 1 to review", { exact: true }).click();
   await row(compliance, requestName).click();
   await button(compliance, "Approve").waitFor();
   await row(compliance, "Team manager").getByText(reviewer, { exact: true }).waitFor();
@@ -162,6 +162,11 @@ try {
   await approver.goto(workflows);
   await row(approver, policy).getByText("Archived", { exact: true }).waitFor();
   await row(approver, policy).getByText("Active", { exact: true }).waitFor();
+  await approver.goto(`${origin}/erp/action-${purchaseAction}?menu=${purchaseMenu}&id=${order}&view_type=form`);
+  const confirmed = approver.waitForResponse(reply => reply.url().endsWith("/purchase.order/button_confirm"));
+  await button(approver, "Confirm Order").click();
+  assert.equal((await confirmed).status(), 200);
+  await button(approver, "Approval History").waitFor();
   console.log("Workflow configuration and two-stage approval completed in three Chrome sessions.");
 } catch (error) {
   const destination = process.env.ERP_APPROVAL_BROWSER_OUTPUT;

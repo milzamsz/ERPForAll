@@ -9,7 +9,8 @@
         <field name="position" string="Stage" width="80px" options="{'enable_formatting': False}"/>
         <field name="name" string="Review stage" width="[160px]"/>
         <field name="state" string="Status" widget="badge"
-               options="{'tone_success': ['approved'], 'tone_warning': ['pending'], 'tone_danger': ['denied', 'cancelled'], 'tone_muted': ['waiting', 'expired']}"/>
+               options="{'tone_success': ['approved'], 'tone_warning': ['pending'], 'tone_danger': ['denied', 'cancelled'], 'tone_muted': ['waiting', 'skipped', 'expired']}"/>
+        <field name="approvers" string="Approvers"/>
         <field name="decider_name" string="Decided by"/>
         <field name="decided_at" string="Decided at"/><field name="reason" string="Reason"/>
       </list>
@@ -26,9 +27,10 @@
             <group string="Stage">
               <field name="position" string="Stage number" options="{'enable_formatting': False}"/>
               <field name="state" string="Status" widget="badge"
-                     options="{'tone_success': ['approved'], 'tone_warning': ['pending'], 'tone_danger': ['denied', 'cancelled'], 'tone_muted': ['waiting', 'expired']}"/>
+                     options="{'tone_success': ['approved'], 'tone_warning': ['pending'], 'tone_danger': ['denied', 'cancelled'], 'tone_muted': ['waiting', 'skipped', 'expired']}"/>
             </group>
             <group string="Decision">
+              <field name="approvers" string="Approvers"/>
               <field name="decider_name" string="Decided by"/>
               <field name="decided_at" string="Decided at"/><field name="reason" string="Reason"/>
             </group>
@@ -73,6 +75,9 @@
           <button name="action_open_document" type="object" string="Open document" invisible="not is_document"/>
         </header>
         <sheet>
+          <widget name="web_ribbon" title="Awaiting job worker" bg_color="bg-warning"
+                  tooltip="A job worker must be running. The requester can still complete an approved action manually."
+                  invisible="automatic_action != 'Queued'"/>
           <div class="oe_title"><h1><field name="policy_name"/></h1></div>
           <group>
             <group string="Request">
@@ -85,6 +90,7 @@
             <group string="Progress">
               <field name="state" string="Status" widget="badge"
                      options="{'tone_success': ['approved', 'executed'], 'tone_warning': ['pending'], 'tone_danger': ['denied', 'cancelled'], 'tone_muted': ['expired']}"/>
+              <field name="automatic_action" invisible="not automatic_action"/>
               <field name="current_step" string="Current stage" options="{'enable_formatting': False}"/>
               <field name="step_count" string="Total stages" options="{'enable_formatting': False}"/>
               <field name="current_step_name" string="Review stage"/>
@@ -120,6 +126,8 @@
         <filter name="to_review" string="To review" domain="[('to_review', '=', True)]"/>
         <filter name="is_mine" string="My requests" domain="[('is_mine', '=', True)]"/>
         <filter name="is_reviewed" string="Reviewed" domain="[('is_reviewed', '=', True)]"/>
+        <separator/>
+        <filter name="waiting_approval" string="Waiting Approval" domain="[('state', '=', 'pending')]"/>
       </search>
     </field>
   </record>

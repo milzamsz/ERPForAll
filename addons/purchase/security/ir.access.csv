@@ -13,3 +13,5 @@ access_purchase_request_user,purchase.request.user,model_purchase_request,purcha
 access_purchase_request_account_readonly,purchase.request.account_readonly,model_purchase_request,account.group_account_readonly,r,
 access_purchase_request_line_user,purchase.request_line.user,model_purchase_request_line,purchase.group_purchase_user,crud,
 access_purchase_request_line_account_readonly,purchase.request_line.account_readonly,model_purchase_request_line,account.group_account_readonly,r,
+access_purchase_request_rfq_user,purchase.request.rfq.user,model_purchase_request_rfq,purchase.group_purchase_user,crud,"[('create_uid', '=', user.id)]"
+access_purchase_request_rfq_line_user,purchase.request.rfq.line.user,model_purchase_request_rfq_line,purchase.group_purchase_user,crud,"[('create_uid', '=', user.id)]"

@@ -1,0 +1,10 @@
+name = "Shareholders & Dividends"
+summary = "Record ownership, calculate dividend entitlements and post approved distributions"
+version = "1.0.1"
+category = "Accounting"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+depends = ["base", "web", "account", "reporting"]
+exact_only = true
+icon = "lucide:chart-pie"
+data = ["security/groups.xml", "security/ir.access.csv", "views/dividends.xml", "views/distribution.xml"]

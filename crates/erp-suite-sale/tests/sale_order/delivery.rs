@@ -209,13 +209,7 @@ fn direct_delivery_confirms_saved_order_as_salesperson() {
             .browse([goods])
             .unwrap();
         let goods_id = goods.ids()[0];
-        write(
-            &mut tx,
-            &goods,
-            RawVals::new().set_commands("uom_ids", [Command::link(id(dozen))]),
-        )
-        .await
-        .unwrap();
+        allow_packaging(&mut tx, goods_id, dozen).await;
         let source_line = tx
             .env()
             .records("sale.order.line")

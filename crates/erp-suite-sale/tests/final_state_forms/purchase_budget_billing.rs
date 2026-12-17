@@ -424,6 +424,14 @@ fn procurement_to_ledger(parallel: bool, native: bool) {
             RawVals::new()
                 .set_cell("name", text("Service charges"))
                 .set_cell("budget_id", Cell::Id(budget.ids()[0]))
+                .set_cell(
+                    "account_id",
+                    if parallel {
+                        Cell::Null
+                    } else {
+                        Cell::Id(expense)
+                    },
+                )
                 .set_cell("analytic_account_id", Cell::Id(center.ids()[0]))
                 .set_cell("date_from", Cell::Date(Date::from_ymd(2000, 1, 1).unwrap()))
                 .set_cell("date_to", Cell::Date(Date::from_ymd(2099, 12, 31).unwrap()))
@@ -465,6 +473,7 @@ fn procurement_to_ledger(parallel: bool, native: bool) {
             "purchase.request.line",
             RawVals::new()
                 .set_cell("request_id", Cell::Id(request.ids()[0]))
+                .set_cell("budget_line_id", Cell::Id(budget_line))
                 .set_cell("product_id", Cell::Id(service.ids()[0]))
                 .set_cell("analytic_distribution", distribution.clone())
                 .set_cell(
@@ -505,6 +514,22 @@ fn procurement_to_ledger(parallel: bool, native: bool) {
             .await
             .unwrap();
         set_finance_features(&mut tx, true).await;
+        // Selecting a budget does not waive its dimensions. A failed approval
+        // must leave the request editable and the budget untouched.
+        let mismatch = tx
+            .savepoint(async |tx| {
+                request.call::<(), ()>(tx, "action_submit", ()).await?;
+                request.call::<(), Value>(tx, "action_approve", ()).await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            mismatch
+                .message()
+                .contains("selected budget line did not reserve funds"),
+            "{mismatch}"
+        );
+        assigned(&mut tx, &monitored, (0, 0, 0)).await;
         requested_line
             .write(&mut tx, RawVals::new().set_cell(field, original))
             .await
@@ -518,7 +543,14 @@ fn procurement_to_ledger(parallel: bool, native: bool) {
             .await
             .unwrap();
         assigned(&mut tx, &monitored, (1000, 0, 0)).await;
-        let po = document(&mut tx, &request, "action_create_rfq", "purchase.order").await;
+        let wizard = document(
+            &mut tx,
+            &request,
+            "action_create_rfq",
+            "purchase.request.rfq",
+        )
+        .await;
+        let po = document(&mut tx, &wizard, "action_confirm", "purchase.order").await;
         let po_line_id: i64 = tx
             .query(
                 "SELECT id FROM purchase_order_line WHERE order_id=$1",

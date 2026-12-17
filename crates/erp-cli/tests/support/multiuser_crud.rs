@@ -393,10 +393,8 @@ const SETTINGS_BASIS: &[&str] = &["", "", "", ""];
 // JOBS-021 (read-only reflection of the queue), JOBS-023 (create, write, unlink are refused with
 // a user error).
 const JOB_BASIS: &[&str] = &["", "", "", ""];
-// SEC-075 (ir.default: administrators read), SEC-076 (ir.sequence and its date ranges: users
-// read), CRUD-029 (a read skips an identity that names no record). Model-level grants only:
-// the company restriction of these models needs records, and nobody creates one through RPC in
-// this profile, so their record isolation is not exercised here.
+// SEC-075 (ir.default: administrators read). Internal users read numbering and
+// administrators configure shared sequences and their date ranges without unlink.
 const DEFAULT_BASIS: &[&str] = &["", "", "", ""];
 const SEQUENCE_BASIS: &[&str] = &["", "", "", ""];
 // A model no record of which exists in this profile: the grants, and CRUD-029 for the read.
@@ -1039,21 +1037,30 @@ pub const MANIFEST: &[ModelCase] = &[
         Rows::Shipped,
         &[],
     ),
-    // No sequence ships with this profile and nobody creates one by RPC.
     base(
         "ir.sequence",
         "Sequence",
         SEQUENCE_BASIS,
-        ALL_READ,
-        Rows::Absent,
+        Grants {
+            read: Level::Internal,
+            create: Level::Admin,
+            write: Level::Admin,
+            unlink: Level::Nobody,
+        },
+        Rows::Created,
         &[],
     ),
     base(
         "ir.sequence.date_range",
         "Sequence Date Range",
         SEQUENCE_BASIS,
-        ALL_READ,
-        Rows::Absent,
+        Grants {
+            read: Level::Internal,
+            create: Level::Admin,
+            write: Level::Admin,
+            unlink: Level::Nobody,
+        },
+        Rows::Created,
         &[],
     ),
     read_only("ir.ui.menu", "base", "Menu", GRANT_BASIS, SETTINGS),
@@ -2390,9 +2397,8 @@ impl<'a, 'f> Crud<'a, 'f> {
             }),
             "ir.module.category" => json!({"name": tag}),
             "ir.module.module" => json!({"name": "crud_matrix_module"}),
-            // no sequence exists to point at; the access check comes before the reference
             "ir.sequence.date_range" => json!({
-                "sequence_id": NO_SUCH_ID, "date_from": "2026-01-01", "date_to": "2026-12-31"
+                "sequence_id": self.make("ir.sequence",&parent, Co::Shared), "date_from": "2026-01-01", "date_to": "2026-12-31"
             }),
             "ir.ui.view" => json!({
                 "name": tag,

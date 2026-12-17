@@ -24,6 +24,14 @@ grep -q 'verify SHA-256' "$tmp/binary"
 ERPFORALL_INSTALL_UNAME_S=Darwin ERPFORALL_INSTALL_UNAME_M=arm64 \
   "${command[@]}" --binary --tag v1.0.0 "${opts[@]}" > "$tmp/mac"
 grep -q 'verify SHA-256' "$tmp/mac"
+for host in Linux/aarch64 Linux/arm64 Darwin/x86_64; do
+  export ERPFORALL_INSTALL_UNAME_S="${host%/*}" ERPFORALL_INSTALL_UNAME_M="${host#*/}"
+  "${command[@]}" --binary --tag v1.1.0 "${opts[@]}" > "$tmp/native"
+  grep -q 'verify SHA-256' "$tmp/native"
+  if "${command[@]}" --source "${opts[@]}" > "$tmp/error" 2>&1; then exit 1; fi
+  grep -q 'use --binary' "$tmp/error"
+done
+export ERPFORALL_INSTALL_UNAME_S=Linux ERPFORALL_INSTALL_UNAME_M=x86_64
 if grep -Eq 'cargo build|pnpm --dir' "$tmp/binary"; then exit 1; fi
 "${command[@]}" --source "${opts[@]}" > "$tmp/source"
 grep -q 'cargo build' "$tmp/source"

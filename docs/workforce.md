@@ -9,7 +9,7 @@ Install Leave, Expenses, Calendar and Timesheets from Apps. A user needs an acti
 | Meetings and invitations | `calendar` | Google Calendar and Microsoft 365 use a per-user connector. |
 | Time, cost and weekly approvals | `hr_timesheet` | `helpdesk_timesheet` adds ticket work. `sale_timesheet` releases approved service time to Sales. |
 
-Leave and Expenses install the Approvals addon as a dependency. Their review menus open filtered views of the central inbox. Pending submissions from an earlier version are registered during upgrade. For leave already awaiting a second review, the recorded first decision is carried forward.
+Leave and Expenses include the shared review service. Open **My approvals** from the activity clock. Their review menus open filtered views of the central inbox. Pending submissions from an earlier version are registered during upgrade. For leave already awaiting a second review, the recorded first decision is carried forward.
 
 A full installation from a protected server configuration uses the following command. Publish grants after CLI module changes and use a web bundle containing `calendar`, `hr_leave`, `hr_expense`, `hr_timesheet` and the client addons of their installed dependencies.
 

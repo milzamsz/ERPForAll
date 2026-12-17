@@ -218,7 +218,7 @@ async fn post(tx: &mut Transaction, run: &Records) -> Result<Value> {
             ],
         )
         .await?;
-    entry.call::<_, ()>(tx, "action_post", ()).await?;
+    entry.call::<_, ()>(tx, "_post_required", ()).await?;
     let record = RawVals::new()
         .set_cell("run_id", Cell::Id(run.int()?))
         .set_cell("move_id", Cell::Id(entry.int()?));
@@ -254,7 +254,7 @@ async fn reverse(tx: &mut Transaction, run: &Records) -> Result<Value> {
         return Err(Error::invariant("Accounting returned no reversal id."));
     };
     let new = entry.browse([*reverse_id])?;
-    new.call::<_, ()>(tx, "action_post", ()).await?;
+    new.call::<_, ()>(tx, "_post_required", ()).await?;
     result
         .with_env(result.env().without_default_overrides().sudo(true))
         .write(

@@ -69,6 +69,371 @@ async fn approval_receipt(tx: &mut Transaction, source: i64) -> (i64, Records) {
 }
 
 #[test]
+fn manager_in_another_company_leaves_review_to_hr_on_form_and_inbox() {
+    run(|| async {
+        let (db, orm) = installed("erp-suite-hr:hr_leave:v1", "hr_leave").await;
+        let (company, worker, officer, other, person) = attendance::people(&db, &orm).await;
+        let schedule = xid(&db, "hr_leave", "office_schedule").await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let currency = cell(&mut tx, "res.company", company, "currency_id").await;
+        let second = create(
+            &mut tx,
+            "res.company",
+            named("Second company").set_cell("currency_id", currency),
+        )
+        .await;
+        // The user has an employee in both companies, but only the second is the manager.
+        records(&tx, "res.users", other)
+            .write(
+                &mut tx,
+                RawVals::new().set_commands(
+                    "company_ids",
+                    [Command::Link(RecId::from_real(second).unwrap())],
+                ),
+            )
+            .await
+            .unwrap();
+        let manager = create(
+            &mut tx,
+            "hr.employee",
+            employee("Manager", second, None).set_cell("user_id", Cell::Id(other)),
+        )
+        .await;
+        records(&tx, "hr.employee", person)
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("work_schedule_id", Cell::Id(schedule)),
+            )
+            .await
+            .unwrap();
+        let kind = create(
+            &mut tx,
+            "hr.leave.type",
+            named("Single review")
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("needs_balance", Cell::Bool(false)),
+        )
+        .await;
+        tx.commit().await.unwrap();
+
+        // Emulate a pre-existing reporting line. New ORM writes reject this link.
+        db.client()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE hr_employee SET parent_id=$1 WHERE id=$2",
+                &[&manager, &person],
+            )
+            .await
+            .unwrap();
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(worker).unwrap())
+            .await
+            .unwrap();
+        let request = |day| {
+            named("Leave")
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("type_id", Cell::Id(kind))
+                .set_cell("start_on", Cell::Date(date(2026, 12, day)))
+                .set_cell("end_on", Cell::Date(date(2026, 12, day)))
+        };
+        let form = create(&mut tx, "hr.leave.request", request(14)).await;
+        let inbox = create(&mut tx, "hr.leave.request", request(15)).await;
+        for id in [form, inbox] {
+            call(&mut tx, "hr.leave.request", id, "action_submit")
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(other).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&mut tx, "hr.leave.request", form, "action_approve")
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Access
+        );
+        tx.rollback().await.unwrap();
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(officer).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            cell(&mut tx, "hr.leave.request", form, "may_review").await,
+            Cell::Bool(true)
+        );
+        assert_eq!(
+            cell(&mut tx, "hr.leave.request", form, "approval_visible").await,
+            Cell::Bool(true)
+        );
+        call(&mut tx, "hr.leave.request", form, "action_approve")
+            .await
+            .unwrap();
+        let (_, receipt) = approval_receipt(&mut tx, inbox).await;
+        receipt
+            .call::<_, ()>(&mut tx, "action_deny_document", ("Reschedule".to_owned(),))
+            .await
+            .unwrap();
+        assert_eq!(
+            cell(&mut tx, "hr.leave.request", form, "state").await,
+            Cell::Str("approved".into())
+        );
+        assert_eq!(
+            cell(&mut tx, "hr.leave.request", inbox, "state").await,
+            Cell::Str("declined".into())
+        );
+        tx.commit().await.unwrap();
+    });
+}
+
+#[test]
+fn assigned_leave_reviewer_follows_pending_requests_without_balance_access() {
+    run(|| async {
+        let (db, orm) = installed("erp-suite-hr:hr_leave:v1", "hr_leave").await;
+        let (company, worker, officer, manager, person) = attendance::people(&db, &orm).await;
+        let schedule = xid(&db, "hr_leave", "office_schedule").await;
+        let internal = xid(&db, "base", "group_user").await;
+        let model = "hr.leave.request";
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let reviewer = create(
+            &mut tx,
+            "res.users",
+            named("Leave reviewer")
+                .set_cell("login", Cell::Str("leave-reviewer".into()))
+                .set_cell("company_id", Cell::Id(company))
+                .set_commands(
+                    "company_ids",
+                    [Command::Set(vec![RecId::from_real(company).unwrap()])],
+                )
+                .set_commands(
+                    "group_ids",
+                    [Command::Set(vec![RecId::from_real(internal).unwrap()])],
+                ),
+        )
+        .await;
+        let parent: i64 = tx
+            .query(
+                "SELECT id::bigint FROM hr_employee WHERE user_id=$1 AND company_id=$2",
+                &[&manager, &company],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        records(&tx, "hr.employee", person)
+            .write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("work_schedule_id", Cell::Id(schedule))
+                    .set_cell("parent_id", Cell::Id(parent))
+                    .set_cell("leave_reviewer_id", Cell::Id(reviewer)),
+            )
+            .await
+            .unwrap();
+        let kind = create(
+            &mut tx,
+            "hr.leave.type",
+            named("Two reviews")
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("needs_balance", Cell::Bool(true))
+                .set_cell("needs_hr", Cell::Bool(true)),
+        )
+        .await;
+        let direct_hr = create(
+            &mut tx,
+            "hr.leave.type",
+            named("HR checks first")
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("needs_balance", Cell::Bool(false))
+                .set_cell("hr_first", Cell::Bool(true)),
+        )
+        .await;
+        let allocation = create(
+            &mut tx,
+            "hr.leave.allocation",
+            named("Annual credit")
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("type_id", Cell::Id(kind))
+                .set_cell("minutes", Cell::Int(2400))
+                .set_cell("start_on", Cell::Date(date(2026, 10, 1))),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(worker).unwrap())
+            .await
+            .unwrap();
+        let request = |day, ty| {
+            named("Annual leave")
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("type_id", Cell::Id(ty))
+                .set_cell("start_on", Cell::Date(date(2026, 12, day)))
+                .set_cell("end_on", Cell::Date(date(2026, 12, day)))
+        };
+        let form = create(&mut tx, model, request(14, kind)).await;
+        let inbox = create(&mut tx, model, request(15, kind)).await;
+        let reassigned = create(&mut tx, model, request(16, kind)).await;
+        let hr_only = create(&mut tx, model, request(17, direct_hr)).await;
+        let draft = create(&mut tx, model, request(18, kind)).await;
+        for id in [form, inbox, reassigned, hr_only] {
+            call(&mut tx, model, id, "action_submit").await.unwrap();
+        }
+        let summary = cell(&mut tx, model, reassigned, "summary").await;
+        assert!(matches!(&summary,Cell::Str(text) if text.contains("Balance after request")));
+        assert!(call(&mut tx, model, form, "action_approve").await.is_err());
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(manager).unwrap())
+            .await
+            .unwrap();
+        assert!(call(&mut tx, model, form, "action_approve").await.is_err());
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(reviewer).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            cell(&mut tx, model, form, "may_review").await,
+            Cell::Bool(true)
+        );
+        assert_eq!(cell(&mut tx, model, form, "summary").await, Cell::Null);
+        assert!(
+            records(&tx, model, form)
+                .read(&mut tx, &["private_summary"])
+                .await
+                .is_err()
+        );
+        assert!(
+            records(&tx, "hr.leave.allocation", allocation)
+                .read(&mut tx, &["minutes"])
+                .await
+                .is_err()
+        );
+        for id in [draft, hr_only] {
+            assert!(
+                records(&tx, model, id)
+                    .read(&mut tx, &["reason"])
+                    .await
+                    .is_err()
+            );
+        }
+        let requests = tx.env().records(model).unwrap();
+        assert!(
+            requests
+                .call::<_, Value>(
+                    &mut tx,
+                    "capacity",
+                    (person, "2026-12-14".to_owned(), "2026-12-18".to_owned())
+                )
+                .await
+                .is_err()
+        );
+        let (signed, _) = approval_receipt(&mut tx, form).await;
+        let Value::Map(action) = call(&mut tx, model, form, "action_approve").await.unwrap() else {
+            panic!("expected the signed receipt after losing source access");
+        };
+        assert_eq!(action.get("res_id"), Some(&Value::Int(signed)));
+        assert_eq!(
+            cell(&mut tx, "approval.request.view", signed, "current_step").await,
+            Cell::Int(2)
+        );
+        assert!(
+            records(&tx, model, form)
+                .read(&mut tx, &["reason"])
+                .await
+                .is_err()
+        );
+        let (_, receipt) = approval_receipt(&mut tx, inbox).await;
+        receipt
+            .call::<_, ()>(&mut tx, "action_deny_document", ("Reschedule".to_owned(),))
+            .await
+            .unwrap();
+        let (receipt_id, _) = approval_receipt(&mut tx, reassigned).await;
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        records(&tx, "hr.employee", person)
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("leave_reviewer_id", Cell::Null),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(reviewer).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            call(&mut tx, model, reassigned, "action_approve")
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(tx);
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(manager).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cell(&mut tx, model, reassigned, "summary").await, summary);
+        let (same, receipt) = approval_receipt(&mut tx, reassigned).await;
+        assert_eq!(same, receipt_id);
+        receipt
+            .call::<_, ()>(&mut tx, "action_approve", ())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(officer).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            cell(&mut tx, model, form, "first_approver_id").await,
+            Cell::Id(reviewer)
+        );
+        assert_eq!(
+            cell(&mut tx, model, inbox, "state").await,
+            Cell::Str("declined".into())
+        );
+        for id in [form, reassigned, hr_only] {
+            assert_eq!(
+                cell(&mut tx, model, id, "may_review").await,
+                Cell::Bool(true)
+            );
+            call(&mut tx, model, id, "action_approve").await.unwrap();
+            assert_eq!(
+                cell(&mut tx, model, id, "state").await,
+                Cell::Str("approved".into())
+            );
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+    });
+}
+
+#[test]
 fn approved_leave_respects_holidays_balances_calendar_privacy_and_cancellation() {
     run(|| async {
         let db = TestDb::create().await.unwrap();
@@ -620,6 +985,8 @@ fn approved_leave_respects_holidays_balances_calendar_privacy_and_cancellation()
         drop(tx);
         // A 1.0 database can already be waiting for its second signature. Run the module upgrade with only the original source data.
         let mut legacy = orm.begin(SUPERUSER_ID).await.unwrap();
+        let preview = cell(&mut legacy, "hr.leave.request", req, "summary").await;
+        assert!(matches!(&preview, Cell::Str(text) if !text.is_empty()));
         legacy
             .execute(
                 "DELETE FROM ir_approval_decision WHERE request_id=$1",
@@ -648,6 +1015,10 @@ fn approved_leave_respects_holidays_balances_calendar_privacy_and_cancellation()
             )
             .await
             .unwrap();
+        legacy
+            .batch("ALTER TABLE hr_leave_request RENAME COLUMN private_summary TO summary")
+            .await
+            .unwrap();
         legacy.commit().await.unwrap();
         drop(legacy);
         let system = system_for_pool(db.pool().clone());
@@ -659,6 +1030,10 @@ fn approved_leave_respects_holidays_balances_calendar_privacy_and_cancellation()
         assert!(outcome.post_commit.is_clean(), "{:?}", outcome.post_commit);
         let orm = policy_orm(&db).await;
         let mut legacy = orm.begin(SUPERUSER_ID).await.unwrap();
+        assert_eq!(
+            cell(&mut legacy, "hr.leave.request", req, "summary").await,
+            preview
+        );
         let signed=legacy.query("SELECT r.current_step,d.reviewer_id FROM ir_approval_request r JOIN ir_approval_decision d ON r.id=d.request_id WHERE r.target_model='hr.leave.request' AND r.document_id=$1",&[&req]).await.unwrap();
         assert_eq!(signed.len(), 1);
         assert_eq!(

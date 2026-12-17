@@ -207,7 +207,7 @@ pub struct Expense {
     pub receipt_name: Option<Arc<str>>,
     #[field(text, string = "Reason for returning")]
     pub return_reason: Option<Arc<str>>,
-    #[field(selection, required, readonly, copy = false, default = "draft", tracking = true, selection = [("draft", "Draft"), ("submitted", "Awaiting manager"), ("approved", "Awaiting Finance"), ("posted", "Posted"), ("reversed", "Reversed")], string = "Status")]
+    #[field(selection, required, readonly, copy = false, default = "draft", tracking = true, selection = [("draft", "Draft"), ("submitted", "Awaiting review"), ("approved", "Awaiting Finance"), ("posted", "Posted"), ("reversed", "Reversed")], string = "Status")]
     pub state: Option<Arc<str>>,
     #[field(
         many2one,
@@ -438,6 +438,14 @@ pub struct Advance {
 
 #[model(name = "hr.expense.settlement", description = "Expense payment", company_access = direct(field = "company_id", branch = "exact", empty = "deny"), inherit = [MailThread], check_company_auto = true, constraints = [("_source","CHECK (num_nonnulls(expense_id, advance_id) = 1)","Choose exactly one expense to reimburse or advance to return."),("_positive","CHECK(amount > 0)","Enter a positive payment amount.")])]
 pub struct Settlement {
+    #[field(boolean, compute = "_review_controls", compute_sudo = false, readonly)]
+    pub review_enabled: bool,
+    #[field(boolean, compute = "_review_controls", compute_sudo = false, readonly)]
+    pub approval_visible: bool,
+    #[field(boolean, compute = "_review_controls", compute_sudo = false, readonly)]
+    pub may_review: bool,
+    #[field(boolean, compute = "_review_controls", compute_sudo = false, readonly)]
+    pub may_withdraw: bool,
     #[field(char, required, string = "Description")]
     pub name: Option<Arc<str>>,
     #[field(date, required, string = "Date")]
@@ -501,7 +509,7 @@ pub struct Settlement {
         string = "Bank or cash account"
     )]
     pub liquidity_id: Option<RecId>,
-    #[field(selection, required, readonly, copy = false, default = "draft", tracking = true, selection = [("draft", "Draft"), ("posted", "Posted"), ("reversed","Reversed")], string = "Status")]
+    #[field(selection, required, readonly, copy = false, default = "draft", tracking = true, selection = [("draft", "Draft"), ("submitted", "Awaiting review"), ("posted", "Posted"), ("reversed","Reversed")], string = "Status")]
     pub state: Option<Arc<str>>,
     #[field(
         many2one,

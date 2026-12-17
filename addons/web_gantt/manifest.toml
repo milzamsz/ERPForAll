@@ -1,6 +1,7 @@
 name = "Gantt Views"
 summary = "Grouped scheduling timelines for records with a start and end"
 category = "Technical"
+author = "ERPForAll"
 license = "MIT OR Apache-2.0"
 version = "1.0.0"
 depends = ["base", "web"]

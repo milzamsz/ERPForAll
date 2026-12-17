@@ -24,6 +24,12 @@ git commit -s
 
 adds a `Signed-off-by:` line with the name and e-mail address of your git identity.
 
+## Business approvals
+
+Use the [approval integration contract and review checklist](docs/approval-integrations.md) for every
+business authorization, including payments, releases, refunds and closing actions. Keep the
+[addon inventory](docs/approval-inventory.md) current. CI checks manifests and review entry points.
+
 ## Build and test
 
 The layout of the repository and how a change flows are described in [docs/development.md](docs/development.md).
@@ -55,6 +61,10 @@ Rust compilation, Clippy and database tests run on a dedicated, manually dispatc
 [Self-hosted CI](docs/self-hosted-ci.md). The maintainers run the full suite before `stable` moves to a `main` revision.
 Run the tests of the packages you change yourself (`scripts/check.sh -p <crate> --tests`) and say in the pull request
 what you ran.
+
+Generate a test account password with `erp_testkit::fixtures::password()` and reuse it for sign-in within the test.
+Keep it out of assertion messages and logs. CI checks new Rust test bindings and account setup calls for literal
+passwords. Run `python3 -I scripts/check-test-credentials.py --base origin/main` to check committed changes locally.
 
 ## Issues and Discussions
 

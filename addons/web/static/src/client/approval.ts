@@ -37,7 +37,7 @@ export function waitForApproval(dialogs: DialogService, rpc: RpcClient, id: numb
   if (signal.aborted) return Promise.resolve(false);
   const body = el("div");
   const message = el("p", workspaceAvailable
-    ? t("A reviewer can find this request in Approvals. Keep this window open and check for approval to complete your change.")
+    ? t("A reviewer can find this request in My approvals in the activity menu. Keep this window open and check for approval to complete your change.")
     : t("Keep this window open. After a reviewer approves the request, select Check approval to complete your change."));
   const status = el("p");
   status.setAttribute("role", "status");

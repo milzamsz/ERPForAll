@@ -35,6 +35,14 @@ fn db(e: impl std::fmt::Display) -> Error {
                ("_opening_line","(opening_line_id) WHERE opening_line_id IS NOT NULL")],
 )]
 pub(crate) struct Adjustment {
+    #[field(
+        boolean,
+        compute = "_approval_visible",
+        compute_sudo = false,
+        readonly = true,
+        copy = false
+    )]
+    approval_visible: bool,
     #[field(char, required = true, string = "Reference")]
     name: Option<Arc<str>>,
     #[field(
@@ -255,6 +263,52 @@ async fn require_editable_source(tx: &mut Transaction, records: &Records) -> Res
 
 #[methods(Adjustment, addon = "valuation")]
 impl Adjustment {
+    #[compute(depends=["state"],depends_context=["uid","allowed_company_ids"])]
+    async fn _approval_visible(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Adjustment>,
+    ) -> Result<()> {
+        let ids = crate::reviews::visible(tx, this.as_records()).await?;
+        for (i, id) in this.as_records().rec_ids().iter().enumerate() {
+            out.set(i, Adjustment::APPROVAL_VISIBLE, ids.contains(&id.get()))?;
+        }
+        Ok(())
+    }
+    #[method]
+    #[rpc(effect=read)]
+    async fn action_open_review(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        crate::reviews::open(tx, this.as_records()).await
+    }
+    #[method]
+    async fn _approval_apply(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+        stage: i64,
+        approved: bool,
+        _reason: String,
+    ) -> Result<()> {
+        let rec = this.ensure_one()?.as_records();
+        rec.check_access(tx, Operation::Write).await?;
+        if stage != 1
+            || !tx
+                .has_group(rec.env(), "account.group_account_manager")
+                .await?
+        {
+            return Err(Error::access(
+                "An Accounting Manager must decide this inventory request.",
+            ));
+        }
+        if !approved {
+            // The original preparer can withdraw the submission, including all related
+            // landed costs. A rejected request cannot be posted from the form.
+            return Ok(());
+        }
+        posting::approve(rec, tx).await
+    }
     #[method]
     async fn _prepare_landed_document(
         this: &RecordSet<Adjustment>,
@@ -372,7 +426,8 @@ impl Adjustment {
                 "A reference and supporting evidence are required to submit.",
             ));
         }
-        tx.invalidate_records(&records, None).await
+        tx.invalidate_records(&records, None).await?;
+        crate::reviews::submit(tx, &records).await
     }
 
     #[method]
@@ -386,6 +441,7 @@ impl Adjustment {
                 "Only the preparer may withdraw a submitted adjustment.",
             ));
         }
+        crate::reviews::cancel(tx, &records).await?;
         tx.invalidate_records(&records, None).await
     }
 
@@ -401,6 +457,9 @@ impl Adjustment {
             return Err(Error::access(
                 "An Accounting Manager must approve inventory cost adjustments.",
             ));
+        }
+        if crate::reviews::decide(tx, &records).await? {
+            return Ok(());
         }
         tx.savepoint(async |tx| posting::approve(&records, tx).await)
             .await

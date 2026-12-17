@@ -8,7 +8,7 @@ kind: "task"
 module: "base"
 version: "next"
 lang: "id"
-source_hash: "003c062e58f2774ca8ff59110d0c7f32b00aceb8dd64daee0483665524577f3a"
+source_hash: "719c0945df89fd2cb6c241d925fddc45dfe5d0a73ce8c779a11a87d9f17faeb8"
 models: []
 rpc: []
 spec_ids: []
@@ -54,7 +54,7 @@ Selamat datang di Panduan Pengguna ERPForAll. Setiap bab dalam manual ini disusu
 | **Sumber Daya Manusia (SDM)** | Menjelajahi direktori karyawan, struktur organisasi interaktif, departemen, dan profil karyawan | [Direktori Karyawan & Struktur Organisasi](hr-employees-and-org-chart.md) |
 | **Sumber Daya Manusia (SDM)** | Melacak riwayat kontrak kerja, keahlian & sertifikasi, riwayat kerja, serta laporan jumlah karyawan | [Kontrak, Keahlian & Analitik SDM](hr-contracts-skills-and-analytics.md) |
 | **Sumber Daya Manusia (SDM)** | Mencatat absensi lewat My Attendance, mengaudit koreksi kehadiran SDM, dan menyusun jadwal shift pada tampilan Calendar dan Gantt | [Absensi & Penjadwalan Shift](hr-attendance-and-shift-scheduling.md) |
-| **Persetujuan & Tata Kelola** | Mengatur alur persetujuan bertingkat dan meninjau, menyetujui, atau menolak permintaan di kotak masuk Approvals | [Alur Persetujuan Bertingkat & Kotak Masuk](approvals-workflows-and-inbox.md) |
+| **Persetujuan & Tata Kelola** | Mengatur alur persetujuan bertingkat dan meninjau, menyetujui, atau menolak permintaan di **My approvals** | [Alur Persetujuan Bertingkat & Kotak Masuk](approvals-workflows-and-inbox.md) |
 | **Ruang Kerja & Data Master** | Mengatur konfigurasi modul, berganti perusahaan, memakai Discuss & email keluar, aktivitas, kata sandi/SSO, dan Asisten AI | [Pengaturan, Discuss, Email & Asisten AI](configure-your-workspace.md) |
 | **Ruang Kerja & Data Master** | Memelihara kontak (List & Kanban), produk (tab Sales/Purchase/Accounting/Inventory), satuan ukur, dan mata uang | [Data Master Kontak & Produk](master-data-contacts-products.md) |
 | **Ruang Kerja & Data Master** | Impor data massal dengan template CSV/Excel & uji validasi, serta ekspor daftar tersaring | [Impor & Ekspor Data Terpandu](data-import-and-export.md) |
@@ -82,6 +82,6 @@ ERPForAll menghubungkan dokumen operasional langsung ke pergerakan gudang dan ju
 - **Navigasi Bilah Samping & Dasbor Ringkasan Operasional**: Bilah samping kiri menampilkan ikon semantik di setiap aplikasi dan submenu, tersusun mengikuti alur kerja harian (**Discuss**, **AI Assistant**, **CRM**, **Sales**, **Purchase**, **Inventory**, **Accounting**, **Contacts**, **Catalog**, **Employees**, **Notes**, **Library**, dengan **Settings** di bagian paling bawah). Mengklik aplikasi bisnis langsung membuka dasbor ringkasan operasionalnya (**CRM Overview**, **Sales Overview**, **Purchase Overview**, **Contacts Overview**, **Approvals Overview**, **Accounting Dashboard**, atau **Inventory Overview**).
 - **Palet Perintah (Command Palette)**: Tekan `Cmd+K` (macOS) atau `Ctrl+K` (Windows/Linux)—atau buka **Menu Pengguna → Shortcuts**—untuk melompat cepat ke menu atau perintah tertentu.
 - **Strip Dasbor Daftar Interaktif**: Tampilan daftar operasional (Quotations, Sales Orders, RFQs, Purchase Orders, Invoices, Transfers, Quality Checks) dilengkapi bilah KPI satu baris dengan kartu ikon berkode warna dan pemilih periode inline (`Last 7 days`, `This month`, dll.). Klik kartu mana saja untuk menyaring tabel seketika, dan klik lagi untuk menghapus filter.
-- **Pintasan Discuss & Activities di Bilah Atas**: Klik **Discuss** di header untuk membuka ruang pesan tim secara langsung, atau klik ikon jam (**Activities**) untuk memantau tugas mendatang maupun terlambat di seluruh dokumen.
+- **Pintasan Discuss & Activities di Bilah Atas**: Klik **Discuss** di header untuk membuka ruang pesan tim secara langsung, atau klik ikon jam (**Activities**) untuk melihat tugas yang belum selesai atau sudah lewat tenggat di seluruh dokumen. Jika Approvals sudah terpasang, pilih **My approvals** di menu yang sama untuk meninjau permintaan.
 - **Konteks Perusahaan**: Selalu periksa nama perusahaan aktif di pojok kanan atas sebelum membuat transaksi baru. Pengguna multi-perusahaan dapat memilih satu atau beberapa perusahaan sekaligus.
 - **Smart Button & Breadcrumb**: Gunakan tombol statistik di bagian atas form (seperti **Delivery**, **Receipt**, **Invoices**, **Payments**, **Alternatives**, atau **History**) untuk membuka dokumen terkait, lalu klik breadcrumb untuk kembali tanpa kehilangan filter.

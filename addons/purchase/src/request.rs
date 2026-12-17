@@ -7,7 +7,6 @@ use erp_sdk::sequence::draw_by_code;
 use erp_sdk::serde_json::json;
 use erp_sdk::{CompanyId, Operation, ValueMap};
 
-use crate::order::strip_default_context;
 use crate::request_exposure::{self, db};
 
 #[model(name = "purchase.request", description = "Purchase Request", order = "id desc",
@@ -39,6 +38,23 @@ pub struct PurchaseRequest {
         string = "Suggested Vendor"
     )]
     pub vendor_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.users",
+        related = "create_uid",
+        readonly = true,
+        string = "Requested By"
+    )]
+    pub requested_by: Option<RecId>,
+    #[field(selection, selection = [("asset", "Asset"), ("inventory", "Goods for Resale / Raw Materials"), ("service", "Service")], string = "Procurement Type")]
+    pub procurement_type: Option<Arc<str>>,
+    #[field(
+        integer,
+        compute = "_compute_order_count",
+        compute_sudo = false,
+        string = "RFQs / Purchase Orders"
+    )]
+    pub order_count: i32,
     #[field(date, required = true, string = "Budget Date")]
     pub date: Option<Date>,
     #[field(text, string = "Purpose")]
@@ -71,6 +87,9 @@ impl PurchaseRequest {
                 .entry("company_id".to_owned())
                 .or_insert(Value::Int(id));
         }
+        if names.iter().any(|n| n == "requested_by") {
+            defaults.insert("requested_by".into(), Value::Int(this.env().uid()));
+        }
         if names.iter().any(|n| n == "date") {
             defaults
                 .entry("date".to_owned())
@@ -92,17 +111,18 @@ impl PurchaseRequest {
             .await?;
         crate::order::refuse_context_defaults(
             env,
-            &["state", "name", "currency_id"],
+            &["state", "name", "currency_id", "requested_by"],
             "purchase request",
         )?;
         for vals in &mut vals_list {
             if vals.contains("state")
+                || vals.contains("requested_by")
                 || vals.contains("currency_id")
                 || vals.contains("name")
                     && !matches!(vals.get("name"), Some(Cell::Str(s)) if s.as_ref() == "New")
             {
                 return Err(Error::validation(
-                    "The request number, status and company currency are assigned by Purchase.",
+                    "The requester, number, status and company currency are assigned by Purchase.",
                 ));
             }
             let company = match vals.get("company_id") {
@@ -140,12 +160,12 @@ impl PurchaseRequest {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        if ["state", "name", "company_id", "currency_id"]
+        if ["state", "name", "company_id", "currency_id", "requested_by"]
             .iter()
             .any(|f| vals.contains(f))
         {
             return Err(Error::validation(
-                "A request keeps its original number and company. Use the request actions to change its status.",
+                "A request keeps its original requester, number and company. Use the request actions to change its status.",
             ));
         }
         let allowed: &[&str] = if vals.iter().all(|(f, _)| f == "vendor_id")
@@ -180,23 +200,9 @@ impl PurchaseRequest {
         this: &RecordSet<PurchaseRequest>,
         tx: &mut Transaction,
     ) -> Result<Value> {
-        require_manager(tx, this.env()).await?;
         let start = tx.notices().len();
-        transition(tx, this.as_records(), &["submitted"], "approved").await?;
-        let mut alerts = tx.notices()[start..]
-            .iter()
-            .filter(|n| n.target() == "account.budget" && n.kind() == erp_sdk::NoticeKind::Other);
-        let Some(first) = alerts.next() else {
-            return Ok(Value::False);
-        };
-        let mut message: String = first.message().chars().take(700).collect();
-        let more = alerts.count();
-        if more != 0 {
-            message.push_str(&format!(" (+{more} more; see the budget ledger.)"));
-        }
-        Ok(Value::Json(Arc::new(
-            json!({"type":"ir.actions.client", "tag":"display_notification", "params":{"title":"Purchase request approved", "message":message, "type":"warning"}}),
-        )))
+        apply_review(tx, this.as_records(), true).await?;
+        Ok(approval_notice(tx, start))
     }
     #[method]
     #[rpc(effect = write)]
@@ -223,100 +229,50 @@ impl PurchaseRequest {
         this: &RecordSet<PurchaseRequest>,
         tx: &mut Transaction,
     ) -> Result<Value> {
-        let request = this.ensure_one()?;
-        tx.savepoint(async |tx| {
-            let records = request.as_records();
-            lock_in_states(tx, records, &["approved"]).await?;
-            let head = |label| {
-                Error::validation(format!(
-                    "Set a {label} on the purchase request before requesting a quotation."
-                ))
-            };
-            let vendor = request
-                .get(tx, PurchaseRequest::VENDOR_ID)
-                .await?
-                .ok_or_else(|| head("vendor"))?;
-            let company = request
-                .get(tx, PurchaseRequest::COMPANY_ID)
-                .await?
-                .ok_or_else(|| head("company"))?;
-            let currency = request
-                .get(tx, PurchaseRequest::CURRENCY_ID)
-                .await?
-                .ok_or_else(|| head("currency"))?;
-            let name = request
-                .get(tx, PurchaseRequest::NAME)
-                .await?
-                .ok_or_else(|| head("reference"))?;
-            let env = strip_default_context(this.env()).with_company(company.get())?;
-            let source_ids = request_exposure::lines_for_requests(tx, &records.ids()).await?;
-            let sources = request_exposure::load_demand(tx, &env, &source_ids, &[], &[]).await?;
-            let lines: Vec<_> = sources.iter().filter(|s| !s.remaining.is_zero()).collect();
-            if lines.is_empty() {
-                return Err(Error::user(
-                    "This request has no remaining quantity to quote.",
-                ));
-            }
-            let po = env
-                .records("purchase.order")?
-                .create(
-                    tx,
-                    vec![
-                        RawVals::new()
-                            .set_cell("partner_id", Cell::Id(vendor.get()))
-                            .set_cell("company_id", Cell::Id(company.get()))
-                            .set_cell("currency_id", Cell::Id(currency.get()))
-                            .set_cell("origin", Cell::Str(name)),
-                    ],
-                )
-                .await?;
-            let order_id = po.ensure_one()?.int()?;
-            let precision = erp_sdk::money::Increment::from_places(
-                erp_addon_base::decimal_precision::precision_get(&env, tx, "Product Unit").await?,
-            )?;
-            for s in lines {
-                let (unit, quantity, price) = s.quote_terms(tx, &env, &precision).await?;
-                let mut vals = RawVals::new()
-                    .set_cell("order_id", Cell::Id(order_id))
-                    .set_cell("product_id", Cell::Id(s.product))
-                    .set_cell("uom_id", Cell::Id(unit))
-                    .set_cell("product_qty", Cell::Decimal(quantity))
-                    .set_cell("price_unit", Cell::Decimal(price));
-                if let Some(cc) = s.reservation.analytic_account_id {
-                    vals.insert("analytic_account_id".into(), Cell::Id(cc));
-                }
-                if let Some(distribution) = &s.reservation.analytic_distribution {
-                    vals.insert(
-                        "analytic_distribution".into(),
-                        Cell::Json(Arc::new(distribution.clone())),
-                    );
-                }
-                if let Some(asset) = s.reservation.asset_id {
-                    vals.insert("asset_id".into(), Cell::Id(asset));
-                }
-                let line = env
-                    .records("purchase.order.line")?
-                    .create(tx, vec![vals])
-                    .await?;
-                line.write_base(
-                    tx,
-                    RawVals::new().set_cell("request_line_id", Cell::Id(s.reservation.source_id)),
-                )
-                .await?;
-            }
-            Ok(form_action(
-                "purchase.order",
-                order_id,
-                "Request for Quotation",
-            ))
-        })
-        .await
+        crate::request_rfq::open(tx, this.as_records()).await
     }
 }
 
 pub(super) fn form_action(model: &str, id: i64, title: &str) -> Value {
     Value::Json(Arc::new(
         json!({"type":"ir.actions.act_window", "name":title, "target":"current", "res_model":model,"res_id":id, "views":[[false,"form"]]}),
+    ))
+}
+
+/// Apply the native manager decision, including all budget and commitment checks.
+///
+/// # Errors
+///
+/// Rejects non-managers, stale submissions, or a failed reservation.
+pub async fn apply_review(tx: &mut Transaction, records: &Records, approved: bool) -> Result<()> {
+    require_manager(tx, records.env()).await?;
+    transition(
+        tx,
+        records,
+        &["submitted"],
+        if approved { "approved" } else { "draft" },
+    )
+    .await
+}
+
+/// Report any budget warnings raised while approving submitted requests.
+#[must_use]
+pub fn approval_notice(tx: &Transaction, start: usize) -> Value {
+    let mut alerts = tx
+        .notices()
+        .iter()
+        .skip(start)
+        .filter(|n| n.target() == "account.budget" && n.kind() == erp_sdk::NoticeKind::Other);
+    let Some(first) = alerts.next() else {
+        return Value::False;
+    };
+    let mut message: String = first.message().chars().take(700).collect();
+    let more = alerts.count();
+    if more != 0 {
+        message.push_str(&format!(" (+{more} more; see the budget ledger.)"));
+    }
+    Value::Json(Arc::new(
+        json!({"type":"ir.actions.client", "tag":"display_notification", "params":{"title":"Purchase request approved", "message":message, "type":"warning"}}),
     ))
 }
 
@@ -330,7 +286,11 @@ async fn require_manager(tx: &mut Transaction, env: &Env) -> Result<()> {
 }
 
 /// The header is also the serialization point for line mutations and linked PO conversions.
-async fn lock_in_states(tx: &mut Transaction, records: &Records, states: &[&str]) -> Result<()> {
+pub(super) async fn lock_in_states(
+    tx: &mut Transaction,
+    records: &Records,
+    states: &[&str],
+) -> Result<()> {
     records.check_access(tx, Operation::Write).await?;
     tx.flush().await?;
     let mut ids = records.ids();
@@ -397,6 +357,9 @@ async fn transition(
                 }
             }
             erp_addon_account::budget::avc::sync_pre_po_reservations(tx, records.env(), &amounts).await?;
+            if target == "approved" {
+                request_exposure::check_reservations(tx, &lines).await?;
+            }
         }
         Ok(())
     }).await
@@ -431,6 +394,62 @@ pub struct PurchaseRequestLine {
     pub currency_id: Option<RecId>,
     #[field(
         many2one,
+        comodel = "res.partner",
+        check_company = true,
+        string = "Vendor"
+    )]
+    pub vendor_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "account.budget.line",
+        check_company = true,
+        ondelete = "restrict",
+        string = "Budget Line"
+    )]
+    pub budget_line_id: Option<RecId>,
+    #[field(
+        one2many,
+        comodel = "purchase.order.line",
+        inverse_name = "request_line_id",
+        readonly = true,
+        copy = false,
+        string = "RFQ / PO Lines"
+    )]
+    pub purchase_line_ids: Vec<RecId>,
+    #[field(
+        many2many,
+        comodel = "purchase.order",
+        compute = "_compute_order_tracking",
+        compute_sudo = false,
+        string = "RFQs / POs"
+    )]
+    pub order_ids: Vec<RecId>,
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_compute_order_tracking",
+        compute_sudo = false,
+        string = "RFQ Qty"
+    )]
+    pub rfq_qty: Decimal,
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_compute_order_tracking",
+        compute_sudo = false,
+        string = "PO Qty"
+    )]
+    pub ordered_qty: Decimal,
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_compute_order_tracking",
+        compute_sudo = false,
+        string = "Remaining Qty"
+    )]
+    pub remaining_qty: Decimal,
+    #[field(
+        many2one,
         comodel = "product.product",
         required = true,
         check_company = true,
@@ -446,6 +465,14 @@ pub struct PurchaseRequestLine {
         string = "Unit"
     )]
     pub uom_id: Option<RecId>,
+    /// Inventory, packaging and applicable supplier units.
+    #[field(
+        many2many,
+        comodel = "uom.uom",
+        compute = "_compute_allowed_uom_ids",
+        string = "Allowed Units"
+    )]
+    pub allowed_uom_ids: Vec<RecId>,
     #[field(
         float,
         digits = "Product Unit",
@@ -484,6 +511,31 @@ pub struct PurchaseRequestLine {
 
 #[methods(PurchaseRequestLine, addon = "purchase")]
 impl PurchaseRequestLine {
+    #[compute(depends = ["product_id", "product_id.uom_id", "product_id.uom_ids", "product_id.extra_uom_ids", "company_id", "product_id.seller_ids.product_id", "product_id.seller_ids.company_id", "product_id.seller_ids.uom_id"], depends_context = ["uid", "allowed_company_ids"])]
+    async fn _compute_allowed_uom_ids(
+        this: &RecordSet<PurchaseRequestLine>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, PurchaseRequestLine>,
+    ) -> Result<()> {
+        for (index, line) in this.as_records().iter().enumerate() {
+            let units = erp_addon_product::packaging::OrderUnits::Purchase
+                .allowed(tx, &line)
+                .await?;
+            out.set(index, PurchaseRequestLine::ALLOWED_UOM_IDS, units)?;
+        }
+        Ok(())
+    }
+
+    #[constrains("product_id", "uom_id")]
+    async fn _check_order_unit(
+        this: &RecordSet<PurchaseRequestLine>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        erp_addon_product::packaging::OrderUnits::Purchase
+            .check(tx, this.as_records())
+            .await
+    }
+
     #[constrains("analytic_account_id")]
     async fn _check_feature_analytic_account_id(
         this: &RecordSet<PurchaseRequestLine>,
@@ -545,6 +597,23 @@ impl PurchaseRequestLine {
         Ok(())
     }
 
+    #[constrains("budget_line_id")]
+    async fn _check_selected_budget(
+        this: &RecordSet<PurchaseRequestLine>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let budgets = this.as_records().related(tx, "budget_line_id").await?;
+        if !budgets.is_empty() {
+            budgets.check_access(tx, Operation::Read).await?;
+            erp_addon_account::feature_gates::require_feature(
+                tx,
+                erp_addon_account::BUDGET_AVC_GROUP,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     #[onchange("product_id")]
     async fn _onchange_product_id(
         this: &RecordSet<PurchaseRequestLine>,
@@ -558,8 +627,22 @@ impl PurchaseRequestLine {
                 .browse([product])?
                 .cell(tx, "uom_id")
                 .await?;
-            line.write_base(tx, RawVals::new().set_cell("uom_id", unit))
-                .await?;
+            let company = match line.cell(tx, "company_id").await? {
+                Cell::Id(id) => Some(id),
+                _ => this.env().company_id()?,
+            };
+            let vendor = if let Some(company) = company {
+                crate::request_tracking::last_vendor(tx, this.env(), company, product).await?
+            } else {
+                Cell::Null
+            };
+            line.write_base(
+                tx,
+                RawVals::new()
+                    .set_cell("uom_id", unit)
+                    .set_cell("vendor_id", vendor),
+            )
+            .await?;
         }
         Ok(OnchangeResult::none())
     }
@@ -612,11 +695,14 @@ impl PurchaseRequestLine {
     ) -> Result<Records> {
         crate::order::refuse_context_defaults(
             this.env(),
-            &["company_id", "currency_id"],
+            &["company_id", "currency_id", "purchase_line_ids"],
             "purchase request line",
         )?;
         let mut ids = std::collections::BTreeSet::new();
         for vals in &mut vals_list {
+            if vals.commands("purchase_line_ids").is_some() {
+                return Err(Error::validation("Link order lines through Create RFQ."));
+            }
             if vals.contains("company_id") || vals.contains("currency_id") {
                 return Err(Error::validation(
                     "Company and currency come from the purchase request.",
@@ -646,15 +732,41 @@ impl PurchaseRequestLine {
             &["draft"],
         )
         .await?;
+        let mut vendors = std::collections::BTreeMap::new();
+        for vals in &mut vals_list {
+            if !vals.contains("vendor_id")
+                && let Some(Cell::Id(product)) = vals.get("product_id")
+                && let Some(Cell::Id(request)) = vals.get("request_id")
+            {
+                let company = this
+                    .env()
+                    .records("purchase.request")?
+                    .browse([*request])?
+                    .related(tx, "company_id")
+                    .await?
+                    .int()?;
+                let vendor = match vendors.entry((company, *product)) {
+                    std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                        crate::request_tracking::last_vendor(tx, this.env(), company, *product)
+                            .await?,
+                    ),
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                };
+                vals.insert("vendor_id".into(), vendor.clone());
+            }
+        }
         sup.call(tx, this.as_records(), (vals_list,)).await
     }
     #[method(override)]
     async fn write(
         this: &RecordSet<PurchaseRequestLine>,
         tx: &mut Transaction,
-        vals: RawVals,
+        mut vals: RawVals,
         sup: Super,
     ) -> Result<()> {
+        if vals.commands("purchase_line_ids").is_some() {
+            return Err(Error::validation("Link order lines through Create RFQ."));
+        }
         if ["request_id", "company_id", "currency_id"]
             .iter()
             .any(|f| vals.contains(f))
@@ -664,6 +776,17 @@ impl PurchaseRequestLine {
             ));
         }
         check_line_edit(tx, this).await?;
+        if !vals.contains("uom_id")
+            && let Some(Cell::Id(product)) = vals.get("product_id")
+        {
+            let unit = this
+                .env()
+                .records("product.product")?
+                .browse([*product])?
+                .cell(tx, "uom_id")
+                .await?;
+            vals.insert("uom_id".into(), unit);
+        }
         sup.call(tx, this.as_records(), (vals,)).await
     }
     #[method(override)]

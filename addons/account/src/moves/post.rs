@@ -77,7 +77,32 @@ impl AccountMove {
     #[method]
     #[rpc(effect = write, assistant = offer)]
     pub async fn action_post(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
-        post_moves(tx, this.as_records()).await
+        post_or_submit(tx, this.as_records(), true).await
+    }
+
+    /// Subledgers must never record settlement or a posted source against a pending draft.
+    /// Dispatch the entire posting chain so Sales and Purchase keep their integrity checks.
+    #[method]
+    async fn _post_required(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
+        let moves = this.as_records();
+        if tx
+            .exposure()
+            .get(moves.model_id(), "_review_posting")
+            .is_none()
+        {
+            return moves.call(tx, "action_post", ()).await;
+        }
+        tx.savepoint(async |tx| {
+            moves.call::<_, ()>(tx, "action_post", ()).await?;
+            if moves.cells(tx, "state").await?.iter().any(|state| {
+                !matches!(state, Cell::Str(value) if value.as_ref() == "posted")
+            }) {
+                return Err(Error::user(
+                    "This operation requires an immediately posted journal entry. Review the accounting workflow for this source.",
+                ));
+            }
+            Ok(())
+        }).await
     }
 
     /// Resolve posting accounts supplied by installed vendor-bill integrations. Receives only
@@ -291,6 +316,7 @@ struct Header {
     allow_posted_reset: bool,
     historical_depreciation: bool,
     issued_recognition: bool,
+    full_reversal_of: Option<i64>,
 }
 
 impl Header {
@@ -382,6 +408,12 @@ fn require_posting_features(
 /// validation message; the lock and period refusals of [`check_lock_dates`]; numbering and
 /// database errors.
 pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
+    post_or_submit(tx, moves, false).await
+}
+
+// Only interactive confirmation and the full-refund wizard can leave a durable draft.
+// Services calling post_moves must never continue on the assumption that a pending entry posted.
+async fn post_or_submit(tx: &mut Transaction, moves: &Records, allow_pending: bool) -> Result<()> {
     if moves.is_empty() {
         return Ok(());
     }
@@ -451,6 +483,22 @@ pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             .map(|h| h.id)
             .zip(dates.iter().copied())
             .collect();
+        // Review the recomputed, locked document at its final accounting date, before
+        // numbering, budget consumption, reconciliation or any other posting effects.
+        if tx.exposure().get(moves.model_id(), "_review_posting").is_some() {
+            let posting_dates: erp_sdk::ValueMap = pairs.iter()
+                .map(|(id,date)| (id.to_string(), Value::Date(*date)))
+                .collect();
+            let ready: bool = moves.call(tx, "_review_posting", (posting_dates,)).await?;
+            if !ready {
+                if !allow_pending || pairs.len() != 1 {
+                    return Err(Error::user(
+                        "This entry requires approval. Submit it separately from its draft before posting.",
+                    ));
+                }
+                return Ok(());
+            }
+        }
         let mut vendor_dates = BTreeMap::<Date, Vec<i64>>::new();
         for (header, date) in headers.iter().zip(&dates) {
             if matches!(
@@ -564,7 +612,13 @@ pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             .collect();
         crate::partner_rank::increase_ranks(tx, &documents).await?;
         crate::recurring::origin::generate_for_moves(tx, moves.env(), &documents).await?;
-        invalidate(tx, moves).await
+        invalidate(tx, moves).await?;
+        for header in &headers {
+            if let Some(original) = header.full_reversal_of {
+                super::reversal::reconcile_full(tx, moves.env(), original, header.id).await?;
+            }
+        }
+        Ok(())
     })
     .await
 }
@@ -823,6 +877,9 @@ pub async fn cancel_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             return Err(Error::user(
                 "Cancelling applies to draft entries only; the selection holds an entry that is not a draft.",
             ));
+        }
+        if tx.exposure().get(moves.model_id(), "_check_cancel_review").is_some() {
+            moves.call::<_, ()>(tx, "_check_cancel_review", ()).await?;
         }
         refuse_consequences(tx, &ids, "cancel").await?;
         let pairs: Vec<(i64, Date)> = states.iter().map(|(id, _, date)| (*id, *date)).collect();
@@ -1669,7 +1726,7 @@ async fn read_headers(tx: &mut Transaction, ids: &[i64]) -> Result<Vec<Header>> 
              cur.active, cur.name::text, m.ref::text, m.move_type::text, \
              m.origin_payment_id IS NOT NULL, COALESCE(co.allow_posted_reset, false), \
              EXISTS (SELECT 1 FROM account_asset_depreciation_line dl WHERE dl.move_id=m.id AND dl.history_ref IS NOT NULL), \
-             EXISTS (SELECT 1 FROM account_recurring_period rp WHERE rp.move_id=m.id) \
+             EXISTS (SELECT 1 FROM account_recurring_period rp WHERE rp.move_id=m.id), m.full_reversal_of_id::int8 \
              FROM account_move m \
              JOIN res_company co ON co.id = m.company_id \
              JOIN account_journal j ON j.id = m.journal_id \
@@ -1711,6 +1768,7 @@ async fn read_headers(tx: &mut Transaction, ids: &[i64]) -> Result<Vec<Header>> 
             allow_posted_reset: row.try_get(18).map_err(db)?,
             historical_depreciation: row.try_get(19).map_err(db)?,
             issued_recognition: row.try_get(20).map_err(db)?,
+            full_reversal_of: row.try_get(21).map_err(db)?,
         });
     }
     Ok(headers)

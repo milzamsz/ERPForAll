@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use erp_addon_approvals::documents::{self, Stage};
-use erp_sdk::prelude::*;
+use erp_addon_hr::employee::{ReviewKind, reviewer_for};
+use erp_sdk::{PrincipalKind, prelude::*};
 
 fn db(e: impl std::fmt::Display) -> Error {
     Error::db(format!("Expense approval: {e}"))
@@ -16,10 +17,9 @@ async fn route(tx: &mut Transaction, source: &Records, change: RouteChange) -> R
     let id = source.ensure_one()?.int()?;
     let row = tx
         .query(
-        "SELECT r.company_id::bigint, e.user_id::bigint, m.user_id::bigint, r.create_uid::bigint
-           FROM hr_expense r JOIN hr_employee e ON e.id=r.employee_id
-           LEFT JOIN hr_employee m ON m.id=e.parent_id AND m.company_id=r.company_id
-          WHERE r.id=$1",
+            "SELECT r.company_id::bigint, e.user_id::bigint, e.id::bigint, r.create_uid::bigint
+               FROM hr_expense r JOIN hr_employee e ON e.id=r.employee_id
+              WHERE r.id=$1",
             &[&id],
         )
         .await?
@@ -28,22 +28,35 @@ async fn route(tx: &mut Transaction, source: &Records, change: RouteChange) -> R
         .ok_or_else(|| Error::missing("Expense no longer exists."))?;
     let company = row.try_get(0).map_err(db)?;
     let owner: Option<i64> = row.try_get(1).map_err(db)?;
-    let manager: Option<i64> = row.try_get(2).map_err(db)?;
+    let employee = row.try_get(2).map_err(db)?;
     let creator: Option<i64> = row.try_get(3).map_err(db)?;
-    let stages = [match manager {
-        Some(user) => Stage::user("Line manager", user),
-        None => Stage::unassigned("Line manager"),
-    }];
+    let stages = [
+        match reviewer_for(tx, employee, company, ReviewKind::Expense).await? {
+            Some(user) => Stage::user("Expense reviewer", user),
+            None => Stage::unassigned("Expense reviewer"),
+        },
+    ];
     let title = format!("Expense #{id}");
     let requester = owner.or(creator).unwrap_or(0);
     match change {
         RouteChange::Submit => {
-            documents::submit(tx, source, company, requester, &title, &stages).await?;
+            erp_addon_approvals::native::ensure_no_overlap(tx, source.model_name(), company)
+                .await?;
+            let request =
+                documents::submit(tx, source, company, requester, &title, &stages).await?;
+            if source.env().principal().kind() != PrincipalKind::System {
+                erp_addon_approvals::native::ensure_reviewer(tx, request, "expense reviewer")
+                    .await?;
+            }
         }
         RouteChange::Restore => {
             documents::restore(tx, source, company, requester, &title, &stages, &[]).await?;
         }
-        RouteChange::Refresh => documents::refresh(tx, source, owner, &stages).await?,
+        RouteChange::Refresh => {
+            documents::refresh(tx, source, owner, &stages).await?;
+            tx.invalidate_records(source, Some(&["may_review", "approval_visible"]))
+                .await?;
+        }
     }
     Ok(())
 }
@@ -62,7 +75,7 @@ async fn reroute_pending(tx: &mut Transaction, env: &Env, changed: Option<Vec<i6
                 "SELECT r.id::bigint,r.company_id::bigint FROM hr_expense r
                 JOIN hr_employee e ON e.id=r.employee_id
                 WHERE r.id>$1 AND r.state='submitted' AND
-                  ($2::bigint[] IS NULL OR e.id=ANY($2) OR e.parent_id=ANY($2))
+                  ($2::bigint[] IS NULL OR e.id=ANY($2) OR (e.expense_reviewer_id IS NULL AND e.parent_id=ANY($2)))
                 ORDER BY r.id LIMIT 256",
                 &[&after, &changed],
             )

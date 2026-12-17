@@ -28,6 +28,7 @@ mod pricing;
 mod provisioning;
 mod receipt_links;
 mod replay;
+mod reviews;
 mod terminal;
 mod wire;
 mod wizards;

@@ -184,6 +184,7 @@ export function renderAlerts(env: SystrayEnvironment) {
 }
 registerSystrayItem("calendar.alerts", {
   sequence: 73,
+  requiresApp: "calendar",
   isDisplayed: (env) => Boolean(env.userId && env.rpc && env.run),
   render: renderAlerts,
 });
