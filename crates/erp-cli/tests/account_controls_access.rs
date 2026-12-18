@@ -326,6 +326,7 @@ fn retail_system(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
             &erp_addon_purchase::ADDON,
             &erp_addon_purchase_mail::ADDON,
             &erp_addon_purchase_stock::ADDON,
+            &erp_addon_purchase_hr::ADDON,
             &erp_addon_stock_mail::ADDON,
             &erp_addon_sales_team::ADDON,
             &erp_addon_sale::ADDON,
