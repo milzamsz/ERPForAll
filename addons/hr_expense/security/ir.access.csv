@@ -1,11 +1,12 @@
 id,name,model_id/id,group_id/id,operation,domain
 own_claims,My expenses,model_hr_expense,base.group_user,cru,"[('employee_id.user_id','=',user.id)]"
-team_claims,Team expenses,model_hr_expense,base.group_user,ru,"[('employee_id.parent_id.user_id','=',user.id)]"
+team_claims,Team expenses,model_hr_expense,base.group_user,ru,"[('employee_id.expense_reviewer_id','=',False),('employee_id.parent_id.user_id','=',user.id)]"
+assigned_claims,Assigned expense reviews,model_hr_expense,base.group_user,ru,"['&',('employee_id.expense_reviewer_id','=',user.id),'|',('state','=','submitted'),'&',('state','=','approved'),('approved_by','=',user.id)]"
 finance_claims,Company expenses,model_hr_expense,account.group_account_user,cru,
 categories,Expense categories,model_hr_expense_category,base.group_user,r,
 configure_categories,Configure expense categories,model_hr_expense_category,account.group_account_manager,crud,
 own_splits,My expense distribution,model_hr_expense_split,base.group_user,crud,"[('expense_id.employee_id.user_id','=',user.id)]"
-team_splits,Team distributions,model_hr_expense_split,base.group_user,r,"[('expense_id.employee_id.parent_id.user_id','=',user.id)]"
+team_splits,Visible claim distributions,model_hr_expense_split,base.group_user,r,"[('expense_id','access','read')]"
 finance_splits,Company distributions,model_hr_expense_split,account.group_account_user,crud,
 own_advances,My advances,model_hr_expense_advance,base.group_user,r,"[('employee_id.user_id','=',user.id)]"
 finance_advances,Manage travel advances,model_hr_expense_advance,account.group_account_user,cru,

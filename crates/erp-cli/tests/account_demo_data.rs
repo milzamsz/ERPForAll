@@ -280,6 +280,7 @@ fn force_demo_reloads_cleanly_on_demo_database_and_ships_complete_demo_defaults(
                 &erp_addon_web_gantt::ADDON,
                 &erp_addon_hr::ADDON,
                 &erp_addon_purchase::ADDON,
+                &erp_addon_purchase_hr::ADDON,
                 &erp_addon_purchase_mail::ADDON,
             ])
             .require_core_tables(erp_addon_base::partner_hierarchy::core_tables())

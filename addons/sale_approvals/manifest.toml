@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Sales Approvals"
+summary = "Review quotations and discounts before confirmation"
+category = "Sales/Sales"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+version = "1.1.0"
+depends = ["base", "sale", "approvals"]
+exact_only = true
+data = ["views/review.xml"]

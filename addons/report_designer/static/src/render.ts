@@ -2,7 +2,7 @@
 import qr from "qrcode-generator";
 import JsBarcode from "jsbarcode";
 import { button, el, icon } from "@erpforall/client";
-import { formatValue, page, thermal, validate, type Block, type Layout, type Row } from "./layout.js";
+import { formatValue, page, rasterSource, thermal, validate, type Block, type Layout, type Row } from "./layout.js";
 
 export const mm = (n: number) => n + "mm";
 export function position(node: HTMLElement, b: Pick<Block, "x" | "y" | "w" | "h">): void {
@@ -39,7 +39,7 @@ function code(text: string, isQR: boolean): SVGSVGElement {
 function rowsPerPage(b: Block): number {
   return Math.max(1, Math.floor(b.h / (b.size * 0.48 + 3)) - 1);
 }
-function table(b: Block, rows: Row[]): HTMLElement {
+function table(b: Block, rows: Row[], locale?: string): HTMLElement {
   const grid = el("table", undefined, "rd-data");
   const head = grid.createTHead().insertRow();
   head.style.background = b.fill === "transparent" ? "#1e3443" : b.fill;
@@ -58,7 +58,7 @@ function table(b: Block, rows: Row[]): HTMLElement {
       const td = tr.insertCell();
       td.style.textAlign = head.cells[i]!.style.textAlign;
       if (c.format === "plain" || c.format === "upper") td.className = "rd-description";
-      td.textContent = formatValue(row[c.field], c.format);
+      td.textContent = formatValue(row[c.field], c.format, locale);
     });
   }
   return grid;
@@ -81,11 +81,11 @@ function mockReceipt(): HTMLElement {
   }
   return box;
 }
-export function draw(b: Block, row: Row, index = 1, count = 1, detail?: Row[]): HTMLElement {
+export function draw(b: Block, row: Row, index = 1, count = 1, locale?: string, detail?: Row[]): HTMLElement {
   const node = el("div", undefined, "rd-block rd-" + b.type);
   node.dataset["id"] = b.id;
   position(node, b);
-  const data = b.field ? formatValue(row[b.field], b.format) : b.text;
+  const data = b.field ? formatValue(row[b.field], b.format, locale) : b.text;
   Object.assign(node.style, {
     fontFamily: fonts[b.font],
     fontSize: b.size + "pt",
@@ -98,14 +98,18 @@ export function draw(b: Block, row: Row, index = 1, count = 1, detail?: Row[]): 
   if (b.type === "image") {
     const img = el("img");
     img.alt = "Logo";
-    img.src = b.text;
+    img.src = rasterSource(b.text);
     node.append(img);
   } else if (b.type === "barcode" || b.type === "qr") {
     if (data) node.append(code(data, b.type === "qr"));
   } else if (b.type === "line") node.style.backgroundColor = b.color;
   else if (b.type === "table")
     node.append(
-      table(b, detail ?? (Array.isArray(row[b.field]) ? (row[b.field] as Row[]).slice(0, rowsPerPage(b)) : [])),
+      table(
+        b,
+        detail ?? (Array.isArray(row[b.field]) ? (row[b.field] as Row[]).slice(0, rowsPerPage(b)) : []),
+        locale,
+      ),
     );
   else if (b.type === "receipt") node.append(mockReceipt());
   else if (b.type !== "box") node.textContent = b.type === "page" ? `${index} / ${count}` : data;
@@ -125,7 +129,7 @@ export function sheet(l: Layout): HTMLElement {
 
 // Measure in print units, without the editor zoom. One layout pass for the table
 // allows wrapped descriptions and keeps each line and its amount on the same sheet.
-function splitTable(l: Layout, b: Block, lines: Row[]): Row[][] {
+function splitTable(l: Layout, b: Block, lines: Row[], locale?: string): Row[][] {
   if (!lines.length) return [[]];
   const container = sheet(l);
   container.setAttribute("aria-hidden", "true");
@@ -136,7 +140,7 @@ function splitTable(l: Layout, b: Block, lines: Row[]): Row[][] {
     left: "0",
     pointerEvents: "none",
   });
-  const frame = draw(b, {}, 1, 1, lines);
+  const frame = draw(b, {}, 1, 1, locale, lines);
   container.append(frame);
   document.body.append(container);
   try {
@@ -164,19 +168,19 @@ function splitTable(l: Layout, b: Block, lines: Row[]): Row[][] {
   }
 }
 
-export function paginate(l: Layout, row: Row): HTMLElement[] {
+export function paginate(l: Layout, row: Row, locale?: string): HTMLElement[] {
   validate(l);
   const detail = l.blocks.find((b) => b.type === "table" && visible(b, row));
   const lines = detail ? row[detail.field] : [];
   if (!Array.isArray(lines)) throw new Error("A table needs a one-to-many field.");
-  const chunks = detail ? splitTable(l, detail, lines) : [[]];
+  const chunks = detail ? splitTable(l, detail, lines, locale) : [[]];
   const n = chunks.length;
   if (n > 100) throw new Error("Print a smaller selection of up to 100 pages.");
   return Array.from({ length: n }, (_, i) => {
     const node = sheet(l);
     for (const b of l.blocks) {
       if (!visible(b, row) || (b.repeat === "first" && i > 0) || (b.repeat === "last" && i !== n - 1)) continue;
-      const part = draw(b, row, i + 1, n, chunks[i]);
+      const part = draw(b, row, i + 1, n, locale, chunks[i]);
       node.append(part);
     }
     return node;
@@ -185,7 +189,7 @@ export function paginate(l: Layout, row: Row): HTMLElement[] {
 
 // Custom blocks live outside the unmodified, variable-height native receipt.
 // No template can cover the amounts, duplicate banner, vouchers or refund metadata.
-export function decorateReceipt(l: Layout, paper: HTMLElement, data: Row): void {
+export function decorateReceipt(l: Layout, paper: HTMLElement, data: Row, locale?: string): void {
   if (!thermal(l)) throw new Error("Expected a thermal template.");
   const body = l.blocks.find((b) => b.type === "receipt")!;
   const side = (above: boolean) => {
@@ -194,7 +198,7 @@ export function decorateReceipt(l: Layout, paper: HTMLElement, data: Row): void 
     let bottom = 0;
     for (const b of l.blocks) {
       if (b === body || b.y < body.y !== above || !visible(b, data)) continue;
-      const node = draw(b, data);
+      const node = draw(b, data, 1, 1, locale);
       node.style.left = (b.x * 100) / page(l).w + "%";
       node.style.width = (b.w * 100) / page(l).w + "%";
       node.style.top = mm(b.y - offset);
@@ -209,11 +213,11 @@ export function decorateReceipt(l: Layout, paper: HTMLElement, data: Row): void 
   paper.prepend(before);
   paper.append(after);
 }
-export function preview(docName: string, layout: Layout, rows: Row[]): void {
+export function preview(docName: string, layout: Layout, rows: Row[], locale?: string): void {
   if (!rows.length) throw new Error("No readable records selected.");
   const pages: HTMLElement[] = [];
   for (const row of rows) {
-    pages.push(...paginate(layout, row));
+    pages.push(...paginate(layout, row, locale));
     if (pages.length > 100) throw new Error("Select fewer records. Maximum 100 pages.");
   }
   const dialog = el("dialog", undefined, "rd-preview");

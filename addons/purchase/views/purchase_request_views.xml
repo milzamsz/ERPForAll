@@ -4,20 +4,29 @@
   <record id="view_purchase_request_line_list" model="ir.ui.view">
     <field name="name">purchase.request.line.list</field><field name="model">purchase.request.line</field>
     <field name="arch" type="xml"><list>
-      <field name="product_id"/><field name="product_qty"/><field name="uom_id"/><field name="price_unit"/>
+      <field name="product_id"/><field name="product_qty"/><field name="allowed_uom_ids" invisible="1" readonly="1"/>
+      <field name="uom_id" domain="[('id', 'in', allowed_uom_ids)]"/><field name="price_unit"/>
+      <field name="vendor_id"/><field name="budget_line_id" groups="account.group_account_readonly" feature_group="account.group_budget_avc" domain="[('budget_id.state', '=', 'validate')]"/>
       <field name="analytic_account_id" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="company_id" invisible="1" readonly="1"/><field name="analytic_distribution" widget="analytic_distribution" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="asset_id" groups="account.group_asset_cip" feature_group="account.group_asset_cip"/>
+      <field name="order_ids" widget="many2many_tags" readonly="1"/>
+      <field name="rfq_qty" readonly="1"/><field name="ordered_qty" readonly="1"/><field name="remaining_qty" readonly="1"/>
     </list></field>
   </record>
   <record id="view_purchase_request_line_form" model="ir.ui.view">
     <field name="name">purchase.request.line.form</field><field name="model">purchase.request.line</field>
     <field name="arch" type="xml"><form string="Requested Item"><sheet><group>
-      <group><field name="product_id"/><field name="product_qty"/><field name="uom_id"/><field name="price_unit"/></group>
+      <group><field name="product_id"/><field name="product_qty"/><field name="allowed_uom_ids" invisible="1" readonly="1"/>
+      <field name="uom_id" domain="[('id', 'in', allowed_uom_ids)]"/><field name="price_unit"/>
+      <field name="vendor_id"/><field name="budget_line_id" groups="account.group_account_readonly" feature_group="account.group_budget_avc" domain="[('budget_id.state', '=', 'validate')]"/></group>
       <group><field name="analytic_account_id" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="company_id" invisible="1" readonly="1"/><field name="analytic_distribution" widget="analytic_distribution" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="asset_id" groups="account.group_asset_cip" feature_group="account.group_asset_cip"/></group>
-    </group></sheet></form></field>
+    </group>
+    <group string="Quotations and Orders"><field name="order_ids" widget="many2many_tags" readonly="1"/>
+      <field name="rfq_qty" readonly="1"/><field name="ordered_qty" readonly="1"/><field name="remaining_qty" readonly="1"/></group>
+    </sheet></form></field>
   </record>
   <record id="view_purchase_request_list" model="ir.ui.view">
     <field name="name">purchase.request.list</field><field name="model">purchase.request</field>
-    <field name="arch" type="xml"><list><field name="name"/><field name="date"/><field name="vendor_id"/><field name="company_id"/><field name="state" widget="badge"/></list></field>
+    <field name="arch" type="xml"><list><field name="name"/><field name="date"/><field name="requested_by"/><field name="procurement_type"/><field name="vendor_id"/><field name="company_id"/><field name="state" widget="badge"/></list></field>
   </record>
   <record id="view_purchase_request_form" model="ir.ui.view">
     <field name="name">purchase.request.form</field><field name="model">purchase.request</field>
@@ -30,12 +39,43 @@
       <button name="action_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state not in ('draft','submitted')"/>
       <field name="state" widget="statusbar" statusbar_visible="draft,submitted,approved,closed"/>
     </header><sheet>
+      <div class="oe_button_box" name="button_box">
+        <button name="action_view_orders" type="object" class="oe_stat_button" icon="lucide:shopping-cart" invisible="order_count == 0">
+          <field name="order_count" widget="statinfo" string="RFQs / Purchase Orders"/>
+        </button>
+      </div>
       <div class="oe_title"><h1><field name="name" readonly="1"/></h1></div>
-      <group><group><field name="date" readonly="state != 'draft'"/><field name="vendor_id" readonly="state not in ('draft','approved')"/></group>
+      <group><group><field name="requested_by" readonly="1"/><field name="procurement_type" readonly="state != 'draft'"/>
+      <field name="date" readonly="state != 'draft'"/><field name="vendor_id" readonly="state not in ('draft','approved')"/></group>
       <group><field name="id" invisible="1"/><field name="company_id" readonly="id"/><field name="currency_id" readonly="1"/></group></group>
       <group string="Requested Items"><field name="line_ids" nolabel="1" readonly="state != 'draft'"/></group>
       <group><field name="purpose" readonly="state != 'draft'"/></group>
     </sheet></form></field>
+  </record>
+  <record id="view_purchase_request_rfq_line_list" model="ir.ui.view">
+    <field name="name">purchase.request.rfq.line.list</field><field name="model">purchase.request.rfq.line</field>
+    <field name="arch" type="xml"><list create="0" delete="0">
+      <field name="selected"/><field name="product_id" readonly="1"/><field name="vendor_id"/>
+      <field name="remaining_qty" readonly="1"/><field name="product_qty"/><field name="uom_id" readonly="1"/>
+    </list></field>
+  </record>
+  <record id="view_purchase_request_rfq_line_form" model="ir.ui.view">
+    <field name="name">purchase.request.rfq.line.form</field><field name="model">purchase.request.rfq.line</field>
+    <field name="arch" type="xml"><form string="Item to Quote" create="0" delete="0"><group>
+      <field name="selected"/><field name="product_id" readonly="1"/><field name="vendor_id"/>
+      <field name="remaining_qty" readonly="1"/><field name="product_qty"/><field name="uom_id" readonly="1"/>
+    </group></form></field>
+  </record>
+  <record id="view_purchase_request_rfq_form" model="ir.ui.view">
+    <field name="name">purchase.request.rfq.form</field><field name="model">purchase.request.rfq</field>
+    <field name="arch" type="xml"><form string="Create RFQs">
+      <group><field name="request_id" readonly="1"/></group>
+      <field name="line_ids" nolabel="1"/>
+      <footer>
+        <button name="action_confirm" type="object" string="Create or Update RFQs" class="btn-primary" data-hotkey="q"/>
+        <button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/>
+      </footer>
+    </form></field>
   </record>
   <record id="purchase_request_pivot" model="ir.ui.view">
     <field name="name">purchase.request.pivot</field>

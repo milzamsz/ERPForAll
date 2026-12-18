@@ -101,8 +101,7 @@ impl AccountMoveReversal {
         Ok(values)
     }
 
-    /// Create the reversal / credit note; when `refund_method == "cancel"`, post and reconcile
-    /// against the source invoice so it transitions to Reversed.
+    /// A full reversal requests posting and reconciles only when that posting succeeds.
     #[method]
     #[rpc(effect = write)]
     pub async fn reverse_moves(
@@ -134,48 +133,31 @@ impl AccountMoveReversal {
         // caller `allowed_company_ids`, `tz`, and `lang`.
         let env = post::strip_default_context(wizard.env());
         let source = env.records("account.move")?.browse([move_id])?;
-        let rev_id =
-            post::reverse_move_with_options(tx, &source, date, journal_id, reason.as_deref())
-                .await?;
-
-        if method.as_ref() == "cancel" {
-            let rev_records = env.records("account.move")?.browse([rev_id])?;
-            post::post_moves(tx, &rev_records).await?;
-            // Reconcile open receivable/payable items shared between source and credit note.
-            let rows = tx
-                .query(
-                    "SELECT l.id::int8, l.account_id::int8 \
-                     FROM account_move_line l \
-                     JOIN account_account a ON a.id = l.account_id \
-                     LEFT JOIN account_open_item o ON o.line_id = l.id \
-                     WHERE l.move_id = ANY($1::int8[]) \
-                       AND a.reconcile = true \
-                       AND l.full_reconcile_id IS NULL \
-                       AND COALESCE(o.amount_residual, l.balance) <> 0 \
-                     ORDER BY l.account_id, l.id",
-                    &[&vec![move_id, rev_id]],
-                )
-                .await?;
-            let mut by_account: std::collections::BTreeMap<i64, Vec<i64>> =
-                std::collections::BTreeMap::new();
-            for row in rows {
-                let lid: i64 = row
-                    .try_get(0)
-                    .map_err(|e| Error::db(format!("Reversal line id unreadable: {e}")))?;
-                let aid: i64 = row
-                    .try_get(1)
-                    .map_err(|e| Error::db(format!("Reversal account id unreadable: {e}")))?;
-                by_account.entry(aid).or_default().push(lid);
-            }
-            let lines_model = env.records("account.move.line")?;
-            for (_, ids) in by_account {
-                if ids.len() >= 2 {
-                    reconcile_lines(tx, &lines_model.browse(ids)?).await?;
+        let rev_id = tx.savepoint(async |tx| {
+            let full = method.as_ref() == "cancel";
+            if full {
+                source.check_access(tx, Operation::Write).await?;
+                source.lock_for_update(tx, true).await?;
+                if !tx.query(
+                    "SELECT 1 FROM account_move WHERE full_reversal_of_id=$1 AND state <> 'cancel' LIMIT 1",
+                    &[&move_id],
+                ).await?.is_empty() {
+                    return Err(Error::user("A full reversal already exists for this entry."));
                 }
             }
-        }
-
-        wizard.as_records().unlink(tx).await?;
+            let id = post::reverse_move_with_options(tx, &source, date, journal_id, reason.as_deref()).await?;
+            if full {
+                let reversal = env.records("account.move")?.browse([id])?;
+                reversal.write_base(
+                    tx,
+                    RawVals::new().set_cell("full_reversal_of_id", Cell::Id(move_id)),
+                ).await?;
+                // Preserve posting checks installed by Sales and Purchase.
+                reversal.call::<_, ()>(tx, "action_post", ()).await?;
+            }
+            wizard.as_records().unlink(tx).await?;
+            Ok(id)
+        }).await?;
 
         // Decide whether to open the invoice form or the generic entry form.
         let rev_type = env
@@ -249,4 +231,63 @@ impl AccountMove {
             "context": ctx,
         }))))
     }
+}
+
+/// Invoked only after the reversal actually posts, in the same transaction.
+pub(super) async fn reconcile_full(
+    tx: &mut Transaction,
+    env: &Env,
+    move_id: i64,
+    rev_id: i64,
+) -> Result<()> {
+    let original = env.records("account.move")?.browse([move_id])?;
+    original.check_access(tx, Operation::Write).await?;
+    original.lock_for_update(tx, true).await?;
+    if tx
+        .query(
+            "SELECT 1 FROM account_move m JOIN account_move r ON r.full_reversal_of_id=m.id
+         WHERE m.id=$1 AND r.id=$2 AND m.state='posted' AND m.company_id=r.company_id
+           AND m.partner_id IS NOT DISTINCT FROM r.partner_id AND m.currency_id=r.currency_id",
+            &[&move_id, &rev_id],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::user(
+            "The original journal entry no longer matches this full reversal.",
+        ));
+    }
+    // Reconcile open receivable/payable items shared between source and credit note.
+    let rows = tx
+        .query(
+            "SELECT l.id::int8, l.account_id::int8 \
+                     FROM account_move_line l \
+                     JOIN account_account a ON a.id = l.account_id \
+                     LEFT JOIN account_open_item o ON o.line_id = l.id \
+                     WHERE l.move_id = ANY($1::int8[]) \
+                       AND a.reconcile = true \
+                       AND l.full_reconcile_id IS NULL \
+                       AND COALESCE(o.amount_residual, l.balance) <> 0 \
+                     ORDER BY l.account_id, l.id",
+            &[&vec![move_id, rev_id]],
+        )
+        .await?;
+    let mut by_account: std::collections::BTreeMap<i64, Vec<i64>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let lid: i64 = row
+            .try_get(0)
+            .map_err(|e| Error::db(format!("Reversal line id unreadable: {e}")))?;
+        let aid: i64 = row
+            .try_get(1)
+            .map_err(|e| Error::db(format!("Reversal account id unreadable: {e}")))?;
+        by_account.entry(aid).or_default().push(lid);
+    }
+    let lines_model = env.records("account.move.line")?;
+    for (_, ids) in by_account {
+        if ids.len() >= 2 {
+            reconcile_lines(tx, &lines_model.browse(ids)?).await?;
+        }
+    }
+    Ok(())
 }

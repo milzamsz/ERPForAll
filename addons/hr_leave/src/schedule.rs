@@ -36,7 +36,6 @@ pub(crate) struct Actor {
     pub company: i64,
     pub owns: bool,
     pub manages: bool,
-    pub has_manager: bool,
     pub hr: bool,
 }
 pub(crate) async fn actor(tx: &mut Transaction, env: &Env, employee: i64) -> Result<Actor> {
@@ -48,7 +47,8 @@ pub(crate) async fn actor(tx: &mut Transaction, env: &Env, employee: i64) -> Res
     let rows = tx
         .query(
             "SELECT e.user_id::bigint, m.user_id::bigint
-           FROM hr_employee e LEFT JOIN hr_employee m ON e.parent_id=m.id
+           FROM hr_employee e
+           LEFT JOIN hr_employee m ON e.parent_id=m.id AND m.company_id=e.company_id
           WHERE e.company_id=$1 AND e.id=$2",
             &[&company, &employee],
         )
@@ -60,16 +60,10 @@ pub(crate) async fn actor(tx: &mut Transaction, env: &Env, employee: i64) -> Res
     let manager = r.try_get::<_, Option<i64>>(1).map_err(db)?;
     let manages = manager == Some(env.uid());
     let hr = tx.has_group(env, "hr.group_hr_user").await?;
-    if !(owns || manages || hr) {
-        return Err(Error::access(
-            "Only this employee, their manager or HR can view their leave.",
-        ));
-    }
     Ok(Actor {
         company,
         owns,
         manages,
-        has_manager: manager.is_some(),
         hr,
     })
 }
@@ -203,6 +197,12 @@ impl Request {
         end: String,
     ) -> Result<Value> {
         let who = actor(tx, this.env(), employee_id).await?;
+        // Review assignment grants access to the pending request, never the full schedule.
+        if !(who.owns || who.manages || who.hr) {
+            return Err(Error::access(
+                "Only this employee, their manager or HR can view their leave capacity.",
+            ));
+        }
         let (start, end) = range(&start, &end)?;
         let days = days(tx, employee_id, who.company, start, end, 0, 1440, false).await?;
         let rows = tx

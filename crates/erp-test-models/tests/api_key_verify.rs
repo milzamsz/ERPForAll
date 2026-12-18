@@ -14,6 +14,7 @@ use erp_security::auth::apikey::ApiKeyHasher;
 use erp_security::auth::apikey_store::{IssueRequest, IssuedSecret, KeyKind, KeyScope, issue};
 use erp_security::auth::secret::DatabaseSecret;
 use erp_security::auth::{ApiKeyRequest, CredentialOptions};
+use erp_testkit::fixtures::password as fresh_password;
 
 fn request(raw: &str) -> ApiKeyRequest<'_> {
     ApiKeyRequest::new(raw, KeyScope::Rpc, "192.0.2.19".parse().unwrap())
@@ -109,7 +110,7 @@ async fn accepted(w: &World, req: ApiKeyRequest<'_>) -> Transaction {
 #[tokio::test]
 async fn native_key_resolves_subject_scope_and_actor() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (id, key) = issued(&w, uid).await;
     let mut tx = accepted(&w, request(key.expose()).uid(UserId::new(uid).unwrap())).await;
     let p = tx.env().principal().clone();
@@ -154,7 +155,7 @@ async fn restricted_rpc_key_preserves_its_authority_from_issuance_through_deferr
         require_background_user_key_for,
     };
     let w = world().await;
-    let uid = user_with_password(&w.h, "operator", "pw").await;
+    let uid = user_with_password(&w.h, "operator", &fresh_password()).await;
     let (id, key) = issue_with(&w, uid, |request| {
         request
             .with_rpc_allowlist(vec!["pos.session".into()], vec!["enqueue_replay_v1".into()])
@@ -229,7 +230,7 @@ async fn restricted_rpc_key_preserves_its_authority_from_issuance_through_deferr
 #[tokio::test]
 async fn committed_expiry_and_revocation_are_seen_by_next_request() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (id, key) = issued(&w, uid).await;
     let mut tx = accepted(&w, request(key.expose())).await;
     tx.rollback().await.unwrap();
@@ -268,10 +269,11 @@ async fn committed_expiry_and_revocation_are_seen_by_next_request() {
 #[tokio::test]
 async fn cookie_never_supplies_key_authority_and_stale_cookie_is_not_mutated() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
-    user_with_password(&w.h, "other", "pw").await;
+    let uid_password = fresh_password();
+    let uid = user_with_password(&w.h, "bearer", &uid_password).await;
+    user_with_password(&w.h, "other", &uid_password).await;
     let (_, key) = issued(&w, uid).await;
-    let session = login(&w.auth, "bearer", "pw").await.unwrap();
+    let session = login(&w.auth, "bearer", &uid_password).await.unwrap();
     let same_cookie = cookie(&session);
     let mut begin = w
         .auth
@@ -291,7 +293,7 @@ async fn cookie_never_supplies_key_authority_and_stale_cookie_is_not_mutated() {
         "Invalid apikey",
     )
     .await;
-    let other = login(&w.auth, "other", "pw").await.unwrap();
+    let other = login(&w.auth, "other", &uid_password).await.unwrap();
     let other_cookie = cookie(&other);
     refuse(
         &w,
@@ -346,7 +348,7 @@ async fn imported(w: &World, uid: i64, hash: &str) -> i64 {
 #[tokio::test]
 async fn imported_legacy_key_verifies_with_its_original_hash() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy", "pw").await;
+    let uid = user_with_password(&w.h, "legacy", &fresh_password()).await;
     let id = imported(&w, uid, LEGACY_HASH).await;
     let req = request(LEGACY_KEY).uid(UserId::new(uid).unwrap());
     assert!(!format!("{req:?}").contains(LEGACY_KEY));
@@ -375,7 +377,7 @@ async fn imported_legacy_key_verifies_with_its_original_hash() {
 #[tokio::test]
 async fn memoised_legacy_key_never_outlives_its_committed_row_state() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy2", "pw").await;
+    let uid = user_with_password(&w.h, "legacy2", &fresh_password()).await;
     let id = imported(&w, uid, LEGACY_HASH).await;
     accepted(&w, request(LEGACY_KEY))
         .await
@@ -459,7 +461,7 @@ async fn memoised_legacy_key_never_outlives_its_committed_row_state() {
 #[tokio::test]
 async fn reimported_or_rehashed_legacy_key_is_accepted_and_corrupt_sibling_does_not_lock_it_out() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy4", "pw").await;
+    let uid = user_with_password(&w.h, "legacy4", &fresh_password()).await;
     let id = imported(&w, uid, LEGACY_HASH).await;
     accepted(&w, request(LEGACY_KEY))
         .await
@@ -489,7 +491,7 @@ async fn reimported_or_rehashed_legacy_key_is_accepted_and_corrupt_sibling_does_
 #[tokio::test]
 async fn address_in_cooldown_gets_the_cooldown_without_any_legacy_hashing() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy5", "pw").await;
+    let uid = user_with_password(&w.h, "legacy5", &fresh_password()).await;
     imported(&w, uid, LEGACY_HASH).await;
     node_param(&w.auth, "base.login_cooldown_after", "2").await;
     // below the threshold the valid key still verifies (one pool job) and is accepted
@@ -531,7 +533,7 @@ async fn address_in_cooldown_gets_the_cooldown_without_any_legacy_hashing() {
 #[tokio::test]
 async fn failed_legacy_attempts_count_for_the_address_and_corrupt_hashes_fail_loudly() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy3", "pw").await;
+    let uid = user_with_password(&w.h, "legacy3", &fresh_password()).await;
     let id = imported(&w, uid, "not-a-passlib-hash").await;
     let e = w
         .auth
@@ -572,7 +574,7 @@ async fn failed_legacy_attempts_count_for_the_address_and_corrupt_hashes_fail_lo
 #[tokio::test]
 async fn loud_legacy_refusals_reach_the_address_cooldown_and_stop_hashing() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy8", "pw").await;
+    let uid = user_with_password(&w.h, "legacy8", &fresh_password()).await;
     imported(&w, uid, "not-a-passlib-hash").await;
     imported(&w, uid, LEGACY_HASH).await;
     node_param(&w.auth, "base.login_cooldown_after", "2").await;
@@ -638,7 +640,7 @@ async fn legacy_row_with_a_non_pbkdf2_hash_fails_loudly_instead_of_verifying() {
 #[tokio::test]
 async fn too_many_rows_sharing_one_legacy_index_fail_before_hashing() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "legacy7", "pw").await;
+    let uid = user_with_password(&w.h, "legacy7", &fresh_password()).await;
     for _ in 0..9 {
         imported(&w, uid, LEGACY_HASH).await;
     }
@@ -741,7 +743,7 @@ async fn another_node_observes_revocation_and_secret_rotation() {
         erp_security::auth::HashPoolConfig::DEFAULT,
     )
     .await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (id, key) = issued(&w, uid).await;
     let other = node_with(
         &w.h,
@@ -800,7 +802,7 @@ async fn another_node_observes_revocation_and_secret_rotation() {
 #[tokio::test]
 async fn contradictory_authority_and_unsupported_kinds_fail_closed() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (id, key) = issued(&w, uid).await;
     sql(
         &w,
@@ -853,7 +855,7 @@ async fn contradictory_authority_and_unsupported_kinds_fail_closed() {
 #[tokio::test]
 async fn expiration_equal_to_opening_transaction_clock_is_accepted() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (_, key) = issued(&w, uid).await;
     // A view projects expiry from the check transaction's own now(), avoiding wall-clock
     // races and exercising the real verifier SQL rather than reproducing its comparison.
@@ -940,9 +942,10 @@ async fn key_cookie_and_address_evidence_share_one_opening_flight() {
         erp_security::auth::HashPoolConfig::DEFAULT,
     )
     .await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid_password = fresh_password();
+    let uid = user_with_password(&w.h, "bearer", &uid_password).await;
     let (_, key) = issued(&w, uid).await;
-    let session = login(&w.auth, "bearer", "pw").await.unwrap();
+    let session = login(&w.auth, "bearer", &uid_password).await.unwrap();
     let cookie = cookie(&session);
     // A real persisted address row is included without putting the address on cooldown.
     refuse(
@@ -969,7 +972,7 @@ async fn key_cookie_and_address_evidence_share_one_opening_flight() {
 #[tokio::test]
 async fn null_and_unknown_stored_kinds_are_not_accepted_as_user_keys() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (id, key) = issued(&w, uid).await;
     sql(&w, &format!("ALTER TABLE res_users_apikeys DROP CONSTRAINT apikey_kind; ALTER TABLE res_users_apikeys ALTER COLUMN kind DROP NOT NULL; UPDATE res_users_apikeys SET kind=NULL WHERE id={}", id.get())).await;
     refuse(
@@ -1053,7 +1056,7 @@ async fn failure_counter_storage_error_propagates_after_releasing_request_connec
 #[tokio::test]
 async fn cancelling_the_opening_check_releases_its_request_connection() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "bearer", "pw").await;
+    let uid = user_with_password(&w.h, "bearer", &fresh_password()).await;
     let (_, key) = issued(&w, uid).await;
     let mut setup = w.h.begin().await.unwrap();
     setup.install_signal().await.unwrap();
@@ -1454,7 +1457,7 @@ async fn detached_writers_keep_admission_binding_when_every_auth_is_reconstructe
 #[tokio::test]
 async fn form_key_reconstructs_exact_create_fields_and_cannot_authorize_deferred_actions() {
     let w = world().await;
-    let uid = user_with_password(&w.h, "integration", "pw").await;
+    let uid = user_with_password(&w.h, "integration", &fresh_password()).await;
     let def = erp_orm::IntakeDefinition {
         fields: [("res.partner".into(), vec!["name".into()])].into(),
         per_minute: Some(2),

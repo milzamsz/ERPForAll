@@ -115,6 +115,42 @@ async fn cached_unit<'a>(
     })
 }
 
+pub(super) async fn converted_quantity(
+    tx: &mut Transaction,
+    env: &Env,
+    units: &mut BTreeMap<i64, Unit>,
+    ordered: Decimal,
+    order_unit: i64,
+    unit: i64,
+) -> Result<ExactRatio> {
+    if order_unit == unit {
+        return Ok(ExactRatio::from_decimal(ordered)?);
+    }
+    let src = cached_unit(tx, env, units, order_unit).await?.clone();
+    Ok(quantity_exact(
+        &src,
+        cached_unit(tx, env, units, unit).await?,
+        ordered,
+    )?)
+}
+
+/// A selected line is mandatory in addition to all matching AVC controls. The accounting
+/// service owns allocation, thresholds, overlapping budgets and carry-forwards.
+pub(super) async fn check_reservations(tx: &mut Transaction, lines: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    let unmatched = tx.query("SELECT 1 FROM purchase_request_line s
+        WHERE s.id=ANY($1) AND s.budget_line_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM account_budget_reservation r WHERE r.source_id=s.id AND r.company_id=s.company_id
+            AND COALESCE(r.matched_budget_line_id,r.budget_line_id)=s.budget_line_id AND r.open_amount>0)
+        LIMIT 1", &[&lines]).await?;
+    if !unmatched.is_empty() {
+        return Err(Error::validation(
+            "The selected budget line did not reserve funds. Check the budget date, dimensions and commitment controls.",
+        ));
+    }
+    Ok(())
+}
+
 /// Closing a request releases unconsumed demand permanently. A buyer may still reduce an
 /// existing confirmed PO or cancel it; increasing closed demand requires a new approval.
 pub(super) async fn guard_closed_quantity(
@@ -183,9 +219,10 @@ pub(super) async fn load_demand(
     tx.query("SELECT r.id FROM purchase_request r WHERE r.id IN (SELECT request_id FROM purchase_request_line WHERE id=ANY($1::int8[])) ORDER BY r.id FOR UPDATE", &[&line_ids]).await?;
     let rows = tx.query("SELECT l.id::int8, r.name::text, r.company_id::int8, r.currency_id::int8, r.date, r.state::text,
                 l.product_id::int8, l.uom_id::int8, l.product_qty, l.price_unit, l.analytic_account_id::int8,
-                l.asset_id::int8, a.account_asset_id::int8, a.company_id::int8, l.analytic_distribution
+                l.asset_id::int8, COALESCE(a.account_asset_id,b.account_id)::int8, a.company_id::int8, l.analytic_distribution
          FROM purchase_request_line l JOIN purchase_request r ON r.id=l.request_id
-         LEFT JOIN account_asset a ON a.id=l.asset_id WHERE l.id=ANY($1::int8[]) ORDER BY l.id", &[&line_ids]).await?;
+         LEFT JOIN account_asset a ON a.id=l.asset_id
+         LEFT JOIN account_budget_line b ON b.id=l.budget_line_id AND b.company_id=r.company_id WHERE l.id=ANY($1::int8[]) ORDER BY l.id", &[&line_ids]).await?;
     let orders = tx.query("SELECT l.request_line_id::int8, l.product_qty, l.uom_id::int8, l.product_id::int8, o.company_id::int8,
                 l.analytic_account_id::int8, l.asset_id::int8, (o.id=ANY($2::int8[])), l.analytic_distribution
          FROM purchase_order_line l JOIN purchase_order o ON o.id=l.order_id
@@ -274,12 +311,8 @@ pub(super) async fn load_demand(
                 ));
             }
             let order_unit: i64 = po.try_get(2).map_err(db)?;
-            let converted = if order_unit == unit {
-                ExactRatio::from_decimal(ordered)?
-            } else {
-                let src = cached_unit(tx, env, &mut units, order_unit).await?.clone();
-                quantity_exact(&src, cached_unit(tx, env, &mut units, unit).await?, ordered)?
-            };
+            let converted =
+                converted_quantity(tx, env, &mut units, ordered, order_unit, unit).await?;
             used = used.checked_add(&converted)?;
         }
         let (remaining, estimate) =

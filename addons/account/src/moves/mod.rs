@@ -44,6 +44,11 @@ pub(crate) const TEXT_LINE_TYPES: [&str; 3] = ["line_section", "line_subsection"
     check_company_auto = true,
     company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
     owner_only_stored_fields = [],
+    unique_indexes = [(
+        "_full_reversal",
+        "(full_reversal_of_id) WHERE full_reversal_of_id IS NOT NULL AND state <> 'cancel'",
+        "A full reversal already exists for this entry."
+    )],
 )]
 pub struct AccountMove {
     /// Number of the entry; empty on a draft that was never numbered, given at posting.
@@ -65,6 +70,17 @@ pub struct AccountMove {
         string = "Original Settlement Account"
     )]
     pub reversal_control_account_id: Option<RecId>,
+    /// The original to reconcile on posting, including after a full refund waits for review.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        readonly = true,
+        copy = false,
+        check_company = true,
+        ondelete = "restrict",
+        string = "Full reversal of"
+    )]
+    pub full_reversal_of_id: Option<RecId>,
     /// Accounting date; today when none is given.
     #[field(date, required = true, string = "Date")]
     pub date: Option<Date>,
@@ -472,6 +488,7 @@ impl AccountMove {
                 "issued_installments",
                 "issued_tax_items",
                 "reversal_control_account_id",
+                "full_reversal_of_id",
             ],
         )?;
         refuse_sync_owned_defaults(&env)?;
@@ -482,6 +499,7 @@ impl AccountMove {
             refuse_payment_link(vals)?;
             refuse_service_owned_links(vals)?;
             vals.insert("issued_bank_instructions".into(), Cell::Null);
+            vals.insert("full_reversal_of_id".into(), Cell::Null);
             vals.insert("issued_installments".into(), Cell::Null);
             vals.insert("issued_tax_items".into(), Cell::Null);
             // given with the record, so no default (context or stored) can stand in for Post
@@ -685,6 +703,11 @@ fn refuse_sync_owned_defaults(env: &Env) -> Result<()> {
 }
 
 fn refuse_service_owned_links(vals: &RawVals) -> Result<()> {
+    if vals.contains("full_reversal_of_id") {
+        return Err(Error::user(
+            "Only the full reversal action can set the entry to reconcile.",
+        ));
+    }
     if vals.contains("reversal_control_account_id") {
         return Err(Error::user(
             "Only the reversal action can set the original settlement account.",

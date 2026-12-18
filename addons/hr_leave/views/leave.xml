@@ -24,7 +24,7 @@
         <field name="start_on" readonly="state != 'draft'"/><field name="end_on" readonly="state != 'draft'"/><field name="unit" readonly="state != 'draft'"/>
         <field name="start_minute" string="From" widget="hr_leave.clock" invisible="unit != 'hours'" readonly="state != 'draft'"/><field name="end_minute" string="Until" widget="hr_leave.clock" invisible="unit != 'hours'" readonly="state != 'draft'"/>
         <field name="reason" readonly="state != 'draft'"/><field name="evidence" readonly="state != 'draft'"/>
-      </group><group string="Balance preview"><field name="summary" readonly="1"/></group>
+      </group><group string="Duration and balance"><field name="minutes" readonly="1"/><field name="summary" readonly="1" invisible="not summary"/></group>
       <group><field name="audit" readonly="1" invisible="state == 'draft'"/></group></sheet>
     </form></field>
   </record>

@@ -8,6 +8,21 @@ use erp_orm::audit::AuditStoreState;
 use erp_orm::{BeginOptions, OperationIdentity, Orm, SUPERUSER_ID, Transaction, UserId};
 use tokio_postgres::Client;
 
+/// Generate a fresh password for a throwaway account. Keep it in the fixture and reuse it
+/// for sign-in. Do not include it in assertion messages.
+///
+/// # Panics
+/// Fails the test if the operating system cannot provide randomness.
+#[allow(
+    clippy::expect_used,
+    reason = "fixtures cannot proceed without OS randomness"
+)]
+pub fn password() -> String {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness for a test credential");
+    format!("{:032x}", u128::from_ne_bytes(bytes))
+}
+
 const CURRENCY_SQL: &str = "INSERT INTO res_currency (name, symbol, rounding, active) \
     VALUES ('USD', '$', 0.01, true) RETURNING id::int8";
 
@@ -93,4 +108,11 @@ pub async fn begin_audited_fixture_with(orm: &Orm, options: BeginOptions) -> Res
     }
     orm.begin_opts(options.operation_identity(OperationIdentity::generate()?))
         .await
+}
+
+#[test]
+fn fixture_passwords_are_fresh_and_safe_for_password_files() {
+    let first = password();
+    assert!(first != password());
+    assert!(first.len() == 32 && first.bytes().all(|b| b.is_ascii_hexdigit()));
 }

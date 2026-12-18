@@ -254,7 +254,15 @@ impl AccountTax {
             let candidates = vec![proposed.clone(); records.len()];
             uniqueness::check(records, tx, &candidates, true).await?;
         }
+        let check_positions = proposed.contains("company_id") || proposed.contains("type_tax_use");
+        if check_positions {
+            // Serialize with a concurrent mapping edit in either the old or new company.
+            crate::fpos::fence_tax_change(records, tx, std::slice::from_ref(&proposed)).await?;
+        }
         sup.call(tx, records, (proposed,)).await?;
+        if check_positions {
+            crate::fpos::tax_line::validate(tx, &[], &records.ids()).await?;
+        }
         guard.validate(tx, records.env()).await
     }
     #[method(override)]

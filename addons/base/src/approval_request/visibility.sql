@@ -13,6 +13,7 @@ WITH RECURSIVE configured AS (
     CROSS JOIN LATERAL generate_series(1,r.current_step) positions(step)
     LEFT JOIN ir_approval_decision d ON d.request_id=r.id AND d.position=positions.step
     WHERE p.active AND jsonb_array_length(r.companies) BETWEEN 1 AND {companies}
+      AND r.skipped_steps->>(positions.step::text) IS NULL
 ), scopes AS (
     SELECT DISTINCT revision_id, companies, excluded, step, NULL::bigint AS viewer FROM candidates
 ), {eligibility}, grants AS (

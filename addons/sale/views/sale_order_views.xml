@@ -21,7 +21,8 @@ The total with taxes and
         <field name="product_id" domain="[('sale_ok', '=', True)]"/>
         <field name="name" required="0"/>
         <field name="product_uom_qty"/>
-        <field name="product_uom_id"/>
+        <field name="allowed_uom_ids" invisible="1" readonly="1"/>
+        <field name="product_uom_id" domain="[('id', 'in', allowed_uom_ids)]"/>
         <field name="price_unit"/>
         <field name="discount" feature_setting="sale.group_discount_per_so_line" string="Disc. %"/>
         <field name="tax_ids" widget="many2many_tags"/>
@@ -58,7 +59,8 @@ The total with taxes and
             </group>
             <group>
               <field name="product_uom_qty" invisible="display_type" readonly="bundle_confirmed"/>
-              <field name="product_uom_id" invisible="display_type" readonly="bundle_confirmed or qty_delivered &gt; 0 or qty_invoiced &gt; 0"/>
+              <field name="allowed_uom_ids" invisible="1" readonly="1"/>
+              <field name="product_uom_id" domain="[('id', 'in', allowed_uom_ids)]" invisible="display_type" readonly="bundle_confirmed or qty_delivered &gt; 0 or qty_invoiced &gt; 0"/>
               <field name="price_unit" invisible="display_type" readonly="bundle_confirmed"/>
               <field name="technical_price_unit" invisible="1"/>
               <field name="discount" feature_setting="sale.group_discount_per_so_line" invisible="display_type" readonly="bundle_confirmed"/>

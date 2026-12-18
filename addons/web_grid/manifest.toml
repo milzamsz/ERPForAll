@@ -1,6 +1,7 @@
 name = "Period Grids"
 summary = "Edit period values across records using a shared grid view"
 category = "Technical"
+author = "ERPForAll"
 license = "MIT OR Apache-2.0"
 version = "1.2.0"
 depends = ["base", "web"]

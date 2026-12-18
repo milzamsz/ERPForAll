@@ -47,7 +47,7 @@ it private and never forward the manager port. Press Ctrl+C to quit. Running wor
    digits, hyphens or underscores, starting with a letter. Use a free port between 1024 and 65535. The ID identifies an
    isolated Compose project. Each project uses the internal database name `erpforall` in its own cluster.
    Choose sample data only for a disposable demo. That choice persists through retries.
-3. Review the selections and click **Install workspace**. The installer pins the public `1.0.0` image
+3. Review the selections and click **Install workspace**. The installer pins the public `1.1.0` image
    digest, initializes PostgreSQL, installs dependencies and selected apps, publishes grants and
    verifies sign-in. It saves and reads back the company details through ERPForAll's authenticated API.
 4. Click **Open ERP** and log in as `admin`. The initial password is in
@@ -93,7 +93,7 @@ using the application lifecycle commands after setup.
 
 ## Native binary
 
-Use Linux x86_64 or Apple Silicon macOS with Bash, Python 3.8 or newer and curl. On Linux, check the [release bundle](release-v1.md) against the target system’s glibc and libstdc++ versions. The Docker image includes its own runtime libraries. Supply an existing PostgreSQL 18 or later server and its `psql` client, or let the installer start PostgreSQL through Docker. The macOS binary is ad hoc signed and has no Apple notarization. For a local build, use the source installer.
+Use Linux or macOS on x86_64 or ARM64 with Bash, Python 3.8 or newer and curl. On Linux, check the [release bundle](release-v1.md) against the target system’s glibc and libstdc++ versions. The Docker image includes its own runtime libraries. Supply an existing PostgreSQL 18 or later server and its `psql` client, or let the installer start PostgreSQL through Docker. The macOS binary is ad hoc signed and has no Apple notarization. For a local build, use the source installer.
 
 From a checkout, run the following command. For an installation without a checkout, download the two scripts as shown in the [quick start](../README.md#native-binary).
 
@@ -101,7 +101,7 @@ From a checkout, run the following command. For an installation without a checko
 scripts/install.sh --binary
 ```
 
-The downloader verifies the native archive against the published SHA-256 checksum before installing it under `~/.erpforall/binary/release/`. The application, addons and web assets stay together. A subsequent run reuses the installed release. To pin the first install, pass `--tag` with a public release tag such as `v1.0.0`. For an existing installation, follow the [upgrade procedure](deployment.md#upgrades) before changing application versions.
+The downloader verifies the native archive against the published SHA-256 checksum before installing it under `~/.erpforall/binary/release/`. The application, addons and web assets stay together. A subsequent run reuses the installed release. To pin the first install, pass `--tag` with a public release tag such as `v1.1.0`. For an existing installation, follow the [upgrade procedure](deployment.md#upgrades) before changing application versions.
 
 | Common option | Example |
 | --- | --- |

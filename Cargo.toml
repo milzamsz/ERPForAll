@@ -44,6 +44,7 @@ members = [
     "addons/account",
     "addons/account_mail",
     "addons/account_deferral_scheduler",
+    "addons/account_dividend",
     "addons/purchase",
     "addons/purchase_mail",
     "addons/purchase_payment_status",
@@ -85,6 +86,10 @@ members = [
     "addons/documents",
     "addons/sign",
     "addons/documents_approvals",
+    "addons/sale_approvals",
+    "addons/purchase_approvals",
+    "addons/purchase_hr",
+    "addons/account_approvals",
     "addons/documents_business",
     "addons/documents_hr",
     "addons/documents_sign",
@@ -120,7 +125,7 @@ members = [
 exclude = ["vendor/hyper", "vendor/tokio-postgres"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -216,6 +221,7 @@ erp-addon-analytic = { path = "addons/analytic" }
 erp-addon-account = { path = "addons/account" }
 erp-addon-account-mail = { path = "addons/account_mail" }
 erp-addon-account-deferral-scheduler = { path = "addons/account_deferral_scheduler" }
+erp-addon-account-dividend = { path = "addons/account_dividend" }
 erp-addon-purchase = { path = "addons/purchase" }
 erp-addon-purchase-mail = { path = "addons/purchase_mail" }
 erp-addon-purchase-payment-status = { path = "addons/purchase_payment_status" }
@@ -254,6 +260,10 @@ erp-addon-documents = { path = "addons/documents" }
 erp-sign-worker = { path = "crates/erp-sign-worker" }
 erp-addon-sign = { path = "addons/sign" }
 erp-addon-documents-approvals = { path = "addons/documents_approvals" }
+erp-addon-sale-approvals = { path = "addons/sale_approvals" }
+erp-addon-purchase-approvals = { path = "addons/purchase_approvals" }
+erp-addon-purchase-hr = { path = "addons/purchase_hr" }
+erp-addon-account-approvals = { path = "addons/account_approvals" }
 erp-addon-documents-business = { path = "addons/documents_business" }
 erp-addon-documents-hr = { path = "addons/documents_hr" }
 erp-addon-documents-sign = { path = "addons/documents_sign" }

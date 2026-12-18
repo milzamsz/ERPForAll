@@ -6,6 +6,14 @@ use erp_sdk::settings::{PanelItemDecl, PanelItemValue, ScopeKind, SettingsScope}
 /// Returns all Accounting Settings panel items (links and optional controlling feature toggles).
 pub fn items() -> Result<Vec<PanelItemDecl>> {
     Ok(vec![
+        PanelItemDecl::module_toggle(
+            "account.module_account_approvals",
+            "Enable posting approvals",
+            "account_approvals",
+        )?
+        .block("Invoices")?
+        .sequence(30)
+        .access(&["base.group_system"])?,
         PanelItemDecl::action_link(
             "account.company_configuration",
             "Configure company accounting",

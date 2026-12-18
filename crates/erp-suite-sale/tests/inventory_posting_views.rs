@@ -77,6 +77,7 @@ fn inventory_posting_views_render_with_the_product_and_accounting_contract()
     assert!(declared.contains("valuation.intercompany_match_wizard_form"));
     assert!(declared.contains("valuation.intercompany_match_form"));
     let parents = [
+        "product.product_product_tree_view",
         "product.product_normal_form_view",
         "account.view_move_form",
         "account.view_invoice_form",

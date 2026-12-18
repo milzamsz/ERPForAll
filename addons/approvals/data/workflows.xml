@@ -10,6 +10,8 @@
         <field name="name" string="Step"/>
         <field name="user_ids" string="Users" widget="many2many_tags"/>
         <field name="group_ids" string="Groups" widget="many2many_tags"/>
+        <field name="include_when" string="Condition"/>
+        <field name="covers" string="Covers"/>
       </list>
     </field>
   </record>
@@ -26,6 +28,10 @@
           <group string="Eligible reviewers">
             <field name="user_ids" string="Users" widget="many2many_tags" options="{'no_create': True}" domain="[('active', '=', True), ('share', '=', False), ('id', '!=', 1)]"/>
             <field name="group_ids" string="Groups" widget="many2many_tags" options="{'no_create': True}"/>
+          </group>
+          <group string="Routing">
+            <field name="include_when" widget="approvals.condition"/>
+            <field name="covers" placeholder="Earlier positions in order, e.g. 1, 2"/>
           </group>
         </sheet>
       </form>
@@ -60,6 +66,9 @@
           <field name="state" widget="statusbar" readonly="1"/>
         </header>
         <sheet>
+          <widget name="web_ribbon" title="Job worker required" bg_color="bg-info"
+                  tooltip="Automatic confirmation, posting and cancellation require a running general job worker."
+                  invisible="not auto_execute and not auto_cancel"/>
           <field name="replaces_policy_id" invisible="1"/>
           <div class="oe_title"><h1><field name="name" string="Workflow name" placeholder="e.g. Purchase order approval" readonly="state != 'draft'"/></h1></div>
           <group>
@@ -72,6 +81,14 @@
               <field name="model_id" string="Model" options="{'no_create': True}" placeholder="All models" readonly="state != 'draft'"/>
               <field name="method" string="Method" widget="approvals.method" readonly="state != 'draft' or not model_id"/>
             </group>
+          </group>
+          <group string="Review rules">
+            <field name="review_mode" readonly="state != 'draft'"/>
+            <field name="auto_execute" invisible="review_mode == 'native'" readonly="state != 'draft'"/>
+            <field name="auto_cancel" invisible="review_mode == 'native'" readonly="state != 'draft'"/>
+            <field name="acknowledge_extra" invisible="review_mode != 'additional'" readonly="state != 'draft'"/>
+            <field name="requester_authority" readonly="state != 'draft'"/>
+            <field name="applies_when" widget="approvals.condition" invisible="review_mode == 'native'" readonly="state != 'draft'"/>
           </group>
           <notebook>
             <page name="steps" string="Review steps">

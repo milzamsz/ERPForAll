@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Lock the source before authorizing a transition, including child edits through JSON-2.
 use crate::{Advance, Expense, Settlement, Split, accounting};
-use erp_sdk::{Operation, ValueMap, prelude::*};
+use erp_addon_hr::employee::{ReviewKind, reviewer_for};
+use erp_sdk::{Operation, PrincipalKind, ValueMap, prelude::*};
 const MANAGED: &[&str] = &[
     "state",
     "move_id",
@@ -107,31 +108,32 @@ async fn capture_company(
     }
     Ok(())
 }
-async fn employee_user(tx: &mut Transaction, r: &Records, manager: bool) -> Result<Cell> {
-    let mut employee = r.related(tx, "employee_id").await?;
-    if manager {
-        employee = employee.related(tx, "parent_id").await?;
-    }
-    if employee.is_empty() {
-        return Ok(Cell::Null);
-    }
-    employee.cell(tx, "user_id").await
+async fn employee_user(tx: &mut Transaction, r: &Records) -> Result<Cell> {
+    r.related(tx, "employee_id")
+        .await?
+        .cell(tx, "user_id")
+        .await
 }
 async fn owner(tx: &mut Transaction, r: &Records) -> Result<()> {
-    if !r.env().su() && employee_user(tx, r, false).await? != Cell::Id(r.env().uid()) {
+    if !r.env().su() && employee_user(tx, r).await? != Cell::Id(r.env().uid()) {
         return Err(Error::access(
             "Only the claimant can edit or submit this expense.",
         ));
     }
     Ok(())
 }
-async fn manager(tx: &mut Transaction, r: &Records) -> Result<()> {
-    let uid = Cell::Id(r.env().uid());
-    if !r.env().su()
-        && (employee_user(tx, r, true).await? != uid || employee_user(tx, r, false).await? == uid)
+async fn reviewer(tx: &mut Transaction, r: &Records) -> Result<()> {
+    if r.env().su() && r.env().principal().kind() == PrincipalKind::System {
+        return Ok(());
+    }
+    let uid = r.env().uid();
+    let employee = r.related(tx, "employee_id").await?.int()?;
+    let company = r.related(tx, "company_id").await?.int()?;
+    if employee_user(tx, r).await? == Cell::Id(uid)
+        || reviewer_for(tx, employee, company, ReviewKind::Expense).await? != Some(uid)
     {
         return Err(Error::access(
-            "Only the employee's line manager can approve this expense.",
+            "Only the employee's assigned reviewer can review this expense.",
         ));
     }
     Ok(())
@@ -282,7 +284,7 @@ impl Expense {
                     && get_state(tx, &r).await?.as_ref() != "draft"
                 {
                     match get_state(tx, &r).await?.as_ref() {
-                        "submitted" => manager(tx, &r).await?,
+                        "submitted" => reviewer(tx, &r).await?,
                         "approved" => finance(tx, r.env()).await?,
                         _ => return Err(Error::user("This expense has already been posted.")),
                     }
@@ -317,9 +319,6 @@ impl Expense {
                 ));
             }
             accounting::distribution(tx, r).await?;
-            if !r.env().su() && employee_user(tx, r, true).await? == Cell::Null {
-                return Err(Error::user("Set the employee's manager before submitting."));
-            }
             let currency = r.related(tx, "currency_id").await?;
             let home = r.related(tx, "company_currency_id").await?;
             let company = r.related(tx, "company_id").await?;
@@ -358,7 +357,7 @@ impl Expense {
     async fn action_approve(this: &RecordSet<Expense>, tx: &mut Transaction) -> Result<()> {
         let r = this.as_records();
         locked(tx, r).await?;
-        manager(tx, r).await?;
+        reviewer(tx, r).await?;
         match get_state(tx, r).await?.as_ref() {
             "approved" => return Ok(()),
             "submitted" => (),
@@ -368,11 +367,11 @@ impl Expense {
     }
     #[method]
     #[rpc(effect=write)]
-    async fn action_return(this: &RecordSet<Expense>, tx: &mut Transaction) -> Result<()> {
+    async fn action_return(this: &RecordSet<Expense>, tx: &mut Transaction) -> Result<Value> {
         let r = this.as_records();
         locked(tx, r).await?;
         match get_state(tx, r).await?.as_ref() {
-            "submitted" => manager(tx, r).await?,
+            "submitted" => reviewer(tx, r).await?,
             "approved" => finance(tx, r.env()).await?,
             _ => {
                 return Err(Error::user(
@@ -387,7 +386,11 @@ impl Expense {
             return Err(Error::user("Enter the reason for returning this expense."));
         }
         if get_state(tx, r).await?.as_ref() == "submitted" {
-            return erp_addon_approvals::documents::decide(tx, r, false, &reason).await;
+            // Resolve the receipt while the reviewer can still read the submitted
+            // expense. Returning the claim restores the employee's private draft.
+            let receipt = erp_addon_approvals::documents::open(tx, r).await?;
+            erp_addon_approvals::documents::decide(tx, r, false, &reason).await?;
+            return Ok(receipt);
         }
         update(
             tx,
@@ -396,7 +399,8 @@ impl Expense {
                 .set_cell("state", Cell::Str("draft".into()))
                 .set_cell("approved_by", Cell::Null),
         )
-        .await
+        .await?;
+        Ok(Value::False)
     }
     #[method]
     async fn _approval_apply(
@@ -408,7 +412,7 @@ impl Expense {
     ) -> Result<()> {
         let r = this.as_records();
         locked(tx, r).await?;
-        manager(tx, r).await?;
+        reviewer(tx, r).await?;
         if stage != 1 || get_state(tx, r).await?.as_ref() != "submitted" {
             return Err(Error::user("Only a submitted expense can be reviewed."));
         }
@@ -587,12 +591,15 @@ impl Settlement {
     async fn create(
         this: &RecordSet<Settlement>,
         tx: &mut Transaction,
-        rows: Vec<RawVals>,
+        mut rows: Vec<RawVals>,
         sup: Super,
     ) -> Result<Records> {
         finance(tx, this.env()).await?;
-        for vals in &rows {
+        for vals in &mut rows {
             protected(this.env(), vals, true)?;
+            vals.insert("state".into(), Cell::Str("draft".into()));
+            vals.insert("move_id".into(), Cell::Null);
+            vals.insert("reversal_id".into(), Cell::Null);
         }
         sup.call(tx, this.as_records(), (rows,)).await
     }
@@ -616,7 +623,7 @@ impl Settlement {
     #[method]
     #[rpc(effect=write)]
     async fn action_post(this: &RecordSet<Settlement>, tx: &mut Transaction) -> Result<Value> {
-        tx.savepoint(async |tx| accounting::settle(tx, this.as_records()).await)
+        tx.savepoint(async |tx| accounting::settle(tx, this.as_records(), false).await)
             .await
     }
 }
@@ -645,13 +652,12 @@ impl Expense {
         let eligible =
             erp_addon_approvals::documents::reviewable_sources(tx, this.as_records()).await?;
         for (i, r) in this.as_records().iter().enumerate() {
-            let own = employee_user(tx, &r, false).await? == user;
-            let lead = !own && employee_user(tx, &r, true).await? == user;
+            let own = employee_user(tx, &r).await? == user;
             out.set(i, Expense::MAY_SUBMIT, own || this.env().su())?;
             out.set(
                 i,
                 Expense::MAY_REVIEW,
-                eligible.contains(&r.rec_ids()[0].get()) && (lead || this.env().su()),
+                eligible.contains(&r.rec_ids()[0].get()) && !own,
             )?;
         }
         Ok(())

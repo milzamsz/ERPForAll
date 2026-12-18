@@ -12,11 +12,19 @@ Open **Expenses → My expenses**, create a claim and enter the merchant, receip
 
 Assign a project for customer work. For management reporting, enter a percentage for each allocation and select one account per applicable dimension, such as cost center, project and region. The percentages across allocation rows must total 100. Select **Bill customer** before submission if Sales should recover the cost.
 
-Choose **Submit expense**. The line manager receives the claim in **Approvals → To review**. **Expenses → Team approvals** opens the same inbox filtered to expenses. Open the request to view its review stage, open the expense, approve it, or decline it with a reason. The claimant can inspect the decision under **Approval history** on the expense. A returned claim can be corrected and resubmitted for a new decision. Finance uses **Preview journal** to inspect the account, debit, credit and currency conversion before choosing **Post to Accounting**.
+Choose **Submit expense**. The line manager receives the claim in **Activity clock → My approvals → To review**. **Expenses → Team approvals** opens the same inbox filtered to expenses. Open the request to view its review stage, open the expense, approve it, or decline it with a reason. The claimant can inspect the decision under **Approval history** on the expense. A returned claim can be corrected and resubmitted for a new decision. Finance uses **Preview journal** to inspect the account, debit, credit and currency conversion before choosing **Post to Accounting**.
 
 ## Reimbursements and advances
 
 For employee-paid expenses, posting debits the expense account and any recoverable tax, then credits the employee payable. **Finance → Reimbursements due** shows open claims. In **Payments and cash returns**, choose the expense, payment journal, bank or cash account, date and amount. **Post and reconcile** updates the claim's open amount. Multiple payments can settle a claim. Company-paid expenses credit the configured clearing account directly.
+
+To require a second person before money leaves the company, open **Expenses → Settings → Payments**
+and enable **Review employee reimbursements** for the company. The line manager still approves the
+claim. Finance prepares the payment. An independent Accounting Manager then reviews the reimbursement
+from the source or **My approvals**. Until that decision there is no payment posting or reconciliation.
+Approval rechecks the outstanding balance. Withdraw or return a payment to correct it. Turning the
+setting off leaves outstanding reviews in place. Cash returned against an employee advance follows
+its existing process.
 
 To issue an advance, open **Travel advances**, select the employee, a reconcilable employee advance asset, a bank or cash journal and the disbursement account. **Issue advance** records the transfer. The claimant selects the advance on an employee-paid expense. Posting uses the open advance first, and any excess becomes an employee payable.
 

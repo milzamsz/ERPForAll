@@ -10,8 +10,9 @@ export interface LayoutPrint {
 export type ReceiptDecorator = (paper: HTMLElement, width: number, data: Readonly<Record<string, string>>) => void;
 interface PrintLayouts {
   readonly source: string;
-  reports(rpc: RpcClient, company: number, model: string): Promise<LayoutPrint[]>;
-  receipt(rpc: RpcClient, company: number): Promise<ReceiptDecorator | undefined>;
+  reports(rpc: RpcClient, company: number, model: string, locale: string): Promise<LayoutPrint[]>;
+  /** `locale` is the application language of the user printing (a `res.lang` code such as `id_ID`). */
+  receipt(rpc: RpcClient, company: number, locale: string): Promise<ReceiptDecorator | undefined>;
 }
 let layouts: PrintLayouts | undefined;
 export function registerPrintLayouts(provider: PrintLayouts): void {

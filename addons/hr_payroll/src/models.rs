@@ -84,6 +84,14 @@ pub struct Rule {
 
 #[model(name = "hr.payslip.run", description = "Payroll batch", company_access = direct(field = "company_id", branch = "exact", empty = "deny"), check_company_auto = true, order="date_to desc,id desc", constraints=[("_period","CHECK(date_to >= date_from AND date_to - date_from <= 366)","Choose an ordered payroll period of at most one year.")])]
 pub struct Run {
+    #[field(
+        boolean,
+        compute = "_approval_visible",
+        compute_sudo = false,
+        copy = false,
+        readonly
+    )]
+    pub approval_visible: bool,
     #[field(char, required)]
     pub name: Option<Arc<str>>,
     #[field(

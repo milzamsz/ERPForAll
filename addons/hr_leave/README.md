@@ -2,7 +2,9 @@
 
 In [Advanced setup](../../docs/install.md#choose-your-starting-applications), select **Time Off** (`hr_leave`). For calendar availability and timesheet capacity, see [Workforce apps](../../docs/workforce.md).
 
-An internal user opens **Leave → My leave** to check available hours or start a request. Link the user to an active employee in the selected company. HR officers can submit on an employee’s behalf. Standard requests go to the linked manager. HR handles requests for an employee without a linked manager. A type requiring HR approval needs a different person to confirm the second step. Employees cannot approve their own requests.
+An internal user opens **Leave → My leave** to check available hours or start a request. Link the user to an active employee in the selected company. HR officers can submit on an employee’s behalf. An HR manager can set a **Leave reviewer** on an employee. With no assignment, the employee’s manager in the same company reviews the request. HR handles requests without a linked manager. A type requiring HR approval needs a different person to confirm the second step. Employees cannot approve their own requests.
+
+Changing the reviewer updates pending first steps in both the form and inbox. Completed decisions keep their original signers. A dedicated reviewer sees the pending request and its duration. The assignment gives no access to balances, allocations or the employee’s capacity. A leave type configured for HR first goes directly to HR.
 
 ## Configure working time and entitlements
 
@@ -25,7 +27,7 @@ date,kind,name
 
 ## Request and review
 
-Choose the date range, type, and unit. Full-day requests can span several dates. Half-day requests use half the scheduled working time, and hourly requests count only the intersection with working intervals. Select **Preview duration and balance** to see the minutes and excluded dates. **Submit request** checks the schedule and entitlement again. A manager opens **Leave → Approvals** or the **To review** queue in the Approvals app. Both open the same review. Use **Open document** to inspect the request, then approve or decline it with a reason. For a type with an additional HR review, the request stays pending until a different HR officer approves the second stage. The employee can use **Approval history** on the request to see the stages, reviewers and recorded decisions. Cancellation retains the history and releases the approved working intervals.
+Choose the date range, type, and unit. Full-day requests can span several dates. Half-day requests use half the scheduled working time, and hourly requests count only the intersection with working intervals. Select **Preview duration and balance** to see the minutes and excluded dates. **Submit request** checks the schedule and entitlement again. The reviewer opens **Leave → Approvals** or the **To review** queue in the Approvals app. Both open the same review. Use **Open document** to inspect the request, then approve or decline it with a reason. For a type with an additional HR review, the request stays pending until a different HR officer approves the second stage. The employee can use **Approval history** on the request to see the stages, reviewers and recorded decisions. Cancellation retains the history and releases the approved working intervals.
 
 With Calendar installed, approved working intervals appear as **Unavailable** and holidays keep their names. The calendar feed omits the private reason and supporting document. With Timesheets installed, the week uses the same scheduled minutes, holidays, and approved absence when calculating remaining capacity.
 

@@ -457,6 +457,8 @@ fn approval_queues_page_only_requests_visible_to_the_current_user() {
             queue(Subject::Admin, "review", 0, 0),
             json!({"total":3,"items":[]})
         );
+        assert_eq!(queue(Subject::Admin, "activity", 0, 0)["total"], 3);
+        assert_eq!(queue(Subject::A, "activity", 0, 0)["total"], 0);
         assert_eq!(queue(Subject::A, "review", 0, 25), empty);
         assert_eq!(queue(Subject::B, "review", 0, 25), empty);
         assert_eq!(queue(Subject::Admin, "mine", 0, 25), empty);
@@ -535,6 +537,9 @@ fn approval_queues_page_only_requests_visible_to_the_current_user() {
             ),
             1
         );
+        let updates = queue(Subject::A, "activity", 0, 0);
+        assert_eq!(updates["updates"][0]["status"], "denied");
+        assert_eq!(updates["updates"][0]["id"], first);
         // A pre-multistage signature lives only in the historical request's decider.
         runtime
             .block_on(native.client.execute(
@@ -562,6 +567,9 @@ fn approval_queues_page_only_requests_visible_to_the_current_user() {
         assert_eq!(reviewed["items"][0]["can_decide"], false);
         assert_eq!(queue(Subject::A, "reviewed", 0, 25), empty);
         assert_eq!(queue(Subject::Admin, "review", 0, 0)["total"], 2);
+        // An undated legacy signature is history, never a new notification.
+        assert_eq!(queue(Subject::A, "activity", 0, 0)["updates"], json!([]));
+        assert_eq!(queue(Subject::Admin, "activity", 0, 0)["total"], 2);
 
         // Advance the stored deadline without waiting a day.
         runtime.block_on(fixture.native.client.execute(
@@ -943,5 +951,164 @@ fn managed_password_operations_respect_exact_and_wildcard_approval_policies() {
                 .unwrap()
                 .contains(new_password)
         );
+    });
+}
+
+#[test]
+fn requester_authority_routes_browser_requests_and_rechecks_membership_on_execution() {
+    run(|fixture| {
+        let owner = fixture.user(Subject::A);
+        let director = fixture.user(Subject::Admin);
+        let group = success(&fixture.rpc(
+            Subject::Admin,
+            "res.groups",
+            "create",
+            json!({"vals_list":[{"name":"Review qualifications"}]}),
+        ))[0]
+            .as_i64()
+            .unwrap();
+        let members = |ids: Vec<i64>| {
+            success(&fixture.rpc(
+                Subject::Admin,
+                "res.groups",
+                "write",
+                json!({"ids":[group],"vals":{"user_ids":[[6,0,ids]]}}),
+            ))
+        };
+        members(vec![owner.id, director.id]);
+        let policy = |mode: &str, steps: Value| {
+            fixture.rpc(Subject::Admin,"ir.approval.policy","create",json!({"vals_list":[{
+                "name":"Preference routing","outcome":"approve","effect":"write","principal_kind":"user",
+                "model":"res.users","method":"write","requester_authority":mode,"review_steps":steps
+            }]}))
+        };
+        let archive = |id| {
+            success(&fixture.rpc(
+                Subject::Admin,
+                "ir.approval.policy",
+                "write",
+                json!({"ids":[id],"vals":{"active":false}}),
+            ))
+        };
+        let write = |key| {
+            owner.keyed_rpc(
+                fixture.native.port,
+                "res.users",
+                "write",
+                key,
+                &json!({"ids":[owner.id],"vals":{"tz":"Europe/London"}}),
+            )
+        };
+        let queue = |who, scope: &str| {
+            success(&fixture.rpc(who, MODEL, "erp_queue", json!({"scope":scope})))
+        };
+        let show =
+            |id| success(&fixture.rpc(Subject::A, MODEL, "erp_status", json!({"request_id":id})));
+        let signed_by = |subject, id, step| {
+            fixture.rpc(
+                subject,
+                MODEL,
+                "erp_decide",
+                json!({"request_id":id,"approve":true,"step":step}),
+            )
+        };
+        let all = json!([
+            {"name":"Team","user_ids":[director.id]},
+            {"name":"Supervisor","user_ids":[owner.id],"covers":[1]}
+        ]);
+        assert_eq!(policy("own", all.clone()).status, 422);
+        assert_eq!(policy("independent", all.clone()).status, 422);
+
+        let revision = success(&policy(
+            "own",
+            json!([
+                {"name":"Purchasing","user_ids":[owner.id]},
+                {"name":"Finance","user_ids":[director.id]},
+                {"name":"Supervisor","group_ids":[group]},
+                {"name":"Director","user_ids":[director.id]},
+                {"name":"Final review","user_ids":[owner.id]}
+            ]),
+        ))[0]
+            .as_i64()
+            .unwrap();
+        let response = write(KEY);
+        assert_eq!(response.status, 409);
+        let id = serde_json::from_str::<Value>(&response.body).unwrap()["context"]["approval_request_id"].as_i64().unwrap();
+        let receipt = show(id);
+        assert_eq!(receipt["requester_id"], owner.id);
+        assert_eq!(receipt["revision_id"], revision);
+        assert_eq!(receipt["current_step"], 2);
+        for i in [0, 2, 4] {
+            assert_eq!(receipt["steps"][i]["state"], "skipped");
+            assert!(receipt["steps"][i]["reason"].is_string());
+            assert!(receipt["steps"][i]["decided_at"].is_string());
+            assert!(receipt["steps"][i].get("decider_name").is_none());
+        }
+        assert_eq!(
+            queue(Subject::Admin, "review")["items"][0]["current_step"],
+            2
+        );
+        assert_eq!(signed_by(Subject::A, id, 2).status, 403);
+        assert_eq!(
+            success(&signed_by(Subject::Admin, id, 2))["current_step"],
+            4
+        );
+        assert_eq!(
+            success(&signed_by(Subject::Admin, id, 4))["state"],
+            "approved"
+        );
+        members(vec![director.id]);
+        assert_eq!(write(KEY).status, 409);
+        assert_eq!(show(id)["state"], "approved");
+        members(vec![owner.id, director.id]);
+        assert_eq!(success(&write(KEY)), true);
+        assert_eq!(show(id)["state"], "executed");
+        archive(revision);
+
+        let revision = success(&policy("through", all))[0].as_i64().unwrap();
+        let key = "019a0000-0000-7000-8000-000000000201";
+        assert_eq!(success(&write(key)), true);
+        assert_eq!(success(&write(key)), true);
+        let mine = queue(Subject::A, "mine");
+        assert_eq!(mine["total"], 2);
+        let executed = mine["items"][0]["id"].as_i64().unwrap();
+        let receipt = show(executed);
+        assert_eq!(receipt["state"], "executed");
+        assert_eq!(receipt["revision_id"], revision);
+        assert_eq!(receipt["steps"][0]["state"], "skipped");
+        assert_eq!(receipt["steps"][1]["state"], "skipped");
+        assert!(receipt["operation"].is_string());
+        // The optional app grants read access to the filtered history projection.
+        assert_eq!(
+            native_http::json_post(
+                fixture.native.port,
+                &fixture.native.cookies,
+                "/erp/module/install",
+                r#"{"modules":["approvals"]}"#,
+            )
+            .status,
+            200
+        );
+        let history = success(&fixture.rpc(Subject::A,"approval.request.stage","search_read",
+            json!({"domain":[["request_id","=",executed]],"fields":["state","reason","decider_name","decided_at"]})));
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        for stage in history.as_array().unwrap() {
+            assert_eq!(stage["state"], "skipped");
+            assert!(stage["reason"].as_str().unwrap().contains("revision #"));
+            assert!(stage["decided_at"].is_string());
+            assert!(!stage["decider_name"].is_string());
+        }
+        assert_eq!(queue(Subject::Admin, "review")["total"], 0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let decisions = runtime
+            .block_on(fixture.native.client.query_one(
+                "SELECT count(*) FROM ir_approval_decision WHERE request_id=$1",
+                &[&executed],
+            ))
+            .unwrap();
+        assert_eq!(decisions.get::<_, i64>(0), 0);
     });
 }

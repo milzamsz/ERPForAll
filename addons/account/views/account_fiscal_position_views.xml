@@ -2,6 +2,29 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 <!-- Fiscal Positions: Accounting > Configuration > Fiscal Positions -->
 <erp>
+  <record id="view_fiscal_tax_list" model="ir.ui.view">
+    <field name="name">account.fiscal.position.tax.list</field>
+    <field name="model">account.fiscal.position.tax</field>
+    <field name="arch" type="xml">
+      <list>
+        <field name="tax_src_id"/>
+        <field name="tax_dest_id" string="Tax Destination (empty to remove)"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_fiscal_tax_form" model="ir.ui.view">
+    <field name="name">account.fiscal.position.tax.form</field>
+    <field name="model">account.fiscal.position.tax</field>
+    <field name="arch" type="xml">
+      <form string="Tax Mapping">
+        <sheet><group>
+          <field name="tax_src_id"/>
+          <field name="tax_dest_id" string="Tax Destination (empty to remove)"/>
+        </group></sheet>
+      </form>
+    </field>
+  </record>
+
   <record id="view_account_fiscal_position_account_list" model="ir.ui.view">
     <field name="name">account.fiscal.position.account.list</field>
     <field name="model">account.fiscal.position.account</field>
@@ -71,8 +94,10 @@
           </group>
           <notebook>
             <page string="Tax Mapping" name="tax_mapping">
+              <field name="tax_mapping_ids"/>
               <group>
-                <field name="tax_ids" widget="many2many_tags" string="Taxes Applied"/>
+                <field name="tax_mapping_summary" readonly="1"/>
+                <field name="tax_ids" widget="many2many_tags" string="Available Taxes"/>
               </group>
             </page>
             <page string="Account Mapping" name="account_mapping">

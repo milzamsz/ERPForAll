@@ -21,36 +21,28 @@ impl UomGroups {
         Ok(groups)
     }
 
-    /// Global multi-unit feature state follows the designated superuser's effective groups.
-    /// No current-caller membership or elevation flag substitutes for the feature setting.
+    /// Settings enables multiple units for all internal users. Preserve installations
+    /// that already enable the feature through the designated system user.
     #[method]
     async fn _is_uom_feature_enabled(
         this: &RecordSet<ResGroups>,
         tx: &mut Transaction,
     ) -> Result<bool> {
-        // This is global feature configuration, not an authorization decision about the
-        // caller. Read the installed group's implication closure and user 1's direct links
-        // under metadata elevation, retaining the caller as actor. Do not switch principals.
-        let metadata = this.env().sudo(true);
-        let data = metadata
-            .records("ir.model.data")?
-            .search(
-                tx,
-                &(Domain::condition("module", Operator::Eq, "uom")?
-                    & Domain::condition("name", Operator::Eq, "group_uom")?
-                    & Domain::condition("model", Operator::Eq, "res.groups")?),
-            )
-            .await?;
-        let group_id = match data.cell(tx, "res_id").await? {
-            Cell::Id(id) => id,
-            _ => {
-                return Err(Error::programming(
-                    "The installed UoM feature group identity is missing or invalid.",
-                ));
-            }
+        let ids =
+            erp_addon_base::group_graph::groups_by_xmlid(tx, &["uom.group_uom", "base.group_user"])
+                .await?;
+        let [Some(group_id), Some(internal)] = ids.as_slice() else {
+            return Err(Error::programming(
+                "The installed UoM or internal user group identity is missing.",
+            ));
         };
-        let group = metadata.records("res.groups")?.browse([group_id])?;
+        // Read global configuration independently of the current caller's memberships.
+        let metadata = this.env().sudo(true);
+        let group = metadata.records("res.groups")?.browse([*group_id])?;
         let implied_by = group.related(tx, "all_implied_by_ids").await?.ids();
+        if implied_by.contains(internal) {
+            return Ok(true);
+        }
         let root = metadata
             .records("res.users")?
             .browse([erp_sdk::SUPERUSER_ID.get()])?;

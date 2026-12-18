@@ -179,7 +179,7 @@ async fn post_entry(
         .set_cell("currency_id", currency)
         .set_commands("line_ids", commands);
     let entry = env.records("account.move")?.create(tx, vec![vals]).await?;
-    entry.call::<_, ()>(tx, "action_post", ()).await?;
+    entry.call::<_, ()>(tx, "_post_required", ()).await?;
     Ok(entry)
 }
 pub(crate) async fn distribution(
@@ -280,7 +280,7 @@ pub(crate) async fn expense(tx: &mut Transaction, claim: &Records, post: bool) -
     }
     if state.as_ref() != "approved" {
         return Err(Error::user(
-            "Manager approval is required before journal review.",
+            "Expense approval is required before journal review.",
         ));
     }
     let category = claim.related(tx, "category_id").await?;
@@ -505,20 +505,30 @@ pub(crate) async fn issue(tx: &mut Transaction, advance: &Records) -> Result<Val
     .await?;
     Ok(form("account.move", entry.int()?))
 }
-pub(crate) async fn settle(tx: &mut Transaction, payment: &Records) -> Result<Value> {
+pub(crate) async fn settle(
+    tx: &mut Transaction,
+    payment: &Records,
+    reviewed: bool,
+) -> Result<Value> {
     locked(tx, payment).await?;
     finance(tx, payment.env()).await?;
-    match get_state(tx, payment).await?.as_ref() {
-        "posted" => return Ok(form("account.move", id(tx, payment, "move_id").await?)),
-        "draft" => (),
+    match (get_state(tx, payment).await?.as_ref(), reviewed) {
+        ("posted", false) => return Ok(form("account.move", id(tx, payment, "move_id").await?)),
+        ("submitted", false) => return erp_addon_approvals::documents::open(tx, payment).await,
+        ("draft", false) | ("submitted", true) => (),
         _ => {
             return Err(Error::user(
-                "Create a new transaction to replace a reversed entry.",
+                "Choose a draft payment or its pending reimbursement review.",
             ));
         }
     }
     let advance = payment.related(tx, "advance_id").await?;
     let refund = !advance.is_empty();
+    if reviewed && refund {
+        return Err(Error::validation(
+            "A cash return cannot use a reimbursement approval.",
+        ));
+    }
     let source = if refund {
         advance
     } else {
@@ -566,6 +576,9 @@ pub(crate) async fn settle(tx: &mut Transaction, payment: &Records) -> Result<Va
     }
     let journal = id(tx, payment, "journal_id").await?;
     let payee = id(tx, &original, "partner_id").await?;
+    if !refund && !reviewed && crate::reimbursements::enabled(tx, payment).await? {
+        return crate::reimbursements::submit(tx, payment, &source, payee, requested).await;
+    }
     let entry = post_entry(
         tx,
         payment,
@@ -658,6 +671,18 @@ pub(crate) async fn reverse(tx: &mut Transaction, claim: &Records) -> Result<Val
     }
     if get_state(tx, claim).await?.as_ref() != "posted" {
         return Err(Error::user("Only posted expenses can be reversed."));
+    }
+    if !tx
+        .query(
+            "SELECT FROM hr_expense_settlement WHERE expense_id=$1 AND state='submitted' LIMIT 1",
+            &[&claim.int()?],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::user(
+            "Withdraw pending reimbursements before reversing the expense.",
+        ));
     }
     let original = claim.related(tx, "move_id").await?;
     let advance = claim.related(tx, "advance_id").await?;
@@ -767,6 +792,6 @@ async fn reverse_entry(tx: &mut Transaction, original: &Records) -> Result<Recor
         return Err(Error::invariant("The reversal entry is missing."));
     };
     let reversed = original.browse([*reverse_id])?;
-    reversed.call::<_, ()>(tx, "action_post", ()).await?;
+    reversed.call::<_, ()>(tx, "_post_required", ()).await?;
     Ok(reversed)
 }

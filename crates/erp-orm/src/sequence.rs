@@ -1,7 +1,7 @@
 //! `ir.sequence`: sequential numbering engine (BASE §4.2, H21).
 //!
 //! Document numbering primitives:
-//! - Standard: gap-allowed PostgreSQL sequence (`SELECT nextval(...)`), lock-free.
+//! - Standard: gap-allowed PostgreSQL sequence (`SELECT nextval(...)`), concurrent draws.
 //! - Period partitioning: subsequences partitioned by date ranges (`ir.sequence.date_range`).
 //! - Template interpolation: Python `%(var)s` directives supporting standard and ISO calendars.
 //!   These
@@ -25,7 +25,7 @@ pub use pattern::{
 };
 
 /// How a draw on a gapless (`no_gap`) sequence takes its row lock (1, D2.8), stored in
-/// `ir.sequence.wait_mode`. Standard sequences take no row lock, so the mode does not apply to them.
+/// `ir.sequence.wait_mode`. Standard draws share a configuration lock, so the mode does not apply to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum SequenceWaitMode {
@@ -326,13 +326,14 @@ pub(crate) async fn on_records_created(tx: &mut Transaction, records: &Records) 
         }
     } else if model == "ir.sequence.date_range" {
         for id in records.rec_ids() {
+            // Give the parent a new row version, as for automatic range creation.
             let rows = tx
                 .query(
                     r#"
-                    SELECT r.sequence_id, r.number_next, s.implementation, s.number_increment
+                    UPDATE ir_sequence s SET gapless_locked = s.gapless_locked
                     FROM ir_sequence_date_range r
-                    JOIN ir_sequence s ON r.sequence_id = s.id
-                    WHERE r.id = $1
+                    WHERE r.id = $1 AND r.sequence_id = s.id
+                    RETURNING r.sequence_id, r.number_next, s.implementation, s.number_increment
                     "#,
                     &[&id.get()],
                 )
@@ -345,6 +346,11 @@ pub(crate) async fn on_records_created(tx: &mut Transaction, records: &Records) 
             let impl_type: String = row.try_get(2).map_err(|e| Error::db(e.to_string()))?;
             let inc: i32 = row.try_get(3).map_err(|e| Error::db(e.to_string()))?;
             if impl_type == "standard" {
+                if !records.env().su() {
+                    return Err(Error::validation(
+                        "Switch the sequence to No gap before adding a date range.",
+                    ));
+                }
                 create_backing_sequence(tx, SequenceName::DateRange(seq_id, id.get()), inc, next)
                     .await?;
             }
@@ -359,6 +365,10 @@ pub(crate) async fn on_records_written(
     records: &Records,
     vals: &RawVals,
 ) -> Result<()> {
+    // Onchange only updates draft values. NewId rows have no backing SQL object.
+    if records.rec_ids().iter().all(|id| id.is_new()) {
+        return Ok(());
+    }
     let model = records.model_name();
     if model == "ir.sequence" {
         let has_impl = vals.contains("implementation");
@@ -368,7 +378,7 @@ pub(crate) async fn on_records_written(
             return Ok(());
         }
         tx.flush_model(records.model_id()).await?;
-        for id in records.rec_ids() {
+        for id in records.rec_ids().iter().filter(|id| !id.is_new()) {
             let rows = tx
                 .query(
                     "SELECT implementation, number_increment, number_next FROM ir_sequence WHERE id = $1",
@@ -411,8 +421,9 @@ pub(crate) async fn on_records_written(
                         .await?;
                     }
                 }
-            } else {
-                // implementation is no_gap: drop standard sequence if it existed
+            } else if has_impl && records.env().su() {
+                // A runtime administrator may move a standard series to a gapless row,
+                // but must never issue DDL. Leave the unused backing object to its owner.
                 drop_backing_sequence(tx, SequenceName::Standard(id.get())).await?;
                 let range_rows = tx
                     .query(
@@ -432,7 +443,7 @@ pub(crate) async fn on_records_written(
             return Ok(());
         }
         tx.flush_model(records.model_id()).await?;
-        for id in records.rec_ids() {
+        for id in records.rec_ids().iter().filter(|id| !id.is_new()) {
             let rows = tx
                 .query(
                     r#"
@@ -516,6 +527,7 @@ struct SequenceRecordData {
     number_increment: i32,
     padding: i32,
     use_date_range: bool,
+    period: String,
     seq_name: String,
     wait_mode: SequenceWaitMode,
 }
@@ -530,6 +542,7 @@ impl SequenceRecordData {
         let number_increment: i32 = row.try_get(5).map_err(|e| Error::db(e.to_string()))?;
         let padding: i32 = row.try_get(6).map_err(|e| Error::db(e.to_string()))?;
         let use_date_range: bool = row.try_get(7).map_err(|e| Error::db(e.to_string()))?;
+        let period: String = row.try_get(10).map_err(|e| Error::db(e.to_string()))?;
         let seq_name: String = row.try_get(8).map_err(|e| Error::db(e.to_string()))?;
         // NULL was mapped to the field's default 'nowait' by the query's COALESCE (an absent
         // value); any other value must be one of the two modes
@@ -556,6 +569,7 @@ impl SequenceRecordData {
             number_increment,
             padding,
             use_date_range,
+            period,
             seq_name,
             wait_mode,
         })
@@ -583,7 +597,7 @@ async fn advance_gapless(
         LockTarget::Sequence => (
             "ir.sequence",
             record.seq_id,
-            "UPDATE ir_sequence SET number_next=$1 WHERE id=$2",
+            "UPDATE ir_sequence SET number_next=$1, gapless_locked=true WHERE id=$2",
         ),
         LockTarget::DateRange(id) => (
             "ir.sequence.date_range",
@@ -602,7 +616,11 @@ async fn advance_gapless(
         .checked_add(record.number_increment)
         .ok_or_else(|| Error::validation("Sequence number overflow"))?;
     tx.execute(sql, &[&next, &id]).await?;
-    counter.modified_external(tx, &["number_next"]).await?;
+    let changed: &[&str] = match target {
+        LockTarget::Sequence => &["number_next", "gapless_locked"],
+        LockTarget::DateRange(_) => &["number_next"],
+    };
+    counter.modified_external(tx, changed).await?;
     Ok(current)
 }
 
@@ -631,12 +649,14 @@ async fn lock_number_next(
             "no_gap sequence",
         ),
         (LockTarget::DateRange(range_id), SequenceWaitMode::NoWait) => (
-            "SELECT number_next FROM ir_sequence_date_range WHERE id = $1 FOR UPDATE NOWAIT",
+            "SELECT r.number_next FROM ir_sequence s JOIN ir_sequence_date_range r ON r.sequence_id=s.id
+             WHERE r.id = $1 FOR SHARE OF s NOWAIT FOR UPDATE OF r NOWAIT",
             range_id,
             "no_gap sequence date range",
         ),
         (LockTarget::DateRange(range_id), SequenceWaitMode::LockTimeout) => (
-            "SELECT number_next FROM ir_sequence_date_range WHERE id = $1 FOR UPDATE",
+            "SELECT r.number_next FROM ir_sequence s JOIN ir_sequence_date_range r ON r.sequence_id=s.id
+             WHERE r.id = $1 FOR SHARE OF s FOR UPDATE OF r",
             range_id,
             "no_gap sequence date range",
         ),
@@ -728,13 +748,12 @@ where
             let r_date: Date = r_row.try_get(2).map_err(|e| Error::db(e.to_string()))?;
             (r_id, r_date)
         } else {
-            // Lock parent sequence row to serialize concurrent date range creations.
-            // The lock makes concurrent creators take turns. Under REPEATABLE READ,
-            // a concurrent creator that committed after our snapshot is not visible to
-            // the re-check, and the speculative INSERT ... ON CONFLICT below turns the
-            // race into a 40001 serialization error that Orm::run retries.
+            // A row lock alone would let a REPEATABLE READ conversion miss a new
+            // range and restart its PostgreSQL counter at its seed. Give the parent
+            // a fresh version without changing its values so that stale draws and
+            // configuration edits retry with the complete set of ranges.
             tx.execute(
-                "SELECT id FROM ir_sequence WHERE id = $1 FOR UPDATE",
+                "UPDATE ir_sequence SET gapless_locked = gapless_locked WHERE id = $1",
                 &[&record.seq_id],
             )
             .await?;
@@ -746,11 +765,7 @@ where
                 let r_date: Date = r_row.try_get(2).map_err(|e| Error::db(e.to_string()))?;
                 (r_id, r_date)
             } else {
-                let (year, _, _) = target_date.ymd();
-                let mut d_from =
-                    Date::from_ymd(year, 1, 1).ok_or_else(|| Error::validation("invalid date"))?;
-                let mut d_to = Date::from_ymd(year, 12, 31)
-                    .ok_or_else(|| Error::validation("invalid date"))?;
+                let (mut d_from, mut d_to) = period_bounds(target_date, &record.period)?;
 
                 let prev_sql = r#"
                     SELECT date_to FROM ir_sequence_date_range
@@ -772,7 +787,7 @@ where
                 let next_sql = r#"
                     SELECT date_from FROM ir_sequence_date_range
                     WHERE sequence_id = $1 AND date_from >= $2 AND date_from <= $3
-                    ORDER BY date_from DESC LIMIT 1
+                    ORDER BY date_from ASC LIMIT 1
                 "#;
                 let next_rows = tx
                     .query(next_sql, &[&record.seq_id, &target_date, &d_to])
@@ -804,6 +819,11 @@ where
                     ))
                 })?;
                 let r_id: i64 = ins_row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+                // The raw INSERT changes the parent's inverse relation; the same
+                // transaction may configure this series after drawing from it.
+                let parent = env.records("ir.sequence")?.browse([record.seq_id])?;
+                tx.invalidate_records(&parent, Some(&["date_range_ids", "preview"]))
+                    .await?;
                 if record.implementation == "standard" {
                     let name = SequenceName::DateRange(record.seq_id, r_id);
                     create_backing_sequence(tx, name, record.number_increment, record.number_next)
@@ -815,19 +835,7 @@ where
 
         let drawn = if record.implementation == "standard" {
             let name = SequenceName::DateRange(record.seq_id, r_id);
-            let res = tx
-                .query(
-                    "SELECT nextval($1::text::regclass)",
-                    &[&name.regclass_arg()],
-                )
-                .await?;
-            let res_row = res
-                .first()
-                .ok_or_else(|| Error::db("nextval returned no rows"))?;
-            let n: i64 = res_row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
-            i32::try_from(n).map_err(|_| {
-                Error::validation(format!("Sequence number overflow: {n} exceeds i32 bounds"))
-            })?
+            advance_standard(tx, name, record.seq_id).await?
         } else {
             advance_gapless(
                 tx,
@@ -842,41 +850,149 @@ where
     } else {
         let drawn = if record.implementation == "standard" {
             let name = SequenceName::Standard(record.seq_id);
-            let res = tx
-                .query(
-                    "SELECT nextval($1::text::regclass)",
-                    &[&name.regclass_arg()],
-                )
-                .await?;
-            let res_row = res
-                .first()
-                .ok_or_else(|| Error::db("nextval returned no rows"))?;
-            let n: i64 = res_row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
-            i32::try_from(n).map_err(|_| {
-                Error::validation(format!("Sequence number overflow: {n} exceeds i32 bounds"))
-            })?
+            advance_standard(tx, name, record.seq_id).await?
         } else {
             advance_gapless(tx, env, &record, LockTarget::Sequence, effective_wait_mode).await?
         };
         (drawn, target_date)
     };
 
-    // Format number with padding
-    let padded = format!("{:0width$}", num, width = record.padding as usize);
+    if record.implementation == "standard" {
+        // Unlike a row counter, nextval cannot notify computed dependencies.
+        let parent = env.records("ir.sequence")?.browse([record.seq_id])?;
+        if tx.is_cached(&parent, "preview")? {
+            tx.invalidate_records(&parent, Some(&["preview"])).await?;
+        }
+    }
+    format_number(
+        &record.seq_name,
+        record.prefix_tpl.as_deref(),
+        record.suffix_tpl.as_deref(),
+        record.padding,
+        num,
+        [target_date, range_date, clock()],
+    )
+}
 
-    // Format prefix and suffix directives
-    let current_clock_date = clock();
-    let vars = build_interpolation_vars(target_date, range_date, current_clock_date)?;
-    let prefix = match record.prefix_tpl {
-        Some(ref tpl) => interpolate_template(tpl, &vars, &record.seq_name)?,
-        None => String::new(),
-    };
-    let suffix = match record.suffix_tpl {
-        Some(ref tpl) => interpolate_template(tpl, &vars, &record.seq_name)?,
-        None => String::new(),
-    };
+/// Render a draw or preview without advancing any counter. Dates are effective, range and clock.
+///
+/// # Errors
+/// Refuses unsafe padding, invalid dates and unknown interpolation directives.
+pub fn format_number(
+    name: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    padding: i32,
+    number: i32,
+    [date, range, current]: [Date; 3],
+) -> Result<String> {
+    if !(0..=MAX_PADDING).contains(&padding) {
+        return Err(Error::validation(format!(
+            "Sequence padding must be between 0 and {MAX_PADDING}, got {padding}"
+        )));
+    }
+    let vars = build_interpolation_vars(date, range, current)?;
+    let prefix = interpolate_template(prefix.unwrap_or_default(), &vars, name)?;
+    let suffix = interpolate_template(suffix.unwrap_or_default(), &vars, name)?;
+    Ok(format!(
+        "{prefix}{number:0width$}{suffix}",
+        width = padding as usize
+    ))
+}
 
-    Ok(format!("{prefix}{padded}{suffix}"))
+/// Inclusive calendar period for a date without a configured range.
+///
+/// # Errors
+/// Refuses unknown periods and dates outside the supported calendar.
+pub fn period_bounds(date: Date, period: &str) -> Result<(Date, Date)> {
+    let (year, month, _) = date.ymd();
+    let invalid = || Error::validation("Invalid date for sequence period.");
+    match period {
+        "year" => Ok((
+            Date::from_ymd(year, 1, 1).ok_or_else(invalid)?,
+            Date::from_ymd(year, 12, 31).ok_or_else(invalid)?,
+        )),
+        "month" => {
+            let start = Date::from_ymd(year, month, 1).ok_or_else(invalid)?;
+            let next = if month == 12 {
+                Date::from_ymd(year + 1, 1, 1)
+            } else {
+                Date::from_ymd(year, month + 1, 1)
+            }
+            .ok_or_else(invalid)?;
+            Ok((start, Date::from_days(next.days() - 1)))
+        }
+        _ => Err(Error::validation(
+            "Choose yearly or monthly sequence periods.",
+        )),
+    }
+}
+
+// Shared among standard draws. A switch to row numbering takes an exclusive lock on
+// this configuration and reads the actual counter only once all admitted draws finish.
+// A stale reader resuming after a switch gets a serialization failure and a fresh attempt.
+async fn advance_standard(tx: &mut Transaction, name: SequenceName, id: i64) -> Result<i32> {
+    let rows = tx
+        .query(
+            "SELECT nextval($1::text::regclass) FROM ir_sequence WHERE id = $2 FOR SHARE",
+            &[&name.regclass_arg(), &id],
+        )
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::db("nextval returned no rows"))?;
+    let n: i64 = row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+    i32::try_from(n)
+        .map_err(|_| Error::validation(format!("Sequence number overflow: {n} exceeds i32 bounds")))
+}
+
+/// Inspect a standard sequence counter without consuming it. Callers preparing a configuration
+/// change must lock the parent row before reading. The stored number_next is only the seed.
+///
+/// # Errors
+/// Requires read access to this saved sequence or date range. Missing or exhausted counters fail.
+pub async fn standard_next(tx: &mut Transaction, record: &Records) -> Result<i32> {
+    record
+        .ensure_one()?
+        .check_access(tx, Operation::Read)
+        .await?;
+    let id = record.int()?;
+    let (name, parent) = match record.model_name() {
+        "ir.sequence" => (SequenceName::Standard(id), record.clone()),
+        "ir.sequence.date_range" => {
+            let erp_fields::Cell::Id(seq) = record.cell(tx, "sequence_id").await? else {
+                return Err(Error::validation("The date range needs a sequence."));
+            };
+            (
+                SequenceName::DateRange(seq, id),
+                record.env().records("ir.sequence")?.browse([seq])?,
+            )
+        }
+        _ => {
+            return Err(Error::programming(
+                "Expected a sequence or sequence date range.",
+            ));
+        }
+    };
+    if !matches!(parent.cell(tx, "implementation").await?, erp_fields::Cell::Str(v) if v.as_ref() == "standard")
+    {
+        return Err(Error::validation(
+            "Only Standard sequences use a PostgreSQL counter.",
+        ));
+    }
+    let erp_fields::Cell::Int(increment) = parent.cell(tx, "number_increment").await? else {
+        return Err(Error::validation("The sequence needs an increment."));
+    };
+    let sql = format!(
+        "SELECT last_value + CASE WHEN is_called THEN $1::int4 ELSE 0 END FROM {}",
+        name.quoted()
+    );
+    let rows = tx.query(&sql, &[&increment]).await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::db("Missing standard counter."))?;
+    let next: i64 = row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+    i32::try_from(next).map_err(|_| Error::validation("Sequence number overflow."))
 }
 
 async fn check_draw_access(tx: &mut Transaction, env: &Env) -> Result<()> {
@@ -909,9 +1025,9 @@ where
     check_draw_access(tx, env).await?;
 
     let sql = r#"
-        SELECT id, implementation, prefix, suffix, number_next, number_increment, padding, use_date_range, name, COALESCE(wait_mode, 'nowait')
+        SELECT id, implementation, prefix, suffix, number_next, number_increment, padding, use_date_range, name, COALESCE(wait_mode, 'nowait'), COALESCE(range_period, 'year')
         FROM ir_sequence
-        WHERE code = $1 AND (company_id = $2 OR company_id IS NULL)
+        WHERE code = $1 AND active AND (company_id = $2 OR company_id IS NULL)
         ORDER BY company_id ASC, id ASC
         LIMIT 1
     "#;
@@ -942,9 +1058,9 @@ where
     let companies = tx.companies(env).await?;
     check_draw_access(tx, env).await?;
     let sql = r#"
-        SELECT id, implementation, prefix, suffix, number_next, number_increment, padding, use_date_range, name, COALESCE(wait_mode, 'nowait'), company_id::int8
+        SELECT id, implementation, prefix, suffix, number_next, number_increment, padding, use_date_range, name, COALESCE(wait_mode, 'nowait'), COALESCE(range_period, 'year'), company_id::int8
         FROM ir_sequence
-        WHERE id = $1
+        WHERE id = $1 AND active
     "#;
 
     let rows = tx.query(sql, &[&sequence_id]).await?;
@@ -954,7 +1070,7 @@ where
     // `ir.sequence` gives a company's record to that company only and the shared record (no
     // company) to everyone: an ORM read of a record outside the selected companies is refused,
     // so the draw by id is too. Superuser mode draws whatever the company.
-    let company: Option<i64> = row.try_get(10).map_err(|e| Error::db(e.to_string()))?;
+    let company: Option<i64> = row.try_get(11).map_err(|e| Error::db(e.to_string()))?;
     if let Some(company) = company
         && !env.su()
         && !companies.iter().any(|allowed| allowed.get() == company)
@@ -979,8 +1095,8 @@ where
 ///   must be one of the companies `env` may use, else the companies' refusal.
 /// - **Date:** `date`, else the context's `ir_sequence_date`, else today.
 /// - **Concurrency:** two transactions never receive the same number. A `standard` sequence draws
-///   from a PostgreSQL sequence without a row lock: numbers of rolled-back transactions are lost
-///   (gaps).
+///   from a PostgreSQL sequence. Concurrent readers share the configuration lock. Numbers
+///   drawn by rolled-back transactions are lost (gaps).
 ///
 /// # Errors
 pub async fn draw_by_code(

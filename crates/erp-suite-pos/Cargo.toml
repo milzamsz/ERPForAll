@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dev-dependencies]
 erp-data = { workspace = true }
+erp-addon-approvals.workspace = true
 erp-addon-account = { workspace = true }
 erp-addon-analytic = { workspace = true }
 erp-addon-barcodes = { workspace = true }

@@ -228,11 +228,24 @@ pub struct Request {
     pub reason: Option<Arc<str>>,
     #[field(binary, string = "Supporting document")]
     pub evidence: Option<Blob>,
-    #[field(selection, selection = [("draft","Draft"),("submitted","Waiting for manager"),("hr","Waiting for HR"),("approved","Approved"),("declined","Declined"),("cancelled","Cancelled")], required, readonly = true, default = "draft", index)]
+    #[field(selection, selection = [("draft","Draft"),("submitted","Waiting for review"),("hr","Waiting for HR"),("approved","Approved"),("declined","Declined"),("cancelled","Cancelled")], required, readonly = true, default = "draft", index)]
     pub state: Option<Arc<str>>,
     #[field(integer, readonly = true, string = "Requested minutes")]
     pub minutes: i32,
-    #[field(text, readonly = true, string = "Duration and projected balance")]
+    #[field(
+        text,
+        readonly,
+        copy = false,
+        groups = ".",
+        string = "Private balance preview"
+    )]
+    pub private_summary: Option<Arc<str>>,
+    #[field(
+        text,
+        readonly,
+        compute = "_request_summary",
+        string = "Duration and projected balance"
+    )]
     pub summary: Option<Arc<str>>,
     #[field(text, readonly = true, string = "Decision history")]
     pub audit: Option<Arc<str>>,

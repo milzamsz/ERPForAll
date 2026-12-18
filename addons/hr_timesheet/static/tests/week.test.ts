@@ -67,6 +67,9 @@ test("manager reviews a submitted week while missing capacity does not hide the 
   expect(action).toBeDefined();
   action!.click();
   await vi.waitFor(() => expect(call.mock.calls.some((c) => c[1] === "decide")).toBe(true));
+  await vi.waitFor(() => expect(env.host.textContent).toContain("Week approved"));
+  expect(call.mock.calls.filter((c) => c[1] === "weekly")).toHaveLength(1);
+  expect(env.host.textContent).not.toContain("Ticket");
   expect(env.host.querySelector(".ts-day button")).toBeNull();
   handle.dispose();
 });

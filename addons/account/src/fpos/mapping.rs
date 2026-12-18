@@ -9,6 +9,30 @@ use std::collections::BTreeSet;
 
 pub(super) async fn tax_map(position: &Records, tx: &mut Transaction) -> Result<Json> {
     let mut map = Map::new();
+    let lines = position.related(tx, "tax_mapping_ids").await?;
+    if !lines.is_empty() || position.cell(tx, "tax_mapping_migrated").await? == Cell::Bool(true) {
+        for line in lines.iter() {
+            let Some(src) = id(line.cell(tx, "tax_src_id").await?)? else {
+                // An incomplete inline row during onchange is not yet a mapping.
+                continue;
+            };
+            let dest = line.related(tx, "tax_dest_id").await?;
+            if !dest.is_empty() && dest.cell(tx, "active").await? != Cell::Bool(true) {
+                continue;
+            }
+            let entry = map
+                .entry(src.to_string())
+                .or_insert_with(|| Json::Array(Vec::new()));
+            if let Some(target) = id(line.cell(tx, "tax_dest_id").await?)? {
+                entry
+                    .as_array_mut()
+                    .ok_or_else(|| Error::internal("Invalid internal tax map."))?
+                    .push(Json::from(target));
+            }
+        }
+        return Ok(Json::Object(map));
+    }
+    // Backwards compatibility for imports which still supply only tax_ids and original_tax_ids.
     for tax in position.related(tx, "tax_ids").await?.iter() {
         if tax.cell(tx, "active").await? != Cell::Bool(true) {
             continue;
@@ -23,6 +47,40 @@ pub(super) async fn tax_map(position: &Records, tx: &mut Transaction) -> Result<
     }
     Ok(Json::Object(map))
 }
+pub(super) async fn tax_summary(position: &Records, tx: &mut Transaction) -> Result<String> {
+    let Cell::Json(map) = position.cell(tx, "tax_map").await? else {
+        return Err(Error::internal("Missing fiscal tax map."));
+    };
+    let taxes = position.env().records("account.tax")?;
+    let mut lines = Vec::new();
+    for (source, dest) in map
+        .as_object()
+        .ok_or_else(|| Error::internal("Invalid tax map."))?
+    {
+        let source: i64 = source
+            .parse()
+            .map_err(|_| Error::internal("Invalid source tax."))?;
+        let name = super::text(taxes.browse([source])?.cell(tx, "name").await?)?;
+        let mut names = Vec::new();
+        for value in dest
+            .as_array()
+            .ok_or_else(|| Error::internal("Invalid tax replacements."))?
+        {
+            let id = value
+                .as_i64()
+                .ok_or_else(|| Error::internal("Invalid destination tax."))?;
+            names.push(super::text(taxes.browse([id])?.cell(tx, "name").await?)?);
+        }
+        let target = if names.is_empty() {
+            "Remove tax".to_owned()
+        } else {
+            names.join(", ")
+        };
+        lines.push(format!("{name} → {target}"));
+    }
+    Ok(lines.join("\n"))
+}
+
 pub(super) async fn account_map(position: &Records, tx: &mut Transaction) -> Result<Json> {
     let mut map = Map::new();
     for row in position.related(tx, "account_ids").await?.iter() {

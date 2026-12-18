@@ -563,7 +563,13 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
           decision: d,
           reason: reason.value,
         });
-        await load(start);
+        // The reviewer may no longer read this week once the decision is final.
+        if (disposed) return;
+        const done = el("p", d === "approve" ? t("Week approved") : t("Week returned for correction"));
+        done.setAttribute("role", "status");
+        body.replaceChildren(done);
+        const open = env.openMenuAction;
+        if (open) body.append(action(t("Awaiting My Approval"), () => open("hr_timesheet.review_action"), "primary"));
       };
       box.append(
         action(t("Approve week"), () => decide("approve"), "primary"),

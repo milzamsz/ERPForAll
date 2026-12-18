@@ -142,7 +142,7 @@ fn settings() -> Result<Vec<SettingDecl>> {
 erp_sdk::setting_declarations!(settings);
 
 fn panel_items() -> Result<Vec<PanelItemDecl>> {
-    [
+    let mut items = [
         (
             "sale.setup_company_teams",
             "Sales teams",
@@ -173,7 +173,29 @@ fn panel_items() -> Result<Vec<PanelItemDecl>> {
             .scope(ScopeKind::Company)
             .access(&["sales_team.group_sale_manager"])
     })
-    .collect()
+    .collect::<Result<Vec<_>>>()?;
+    items.push(
+        PanelItemDecl::menu_link(
+            "sale.document_numbering",
+            "Document numbering",
+            "base.technical_sequences_menu",
+        )?
+        .block("Quotations & Orders")?
+        .scope(ScopeKind::Company)
+        .sequence(10)
+        .access(&["base.group_system"])?,
+    );
+    items.push(
+        PanelItemDecl::module_toggle(
+            "sale.module_approvals",
+            "Enable approvals",
+            "sale_approvals",
+        )?
+        .block("Quotations & Orders")?
+        .sequence(200)
+        .access(&["base.group_system"])?,
+    );
+    Ok(items)
 }
 
 // The Settings service resolves the declared list actions without a record resolver.
@@ -368,6 +390,17 @@ mod tests {
 #[test]
 fn company_setup_links_belong_to_the_company_scope() -> Result<()> {
     let links = panel_items()?;
+    let numbering = links
+        .iter()
+        .find(|item| item.key() == "sale.document_numbering")
+        .ok_or_else(|| Error::invariant("Missing Sales numbering link."))?;
+    assert_eq!(numbering.read_groups(), &["base.group_system"]);
+    assert!(numbering.shows_in(ScopeKind::Company));
+    let approvals = links
+        .iter()
+        .find(|item| item.key() == "sale.module_approvals")
+        .ok_or_else(|| Error::invariant("Missing Sales approval toggle."))?;
+    assert_eq!(approvals.read_groups(), &["base.group_system"]);
     for key in [
         "sale.setup_company_teams",
         "sale.setup_company_templates",

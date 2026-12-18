@@ -243,11 +243,25 @@
   <record id="menu_posting_preview" model="ir.ui.menu">
     <field name="web_icon">lucide:search</field>
   </record>
+  <record id="view_variant_inventory_cost_list" model="ir.ui.view">
+    <field name="name">product.variant.inventory.cost.list</field>
+    <field name="model">product.product</field>
+    <field name="inherit_id" ref="product.product_product_tree_view"/>
+    <field name="arch" type="xml">
+      <xpath expr="//field[@name='standard_price']" position="replace">
+        <field name="inventory_cost"/>
+      </xpath>
+    </field>
+  </record>
   <record id="view_variant_posting_preview" model="ir.ui.view">
     <field name="name">product.variant.inventory.posting.preview</field>
     <field name="model">product.product</field>
     <field name="inherit_id" ref="product.product_normal_form_view"/>
     <field name="arch" type="xml">
+      <xpath expr="//field[@name='standard_price']" position="replace">
+        <field name="inventory_cost" readonly="1"/>
+        <field name="standard_price" string="Fallback Cost"/>
+      </xpath>
       <xpath expr="//sheet" position="before">
         <header>
           <button type="object" name="action_preview_inventory_posting" string="Preview posting accounts" groups="account.group_account_readonly"/>
@@ -263,10 +277,12 @@
     <field name="name">Inventory method transition</field><field name="model">stock.posting.transition</field>
     <field name="arch" type="xml"><form string="Inventory Method Transition"><header>
       <button name="action_submit" type="object" string="Submit reconciliation" class="btn-primary" groups="account.group_account_user" invisible="state != 'draft'"/>
-      <button name="action_approve" type="object" string="Approve method change" class="btn-primary" groups="account.group_account_manager" invisible="state != 'submitted'" confirm="Adopt the new average cost method at the reconciled balance?"/>
+          <button name="action_open_review" type="object" string="Review history" invisible="not approval_visible"/>
+          <button name="action_approve" type="object" string="Approve method change" class="btn-primary" groups="account.group_account_manager" invisible="state != 'submitted'" confirm="Adopt the new average cost method at the reconciled balance?"/>
       <button name="action_withdraw" type="object" string="Withdraw" groups="account.group_account_user" invisible="state != 'submitted'"/>
       <field name="state" widget="statusbar" statusbar_visible="draft,submitted,approved"/>
     </header><sheet>
+      <field name="approval_visible" invisible="1"/>
       <group string="Scope and effective date"><field name="name" readonly="state != 'draft'"/><field name="book_id" readonly="state != 'draft'"/><field name="product_id" readonly="state != 'draft'"/><field name="site_id" readonly="state != 'draft'"/><field name="date" readonly="state != 'draft'"/><field name="reason" readonly="state != 'draft'"/></group>
       <group string="Reconciled balance"><field name="old_method" readonly="1"/><field name="new_method" readonly="1"/><field name="quantity" readonly="1"/><field name="value" readonly="1"/><field name="currency_id" readonly="1"/><field name="account_id" readonly="1"/><field name="submitted_by" readonly="1"/><field name="approved_by" readonly="1"/></group>
     </sheet></form></field>

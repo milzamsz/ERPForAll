@@ -4,6 +4,7 @@ use crate::{
     models::Request,
     schedule::{Actor, actor, company, days, db, fence, minutes, portion},
 };
+use erp_addon_hr::employee::{ReviewKind, reviewer_for};
 use erp_sdk::prelude::*;
 use erp_sdk::{Context, Operation, ValueMap, client_actions::ClientActionDecl, serde_json::json};
 
@@ -145,6 +146,14 @@ async fn evaluate(
                 summary.push(' ');
                 summary.push_str(error.message());
             }
+            Err(error)
+                if !(who.owns || who.hr || who.manages)
+                    && error.kind() == erp_sdk::ErrorKind::Validation =>
+            {
+                return Err(Error::validation(
+                    "Ask HR to check the employee's leave entitlement.",
+                ));
+            }
             Err(error) => return Err(error),
         }
     }
@@ -167,16 +176,43 @@ fn owned(rec: &Records, company: i64) -> Result<Records> {
             .with_context([("hr_leave_managed", Value::Bool(true))]),
     ))
 }
-fn can_decide(state: &str, who: &Actor, hr_first: bool) -> bool {
-    !who.owns
-        && ((state == "submitted"
-            && (if hr_first {
-                who.hr
-            } else {
-                who.manages || (who.hr && !who.has_manager)
-            }))
-            || (state == "hr" && who.hr))
+async fn can_decide(
+    tx: &mut Transaction,
+    rec: &Records,
+    person: i64,
+    state: &str,
+    who: &Actor,
+) -> Result<bool> {
+    if who.owns {
+        return Ok(false);
+    }
+    match state {
+        "hr" => Ok(who.hr && rec.cell(tx, "first_approver_id").await? != Cell::Id(rec.env().uid())),
+        "submitted" if rec.cell(tx, "hr_first").await? == Cell::Bool(true) => Ok(who.hr),
+        "submitted" => Ok(reviewer_for(tx, person, who.company, ReviewKind::Leave)
+            .await?
+            .map_or(who.hr, |user| user == rec.env().uid())),
+        _ => Ok(false),
+    }
 }
+
+async fn decide_from_form(
+    tx: &mut Transaction,
+    request: &Records,
+    approve: bool,
+    reason: &str,
+) -> Result<Value> {
+    // An assigned reviewer's access to the source expires on decision. Open the signed
+    // receipt instead of asking the client to reload the now restricted leave form.
+    let result = if request.env().su() || tx.has_group(request.env(), "hr.group_hr_user").await? {
+        Value::Bool(true)
+    } else {
+        erp_addon_approvals::documents::open(tx, request).await?
+    };
+    erp_addon_approvals::documents::decide(tx, request, approve, reason).await?;
+    Ok(result)
+}
+
 async fn apply(tx: &mut Transaction, rec: &Records, command: &str, reason: &str) -> Result<Value> {
     rec.ensure_one()?.check_access(tx, Operation::Read).await?;
     rec.lock_for_update(tx, true).await?;
@@ -195,31 +231,19 @@ async fn apply(tx: &mut Transaction, rec: &Records, command: &str, reason: &str)
             "A second HR approver must finalize this request.",
         ));
     }
+    let may_decide = matches!(command, "approve" | "decline")
+        && can_decide(tx, rec, person, &state, &who).await?;
     let next = match command {
         "preview" if state == "draft" && (who.owns || who.hr) => "draft",
         "submit" if state == "draft" && (who.owns || who.hr) => "submitted",
-        "approve"
-            if can_decide(
-                &state,
-                &who,
-                rec.cell(tx, "hr_first").await? == Cell::Bool(true),
-            ) =>
-        {
+        "approve" if may_decide => {
             if state == "submitted" && rec.cell(tx, "additional_hr").await? == Cell::Bool(true) {
                 "hr"
             } else {
                 "approved"
             }
         }
-        "decline"
-            if can_decide(
-                &state,
-                &who,
-                rec.cell(tx, "hr_first").await? == Cell::Bool(true),
-            ) =>
-        {
-            "declined"
-        }
+        "decline" if may_decide => "declined",
         "cancel"
             if (who.owns || who.hr)
                 && matches!(state.as_str(), "draft" | "submitted" | "hr" | "approved") =>
@@ -239,7 +263,7 @@ async fn apply(tx: &mut Transaction, rec: &Records, command: &str, reason: &str)
         let result = evaluate(tx, rec, &who, person, command == "preview").await?;
         vals = vals
             .set_cell("minutes", Cell::Int(result.minutes))
-            .set_cell("summary", Cell::Str(result.summary.into()));
+            .set_cell("private_summary", Cell::Str(result.summary.into()));
         if next == "approved" {
             let slots = result
                 .slots
@@ -297,13 +321,77 @@ async fn apply(tx: &mut Transaction, rec: &Records, command: &str, reason: &str)
             ),
         );
     }
+    let update_summary = vals.contains("private_summary");
     managed.write(tx, vals).await?;
+    if update_summary {
+        // Protected fields cannot be prefetched as public compute dependencies.
+        tx.invalidate_records(rec, Some(&["summary"])).await?;
+    }
     Ok(Value::Bool(true))
+}
+
+#[erp_sdk::migration(addon = "hr_leave", version = "1.3", stage = pre)]
+async fn protect_leave_summary(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    if !tx
+        .query(
+            "SELECT 1 FROM pg_attribute WHERE attrelid='hr_leave_request'::regclass
+          AND attname='summary' AND NOT attisdropped",
+            &[],
+        )
+        .await?
+        .is_empty()
+    {
+        tx.batch("ALTER TABLE hr_leave_request RENAME COLUMN summary TO private_summary")
+            .await?;
+    }
+    Ok(())
 }
 
 #[methods(Request, addon = "hr_leave")]
 impl Request {
-    #[compute(depends=["company_id","employee_id","employee_id.user_id","employee_id.parent_id.user_id","state","first_approver_id"],depends_context=["uid","allowed_company_ids"])]
+    #[compute(depends=["minutes","employee_id.user_id","employee_id.parent_id"],depends_context=["uid","allowed_company_ids"])]
+    async fn _request_summary(
+        this: &RecordSet<Request>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Request>,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let ids = records.ids();
+        let mut summaries = std::collections::BTreeMap::new();
+        if !ids.is_empty() {
+            records.check_access(tx, Operation::Read).await?;
+            let hr = this.env().su() || tx.has_group(this.env(), "hr.group_hr_user").await?;
+            tx.flush_model(records.model_id()).await?;
+            // Read the protected preview only for the original balance readers. A reviewer
+            // may see the duration of this request without seeing the remaining entitlement.
+            let rows = tx
+                .query(
+                    "SELECT r.id::bigint,r.private_summary FROM hr_leave_request r
+                 JOIN hr_employee e ON e.id=r.employee_id AND e.company_id=r.company_id
+                 LEFT JOIN hr_employee m ON m.id=e.parent_id AND m.company_id=r.company_id
+                 WHERE r.id=ANY($1::bigint[]) AND r.minutes>0 AND r.private_summary IS NOT NULL
+                   AND ($2 OR e.user_id=$3 OR m.user_id=$3)",
+                    &[&ids, &hr, &this.env().uid()],
+                )
+                .await?;
+            for row in rows {
+                let text: String = row.try_get(1).map_err(db)?;
+                summaries.insert(
+                    row.try_get::<_, i64>(0).map_err(db)?,
+                    Arc::<str>::from(text),
+                );
+            }
+        }
+        for (index, id) in records.rec_ids().iter().enumerate() {
+            out.set(index, Request::SUMMARY, summaries.get(&id.get()).cloned())?;
+        }
+        Ok(())
+    }
+
+    #[compute(depends=["company_id","employee_id","employee_id.user_id","employee_id.parent_id","state","hr_first","first_approver_id"],depends_context=["uid","allowed_company_ids"])]
     async fn _role_actions(
         this: &RecordSet<Request>,
         tx: &mut Transaction,
@@ -325,13 +413,7 @@ impl Request {
                 cancel = (who.owns || who.hr)
                     && matches!(state.as_str(), "draft" | "submitted" | "hr" | "approved");
                 review = eligible.contains(&rec.rec_ids()[0].get())
-                    && can_decide(
-                        &state,
-                        &who,
-                        rec.cell(tx, "hr_first").await? == Cell::Bool(true),
-                    )
-                    && !(state == "hr"
-                        && rec.cell(tx, "first_approver_id").await? == Cell::Id(this.env().uid()));
+                    && can_decide(tx, &rec, person, &state, &who).await?;
             }
             out.set(index, Request::MAY_SUBMIT, submit)?;
             out.set(index, Request::MAY_REVIEW, review)?;
@@ -389,7 +471,8 @@ impl Request {
             vals.insert("hr_first".into(), Cell::Bool(false));
             vals.insert("has_approval".into(), Cell::Bool(false));
             vals.insert("audit".into(), Cell::Null);
-            vals.insert("summary".into(), Cell::Null);
+            vals.remove("summary");
+            vals.remove("private_summary");
         }
         sup.call(tx, this.as_records(), (rows,)).await
     }
@@ -411,6 +494,7 @@ impl Request {
             "state",
             "minutes",
             "summary",
+            "private_summary",
             "audit",
             "first_approver_id",
             "additional_hr",
@@ -437,7 +521,6 @@ impl Request {
             }
         }
         vals.insert("minutes".into(), Cell::Int(0));
-        vals.insert("summary".into(), Cell::Null);
         sup.call(tx, records, (vals,)).await
     }
     #[method]
@@ -503,14 +586,12 @@ impl Request {
                 "A second HR approver must finalize this request.",
             ));
         }
-        erp_addon_approvals::documents::decide(tx, rec, true, "").await?;
-        Ok(Value::Bool(true))
+        decide_from_form(tx, rec, true, "").await
     }
     #[method]
     #[rpc(effect=write)]
     async fn action_decline(this: &RecordSet<Request>, tx: &mut Transaction) -> Result<Value> {
-        erp_addon_approvals::documents::decide(tx, this.as_records(), false, "").await?;
-        Ok(Value::Bool(true))
+        decide_from_form(tx, this.as_records(), false, "").await
     }
     #[method]
     #[rpc(effect=write)]
@@ -524,9 +605,7 @@ impl Request {
                 "Enter the reason for declining this leave request.",
             ));
         }
-        erp_addon_approvals::documents::decide(tx, this.as_records(), false, prompt_value.trim())
-            .await?;
-        Ok(Value::Bool(true))
+        decide_from_form(tx, this.as_records(), false, prompt_value.trim()).await
     }
     #[method]
     #[rpc(effect=write)]

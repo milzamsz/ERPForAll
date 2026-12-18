@@ -7,6 +7,14 @@ use erp_sdk::{Operation, prelude::*};
     company_access=direct(field="company_id",branch="exact",empty="deny"),
     unique_indexes=[("_approved","(book_id,product_id,site_id,date) NULLS NOT DISTINCT WHERE state='approved'","This cost pool already changed method on that date.")])]
 struct Transition {
+    #[field(
+        boolean,
+        compute = "_approval_visible",
+        compute_sudo = false,
+        readonly = true,
+        copy = false
+    )]
+    approval_visible: bool,
     #[field(char, required = true, string = "Reference")]
     name: Option<Arc<str>>,
     #[field(
@@ -135,6 +143,52 @@ async fn require_state(
 
 #[methods(Transition, addon = "valuation")]
 impl Transition {
+    #[compute(depends=["state"],depends_context=["uid","allowed_company_ids"])]
+    async fn _approval_visible(
+        this: &RecordSet<Transition>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Transition>,
+    ) -> Result<()> {
+        let ids = crate::reviews::visible(tx, this.as_records()).await?;
+        for (i, id) in this.as_records().rec_ids().iter().enumerate() {
+            out.set(i, Transition::APPROVAL_VISIBLE, ids.contains(&id.get()))?;
+        }
+        Ok(())
+    }
+    #[method]
+    #[rpc(effect=read)]
+    async fn action_open_review(
+        this: &RecordSet<Transition>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        crate::reviews::open(tx, this.as_records()).await
+    }
+    #[method]
+    async fn _approval_apply(
+        this: &RecordSet<Transition>,
+        tx: &mut Transaction,
+        stage: i64,
+        approved: bool,
+        _reason: String,
+    ) -> Result<()> {
+        let rec = this.ensure_one()?.as_records();
+        rec.check_access(tx, Operation::Write).await?;
+        if stage != 1
+            || !tx
+                .has_group(rec.env(), "account.group_account_manager")
+                .await?
+        {
+            return Err(Error::access(
+                "An Accounting Manager must decide this inventory request.",
+            ));
+        }
+        if !approved {
+            // The original preparer can withdraw the submission, including all related
+            // landed costs. A rejected request cannot be posted from the form.
+            return Ok(());
+        }
+        advance(rec, tx, true).await
+    }
     #[method(override)]
     async fn create(
         this: &RecordSet<Transition>,
@@ -195,8 +249,11 @@ impl Transition {
     #[rpc(effect=write)]
     async fn action_submit(this: &RecordSet<Transition>, tx: &mut Transaction) -> Result<()> {
         let rec = this.ensure_one()?.as_records().clone();
-        tx.savepoint(async |tx| advance(&rec, tx, false).await)
-            .await
+        tx.savepoint(async |tx| {
+            advance(&rec, tx, false).await?;
+            crate::reviews::submit(tx, &rec).await
+        })
+        .await
     }
     #[method]
     #[rpc(effect=write)]
@@ -209,6 +266,9 @@ impl Transition {
             return Err(Error::access(
                 "An accounting manager must approve a method change.",
             ));
+        }
+        if crate::reviews::decide(tx, &rec).await? {
+            return Ok(());
         }
         tx.savepoint(async |tx| advance(&rec, tx, true).await).await
     }
@@ -230,6 +290,7 @@ impl Transition {
                 "Only the preparer can withdraw this unapproved transition.",
             ));
         }
+        crate::reviews::cancel(tx, &rec).await?;
         tx.invalidate_records(&rec, None).await
     }
 }

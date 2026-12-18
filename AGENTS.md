@@ -55,6 +55,10 @@ subcommand help list what exists.
    sign-off (`git commit -s`) is optional and not a CI or merge prerequisite. Never fabricate another person's sign-off.
 8. **One topic per pull request**, small enough to review, against `main`.
 9. Match the surrounding style. `cargo fmt` and clippy with `-D warnings` must pass.
+10. **Business approvals.** For every new or changed approval, follow the [shared approval contract](docs/approval-integrations.md).
+   Use the existing workflow, request, history and inbox. Keep business checks on the source. Update the
+   [action inventory](docs/approval-inventory.md), including for new addons with no reviews. Run
+   `python3 -I scripts/check-approval-inventory.py` and targeted integration tests.
 
 ## Where to look first
 

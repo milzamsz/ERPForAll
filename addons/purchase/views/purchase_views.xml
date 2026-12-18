@@ -18,7 +18,8 @@
         <field name="service_end_date" feature_company_field="deferral_from_lines"/>
         <field name="asset_id" groups="account.group_asset_cip" feature_group="account.group_asset_cip"/>
         <field name="product_qty"/>
-        <field name="uom_id"/>
+        <field name="allowed_uom_ids" invisible="1" readonly="1"/>
+        <field name="uom_id" domain="[('id', 'in', allowed_uom_ids)]"/>
         <field name="date_planned" invisible="1"/>
         <field name="price_unit"/>
         <field name="discount" string="Disc. %"/>
@@ -50,7 +51,8 @@
               <field name="product_id" invisible="display_type" domain="[('purchase_ok', '=', True)]" readonly="qty_received or qty_invoiced"/>
               <field name="name"/>
               <field name="product_qty" invisible="display_type"/>
-              <field name="uom_id" invisible="display_type" readonly="qty_received or qty_invoiced"/>
+              <field name="allowed_uom_ids" invisible="1" readonly="1"/>
+              <field name="uom_id" domain="[('id', 'in', allowed_uom_ids)]" invisible="display_type" readonly="qty_received or qty_invoiced"/>
               <field name="request_line_id" readonly="1" invisible="not request_line_id" options="{'no_open': True}"/>
               <field name="date_planned" invisible="display_type"/>
               <field name="qty_received" invisible="display_type" readonly="1"/>

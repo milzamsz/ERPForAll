@@ -75,6 +75,7 @@ if [ "$run_rust" = 1 ]; then
     trap 'python3 -I scripts/trim-debug-tests.py' EXIT
   fi
   step python3 -I scripts/check-layers.py
+  step python3 -I scripts/check-approval-inventory.py
   step cargo fmt --all --check
   step cargo clippy --locked "${cargo_scope[@]}" --all-targets -- -D warnings
   if [ "$run_tests" = 1 ]; then

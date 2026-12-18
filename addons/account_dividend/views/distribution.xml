@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <data noupdate="1">
+    <record id="distribution_report" model="reporting.report">
+      <field name="name">Dividend Distribution by Shareholder</field>
+      <field name="date_mode">range</field>
+      <field name="date_default">this_year</field>
+      <field name="multi_company" eval="True"/>
+      <field name="unfold_all" eval="True"/>
+      <field name="comparison" eval="True"/>
+      <field name="search_bar" eval="True"/>
+    </record>
+    <record id="distribution_gross_amount" model="reporting.report.column">
+      <field name="report_id" ref="distribution_report"/>
+      <field name="sequence">10</field>
+      <field name="name">Gross dividend</field>
+      <field name="label">gross_amount</field>
+      <field name="kind">monetary</field>
+    </record>
+    <record id="distribution_tax_amount" model="reporting.report.column">
+      <field name="report_id" ref="distribution_report"/>
+      <field name="sequence">20</field>
+      <field name="name">Withheld</field>
+      <field name="label">tax_amount</field>
+      <field name="kind">monetary</field>
+    </record>
+    <record id="distribution_net_amount" model="reporting.report.column">
+      <field name="report_id" ref="distribution_report"/>
+      <field name="sequence">30</field>
+      <field name="name">Net payable</field>
+      <field name="label">net_amount</field>
+      <field name="kind">monetary</field>
+    </record>
+    <record id="distribution_group" model="reporting.report.line">
+      <field name="report_id" ref="distribution_report"/>
+      <field name="sequence">10</field>
+      <field name="name">Group shareholders</field>
+      <field name="code">GROUP_HOLDERS</field>
+      <field name="groupby">partner_id,company_id,dividend_id</field>
+    </record>
+    <record id="distribution_group_gross_amount" model="reporting.report.expression">
+      <field name="line_id" ref="distribution_group"/>
+      <field name="label">gross_amount</field>
+      <field name="model">account.dividend.line</field>
+      <field name="field">gross_amount</field>
+      <field name="date_field">declaration_date</field>
+      <field name="domain">[["dividend_id.state","=","posted"],["holder_company_id","!=",false]]</field>
+    </record>
+    <record id="distribution_group_tax_amount" model="reporting.report.expression">
+      <field name="line_id" ref="distribution_group"/>
+      <field name="label">tax_amount</field>
+      <field name="model">account.dividend.line</field>
+      <field name="field">tax_amount</field>
+      <field name="date_field">declaration_date</field>
+      <field name="domain">[["dividend_id.state","=","posted"],["holder_company_id","!=",false]]</field>
+    </record>
+    <record id="distribution_group_net_amount" model="reporting.report.expression">
+      <field name="line_id" ref="distribution_group"/>
+      <field name="label">net_amount</field>
+      <field name="model">account.dividend.line</field>
+      <field name="field">net_amount</field>
+      <field name="date_field">declaration_date</field>
+      <field name="domain">[["dividend_id.state","=","posted"],["holder_company_id","!=",false]]</field>
+    </record>
+    <record id="distribution_outside" model="reporting.report.line">
+      <field name="report_id" ref="distribution_report"/>
+      <field name="sequence">20</field>
+      <field name="name">Outside shareholders</field>
+      <field name="code">OUTSIDE_HOLDERS</field>
+      <field name="groupby">partner_id,company_id,dividend_id</field>
+    </record>
+    <record id="distribution_outside_gross_amount" model="reporting.report.expression">
+      <field name="line_id" ref="distribution_outside"/>
+      <field name="label">gross_amount</field>
+      <field name="model">account.dividend.line</field>
+      <field name="field">gross_amount</field>
+      <field name="date_field">declaration_date</field>
+      <field name="domain">[["dividend_id.state","=","posted"],["holder_company_id","=",false]]</field>
+    </record>
+    <record id="distribution_outside_tax_amount" model="reporting.report.expression">
+      <field name="line_id" ref="distribution_outside"/>
+      <field name="label">tax_amount</field>
+      <field name="model">account.dividend.line</field>
+      <field name="field">tax_amount</field>
+      <field name="date_field">declaration_date</field>
+      <field name="domain">[["dividend_id.state","=","posted"],["holder_company_id","=",false]]</field>
+    </record>
+    <record id="distribution_outside_net_amount" model="reporting.report.expression">
+      <field name="line_id" ref="distribution_outside"/>
+      <field name="label">net_amount</field>
+      <field name="model">account.dividend.line</field>
+      <field name="field">net_amount</field>
+      <field name="date_field">declaration_date</field>
+      <field name="domain">[["dividend_id.state","=","posted"],["holder_company_id","=",false]]</field>
+    </record>
+  </data>
+  <record id="distribution_action" model="ir.actions.client">
+    <field name="name">Dividend Distribution by Shareholder</field>
+    <field name="tag">reporting.report</field>
+    <field name="params" eval="{'report': ref('distribution_report')}"/>
+  </record>
+  <menuitem id="distribution_menu" name="Dividend Distribution" parent="dividend_menu"
+            action="distribution_action" groups="group_dividend_officer" sequence="40"/>
+  <record id="distribution_menu" model="ir.ui.menu"><field name="web_icon">lucide:network</field></record>
+</erp>

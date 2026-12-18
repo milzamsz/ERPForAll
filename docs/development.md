@@ -259,27 +259,12 @@ For an existing installation, upgrade `base` and `approvals` together and serve 
 assets. The upgrade makes existing workflow revisions and their request history available in the
 native views. Saved links to the previous approval pages open the corresponding native record or list.
 
-Administrators open **Approvals → Workflows → New** to create a draft. **Save** keeps the draft
-editable, even if review steps are still missing. Set the company and operation under **Applies
-to** and **Operation**. In **Review steps**, add a line for each level, choose its order and
-select users or groups. One eligible reviewer signs each step in order. For example,
-**Team manager → Finance** requires two decisions before the requester can finish the operation.
-
-**Publish** validates the draft and activates its immutable policy revision. **Create revision**
-opens an editable draft based on the selected workflow. The previous revision stays active
-until the replacement publishes successfully. Archiving a revision expires its unfinished
-requests. Existing single-stage policies are available through the same workflow views.
-
-**Approvals → Requests** uses the standard searchable list and a read-only request form. Open
-it from the application menu, activity clock, or **Review approval** in the user menu. **To
-review** shows the requests the current user can decide. **My requests** follows their
-submissions and **Reviewed** lists their decisions. Open a request to see its companies,
-operation, current stage and decision history. **Approve** and **Deny** apply to the stage
-displayed when the reviewer opened the form.
-
-After final approval, the requester selects **Check approval** in the original window to
-finish. The window holds the original request in memory and sends the same bytes and
-idempotency key. Existing request bookmarks open the record through its window action.
+Administrators open **Settings → Approval Workflows**. Internal users open **My approvals**
+from the activity clock. Technical requests resume with **Check approval** in the original
+window, using the same bytes and idempotency key. Document reviews use the source record
+and the signed revision. Read the [workflow and inbox guide](user/approvals-workflows-and-inbox.md)
+for the three modes and the [integration contract](approval-integrations.md) before adding a
+protected transition.
 
 The activity clock counts overdue and due-today activities plus actionable approval requests.
 Its Notifications row opens personal notifications in Discuss. Marking a notification as read

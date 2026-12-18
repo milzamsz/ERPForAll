@@ -16,9 +16,9 @@
   <menuitem id="overview_menu" name="Overview" parent="approvals_menu" action="overview_window"
             groups="base.group_user" sequence="1"/>
   <record id="overview_menu" model="ir.ui.menu"><field name="web_icon">lucide:panels-top-left</field></record>
-  <menuitem id="requests_menu" name="Requests" parent="approvals_menu" action="requests_window"
+  <menuitem id="requests_menu" name="My approvals" parent="approvals_menu" action="requests_window"
             groups="base.group_user" sequence="10"/>
-  <menuitem id="workflows_menu" name="Workflows" parent="approvals_menu" action="workflows_window"
+  <menuitem id="workflows_menu" name="Approval Workflows" parent="base.settings_menu" action="workflows_window"
             groups="base.group_system" sequence="20"/>
 
   <record id="requests_menu" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-check</field></record>

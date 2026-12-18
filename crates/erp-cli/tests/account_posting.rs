@@ -1153,6 +1153,68 @@ async fn product_line_taxes_body() {
             "product change {move_type}"
         );
     }
+    // Map only product defaults. An explicit manual choice must survive the position.
+    let env = tx.env().with_company(company).unwrap();
+    let position = env
+        .records("account.fiscal.position")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Export"))
+                    .set_commands(
+                        "tax_mapping_ids",
+                        [
+                            Command::create(
+                                RawVals::new()
+                                    .set_cell("tax_src_id", Cell::Id(s.tax))
+                                    .set_cell("tax_dest_id", Cell::Id(other_sale)),
+                            ),
+                            Command::create(
+                                RawVals::new().set_cell("tax_src_id", Cell::Id(vendor_tax)),
+                            ),
+                        ],
+                    ),
+            ],
+        )
+        .await
+        .unwrap();
+    env.records("res.partner")
+        .unwrap()
+        .browse([s.customer])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("property_account_position_id", Cell::Id(position.ids()[0])),
+        )
+        .await
+        .unwrap();
+    for (kind, line, expected) in [
+        ("out_invoice", line_of(Some(product), None), "5"),
+        ("in_invoice", line_of(Some(product), None), "0"),
+        ("out_invoice", line_of(Some(product), Some(&[s.tax])), "15"),
+        (
+            "in_invoice",
+            line_of(Some(product), Some(&[vendor_tax])),
+            "8",
+        ),
+    ] {
+        let vals = RawVals::new()
+            .set_cell("move_type", text(kind))
+            .set_cell("partner_id", Cell::Id(s.customer))
+            .set_cell("invoice_date", Cell::Date(Date::today()))
+            .set_commands("invoice_line_ids", [line]);
+        let entry = moves(&tx, company)
+            .create(&mut tx, vec![vals])
+            .await
+            .unwrap();
+        assert_eq!(
+            cell(&entry, &mut tx, "amount_tax").await,
+            num(expected),
+            "{kind}"
+        );
+    }
     tx.rollback().await.unwrap();
     drop(tx);
     drop(orm);

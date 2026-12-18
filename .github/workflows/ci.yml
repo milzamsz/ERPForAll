@@ -43,7 +43,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Compute affected scope (metadata only)
+      - name: Check test credentials and compute affected scope
         id: plan
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
@@ -58,6 +58,8 @@ jobs:
           else
             base="HEAD~1"
           fi
+          python3 -I scripts/test-credentials.py
+          python3 -I scripts/check-test-credentials.py --base "$base"
           plan="$(python3 -I scripts/affected-packages.py --base "$base" --committed-only --format json)"
           echo "plan=$plan"
           run_web="$(python3 -I -c 'import json,sys; print("true" if json.loads(sys.argv[1])["run_web"] else "false")' "$plan")"
@@ -76,8 +78,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I scripts/check-layers.py
+          python3 -I scripts/check-approval-inventory.py
+          python3 -I scripts/test-approval-inventory.py
           cargo fmt --all --check
           cargo metadata --no-deps --locked --format-version 1 >/dev/null
+      - name: Documentation validator regression
+        run: python3 -I scripts/test-doc-site.py
       - name: Shell syntax and install profile regression
         run: |
           set -euo pipefail

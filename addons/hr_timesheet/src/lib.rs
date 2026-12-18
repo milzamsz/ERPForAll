@@ -11,6 +11,38 @@ mod models;
 mod valuation;
 mod week;
 
+mod review_settings {
+    use erp_sdk::prelude::*;
+    use erp_sdk::settings::{PanelItemDecl, PanelItemValue, SettingsScope};
+
+    fn items() -> Result<Vec<PanelItemDecl>> {
+        Ok(vec![
+            PanelItemDecl::module_toggle(
+                "hr_timesheet.module_approvals",
+                "Install My approvals",
+                "approvals",
+            )?
+            .block("Weekly reviews")?
+            .access(&["base.group_system"])?,
+        ])
+    }
+
+    // The settings service resolves module installation state and dependencies.
+    fn resolve<'a>(
+        _: &'a Env,
+        _: &'a mut Transaction,
+        _: &'a SettingsScope,
+        key: &'a str,
+    ) -> erp_sdk::BoxFuture<'a, Result<PanelItemValue>> {
+        Box::pin(async move {
+            Err(Error::programming(format!(
+                "Unexpected dynamic setting: {key}."
+            )))
+        })
+    }
+    erp_sdk::settings_panel_items!(items, resolve);
+}
+
 #[cfg(test)]
 mod tests {
     use super::week::{day, monday};

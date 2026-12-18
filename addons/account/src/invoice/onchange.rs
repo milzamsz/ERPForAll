@@ -299,30 +299,12 @@ impl AccountMoveLine {
             .await?;
         }
         assign.insert("price_unit".into(), Cell::Decimal(price));
-        let taxes_field = if sale {
-            "taxes_id"
+        let partner = if entry.is_empty() {
+            None
         } else {
-            "supplier_taxes_id"
+            id_of(&entry.cell(tx, "partner_id").await?, "partner_id")?
         };
-        let proposed = ids_of(&record.cell(tx, taxes_field).await?);
-        let taxes = if proposed.is_empty() {
-            Vec::new()
-        } else {
-            company_env
-                .records("account.tax")?
-                .search(
-                    tx,
-                    &Domain::and([
-                        Domain::condition("id", Operator::In, proposed)?,
-                        Domain::condition("company_id", Operator::ParentOf, head.company)?,
-                    ]),
-                )
-                .await?
-                .ids()
-                .into_iter()
-                .map(rec)
-                .collect::<Result<Vec<_>>>()?
-        };
+        let taxes = crate::fpos::product_taxes(tx, &record, sale, partner).await?;
         assign.insert_commands("tax_ids".into(), vec![Command::Set(taxes)]);
         if id_of(&line.cell(tx, "account_id").await?, "account_id")?.is_none()
             && let Some(account) = crate::product_accounts::propose(
