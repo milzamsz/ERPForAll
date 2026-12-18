@@ -280,6 +280,10 @@ pub struct PosCashEvent {
 
 #[model(name="pos.order", description="POS Receipt", rec_name="name", company_access=direct(field="company_id", branch="exact", empty="deny"), constraints=[("_c0","unique(session_id,key)","This request already has a receipt.")])]
 pub struct PosOrder {
+    #[field(selection, selection=[("pending","Pending"),("declined","Declined"),("accepted","Accepted")], readonly, string="Late receipt review")]
+    pub late_review: Option<Arc<str>>,
+    #[field(boolean, compute = "_approval_visible", readonly)]
+    pub approval_visible: bool,
     #[field(integer, default = 0, readonly = true)]
     pub revision: i32,
     #[field(char, required = true, index = true)]

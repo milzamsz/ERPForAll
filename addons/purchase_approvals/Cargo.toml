@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "erp-addon-purchase-approvals"
+description = "Purchase order and purchase request reviews in the shared approval inbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+erp-sdk.workspace = true
+erp-addon-approvals.workspace = true
+erp-addon-base.workspace = true
+erp-addon-purchase.workspace = true
+
+[lints]
+workspace = true

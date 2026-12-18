@@ -604,7 +604,15 @@ const relatedDescription = () => ({wire_major:1,registry_version:"r1",descriptio
     {identity:{kind:"stored",id:31},type:"list",schema_major:1,renderer:"web.list",root:0,nodes:[{kind:"list",children:[1]},{...fieldNode("name"),field:{model:"test.loan",name:"name"}}]},
     {...formView([{kind:"form",record_mode:"record",children:[1]},{...fieldNode("name"),field:{model:"test.loan",name:"name"}}]),identity:{kind:"stored",id:32}}
   ]});
-const relatedSetup = (failure = false) => start((path,body) => {
+const relatedSetup = ({ failure = false, bookList = false } = {}) => start((path,body) => {
+  if (bookList && (path.endsWith("erp_load_web_action_views") || path.endsWith("erp_load_web_action"))) {
+    const list = { identity: { kind: "stored", id: 2 }, type: "list", schema_major: 1, renderer: "web.list",
+      root: 0, nodes: [{ kind: "list", children: [1] }, fieldNode("name")] };
+    return json(actionMetadata(path, { wire_major: 1, id: 20, name: "Books", model: "test.book", target: "current",
+      views: [{ id: 2, type: "list" }, { id: 1, type: "form" }], domain: null, context: null },
+      { ...descriptionOf(bookForm), views: [list, formView(bookForm)] }));
+  }
+  if (bookList && path.includes("test.book/web_search_read")) return json({ length: 1, records: [{ id: 5, name: "Dune" }] });
   if(path.endsWith("/lend")) return json({open_related:true});
   if(path.endsWith("erp_normalize_action_result")) return json({wire_major:1,result:related});
   if(path.includes("test.loan/get_views")) return failure
@@ -724,7 +732,7 @@ test.each(["whole route", "short address"])("a copied related-list link (%s) in 
 
 /// (partial: failed destination preserves interactive source without replay)
 test("failed current-list destination retains an interactive source and never repeats its method", async () => {
-  const {root,calls} = await relatedSetup(true);
+  const {root,calls} = await relatedSetup({ failure: true });
   const url=entryUrl().href;
   await openRelated(root);
   await vi.waitFor(()=>expect(presented.some(error=>error instanceof Error && error.message==="Related loans denied.")).toBe(true));
@@ -1432,27 +1440,38 @@ test("an interrupted resubmission is reported as unknown and not sent a third ti
 });
 
 /// Second review pass: the way back from a related form keeps the related list identity and the origin record crumb.
-test("a form opened from a related list keeps every step in the trail and returns to the same related list", async () => {
-  const {root} = await relatedSetup();
+test.each([true, false])("a related form returns through the same list and source record (source has list: %s)", async bookList => {
+  const {root,calls} = await relatedSetup({ bookList });
+  const source = bookList ? ["Books", "Dune"] : ["Dune"];
+  expect(drawnTrail(root)).toEqual(source);
   await openRelated(root);
   await vi.waitFor(()=>expect(root.querySelector(".list-table")).not.toBeNull());
   const actionId = entryUrl().searchParams.get("method_action");
   expect(actionId).not.toBeNull();
   // The related list went on top of the record whose button opened it.
-  expect(drawnTrail(root)).toEqual(["Books", "Dune", "Related loans"]);
+  expect(drawnTrail(root)).toEqual([...source, "Related loans"]);
   root.querySelector<HTMLButtonElement>('.list-table tbody button.link')!.click();
   await vi.waitFor(()=>expect(root.querySelector('input[name="name"]')).not.toBeNull());
-  expect(drawnTrail(root)).toEqual(["Books", "Dune", "Related loans", "Visible"]);
+  expect(drawnTrail(root)).toEqual([...source, "Related loans", "Visible"]);
   // The source record is a crumb of the trail, so no separate origin link is drawn.
   expect(root.querySelector(".breadcrumb-origin")).toBeNull();
   root.querySelector<HTMLButtonElement>(".breadcrumb-back")!.click();
   await vi.waitFor(()=>expect(root.querySelector(".list-table")).not.toBeNull());
   expect(entryUrl().searchParams.get("method_action")).toBe(actionId);
-  expect(drawnTrail(root)).toEqual(["Books", "Dune", "Related loans"]);
+  expect(drawnTrail(root)).toEqual([...source, "Related loans"]);
   root.querySelector<HTMLButtonElement>(".breadcrumb-previous .breadcrumb-back")!.click();
   await vi.waitFor(()=>expect(entryUrl().searchParams.get("id")).toBe("5"));
   expect(entryUrl().searchParams.get("method_action")).toBeNull();
-  expect(drawnTrail(root)).toEqual(["Books", "Dune"]);
+  expect(drawnTrail(root)).toEqual(source);
+  if (bookList) {
+    root.querySelector<HTMLButtonElement>(".breadcrumb-back")!.click();
+    await vi.waitFor(() => expect(root.querySelector(".list-table")?.textContent).toContain("Dune"));
+    expect(drawnTrail(root)).toEqual(["Books"]);
+  } else {
+    expect(root.querySelector(".breadcrumb-back")).toBeNull();
+  }
+  expect(calls.some(call => call.path.endsWith("/default_get"))).toBe(false);
+  expect(presented).toEqual([]);
 });
 
 /** The trail as drawn: the older entries (oldest first), the previous entry, the current one. */

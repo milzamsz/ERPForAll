@@ -2786,3 +2786,15 @@ mod recurring_plan;
 
 #[path = "controlling_consolidation_multicompany/recurring_origin.rs"]
 mod recurring_origin;
+
+#[path = "controlling_consolidation_multicompany/deferral_schedules.rs"]
+mod deferral_schedules;
+
+#[path = "controlling_consolidation_multicompany/asset_lifecycle.rs"]
+mod asset_lifecycle;
+
+#[path = "controlling_consolidation_multicompany/budget_commitments.rs"]
+mod budget_commitments;
+
+#[path = "controlling_consolidation_multicompany/analytic_facts.rs"]
+mod analytic_facts;

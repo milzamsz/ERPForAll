@@ -42,7 +42,7 @@ fi
 "$installer" --state-dir "$state" "${options[@]}"
 cd "$state"
 if [[ -z ${ERP_DOCKER_TEST_IMAGE:-} && -z ${ERP_DOCKER_TEST_TAG:-} ]]; then
-  [[ $(cat image-source) == ghcr.io/indoerp/erpforall:1.0.0 ]]
+  [[ $(cat image-source) == ghcr.io/indoerp/erpforall:1.1.0 ]]
 fi
 [[ -e login-verified && -s image && -s private/admin-password ]]
 [[ $(docker compose exec -T app id -u < /dev/null) != 0 ]]

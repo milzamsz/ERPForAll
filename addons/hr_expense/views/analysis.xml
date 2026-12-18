@@ -16,7 +16,7 @@
   </record>
   <record id="spend_submitted" model="reporting.report.line">
     <field name="report_id" ref="spend_report" />
-    <field name="name">Awaiting manager · gross</field>
+    <field name="name">Awaiting review · gross</field>
     <field name="code">SUBMITTED</field>
     <field name="sequence">10</field>
     <field name="groupby">department_id,employee_id</field>

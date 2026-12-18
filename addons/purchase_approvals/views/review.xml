@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <menuitem id="order_workflows" name="Approval Workflows" parent="purchase.menu_purchase_config"
+            action="approvals.workflows_window" groups="base.group_system" sequence="15"/>
+  <record id="order_workflows" model="ir.ui.menu"><field name="web_icon">lucide:workflow</field></record>
+
+  <record id="order_review" model="ir.ui.view">
+    <field name="name">purchase.order.approval</field>
+    <field name="model">purchase.order</field>
+    <field name="inherit_id" ref="purchase.purchase_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='button_confirm']" position="after">
+        <button name="action_approve_stage" string="Approve Stage" type="object" class="btn-primary"
+                context="{'purchase_review_token': review_token}" invisible="not can_review_order"/>
+        <button name="action_approval_history" string="Approval History" type="object" invisible="not review_status"/>
+        <button name="action_withdraw_approval" string="Withdraw Approval" type="object"
+                context="{'purchase_review_token': review_token}" invisible="not can_withdraw_order"
+                confirm="Withdraw this submission and keep its decision history?"/>
+      </xpath>
+      <xpath expr="//field[@name='partner_id']" position="after">
+        <field name="review_status" widget="badge" invisible="not review_status"/>
+        <field name="review_token" invisible="1"/>
+        <field name="can_review_order" invisible="1"/>
+        <field name="can_withdraw_order" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="request_review" model="ir.ui.view">
+    <field name="name">purchase.request.approval</field>
+    <field name="model">purchase.request</field>
+    <field name="inherit_id" ref="purchase.view_purchase_request_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='action_approve']" position="after">
+        <button name="action_approval_history" string="Approval History" type="object" invisible="not has_review"/>
+      </xpath>
+      <xpath expr="//field[@name='vendor_id']" position="after">
+        <field name="has_review" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="order_approval_search" model="ir.ui.view">
+    <field name="name">purchase.order.approval.search</field>
+    <field name="model">purchase.order</field>
+    <field name="inherit_id" ref="purchase.purchase_order_search"/>
+    <field name="arch" type="xml">
+      <xpath expr="//search" position="inside">
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="request_approval_search" model="ir.ui.view">
+    <field name="name">purchase.request.approval.search</field>
+    <field name="model">purchase.request</field>
+    <field name="arch" type="xml">
+      <search>
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </search>
+    </field>
+  </record>
+</erp>

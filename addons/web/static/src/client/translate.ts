@@ -60,17 +60,22 @@ export function registerTranslations(lang: string, catalog: unknown): void {
   catalogs.set(target, entries);
 }
 
-/** Select the language `t` translates into: the user's `locale.lang`. */
-export function setClientLanguage(lang: string, direction?: unknown): void {
-  const code = checkLanguage(lang);
-  if (direction !== undefined && direction !== "ltr" && direction !== "rtl") throw new Error("Invalid language direction.");
+/** Map an ERP language code to a BCP 47 tag for the document and Intl formatters. */
+export function languageTag(code: string): string {
   const [base, modifier] = code.split("@");
   const pieces = base!.split("_");
   if (modifier) {
     const script = modifier.toLowerCase();
     if (script === "latin" || script === "cyrl") pieces.splice(1, 0, script === "latin" ? "Latn" : "Cyrl");
   }
-  const tag = new Intl.Locale(pieces.join("-"));
+  return pieces.join("-");
+}
+
+/** Select the language `t` translates into: the user's `locale.lang`. */
+export function setClientLanguage(lang: string, direction?: unknown): void {
+  const code = checkLanguage(lang);
+  if (direction !== undefined && direction !== "ltr" && direction !== "rtl") throw new Error("Invalid language direction.");
+  const tag = new Intl.Locale(languageTag(code));
   // Older bootstraps omit direction. Derive it from the locale's maximized script in that case.
   const inferred = /^(Arab|Hebr|Syrc|Thaa|Nkoo|Adlm|Rohg)$/u.test(tag.maximize().script ?? "") ? "rtl" : "ltr";
   language = code;

@@ -784,9 +784,9 @@ async fn administrator_activation_retries_atomically_and_audits_the_bootstrap_me
         &dir.join("owner-url"),
         &native_http::url(&db.config(), Some(&owner)),
     );
-    let password = "fixture-initial-admin-password";
+    let password = erp_testkit::fixtures::password();
     let password_file = dir.join("password");
-    native_http::private(&password_file, password);
+    native_http::private(&password_file, &password);
     let owner = erp_sql::quote(&owner);
     let node = erp_sql::quote(&node);
     let runtime = erp_sql::quote(&runtime);
@@ -816,7 +816,7 @@ async fn administrator_activation_retries_atomically_and_audits_the_bootstrap_me
             &[],
         )
     };
-    let secrets = [password, "fixture-runtime-password"];
+    let secrets = [password.as_str(), "fixture-runtime-password"];
     // The missing runtime grant recipient fails activation after the user hooks ran.
     failed_with(&initialize(), 2, &secrets, &["does not exist"]);
     assert_eq!(
@@ -902,12 +902,12 @@ async fn demo_and_neutralize() {
         ))
         .await
         .unwrap();
-    let admin_password = "fixture-administrator-password";
+    let admin_password = erp_testkit::fixtures::password();
     let throwaway = "fixture-throwaway-password";
     let owner_password = String::from_utf8(db.config().get_password().unwrap().to_vec()).unwrap();
-    let secrets = [owner_password.as_str(), admin_password, throwaway];
+    let secrets = [owner_password.as_str(), admin_password.as_str(), throwaway];
     let password_file = dir.path().join("password");
-    native_http::private(&password_file, admin_password);
+    native_http::private(&password_file, &admin_password);
     let password_file = password_file.to_str().unwrap();
     let init = |flag: &str| {
         erp(

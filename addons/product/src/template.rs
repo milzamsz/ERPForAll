@@ -111,7 +111,11 @@ pub struct ProductTemplate {
     #[field(many2one, comodel = "uom.uom", required = true, string = "Unit")]
     pub uom_id: Option<RecId>,
 
-    /// Additional sales packaging units. The main-unit exclusion is a selection domain.
+    /// The root includes siblings when the inventory unit is itself a derived unit.
+    #[field(many2one, comodel = "uom.uom", compute = "_compute_uom_root_id")]
+    pub uom_root_id: Option<RecId>,
+
+    /// Packaging units for purchases and sales in addition to the inventory unit.
     #[field(
         many2many,
         comodel = "uom.uom",

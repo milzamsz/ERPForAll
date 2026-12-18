@@ -48,8 +48,14 @@ mod portal;
 #[path = "sale_order/screens.rs"]
 mod screens;
 
+#[path = "sale_order/purchase_approvals.rs"]
+mod purchase_approvals;
+
 #[path = "sale_order/delivery.rs"]
 mod delivery;
+
+#[path = "sale_order/golden.rs"]
+mod golden;
 
 fn system(db: &TestDb) -> ModuleSystem {
     system_with_stock(db, false)
@@ -108,6 +114,12 @@ fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool, stock: bool) -> M
                 &erp_addon_sales_team::ADDON,
                 &erp_addon_sale::ADDON,
                 &erp_addon_sale_stock::ADDON,
+                &erp_addon_purchase::ADDON,
+                &erp_addon_purchase_stock::ADDON,
+                &erp_addon_purchase_mail::ADDON,
+                &erp_addon_approvals::ADDON,
+                &erp_addon_purchase_approvals::ADDON,
+                &erp_addon_sale_approvals::ADDON,
             ])
             .require_sql_objects([
                 &erp_addon_account::reconcile::history_guard::MANIFEST,
@@ -282,6 +294,42 @@ fn id(value: i64) -> RecId {
 struct World {
     company: i64,
     customer: i64,
+}
+
+/// Enable the same group implication as the multi-unit setting and register the test packaging.
+async fn allow_packaging(tx: &mut Transaction, product: i64, unit: i64) {
+    let internal = xmlid(tx, "base", "group_user").await;
+    let feature = xmlid(tx, "uom", "group_uom").await;
+    tx.env()
+        .records("res.groups")
+        .unwrap()
+        .browse([internal])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new().set_commands("implied_ids", [Command::link(id(feature))]),
+        )
+        .await
+        .unwrap();
+    tx.env()
+        .records("uom.uom")
+        .unwrap()
+        .browse([unit])
+        .unwrap()
+        .write(tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+        .await
+        .unwrap();
+    tx.env()
+        .records("product.product")
+        .unwrap()
+        .browse([product])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new().set_commands("uom_ids", [Command::link(id(unit))]),
+        )
+        .await
+        .unwrap();
 }
 
 async fn world(tx: &mut Transaction) -> World {
@@ -1373,5 +1421,53 @@ fn the_partner_and_product_buttons_count_readable_confirmed_orders() {
         drop(tx);
         drop(policy);
         db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn numbering_checks_existing_orders_before_accepting_a_format_change() {
+    run(async {
+        let (_db, orm) = cloned_sale().await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let world = world(&mut tx).await;
+        let issued = order(
+            &mut tx,
+            &world,
+            RawVals::new().set_cell("name", Cell::Str("BR-001".into())),
+        )
+        .await;
+        let sequence = tx
+            .env()
+            .records("ir.sequence")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Branch".into()))
+                        .set_cell("company_id", Cell::Id(world.company))
+                        .set_cell("code", Cell::Str("sale.order".into()))
+                        .set_cell("implementation", Cell::Str("no_gap".into()))
+                        .set_cell("prefix", Cell::Str("SO/".into()))
+                        .set_cell("padding", Cell::Int(3)),
+                ],
+            )
+            .await
+            .unwrap();
+        refused(
+            write(
+                &mut tx,
+                &sequence,
+                RawVals::new().set_cell("prefix", Cell::Str("BR-".into())),
+            )
+            .await,
+            ErrorKind::Validation,
+            "already exists",
+        );
+        assert_eq!(text(&mut tx, &sequence, "preview").await, "SO/001");
+        let sale = new_order(&mut tx, &world).await;
+        assert_eq!(text(&mut tx, &sale, "name").await, "SO/001");
+        assert_eq!(text(&mut tx, &issued, "name").await, "BR-001");
+        tx.rollback().await.unwrap();
     });
 }

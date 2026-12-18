@@ -1,5 +1,7 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { afterEach, beforeAll, expect, test, vi } from "vitest";
+import { conditionTokens } from "../../addons/approvals/static/src/condition-field.js";
+import { parseDomainSource } from "../../addons/web/static/src/client/domain-editor-codec.js";
 import { DialogService } from "../../addons/web/static/src/client/dialog-service.js";
 import { waitForApproval } from "../../addons/web/static/src/client/approval.js";
 import { clientActionRedirects } from "../../addons/web/static/src/client/registry.js";
@@ -41,7 +43,7 @@ test("the requester repeats identical bytes with the same key after approval", a
   const rpc: RpcClient = new RpcClient(fetch, () => {}, undefined, undefined, undefined, (id): Promise<boolean> => waitForApproval(service, rpc, id, signal));
   const done = rpc.call("res.users", "write", values, { write: true });
   await vi.waitFor(() => expect(service.active()).toBeDefined());
-  expect(service.active()!.textContent).toContain("A reviewer can find this request in Approvals.");
+  expect(service.active()!.textContent).toContain("A reviewer can find this request in My approvals in the activity menu.");
   values.vals.tz = "Asia/Jakarta";
   control(service.active()!, "Check approval").click();
   await vi.waitFor(() => expect(service.active()!.textContent).toContain("Waiting for a reviewer. Stage 2 of 3"));
@@ -89,7 +91,7 @@ test("a requester can wait for a decision when the optional Approvals app is abs
   const rpc = new RpcClient(async () => { throw Error("unexpected lookup"); }, () => {});
   const result = waitForApproval(dialogs, rpc, 23, controller.signal, false);
   expect(dialogs.active()?.textContent).toContain("After a reviewer approves the request");
-  expect(dialogs.active()?.textContent).not.toContain("find this request in Approvals");
+  expect(dialogs.active()?.textContent).not.toContain("find this request in My approvals in the activity menu");
   controller.abort();
   expect(await result).toBe(false);
 });
@@ -147,4 +149,11 @@ test.each([
     route: { action: "35", id: "108" }, rpc: new RpcClient(fetch, () => {}),
     context: {}, signal: new AbortController().signal,
   })).rejects.toMatchObject({ kind, message });
+});
+
+test("the approval editor round-trips typed thresholds and grouped alternatives", () => {
+  const values = ["&", ["move_type", "=", "out_refund"], "|", ["company_amount", ">=", 10000000], ["currency_id", "=", 3]];
+  const parsed = parseDomainSource(JSON.stringify(values));
+  if (parsed.status !== "supported") throw Error(parsed.error.message);
+  expect(conditionTokens(parsed.tree)).toEqual(values);
 });

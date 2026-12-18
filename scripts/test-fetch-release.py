@@ -41,6 +41,28 @@ def asset(name, data):
     return {"name": name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
 
 
+class PlatformTest(unittest.TestCase):
+    def test_only_matching_native_archive_is_selected(self):
+        targets = {
+            ("Linux", "x86_64"): "linux-amd64",
+            ("Linux", "aarch64"): "linux-arm64",
+            ("Linux", "arm64"): "linux-arm64",
+            ("Darwin", "arm64"): "macos-arm64",
+            ("Darwin", "x86_64"): "macos-amd64",
+        }
+        for (system, machine), target in targets.items():
+            with self.subTest(system=system, machine=machine), patch.object(
+                fetch.platform, "system", return_value=system
+            ), patch.object(fetch.platform, "machine", return_value=machine):
+                for arch in set(targets.values()):
+                    name = f"erpforall-1.1.0-{arch}.tar.gz"
+                    self.assertEqual(bool(fetch.native_asset(name)), arch == target)
+                self.assertFalse(fetch.native_asset("erpforall-1.1.0-linux-amd64.docker.tar.gz"))
+        with patch.object(fetch.platform, "machine", return_value="i686"):
+            with self.assertRaises(ValueError):
+                fetch.native_platform()
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         host = patch.object(fetch, "native_platform", return_value="linux-amd64")
@@ -103,7 +125,7 @@ class ReleaseTest(unittest.TestCase):
             fetch.install(self.dest, tag)
 
     def test_stable_per_architecture_and_mismatched_tags(self):
-        for arch in ("linux-amd64", "macos-arm64"):
+        for arch in ("linux-amd64", "linux-arm64", "macos-arm64", "macos-amd64"):
             with patch.object(fetch, "native_platform", return_value=arch):
                 name = f"erpforall-1.0.0-{arch}.tar.gz"
                 self.assertEqual(fetch.distribution(name, "v1.0.0"), "1.0.0")

@@ -1,6 +1,16 @@
-# ERPForAll 1.0
+# ERPForAll 1.x
 
-## Install 1.0.0
+## Install 1.1.0
+
+The native installer chooses the package for the operating system and processor that run the server.
+People using ERPForAll in a browser do not need a local binary.
+
+| Server | Package suffix |
+| --- | --- |
+| Linux on Intel or AMD x86-64 | `linux-amd64.tar.gz` |
+| Linux on 64-bit Arm | `linux-arm64.tar.gz` |
+| Mac with Apple silicon | `macos-arm64.tar.gz` |
+| Intel Mac | `macos-amd64.tar.gz` |
 
 Use the matching [GitHub release](https://github.com/IndoERP/ERPForAll/releases) and check
 the published checksums before running a binary. Use a separate database and installation
@@ -9,14 +19,13 @@ together before upgrading.
 
 | Package | Platform | Command from the release source |
 | --- | --- | --- |
-| Native server, addons and browser assets | Linux AMD64 or macOS ARM64 | `scripts/install.sh --binary --tag v1.0.0` |
-| Container with the same addons and assets | Linux AMD64 | `scripts/install.sh --docker --tag 1.0.0` |
-| Dockerfile | Linux AMD64 builder | `docker build --platform linux/amd64 -t erpforall:1.0.0 .` |
+| Native server, addons and browser assets | All four targets above | `scripts/install.sh --binary --tag v1.1.0` |
+| Container with the same addons and assets | Linux AMD64 | `scripts/install.sh --docker --tag 1.1.0` |
+| Dockerfile | Linux AMD64 builder | `docker build --platform linux/amd64 -t erpforall:1.1.0 .` |
 
 Run the Docker build from the extracted source root. The standalone Dockerfile needs
 the complete build context. Each native archive contains `bin/erp`, `addons/`, `assets/`,
-`licenses/`, `SOURCE_REVISION` and `RELEASE_VERSION`. The macOS package targets Apple
-Silicon. It uses an ad hoc signature without Developer ID or notarization. The installer
+`licenses/`, `SOURCE_REVISION` and `RELEASE_VERSION`. Both macOS packages use ad hoc signatures without Developer ID or notarization. The installer
 checks the platform and SHA-256 digest before extraction. Verify downloads in one directory
 with `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS.
 

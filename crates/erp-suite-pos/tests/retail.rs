@@ -718,3 +718,181 @@ async fn event_reader_access(
         reader.rollback().await.unwrap();
     }
 }
+
+#[test]
+fn late_receipt_review_keeps_declines_unsettled_and_accepts_once() {
+    run(late_receipt_review());
+}
+
+async fn late_receipt_review() {
+    use erp_addon_base::ir_config_setting::{read_values, write_values};
+    use erp_fields::RecId;
+    use erp_orm::{Command, Context, RawVals, UserId};
+    use erp_sdk::views::wire::{SettingsScope, WireId};
+
+    let (db, _) = support::demo().await;
+    let system = support::system(db.pool().clone());
+    let outcome = Box::pin(system.button_immediate_install(
+        &system.system_env(Context::new()),
+        &[erp_modules::ModuleName::new("approvals").unwrap()],
+    ))
+    .await
+    .unwrap();
+    assert!(outcome.post_commit.is_clean());
+    let orm = outcome.orm;
+    let config = support::xid(&db, "point_of_sale", "demo_register").await;
+    let company = support::xid(&db, "membership", "demo_operator").await;
+    let manager = support::xid(&db, "point_of_sale", "demo_cashier").await;
+    let group = support::xid(&db, "point_of_sale", "group_manager").await;
+    let product = support::xid(&db, "point_of_sale", "demo_service").await;
+    let cash = support::xid(&db, "point_of_sale", "demo_cash").await;
+    let mut tx = support::membership_setup(&orm).await.unwrap();
+    let env = tx.env().with_company(company).unwrap();
+    env.records("res.users")
+        .unwrap()
+        .browse([manager])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_commands(
+                "group_ids",
+                [Command::set([RecId::from_real(group).unwrap()])],
+            ),
+        )
+        .await
+        .unwrap();
+    let scope = || SettingsScope::Company {
+        company_id: WireId::try_from(u64::try_from(company).unwrap()).unwrap(),
+    };
+    let key = "approvals.late_receipts";
+    let current = read_values(&env, &mut tx, scope(), vec![key.into()])
+        .await
+        .unwrap();
+    let revision = json!(current)["revision"].as_str().unwrap().to_owned();
+    write_values(
+        &env,
+        &mut tx,
+        scope(),
+        revision,
+        vec![(key.into(), Value::Bool(true))],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let source = support::shift(&orm, config).await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let session = tx
+        .env()
+        .records("pos.session")
+        .unwrap()
+        .browse([source])
+        .unwrap();
+    let mut cart = json!({"key":"offline-review","lines":[{"key":"service","product_id":product,"qty":"2"}],"payments":[]});
+    let quote = call(&session, &mut tx, "quote_v1", &cart).await;
+    let catalog = body(
+        session
+            .call::<(), Value>(&mut tx, "catalog_v1", ())
+            .await
+            .unwrap(),
+    );
+    cart["payments"] = json!([{"method_id":cash,"amount":quote["total"]}]);
+    cart["catalog_id"] = catalog["catalog_id"].clone();
+    cart["expected_total"] = quote["total"].clone();
+    session
+        .call::<_, ()>(&mut tx, "close_v1", ("0".to_owned(), String::new()))
+        .await
+        .unwrap();
+    let late = call(&session, &mut tx, "submit_v1", &cart).await;
+    assert_eq!(late, call(&session, &mut tx, "submit_v1", &cart).await);
+    let id = late["order_id"].as_i64().unwrap();
+    tx.commit().await.unwrap();
+
+    let application = support::application(&db, &orm).await;
+    let reviewer = UserId::new(manager).unwrap();
+    let order = |tx: &Transaction| {
+        tx.env()
+            .with_company(company)
+            .unwrap()
+            .records("pos.order")
+            .unwrap()
+            .browse([id])
+            .unwrap()
+    };
+    let mut tx = application.begin(reviewer).await.unwrap();
+    let held = order(&tx);
+    assert_eq!(
+        held.cell(&mut tx, "late_review").await.unwrap(),
+        Cell::Str("pending".into())
+    );
+    assert_eq!(
+        held.cell(&mut tx, "approval_visible").await.unwrap(),
+        Cell::Bool(true)
+    );
+    // An inbox approval without a live destination cannot consume the decision.
+    assert!(
+        erp_addon_approvals::documents::decide(&mut tx, &held, true, "Check")
+            .await
+            .is_err()
+    );
+    erp_addon_approvals::documents::decide(&mut tx, &held, false, "Recheck allocation")
+        .await
+        .unwrap();
+    assert_eq!(
+        held.cell(&mut tx, "late_review").await.unwrap(),
+        Cell::Str("declined".into())
+    );
+    assert!(
+        held.related(&mut tx, "payment_ids")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.commit().await.unwrap();
+
+    let next = support::shift(&orm, config).await;
+    let mut tx = application.begin(reviewer).await.unwrap();
+    assert!(
+        order(&tx)
+            .call::<_, Value>(&mut tx, "accept_late_v1", (next,))
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    order(&tx)
+        .call::<_, ()>(&mut tx, "action_resubmit_late", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = application.begin(reviewer).await.unwrap();
+    let held = order(&tx);
+    assert!(
+        held.call::<_, Value>(&mut tx, "accept_late_v1", (source,))
+            .await
+            .is_err()
+    );
+    for _ in 0..2 {
+        let response = held
+            .call::<_, Value>(&mut tx, "accept_late_v1", (next,))
+            .await
+            .unwrap();
+        assert_eq!(body(response)["state"], "paid");
+    }
+    assert_eq!(
+        held.cell(&mut tx, "late_review").await.unwrap(),
+        Cell::Str("accepted".into())
+    );
+    assert_eq!(
+        held.cell(&mut tx, "settlement_session_id").await.unwrap(),
+        Cell::Id(next)
+    );
+    assert_eq!(held.related(&mut tx, "payment_ids").await.unwrap().len(), 1);
+    let decisions = tx.query("SELECT state FROM ir_approval_request WHERE target_model='pos.order' AND document_id=$1 ORDER BY id", &[&id]).await.unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[0].get::<_, String>(0), "denied");
+    assert_eq!(decisions[1].get::<_, String>(0), "approved");
+    tx.commit().await.unwrap();
+    db.cleanup().await.unwrap();
+}

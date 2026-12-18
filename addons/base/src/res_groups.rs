@@ -111,6 +111,7 @@ impl ResGroupsPrivilege {
     name = "res.groups",
     description = "Access Groups",
     order = "privilege_id, sequence, name, id",
+    rec_names_search = ["full_name"],
     allow_sudo_commands = false,
     constraints = [(
         "_check_api_key_duration",
@@ -159,6 +160,8 @@ pub struct ResGroups {
         string = "Group Name"
     )]
     pub full_name: Option<Arc<str>>,
+    #[field(char, compute = "_compute_display_name", depends_context = ["short_display_name"])]
+    pub display_name: Option<Arc<str>>,
     /// A share group (portal and public users: external data sharing).
     #[field(boolean)]
     pub share: bool,
@@ -716,6 +719,15 @@ impl ResGroups {
         _cx: &mut FieldSearchContext<'_>,
     ) -> Result<Domain> {
         full_name_domain(req.operator(), req.operand())
+    }
+
+    #[compute(depends = ["full_name"])]
+    fn _compute_display_name(batch: &mut Batch<'_, ResGroups>) -> Result<()> {
+        for i in batch.indices() {
+            let label = batch.get(i, ResGroups::FULL_NAME)?;
+            batch.set(i, ResGroups::DISPLAY_NAME, label)?;
+        }
+        Ok(())
     }
 
     /// `Privilege / Group`; the group's name alone with `short_display_name` in the context or

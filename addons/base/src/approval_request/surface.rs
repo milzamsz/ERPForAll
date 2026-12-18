@@ -35,14 +35,15 @@ fn request_sql() -> String {
          r.target_model, r.target_method, coalesce(nullif(u.name,''),'User #' || r.requester_id) AS requester_name,
          p.name AS policy_name, r.current_step, greatest(1,jsonb_array_length(nullif(p.review_steps,'null'))) AS step_count,
          coalesce(p.review_steps -> (r.current_step-1) ->> 'name',p.name) AS current_step_name,
-         {expiry} AT TIME ZONE 'UTC' AS expires_at,r.payload AS payload_sha256,r.operation AS execution_receipt,false AS is_document, NULL::text AS submitter_name
+         {expiry} AT TIME ZONE 'UTC' AS expires_at,r.payload AS payload_sha256,r.operation AS execution_receipt,false AS is_document, NULL::text AS submitter_name, NULL::bigint AS document_id, NULL::text AS automatic_action
      FROM ir_approval_request r JOIN res_users u ON u.id=r.requester_id JOIN ir_approval_policy p ON p.id=r.revision_id
      UNION ALL SELECT r.id,r.document_title,r.state,r.target_model,r.target_method,
-        coalesce(u.name,'Unassigned'),coalesce(m.name,r.target_model),
+        coalesce(u.name,'Unassigned'),coalesce(p.name || ' (#' || p.id || ')',m.name,r.target_model),
         r.current_step,jsonb_array_length(r.document_stages),r.document_stages->(r.current_step-1)->>'name',
-        NULL::timestamp,r.payload,NULL::text,true,CASE WHEN submitted.id IS DISTINCT FROM u.id THEN submitted.name END
+        NULL::timestamp,r.payload,r.operation,true,CASE WHEN submitted.id IS DISTINCT FROM u.id THEN submitted.name END, r.document_id, r.automatic_action
      FROM ir_approval_request r LEFT JOIN res_users u ON u.id=r.requester_id
      LEFT JOIN res_users submitted ON submitted.id=r.document_submitter_id
+     LEFT JOIN ir_approval_policy p ON p.id=r.document_policy_id
      LEFT JOIN ir_model m ON m.model=r.target_model WHERE r.document_id IS NOT NULL",
         live = super::queue::LIVE, expiry = super::queue::EXPIRY)
 }
@@ -53,6 +54,7 @@ fn scope_sql() -> String {
         .replace("$3", &SUPERUSER_ID.get().to_string());
     include_str!("visibility.sql")
         .replace("{document_scopes}", include_str!("document_scopes.sql"))
+        .replace("{superuser}", &SUPERUSER_ID.get().to_string())
         .replace("{companies}", &MAX_COMPANIES.to_string())
         .replace("{eligibility}", &eligible)
         .replace("{live}", super::queue::LIVE)
@@ -63,24 +65,41 @@ fn stage_sql() -> String {
         SELECT r.id AS request_id,n.position,coalesce(p.review_steps -> (n.position-1) ->> 'name',p.name) AS name,
           coalesce(d.reviewer_id, CASE WHEN r.current_step=n.position AND greatest(0,jsonb_array_length(nullif(p.review_steps,'null')))=0
                    THEN r.decider_id END) AS signer,
-          CASE WHEN d.id IS NOT NULL THEN CASE WHEN d.approved THEN 'approved' ELSE 'denied' END
+          CASE WHEN r.skipped_steps->>(n.position::text) IS NOT NULL THEN 'skipped'
+               WHEN d.id IS NOT NULL THEN CASE WHEN d.approved THEN 'approved' ELSE 'denied' END
                WHEN r.decider_id IS NOT NULL AND r.current_step=n.position THEN CASE WHEN r.state='denied' THEN 'denied' ELSE 'approved' END
                WHEN n.position<>r.current_step THEN 'waiting'
-               WHEN NOT {live} THEN 'expired' ELSE 'pending' END AS state,d.decided_at
+               WHEN NOT {live} THEN 'expired' ELSE 'pending' END AS state,
+          CASE WHEN r.skipped_steps->>(n.position::text) IS NOT NULL THEN r.skipped_at ELSE d.decided_at END AS decided_at,
+          (r.skipped_steps->>(n.position::text)) || ' · revision #' || p.id || ' · requester #' || r.requester_id AS reason,
+          coalesce(p.review_steps->(n.position-1), jsonb_build_object(
+             'group_ids', ARRAY(SELECT group_id FROM ir_approval_policy_groups_rel WHERE policy_id=p.id),
+             'user_ids', ARRAY(SELECT user_id FROM ir_approval_policy_users_rel WHERE policy_id=p.id))) AS assigned
         FROM ir_approval_request r JOIN ir_approval_policy p ON p.id=r.revision_id
         CROSS JOIN LATERAL generate_series(1,greatest(1,jsonb_array_length(nullif(p.review_steps,'null')))) n(position)
         LEFT JOIN ir_approval_decision d ON d.request_id=r.id AND d.position=n.position
+     UNION ALL SELECT r.id,n.step,r.document_stages->(n.step-1)->>'name', d.reviewer_id,
+        CASE WHEN r.skipped_steps->>(n.step::text) IS NOT NULL THEN 'skipped'
+          WHEN d.approved THEN 'approved' WHEN d.approved=false THEN 'denied' WHEN r.state='cancelled' THEN 'cancelled'
+          WHEN r.state='pending' AND n.step=r.current_step THEN 'pending' ELSE 'waiting' END,
+        CASE WHEN r.skipped_steps->>(n.step::text) IS NOT NULL THEN r.skipped_at ELSE d.decided_at END,
+        coalesce((r.skipped_steps->>(n.step::text)) || ' · revision #' || r.document_policy_id || ' · requester #' || r.requester_id,
+            d.reason,CASE WHEN r.state='cancelled' AND n.step=r.current_step THEN r.cancellation_reason END),
+        r.document_stages->(n.step-1)
+     FROM ir_approval_request r CROSS JOIN LATERAL generate_series(1,jsonb_array_length(r.document_stages)) n(step)
+     LEFT JOIN ir_approval_decision d ON d.request_id=r.id AND d.position=n.step
+     WHERE r.document_id IS NOT NULL
      )
      SELECT (s.request_id-1)*16+s.position AS id,s.request_id,s.position,s.name,s.state,
-            coalesce(nullif(u.name,''),'User #' || u.id) AS decider_name,s.decided_at AT TIME ZONE 'UTC' AS decided_at, NULL::text AS reason
-     FROM stages s LEFT JOIN res_users u ON u.id=s.signer
-     UNION ALL SELECT (r.id-1)*16+n.step,r.id,n.step,r.document_stages->(n.step-1)->>'name',
-        CASE WHEN d.approved THEN 'approved' WHEN d.approved=false THEN 'denied' WHEN r.state='cancelled' THEN 'cancelled'
-          WHEN r.state='pending' AND n.step=r.current_step THEN 'pending' ELSE 'waiting' END,
-        u.name,d.decided_at AT TIME ZONE 'UTC',coalesce(d.reason,CASE WHEN r.state='cancelled' AND n.step=r.current_step THEN r.cancellation_reason END)
-     FROM ir_approval_request r CROSS JOIN LATERAL generate_series(1,jsonb_array_length(r.document_stages)) n(step)
-     LEFT JOIN ir_approval_decision d ON d.request_id=r.id AND d.position=n.step LEFT JOIN res_users u ON u.id=d.reviewer_id
-     WHERE r.document_id IS NOT NULL", live = super::queue::LIVE)
+            coalesce(nullif(u.name,''),'User #' || u.id) AS decider_name,s.decided_at AT TIME ZONE 'UTC' AS decided_at, s.reason,
+            (SELECT string_agg(label, ', ' ORDER BY label) FROM (
+               SELECT concat_ws(' / ', p.name, g.name) AS label
+               FROM res_groups g LEFT JOIN res_groups_privilege p ON p.id=g.privilege_id
+               WHERE g.id=(s.assigned->>'group')::bigint OR g.id IN (SELECT jsonb_array_elements_text(s.assigned->'group_ids')::bigint)
+               UNION ALL SELECT a.name FROM res_users a WHERE a.id=(s.assigned->>'user')::bigint
+                  OR a.id IN (SELECT jsonb_array_elements_text(s.assigned->'user_ids')::bigint)
+            ) labels) AS approvers
+     FROM stages s LEFT JOIN res_users u ON u.id=s.signer", live = super::queue::LIVE)
 }
 
 #[model(
@@ -90,6 +109,10 @@ fn stage_sql() -> String {
     log_access = false
 )]
 pub struct ApprovalRequestView {
+    #[field(many2one_reference, model_field = "target_model", readonly)]
+    pub document_id: i64,
+    #[field(char, readonly, string = "Automatic action")]
+    pub automatic_action: Option<Arc<str>>,
     #[field(boolean, readonly)]
     pub is_document: bool,
     #[field(char, readonly)]
@@ -179,10 +202,12 @@ pub struct ApprovalRequestStage {
     pub position: i32,
     #[field(char, readonly)]
     pub name: Option<Arc<str>>,
-    #[field(selection, selection=[("waiting","Waiting"),("pending","Pending"),("approved","Approved"),("denied","Denied"),("cancelled","Cancelled"),("expired","Expired")], readonly)]
+    #[field(selection, selection=[("waiting","Waiting"),("skipped","Skipped"),("pending","Pending"),("approved","Approved"),("denied","Denied"),("cancelled","Cancelled"),("expired","Expired")], readonly)]
     pub state: Option<Arc<str>>,
     #[field(char, readonly)]
     pub decider_name: Option<Arc<str>>,
+    #[field(char, readonly)]
+    pub approvers: Option<Arc<str>>,
     #[field(datetime, readonly)]
     pub decided_at: Option<DateTime>,
 }

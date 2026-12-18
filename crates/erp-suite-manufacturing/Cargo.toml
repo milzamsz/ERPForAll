@@ -9,6 +9,7 @@ publish = false
 [dev-dependencies]
 erp-addon-account.workspace = true
 erp-addon-analytic.workspace = true
+erp-addon-approvals.workspace = true
 erp-addon-barcodes.workspace = true
 erp-addon-barcodes_gs1_nomenclature.workspace = true
 erp-addon-base.workspace = true
@@ -32,6 +33,7 @@ erp-addon-sales_team.workspace = true
 erp-addon-stock.workspace = true
 erp-addon-stock_account.workspace = true
 erp-addon-stock_barcode.workspace = true
+erp-addon-stock_landed_costs.workspace = true
 erp-addon-uom.workspace = true
 erp-addon-valuation.workspace = true
 erp-addon-web = { workspace = true, features = ["test-support"] }

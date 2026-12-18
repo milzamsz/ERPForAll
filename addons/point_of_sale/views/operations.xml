@@ -194,7 +194,9 @@
           <button name="action_promotion_usage" string="Promotions" type="object" groups="point_of_sale.group_manager" invisible="state != 'paid'"/>
           <button name="action_member_entries" string="Member transactions" type="object" invisible="not member_id"/>
           <button name="action_return_wizard" type="object" string="Return items" invisible="state != 'paid'" groups="point_of_sale.group_returns" />
-          <button name="action_review_wizard" type="object" string="Accept late receipt" invisible="state != 'review'" groups="point_of_sale.group_manager" />
+          <button name="action_review_wizard" type="object" string="Accept late receipt" invisible="state != 'review' or late_review == 'declined'" groups="point_of_sale.group_manager" />
+          <button name="action_resubmit_late" type="object" string="Resubmit for review" invisible="late_review != 'declined'" />
+          <button name="action_approval_history" type="object" string="Approval history" invisible="not approval_visible" />
           <field name="state" widget="statusbar" readonly="1" />
         </header>
         <sheet>
@@ -205,6 +207,8 @@
           </div>
           <group>
             <group string="Receipt">
+              <field name="approval_visible" invisible="1" />
+              <field name="late_review" invisible="not late_review" />
               <field name="business_date" />
               <field name="session_id" />
               <field name="partner_id" />

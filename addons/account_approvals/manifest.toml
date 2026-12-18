@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Accounting Approvals"
+summary = "Review journal postings and budget amendments in the shared inbox"
+category = "Accounting"
+author = "ERPForAll"
+license = "MIT OR Apache-2.0"
+version = "1.1.0"
+exact_only = true
+depends = ["base", "account", "approvals"]
+data = ["views/posting.xml"]

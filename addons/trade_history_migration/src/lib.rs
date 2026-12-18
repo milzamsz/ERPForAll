@@ -319,6 +319,21 @@ async fn manual_receipts(
     Ok(result)
 }
 
+// The order alias is already locked by the caller. An imported identity or
+// a second export would make this existing service draft ambiguous.
+async fn require_single_purchase_alias(tx: &mut Transaction, order_id: i64) -> Result<()> {
+    let aliases = tx.query(
+        "SELECT id FROM ir_model_data WHERE model='purchase.order' AND res_id=$1 LIMIT 2 FOR SHARE",
+        &[&order_id],
+    ).await?;
+    if aliases.len() != 1 {
+        return Err(Error::validation(
+            "An exported service purchase must have a single external identity.",
+        ));
+    }
+    Ok(())
+}
+
 async fn restore(
     tx: &mut Transaction,
     receipts: &Records,
@@ -365,14 +380,17 @@ async fn restore(
     let key = text(data, "external_id")?;
     let digest = text(data, "digest")?;
     let open_purchase = model == "purchase.order" && matches!(source_state, "draft" | "cancel");
-    let exported_service_sale =
-        route == Route::Service && model == "sale.order" && source_state == "done";
+    let exported_service = route == Route::Service
+        && matches!(
+            (model, source_state),
+            ("sale.order", "done") | ("purchase.order", "purchase")
+        );
     let (namespace, alias) = key
         .split_once('.')
         .filter(|(ns, name)| {
             !name.is_empty()
                 && (*ns == "__import__"
-                    || ((open_purchase || exported_service_sale) && *ns == "__export__"))
+                    || ((open_purchase || exported_service) && *ns == "__export__"))
         })
         .ok_or_else(|| {
             Error::validation("This historical order requires an eligible external ID.")
@@ -404,7 +422,7 @@ async fn restore(
     }
     let binding = tx
         .query(
-            "SELECT 1 FROM ir_model_data WHERE module=$1 AND name=$2 AND model=$3 AND res_id=$4",
+            "SELECT 1 FROM ir_model_data WHERE module=$1 AND name=$2 AND model=$3 AND res_id=$4 FOR SHARE",
             &[&namespace, &alias, &model, &id],
         )
         .await?;
@@ -416,6 +434,11 @@ async fn restore(
     let order = env.records(model)?.browse([id])?;
     order.check_access(tx, Operation::Write).await?;
     order.lock_for_update(tx, route == Route::Service).await?;
+    let exported_purchase =
+        exported_service && model == "purchase.order" && namespace == "__export__";
+    if exported_purchase {
+        require_single_purchase_alias(tx, id).await?;
+    }
     let total = Decimal::from_str(text(data, "amount_total")?)
         .map_err(|_| Error::validation("Historical order total must be a decimal."))?;
     for (field, expected) in [
@@ -536,6 +559,18 @@ async fn restore(
             }
         }
         return receipt.ensure_one()?.int();
+    }
+    // An existing local review must never be replaced by imported approval evidence.
+    if exported_purchase
+        && (order.cell(tx, "date_approve").await? != Cell::Null
+            || !tx.query(
+                "SELECT 1 FROM ir_approval_request WHERE target_model=$1 AND document_id=$2 LIMIT 1",
+                &[&model, &id],
+            ).await?.is_empty())
+    {
+        return Err(Error::validation(
+            "The staged purchase already has a local approval history.",
+        ));
     }
     let expected_staging_state = if model == "purchase.order" && source_state == "cancel" {
         "cancel"

@@ -284,7 +284,8 @@ post-upgrade backfill includes archived products. Stock snapshot registration
 continues independently. A catalog unit replacement does not alter a protected
 unit's factor or parent; changing those properties still follows ADR 0116.
 
-The native `_is_uom_feature_enabled` extension on `res.groups` reads the designated
-superuser's effective `uom.group_uom` membership. It does not grant permissions or
-add automatic membership. See the product guide's packaging section for the native
+The native `_is_uom_feature_enabled` extension on `res.groups` checks whether the
+internal user group implies `uom.group_uom` through the **Multiple measurement units**
+setting. Existing installations that assign the feature to the designated system
+user also retain it. The feature grants no additional permissions. See the product guide's packaging section for the native
 availability methods, conditional warning and context-dependent barcode relation.

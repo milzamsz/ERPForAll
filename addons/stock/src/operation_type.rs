@@ -6,6 +6,15 @@ use erp_sdk::prelude::*;
 use erp_sdk::{Operation, ValueMap};
 use std::collections::{BTreeMap, BTreeSet};
 
+erp_sdk::sequence_documents!(
+    "stock",
+    ("stock.scrap", "stock.scrap", "name"),
+    ("stock.package", "stock.package", "name"),
+    ("stock.picking.batch", "stock.picking.batch", "name"),
+    ("stock.orderpoint", "stock.warehouse.orderpoint", "name"),
+    ("", "stock.picking", "name"),
+);
+
 async fn authorize(
     records: &Records,
     tx: &mut Transaction,

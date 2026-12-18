@@ -2,6 +2,8 @@
 //! Installed plan, forecast grid data and procurement lifecycle through ordinary model actions.
 #![allow(clippy::unwrap_used, reason = "disposable database fixture assertions")]
 mod common;
+#[path = "planning/reviews.rs"]
+mod reviews;
 use common::{ensure_admin, installed, policy_orm, run, xid};
 use erp_fields::{Cell, Date, DateTime, Value};
 use erp_orm::{RawVals, Records, SUPERUSER_ID, Transaction, UserId};
@@ -20,167 +22,224 @@ async fn action(records: &Records, tx: &mut Transaction, name: &'static str) -> 
 
 #[test]
 fn forecasts_become_one_traceable_purchase_and_are_covered_on_the_next_run() {
-    run(|| async {
-        let (db, initial) = installed(&["mrp_planning"], false).await;
-        let mut setup = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
-            .await
-            .unwrap();
-        let company = xid(&mut setup, "base", "main_company").await;
-        let admin = ensure_admin(&mut setup, company).await;
-        let warehouse = setup
-            .query(
-                "SELECT id FROM stock_warehouse WHERE company_id=$1 AND active ORDER BY id LIMIT 1",
-                &[&company],
-            )
-            .await
-            .unwrap()[0]
-            .get::<_, i64>(0);
-        let product = create(
-            &mut setup,
-            "product.product",
-            RawVals::new()
-                .set_cell("name", Cell::Str("Plan test material".into()))
-                .set_cell("type", Cell::Str("consu".into()))
-                .set_cell("is_storable", Cell::Bool(true)),
+    run(|| forecast_to_order(false));
+}
+
+#[test]
+fn reviewed_supply_replaces_the_old_request_and_creates_one_purchase() {
+    run(|| forecast_to_order(true));
+}
+
+async fn forecast_to_order(review: bool) {
+    let modules: &[&str] = if review {
+        &["mrp_planning", "approvals"]
+    } else {
+        &["mrp_planning"]
+    };
+    let (db, initial) = installed(modules, false).await;
+    let mut setup = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let company = xid(&mut setup, "base", "main_company").await;
+    let admin = ensure_admin(&mut setup, company).await;
+    let reviewer = if review {
+        let group = xid(&mut setup, "base", "group_system").await;
+        let id = reviews::staff(&mut setup, company, group, "supply-reviewer").await;
+        reviews::enable(&mut setup, company, "approvals.supply_proposals").await;
+        id
+    } else {
+        admin
+    };
+    let warehouse = setup
+        .query(
+            "SELECT id FROM stock_warehouse WHERE company_id=$1 AND active ORDER BY id LIMIT 1",
+            &[&company],
         )
         .await
-        .int()
-        .unwrap();
-        let vendor = create(
-            &mut setup,
-            "res.partner",
-            RawVals::new().set_cell("name", Cell::Str("Plan vendor".into())),
-        )
-        .await
-        .int()
-        .unwrap();
-        setup.commit().await.unwrap();
-        let orm = policy_orm(&db, &initial).await;
-        let mut tx = orm.begin(UserId::new(admin).unwrap()).await.unwrap();
-        let monday = tx.query(
+        .unwrap()[0]
+        .get::<_, i64>(0);
+    let product = create(
+        &mut setup,
+        "product.product",
+        RawVals::new()
+            .set_cell("name", Cell::Str("Plan test material".into()))
+            .set_cell("type", Cell::Str("consu".into()))
+            .set_cell("is_storable", Cell::Bool(true)),
+    )
+    .await
+    .int()
+    .unwrap();
+    let vendor = create(
+        &mut setup,
+        "res.partner",
+        RawVals::new().set_cell("name", Cell::Str("Plan vendor".into())),
+    )
+    .await
+    .int()
+    .unwrap();
+    setup.commit().await.unwrap();
+    let orm = policy_orm(&db, &initial).await;
+    let mut tx = orm.begin(UserId::new(admin).unwrap()).await.unwrap();
+    let monday = tx.query(
             "SELECT date_trunc('week', CURRENT_TIMESTAMP AT TIME ZONE tz)::date + 14 FROM res_company WHERE id=$1",
             &[&company],
         ).await.unwrap()[0].get::<_,Date>(0);
-        let through = Date::from_days(monday.days() + 12 * 7 - 1);
-        let plan = create(
-            &mut tx,
-            "mrp.plan",
-            RawVals::new()
-                .set_cell("name", Cell::Str("January planning".into()))
-                .set_cell("warehouse_id", Cell::Id(warehouse))
-                .set_cell("date_from", Cell::Date(monday))
-                .set_cell("date_to", Cell::Date(through)),
-        )
-        .await;
-        let _rule = create(
-            &mut tx,
-            "mrp.supply.rule",
-            RawVals::new()
-                .set_cell("warehouse_id", Cell::Id(warehouse))
-                .set_cell("product_id", Cell::Id(product))
-                .set_cell("sourcing", Cell::Str("buy".into()))
-                .set_cell("vendor_id", Cell::Id(vendor))
-                .set_cell("lead_days", Cell::Int(3))
-                .set_cell("lot_multiple", Cell::Decimal(5.into())),
-        )
-        .await;
-        for _ in 0..2 {
-            action(&plan, &mut tx, "action_prepare_forecast").await;
-        }
-        let buckets=tx.query("SELECT id,period_start FROM mrp_forecast WHERE warehouse_id=$1 AND product_id=$2 ORDER BY period_start",&[&warehouse,&product]).await.unwrap();
-        assert_eq!(buckets.len(), 12);
-        assert_eq!(buckets[0].get::<_, Date>(1), monday);
-        let first = buckets[0].get::<_, i64>(0);
-        tx.env()
-            .records("mrp.forecast")
-            .unwrap()
-            .browse([first])
-            .unwrap()
-            .write(
-                &mut tx,
-                RawVals::new().set_cell("quantity", Cell::Decimal(7.into())),
-            )
-            .await
-            .unwrap();
+    let through = Date::from_days(monday.days() + 12 * 7 - 1);
+    let plan = create(
+        &mut tx,
+        "mrp.plan",
+        RawVals::new()
+            .set_cell("name", Cell::Str("January planning".into()))
+            .set_cell("warehouse_id", Cell::Id(warehouse))
+            .set_cell("date_from", Cell::Date(monday))
+            .set_cell("date_to", Cell::Date(through)),
+    )
+    .await;
+    let _rule = create(
+        &mut tx,
+        "mrp.supply.rule",
+        RawVals::new()
+            .set_cell("warehouse_id", Cell::Id(warehouse))
+            .set_cell("product_id", Cell::Id(product))
+            .set_cell("sourcing", Cell::Str("buy".into()))
+            .set_cell("vendor_id", Cell::Id(vendor))
+            .set_cell("lead_days", Cell::Int(3))
+            .set_cell("lot_multiple", Cell::Decimal(5.into())),
+    )
+    .await;
+    for _ in 0..2 {
         action(&plan, &mut tx, "action_prepare_forecast").await;
+    }
+    let buckets=tx.query("SELECT id,period_start FROM mrp_forecast WHERE warehouse_id=$1 AND product_id=$2 ORDER BY period_start",&[&warehouse,&product]).await.unwrap();
+    assert_eq!(buckets.len(), 12);
+    assert_eq!(buckets[0].get::<_, Date>(1), monday);
+    let first = buckets[0].get::<_, i64>(0);
+    tx.env()
+        .records("mrp.forecast")
+        .unwrap()
+        .browse([first])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("quantity", Cell::Decimal(7.into())),
+        )
+        .await
+        .unwrap();
+    action(&plan, &mut tx, "action_prepare_forecast").await;
+    assert_eq!(
+        tx.query("SELECT quantity FROM mrp_forecast WHERE id=$1", &[&first])
+            .await
+            .unwrap()[0]
+            .get::<_, erp_fields::Decimal>(0),
+        7.into()
+    );
+    action(&plan, &mut tx, "action_plan").await;
+    let weekly = tx
+        .env()
+        .records("mrp.forecast")
+        .unwrap()
+        .browse([first, buckets[1].get::<_, i64>(0)])
+        .unwrap();
+    assert_eq!(
+        weekly.cells(&mut tx, "projection_available").await.unwrap(),
+        vec![Cell::Bool(true); 2]
+    );
+    for (field, expected) in [
+        ("opening_qty", [0, -7]),
+        ("demand_qty", [7, 0]),
+        ("replenishment_qty", [0, 0]),
+        ("proposed_supply_qty", [10, 0]),
+        ("projected_qty", [-7, -7]),
+    ] {
         assert_eq!(
-            tx.query("SELECT quantity FROM mrp_forecast WHERE id=$1", &[&first])
+            weekly.cells(&mut tx, field).await.unwrap(),
+            expected.map(|q| Cell::Decimal(q.into()))
+        );
+    }
+    let id = plan.int().unwrap();
+    if review {
+        action(&plan, &mut tx, "action_plan").await;
+        assert_eq!(tx.query("SELECT state FROM ir_approval_request WHERE target_model='mrp.supply.proposal' ORDER BY id", &[]).await.unwrap().iter().map(|row|row.get::<_,String>(0)).collect::<Vec<_>>(),["cancelled","pending"]);
+    }
+    let proposals = tx
+        .query(
+            "SELECT id,quantity,source_record,start_date FROM mrp_supply_proposal WHERE plan_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].get::<_, erp_fields::Decimal>(1), 10.into());
+    assert_eq!(proposals[0].get::<_, i64>(2), first);
+    assert_eq!(
+        proposals[0].get::<_, Date>(3),
+        Date::from_days(monday.days() - 3)
+    );
+    let pr = tx
+        .env()
+        .records("mrp.supply.proposal")
+        .unwrap()
+        .browse([proposals[0].get::<_, i64>(0)])
+        .unwrap();
+    assert!(pr.related(&mut tx, "purchase_id").await.unwrap().is_empty());
+    if review {
+        assert!(
+            pr.call::<_, Value>(&mut tx, "action_approve", ())
                 .await
-                .unwrap()[0]
-                .get::<_, erp_fields::Decimal>(0),
-            7.into()
+                .is_err()
         );
-        action(&plan, &mut tx, "action_plan").await;
-        let weekly = tx
-            .env()
-            .records("mrp.forecast")
-            .unwrap()
-            .browse([first, buckets[1].get::<_, i64>(0)])
-            .unwrap();
+    }
+    let weeks = weekly.ids().to_vec();
+    let proposal = pr.int().unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = orm.begin(UserId::new(reviewer).unwrap()).await.unwrap();
+    let pr = tx
+        .env()
+        .records("mrp.supply.proposal")
+        .unwrap()
+        .browse([proposal])
+        .unwrap();
+    let plan = tx.env().records("mrp.plan").unwrap().browse([id]).unwrap();
+    let weekly = tx
+        .env()
+        .records("mrp.forecast")
+        .unwrap()
+        .browse(weeks)
+        .unwrap();
+    let accepted = action(&pr, &mut tx, "action_approve").await;
+    if review {
+        assert_eq!(tx.query("SELECT 1 FROM ir_approval_request r JOIN ir_approval_decision d ON d.request_id=r.id WHERE r.target_model='mrp.supply.proposal' AND r.document_id=$1 AND d.reviewer_id=$2 AND d.approved",&[&proposal,&reviewer]).await.unwrap().len(),1);
+    }
+    let purchase = pr
+        .related(&mut tx, "purchase_id")
+        .await
+        .unwrap()
+        .int()
+        .unwrap();
+    assert_eq!(action(&pr, &mut tx, "action_approve").await, accepted);
+    // An approved RFQ is counted exactly once as a commitment and drops out of suggestions.
+    for (field, expected) in [
+        ("opening_qty", [0, 3]),
+        ("replenishment_qty", [10, 0]),
+        ("proposed_supply_qty", [0, 0]),
+        ("projected_qty", [3, 3]),
+    ] {
         assert_eq!(
-            weekly.cells(&mut tx, "projection_available").await.unwrap(),
-            vec![Cell::Bool(true); 2]
+            weekly.cells(&mut tx, field).await.unwrap(),
+            expected.map(|q| Cell::Decimal(q.into()))
         );
-        for (field, expected) in [
-            ("opening_qty", [0, -7]),
-            ("demand_qty", [7, 0]),
-            ("replenishment_qty", [0, 0]),
-            ("proposed_supply_qty", [10, 0]),
-            ("projected_qty", [-7, -7]),
-        ] {
-            assert_eq!(
-                weekly.cells(&mut tx, field).await.unwrap(),
-                expected.map(|q| Cell::Decimal(q.into()))
-            );
-        }
-        let id = plan.int().unwrap();
-        let proposals=tx.query("SELECT id,quantity,source_record,start_date FROM mrp_supply_proposal WHERE plan_id=$1",&[&id]).await.unwrap();
-        assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].get::<_, erp_fields::Decimal>(1), 10.into());
-        assert_eq!(proposals[0].get::<_, i64>(2), first);
-        assert_eq!(
-            proposals[0].get::<_, Date>(3),
-            Date::from_days(monday.days() - 3)
-        );
-        let pr = tx
-            .env()
-            .records("mrp.supply.proposal")
-            .unwrap()
-            .browse([proposals[0].get::<_, i64>(0)])
-            .unwrap();
-        assert!(pr.related(&mut tx, "purchase_id").await.unwrap().is_empty());
-        let accepted = action(&pr, &mut tx, "action_approve").await;
-        let purchase = pr
-            .related(&mut tx, "purchase_id")
-            .await
-            .unwrap()
-            .int()
-            .unwrap();
-        assert_eq!(action(&pr, &mut tx, "action_approve").await, accepted);
-        // An approved RFQ is counted exactly once as a commitment and drops out of suggestions.
-        for (field, expected) in [
-            ("opening_qty", [0, 3]),
-            ("replenishment_qty", [10, 0]),
-            ("proposed_supply_qty", [0, 0]),
-            ("projected_qty", [3, 3]),
-        ] {
-            assert_eq!(
-                weekly.cells(&mut tx, field).await.unwrap(),
-                expected.map(|q| Cell::Decimal(q.into()))
-            );
-        }
-        action(&plan, &mut tx, "action_plan").await;
-        let results = tx
-            .query(
-                "SELECT state,purchase_id FROM mrp_supply_proposal WHERE plan_id=$1",
-                &[&id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get::<_, &str>(0), "approved");
-        assert_eq!(results[0].get::<_, Option<i64>>(1), Some(purchase));
-    });
+    }
+    action(&plan, &mut tx, "action_plan").await;
+    let results = tx
+        .query(
+            "SELECT state,purchase_id FROM mrp_supply_proposal WHERE plan_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].get::<_, &str>(0), "approved");
+    assert_eq!(results[0].get::<_, Option<i64>>(1), Some(purchase));
 }
 
 #[test]

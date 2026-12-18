@@ -156,20 +156,63 @@ pub(crate) async fn finish_parameter_edit(
     if changes.is_empty() {
         return Ok(());
     }
-    let next = edit
-        .revision
+    let env = tx.env();
+    record_changes(tx, &env, edit.scope_id, edit.revision, &changes).await
+}
+
+/// Record a sequence configuration edit under its exact Settings scope. Counter draws
+/// never go through this path. The scope revision and audit commit with the edit.
+pub(crate) async fn record_numbering_change(
+    tx: &mut Transaction,
+    env: &Env,
+    company: Option<i64>,
+    key: String,
+    old: String,
+    new: String,
+) -> Result<()> {
+    // Provisioning new warehouses as System must not invalidate an administrator's
+    // open Settings page. A human's elevated operation-type write keeps its actor.
+    if old == new
+        || tx.is_operation_managed()
+        || (old == "null"
+            && env.principal().kind() == erp_sdk::PrincipalKind::System
+            && env.principal().actor().is_none())
+    {
+        return Ok(());
+    }
+    let identity = company.map_or_else(|| "global".to_owned(), |id| format!("company:{id}"));
+    tx.execute("INSERT INTO ir_config_setting_scope(identity,company_id,revision) VALUES ($1,$2,'0') ON CONFLICT(identity) DO NOTHING", &[&identity,&company]).await?;
+    let rows = tx
+        .query(
+            "SELECT id::int8, revision FROM ir_config_setting_scope WHERE identity=$1 FOR UPDATE",
+            &[&identity],
+        )
+        .await?;
+    let row = rows.first().ok_or_else(corrupt)?;
+    let id = row.try_get(0).map_err(|_| corrupt())?;
+    let current: String = row.try_get(1).map_err(|_| corrupt())?;
+    record_changes(tx, env, id, revision(&current)?, &[(key, old, new)]).await
+}
+
+async fn record_changes(
+    tx: &mut Transaction,
+    env: &Env,
+    scope_id: i64,
+    current: u64,
+    changes: &[(String, String, String)],
+) -> Result<()> {
+    let next = current
         .checked_add(1)
         .ok_or_else(|| Error::validation("Settings revision exhausted."))?
         .to_string();
-    let env = tx.env();
-    let actor = audit_actor(&env)?;
+    let actor = audit_actor(env)?;
     let subject = env.uid().to_string();
-    for (key, old, new) in &changes {
-        tx.execute("INSERT INTO ir_config_setting_audit(scope_id,actor,subject_uid,setting_key,old_value,new_value,revision,create_date) VALUES ($1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP AT TIME ZONE 'UTC')", &[&edit.scope_id,&actor,&subject,key,old,new,&next]).await?;
+    for (key, old, new) in changes {
+        tx.execute("INSERT INTO ir_config_setting_audit(scope_id,actor,subject_uid,setting_key,old_value,new_value,revision,create_date) VALUES ($1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP AT TIME ZONE 'UTC')", &[&scope_id,&actor,&subject,key,old,new,&next]).await?;
     }
     tx.execute(
         "UPDATE ir_config_setting_scope SET revision=$2 WHERE id=$1",
-        &[&edit.scope_id, &next],
+        &[&scope_id, &next],
     )
     .await?;
     tx.invalidate_ormcache("declared_settings");

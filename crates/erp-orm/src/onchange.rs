@@ -2392,22 +2392,28 @@ async fn x2many_commands(
         }
         None => Vec::new(),
     };
-    let previous_by_id: FxHashMap<RecId, &Snapshot> = previous.iter().copied().collect();
-    let current_ids: FxHashSet<RecId> = current.rec_ids().iter().copied().collect();
+    // A compute can return a stored row where the form held its draft mirror.
+    // Compare by database identity while still diffing the actual in-memory values.
+    let identity = |id: RecId| id.origin().map_or(id, RecId::real);
+    let previous_by_id: FxHashMap<RecId, &Snapshot> = previous
+        .iter()
+        .map(|&(id, snapshot)| (identity(id), snapshot))
+        .collect();
+    let current_ids: FxHashSet<RecId> = current.rec_ids().iter().copied().map(identity).collect();
     let mut commands = Vec::new();
     for (id, _) in &previous {
-        if !current_ids.contains(id) {
+        if !current_ids.contains(&identity(*id)) {
             let code = if one2many { 2 } else { 3 };
             commands.push(command(code, line_key(level.refs, *id), Value::Int(0)));
         }
     }
-    // lines whose origin's stored values are sent with a LINK, read together; a line without
-    // origin has no stored values to send (it is created, not linked)
+    // Read stored values for LINK commands together. Only drafts without an origin need CREATE.
     let linked: Vec<RecId> = current
         .rec_ids()
         .iter()
-        .filter(|id| !previous_by_id.contains_key(*id))
-        .filter_map(|id| id.origin().map(RecId::real))
+        .copied()
+        .map(identity)
+        .filter(|id| id.as_real().is_some() && !previous_by_id.contains_key(id))
         .collect();
     // The stored lines of every line of the level share one prefetch set: the origins of all the
     // lines `current` is prefetched with (the same field of every sibling record), so that the
@@ -2422,7 +2428,9 @@ async fn x2many_commands(
             current
                 .prefetch_ids()
                 .iter()
-                .filter_map(|id| id.origin().map(RecId::real))
+                .copied()
+                .map(identity)
+                .filter(|id| id.as_real().is_some())
                 .filter(|o| seen.insert(*o)),
         );
         Arc::from(all)
@@ -2450,7 +2458,7 @@ async fn x2many_commands(
     for line in current.iter() {
         work.visit(record.model_name(), name)?;
         let id = single_id(&line)?;
-        if let Some(snapshot) = previous_by_id.get(&id).copied() {
+        if let Some(snapshot) = previous_by_id.get(&identity(id)).copied() {
             let line_diff = diff(tx, &line, sub, Some(snapshot), below, work).await?;
             if !line_diff.is_empty() {
                 commands.push(command(
@@ -2459,7 +2467,7 @@ async fn x2many_commands(
                     Value::Map(Arc::new(line_diff)),
                 ));
             }
-        } else if let Some(origin) = id.origin() {
+        } else if let Some(origin) = identity(id).as_real() {
             let base = base_rows
                 .get(&origin.get())
                 .cloned()

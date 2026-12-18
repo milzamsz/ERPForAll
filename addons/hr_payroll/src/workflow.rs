@@ -868,6 +868,54 @@ async fn persist(
 
 #[methods(Run, addon = "hr_payroll")]
 impl Run {
+    #[compute(depends=["state"],depends_context=["uid","allowed_company_ids"])]
+    async fn _approval_visible(
+        this: &RecordSet<Run>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Run>,
+    ) -> Result<()> {
+        let source = this.as_records();
+        let visible: Vec<i64> = if this.env().registry().model("approval.workflow").is_some() {
+            this.env()
+                .records("approval.request.view")?
+                .call(
+                    tx,
+                    "_native_visible",
+                    (source.model_name().to_owned(), source.ids()),
+                )
+                .await?
+        } else {
+            Vec::new()
+        };
+        for (i, id) in source.rec_ids().iter().enumerate() {
+            out.set(
+                i,
+                Run::APPROVAL_VISIBLE,
+                visible.binary_search(&id.get()).is_ok(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[method]
+    #[rpc(effect=read)]
+    async fn action_approval_history(this: &RecordSet<Run>, tx: &mut Transaction) -> Result<Value> {
+        let source = this.as_records();
+        if this.env().registry().model("approval.workflow").is_none() {
+            return Err(Error::validation(
+                "Enable shared reviews before opening approval history.",
+            ));
+        }
+        this.env()
+            .records("approval.request.view")?
+            .call(
+                tx,
+                "_native_open",
+                (source.model_name().to_owned(), source.int()?),
+            )
+            .await
+    }
+
     /// Localizations can enrich each row with immutable inputs once for this structure.
     #[method]
     async fn _prepare_payroll_rule_rows(
@@ -969,38 +1017,86 @@ impl Run {
             .ok_or_else(|| Error::invariant("Payroll batch not found."))?;
         let mut pay = load_contracts(tx, run, &header).await?;
         calculate(tx, run, &header, &mut pay).await?;
-        tx.extension::<Workflow>().0 = true;
-        let result = persist(tx, run, &header, pay).await;
-        tx.extension::<Workflow>().0 = false;
-        result?;
-        transition(tx, run, "computed").await
+        tx.savepoint(async |tx| {
+            tx.extension::<Workflow>().0 = true;
+            let result = persist(tx, run, &header, pay).await;
+            tx.extension::<Workflow>().0 = false;
+            result?;
+            transition(tx, run, "computed").await?;
+            if this.env().registry().model("approval.workflow").is_some() {
+                let id = run.int()?;
+                let _: bool = this
+                    .env()
+                    .records("approval.request.view")?
+                    .call(
+                        tx,
+                        "_native_submit",
+                        (
+                            run.model_name().to_owned(),
+                            id,
+                            format!("Payroll batch #{id}"),
+                            "hr_payroll.group_payroll_manager".to_owned(),
+                            0_i64,
+                        ),
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
     }
     #[method]
     #[rpc(effect=write)]
     async fn action_reset(this: &RecordSet<Run>, tx: &mut Transaction) -> Result<()> {
-        let run = this.as_records();
-        require_role(tx, this.env(), "hr_payroll.group_payroll_user").await?;
-        locked(tx, run).await?;
-        match state(tx, run).await?.as_ref() {
-            "draft" => return Ok(()),
-            "computed" => {}
-            _ => {
-                return Err(Error::validation(
-                    "Approved payroll is immutable. Use an adjustment batch.",
-                ));
-            }
-        }
-        let slips = run.related(tx, "slip_ids").await?;
-        let elevated = slips.with_env(this.env().without_default_overrides().sudo(true));
-        tx.extension::<Workflow>().0 = true;
-        let result = elevated.unlink(tx).await;
-        tx.extension::<Workflow>().0 = false;
-        result?;
-        transition(tx, run, "draft").await
+        tx.savepoint(async |tx| reset_batch(this.as_records(), tx, true).await)
+            .await
     }
     #[method]
     #[rpc(effect=write)]
     async fn action_approve(this: &RecordSet<Run>, tx: &mut Transaction) -> Result<()> {
+        let run = this.as_records();
+        require_role(tx, this.env(), "hr_payroll.group_payroll_manager").await?;
+        if this.env().registry().model("approval.workflow").is_some()
+            && this
+                .env()
+                .records("approval.request.view")?
+                .call::<_, bool>(
+                    tx,
+                    "_native_decide",
+                    (run.model_name().to_owned(), run.int()?, true, String::new()),
+                )
+                .await?
+        {
+            return Ok(());
+        }
+        run.call(tx, "_approve_computed", ()).await
+    }
+    #[method]
+    async fn _approval_apply(
+        this: &RecordSet<Run>,
+        tx: &mut Transaction,
+        step: i64,
+        approve: bool,
+        _reason: String,
+    ) -> Result<()> {
+        if step != 1 {
+            return Err(Error::validation("Invalid payroll review stage."));
+        }
+        let run = this.as_records();
+        require_role(tx, this.env(), "hr_payroll.group_payroll_manager").await?;
+        locked(tx, run).await?;
+        if state(tx, run).await?.as_ref() != "computed" {
+            return Err(Error::validation("Compute payroll before review."));
+        }
+        if approve {
+            run.call(tx, "_approve_computed", ()).await
+        } else {
+            reset_batch(run, tx, false).await
+        }
+    }
+    // Both the inbox and the batch form use this transition and all localization hooks.
+    #[method]
+    async fn _approve_computed(this: &RecordSet<Run>, tx: &mut Transaction) -> Result<()> {
         let run = this.as_records();
         require_role(tx, this.env(), "hr_payroll.group_payroll_manager").await?;
         locked(tx, run).await?;
@@ -1123,3 +1219,39 @@ macro_rules! protect_results {
 }
 protect_results!(Slip);
 protect_results!(Line);
+
+async fn reset_batch(run: &Records, tx: &mut Transaction, withdraw: bool) -> Result<()> {
+    require_role(tx, run.env(), "hr_payroll.group_payroll_user").await?;
+    locked(tx, run).await?;
+    match state(tx, run).await?.as_ref() {
+        "draft" => return Ok(()),
+        "computed" => {}
+        _ => {
+            return Err(Error::validation(
+                "Approved payroll is immutable. Use an adjustment batch.",
+            ));
+        }
+    }
+    if withdraw && run.env().registry().model("approval.workflow").is_some() {
+        let _: bool = run
+            .env()
+            .records("approval.request.view")?
+            .call(
+                tx,
+                "_native_cancel",
+                (
+                    run.model_name().to_owned(),
+                    run.int()?,
+                    "Payroll returned to draft".to_owned(),
+                ),
+            )
+            .await?;
+    }
+    let slips = run.related(tx, "slip_ids").await?;
+    let elevated = slips.with_env(run.env().without_default_overrides().sudo(true));
+    tx.extension::<Workflow>().0 = true;
+    let result = elevated.unlink(tx).await;
+    tx.extension::<Workflow>().0 = false;
+    result?;
+    transition(tx, run, "draft").await
+}

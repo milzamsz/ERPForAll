@@ -1,6 +1,6 @@
 # ERPForAll addon catalog
 
-Use the [setup wizard](../docs/install.md#guided-setup-and-database-manager) to select applications, or pass technical IDs to the [Docker installer](../docs/docker-image.md#choose-the-initial-apps). Select an ID below to inspect its manifest. The catalog covers the 103 addons in this checkout. An installed database usually contains a subset.
+Use the [setup wizard](../docs/install.md#guided-setup-and-database-manager) to select applications, or pass technical IDs to the [Docker installer](../docs/docker-image.md#choose-the-initial-apps). Select an ID below to inspect its manifest. The catalog covers the 106 addons in this checkout. An installed database usually contains a subset.
 
 - **Setup** lists the labels available in Advanced mode. Contacts is always included. A dash means there is no individual checkbox.
 - **Auto** in the last column marks a manifest with `auto_install = true`. The module loader can add it when the dependencies are present. Other addons can also arrive as dependencies of selected apps.
@@ -87,6 +87,7 @@ For example, choose **CRM** and **Period Grid** to compare sales quotas. With bo
 | --- | --- | --- | --- | --- |
 | Accounting | [`account`](account/manifest.toml) | — | `web`, `product`, `analytic` | — |
 | Accounting Reports | [`account_reporting`](account_reporting/manifest.toml) | Accounting & Reports | `account`, `analytic`, `reporting` | — |
+| [Shareholders & Dividends](account_dividend/README.md) | [`account_dividend`](account_dividend/manifest.toml) | — | `account`, `reporting`, `web` | — |
 | Deferral Scheduler | [`account_deferral_scheduler`](account_deferral_scheduler/manifest.toml) | — | `account` | — |
 | Customer and Vendor Maps | [`account_map`](account_map/manifest.toml) | — | `account`, `web_map` | Yes |
 | Analytic Accounting | [`analytic`](analytic/manifest.toml) | — | — | — |
@@ -148,6 +149,8 @@ For example, choose **CRM** and **Period Grid** to compare sales quotas. With bo
 | --- | --- | --- | --- | --- |
 | Base | [`base`](base/manifest.toml) | — | — | Yes |
 | Web | [`web`](web/manifest.toml) | — | — | Yes |
+| Report Designer | [`report_designer`](report_designer/manifest.toml) | — | `web` | — |
+| View Editor | [`view_editor`](view_editor/manifest.toml) | — | `web` | — |
 | Contacts | [`contacts`](contacts/manifest.toml) | Contacts | `web` | — |
 | AI Assistant | [`ai_base`](ai_base/manifest.toml) | AI Assistant | — | — |
 | Contact Map | [`web_map`](web_map/manifest.toml) | Map | `web`, `contacts` | — |

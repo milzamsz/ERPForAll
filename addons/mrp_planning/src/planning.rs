@@ -45,7 +45,7 @@ const MISSING_WEEKS: &str = "SELECT r.product_id,w.day::date AS day FROM mrp_sup
             ORDER BY r.product_id,w.day";
 
 const INSERT_PROPOSAL: &str = "INSERT INTO mrp_supply_proposal(plan_id,company_id,product_id,need_date,start_date,quantity,sourcing,source,source_model,source_record,bom_id,vendor_id,state,create_uid,write_uid,create_date,write_date)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'proposed',$13,$13,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC')";
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'proposed',$13,$13,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC') RETURNING id";
 
 const CURRENT_PROPOSAL: &str =
     "SELECT pr.product_id,pr.need_date,pr.start_date,pr.quantity,pr.bom_id,pr.vendor_id,pr.state,
@@ -582,6 +582,16 @@ impl MrpPlan {
         let s = scope(this.env(), tx, id).await?;
         let env = scoped(this.env(), s.company)?;
         let suggestions = inputs(&env, tx, &s, None).await?.proposals()?;
+        let reviews=inbox(&env)?;
+        if let Some(inbox)=&reviews {
+            let pending=tx.query("SELECT p.id FROM mrp_supply_proposal p JOIN ir_approval_request r
+                ON r.target_model='mrp.supply.proposal' AND r.document_id=p.id
+                WHERE p.plan_id=$1 AND p.state='proposed' AND r.state='pending' ORDER BY p.id FOR UPDATE OF p",&[&id]).await?;
+            for row in pending {
+                let old:i64=row.try_get(0).map_err(decode)?;
+                inbox.call::<_,bool>(tx,"_native_cancel",("mrp.supply.proposal".to_owned(),old,"Plan recalculated".to_owned())).await?;
+            }
+        }
         let old=tx.query("DELETE FROM mrp_supply_proposal WHERE plan_id=$1 AND state='proposed' RETURNING id",&[&id]).await?;
         if !old.is_empty() {
             tx.invalidate_model("mrp.supply.proposal", None).await?;
@@ -590,8 +600,13 @@ impl MrpPlan {
         // above. Only this solver creates them; the actual PO/MO uses the planner's normal ACL.
         for pr in suggestions {
             let typ = if pr.bom.is_some() { "make" } else { "buy" };
-            tx.execute(INSERT_PROPOSAL,
+            let proposal=tx.query(INSERT_PROPOSAL,
                 &[&id,&s.company,&pr.product,&Date::from_days(pr.day),&Date::from_days(pr.start),&pr.qty,&typ,&pr.origin.path,&pr.origin.model,&pr.origin.record,&pr.bom,&pr.vendor,&env.uid()]).await?;
+            if let Some(inbox)=&reviews {
+                let proposal_id:i64=proposal[0].try_get(0).map_err(decode)?;
+                let title=format!("Supply proposal #{proposal_id} · {typ} {} of product #{}",pr.qty,pr.product);
+                inbox.call::<_,bool>(tx,"_native_submit",("mrp.supply.proposal".to_owned(),proposal_id,title,"mrp.group_mrp_planner".to_owned(),0_i64)).await?;
+            }
         }
         tx.invalidate_model("mrp.supply.proposal", None).await?;
         crate::projection::invalidate(tx).await?;
@@ -639,7 +654,93 @@ impl MrpSupplyProposal {
         this: &RecordSet<MrpSupplyProposal>,
         tx: &mut Transaction,
     ) -> Result<Value> {
-        tx.savepoint(async move |tx| {
+        let id = planner(this.as_records(), tx).await?;
+        if let Some(inbox) = inbox(this.env())? {
+            inbox
+                .call::<_, bool>(
+                    tx,
+                    "_native_decide",
+                    ("mrp.supply.proposal".to_owned(), id, true, String::new()),
+                )
+                .await?;
+            // A successful callback already linked the supply. The native retry path
+            // returns that exact document and never runs a second procurement.
+        }
+        accept_proposal(this, tx).await
+    }
+
+    #[method]
+    async fn _approval_apply(
+        this: &RecordSet<MrpSupplyProposal>,
+        tx: &mut Transaction,
+        stage: i64,
+        approve: bool,
+        _reason: String,
+    ) -> Result<()> {
+        planner(this.as_records(), tx).await?;
+        if stage != 1 {
+            return Err(Error::validation("Invalid supply review stage."));
+        }
+        if approve {
+            accept_proposal(this, tx).await?;
+        }
+        Ok(())
+    }
+
+    #[method]
+    #[rpc(effect=read)]
+    async fn action_open_review(
+        this: &RecordSet<MrpSupplyProposal>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let id = planner(this.as_records(), tx).await?;
+        inbox(this.env())?
+            .ok_or_else(|| Error::validation("Enable document approvals first."))?
+            .call(tx, "_native_open", ("mrp.supply.proposal".to_owned(), id))
+            .await
+    }
+
+    #[compute(depends=["state"],depends_context=["uid","allowed_company_ids"])]
+    async fn _approval_visible(
+        this: &RecordSet<MrpSupplyProposal>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, MrpSupplyProposal>,
+    ) -> Result<()> {
+        let ids: Vec<i64> = match inbox(this.env())? {
+            Some(review) => {
+                review
+                    .call(
+                        tx,
+                        "_native_visible",
+                        ("mrp.supply.proposal".to_owned(), this.as_records().ids()),
+                    )
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        for (i, id) in this.as_records().rec_ids().iter().enumerate() {
+            out.set(
+                i,
+                MrpSupplyProposal::APPROVAL_VISIBLE,
+                ids.contains(&id.get()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn inbox(env: &Env) -> Result<Option<Records>> {
+    env.registry()
+        .model("approval.workflow")
+        .map(|_| env.records("approval.request.view"))
+        .transpose()
+}
+
+async fn accept_proposal(
+    this: &RecordSet<MrpSupplyProposal>,
+    tx: &mut Transaction,
+) -> Result<Value> {
+    tx.savepoint(async move |tx| {
         let id = planner(this.as_records(), tx).await?;
         let plan_id = match this.as_records().cell(tx, "plan_id").await? {
             Cell::Id(v) => v,
@@ -751,7 +852,6 @@ impl MrpSupplyProposal {
         crate::projection::invalidate(tx).await?;
         Ok(open_form("Approved Supply", model, document))
         }).await
-    }
 }
 
 #[methods(MrpSupplyProposal, addon = "mrp_planning")]

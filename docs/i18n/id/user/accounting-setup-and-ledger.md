@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "77028cfe14f3e56e6d98a732c52d8c73410af3eda57c86e045904938895ff743"
+source_hash: "05a5aba7d431f12035463cf6dcc001eb5e266ee32f4a44755d649767dd18ba37"
 models: []
 rpc: []
 spec_ids: []
@@ -49,6 +49,13 @@ Atur kaidah pencatatan harian pada **Accounting → More → Configuration**:
 * **Taxes & Tax Groups**: Definisikan pajak penjualan dan pembelian (persentase atau nominal tetap, inklusif atau eksklusif harga) beserta akun pajaknya.
 * **Fiscal Positions**: Petakan pajak dan akun domestik otomatis menjadi ekspor, bebas pajak, atau pajak khusus sesuai posisi fiskal maupun negara mitra.
 * **Payment Terms**: Atur jadwal jatuh tempo seperti *Immediate Payment*, *15 Days*, *30 Days*, *End of Following Month*, atau termin bertahap (misalnya 30% di muka dan 70% dalam 30 hari).
+
+<a id="review-tax-substitutions"></a>
+### Periksa pemetaan pajak
+
+Buka **Tax Mapping** pada posisi fiskal. Pilih **Tax Source** dan **Tax Destination** dari perusahaan yang sama. Keduanya harus sama-sama pajak penjualan atau sama-sama pajak pembelian. Untuk menerapkan pajak kedua, tambahkan baris dengan pajak sumber yang sama. Untuk menghapus pajak, gunakan satu baris saja dan kosongkan tujuannya. Periksa **Tax Mapping Summary** sebelum menggunakan posisi fiskal. **Available Taxes** menentukan pajak yang bisa dipilih untuk posisi tersebut.
+
+Pilih pelanggan atau pemasok sebelum menambahkan produk. Saat mengusulkan pajak produk, pesanan pembelian dan faktur mengikuti posisi fiskal mitra. Sistem mempertahankan pilihan pajak manual, termasuk pilihan yang sengaja dikosongkan. Jika mitra berubah, periksa kembali pajak pada baris yang sudah ada.
 
 <a id="fiscal-periods-and-locks"></a>
 ## Periode Fiskal dan Tanggal Kunci (Lock Dates)

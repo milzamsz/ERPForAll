@@ -371,7 +371,7 @@ test("a denied native menu action preserves the refusal without probing a legacy
   expect(fetch.mock.calls.some(([path]) => path.endsWith("erp_load_web_client_action"))).toBe(false);
 });
 
-test("the approval shortcut opens the authorized review queue even when the app opens Overview", async () => {
+test("the approval shortcut opens the authorized review queue without a standalone launcher", async () => {
   history.replaceState(null, "", "/erp");
   const approveRoot = { ...approvalsMenu, action_id: null, children: [13, 14] };
   const overview = { ...approvalsMenu, id: 13, parent_id: 12, label: "Overview", action_id: 62 };
@@ -396,6 +396,7 @@ test("the approval shortcut opens the authorized review queue even when the app 
   const root = host();
   app = new HumanApp(root, bootstrap);
   await app.start();
+  expect(root.querySelector('.app-tile[data-menu-id="12"]')).toBeNull();
   const shortcut = [...root.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Review approval");
   expect(shortcut).toBeDefined();
   shortcut!.click();

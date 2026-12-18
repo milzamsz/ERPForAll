@@ -212,3 +212,241 @@ fn portal_customer_reviews_and_signs_only_their_sent_quotation_once() {
         assert_eq!(signed_on.as_deref(), signed["signed_on"].as_str());
     });
 }
+
+#[test]
+fn sale_approvals_guard_portal_signature_without_creating_a_customer_review() {
+    quotation_workflow(false);
+}
+
+#[test]
+fn sale_approvals_can_confirm_or_cancel_unmodified_quotations() {
+    quotation_workflow(true);
+}
+
+fn quotation_workflow(automatic: bool) {
+    run(async move {
+        let db = TestDb::builder().pool_size(8).create().await.unwrap();
+        let system = system_with_stock(&db, true);
+        let initialized = Box::pin(system.initialize(InitOptions::new()))
+            .await
+            .unwrap();
+        let installed = Box::pin(system.button_immediate_install(
+            &initialized.orm.env(SUPERUSER_ID, Context::new()),
+            &[ModuleName::new("sale_approvals").unwrap()],
+        ))
+        .await
+        .unwrap();
+        assert!(installed.post_commit.is_clean());
+        assert!(installed.orm.registry().model("purchase.order").is_none());
+        let mut setup = erp_testkit::begin_audited_fixture(&installed.orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let buyer = world(&mut setup).await;
+        let admin = report_access::admin(&mut setup, buyer.company).await;
+        let customer = portal_user(&mut setup, &buyer, "Signature customer").await;
+        let seller = user(&mut setup, "seller", "group_sale_manager").await;
+        let reviewer = user(&mut setup, "reviewer", "group_sale_manager").await;
+        let service = lines::product(&mut setup, "Consultation", "service", "order").await;
+        let mut quotes = Vec::new();
+        for discount in if automatic { [11, 10] } else { [9, 10] } {
+            let quote = order(
+                &mut setup,
+                &buyer,
+                RawVals::new()
+                    .set_cell("user_id", Cell::Id(seller))
+                    .set_cell("require_signature", Cell::Bool(!automatic)),
+            )
+            .await;
+            let line = lines::product_line(&mut setup, &quote, service, 1).await;
+            line.write(
+                &mut setup,
+                RawVals::new()
+                    .set_cell("price_unit", Cell::Decimal(erp_fields::Decimal::from(100)))
+                    .set_cell(
+                        "discount",
+                        Cell::Decimal(erp_fields::Decimal::from(discount)),
+                    ),
+            )
+            .await
+            .unwrap();
+            act(&mut setup, &quote, "action_quotation_sent")
+                .await
+                .unwrap();
+            quotes.push(quote.int().unwrap());
+        }
+        let ordinary = quotes[0];
+        let guarded = quotes[1];
+        setup.commit().await.unwrap();
+        drop(setup);
+        let orm = policy_orm(&db, &installed.orm).await;
+        let start = async |uid: i64| {
+            erp_testkit::begin_audited_fixture_with(
+                &orm,
+                erp_orm::BeginOptions::new(UserId::new(uid).unwrap())
+                    .context(Context::new().with_company_id(buyer.company)),
+            )
+            .await
+            .unwrap()
+        };
+        let mut tx = start(admin).await;
+        let field = |value: &str| Cell::Str(value.into());
+        tx.env()
+            .records("ir.approval.policy")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", field("Review substantial discounts"))
+                        .set_cell("principal_kind", field("user"))
+                        .set_cell("company_id", Cell::Id(buyer.company))
+                        .set_cell("effect", field("write"))
+                        .set_cell("outcome", field("approve"))
+                        .set_cell("model", field("sale.order"))
+                        .set_cell("method", field("action_confirm"))
+                        .set_cell("review_mode", field("workflow"))
+                        .set_cell("auto_execute", Cell::Bool(automatic))
+                        .set_cell("auto_cancel", Cell::Bool(automatic))
+                        .set_cell("applies_when", field(r#"[["discount",">=",10]]"#))
+                        .set_cell(
+                            "review_steps",
+                            Cell::Json(std::sync::Arc::new(
+                                serde_json::json!([{"name":"Sales", "user_ids":[reviewer]}]),
+                            )),
+                        ),
+                ],
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        if automatic {
+            for (approve, id) in [(true, guarded), (false, ordinary)] {
+                let mut tx = start(seller).await;
+                let quote = tx
+                    .env()
+                    .records("sale.order")
+                    .unwrap()
+                    .browse([id])
+                    .unwrap();
+                act(&mut tx, &quote, "action_confirm").await.unwrap();
+                assert_eq!(text(&mut tx, &quote, "state").await, "sent");
+                tx.commit().await.unwrap();
+                drop(tx);
+                let mut tx = start(reviewer).await;
+                let quote = tx
+                    .env()
+                    .records("sale.order")
+                    .unwrap()
+                    .browse([id])
+                    .unwrap();
+                let filter = erp_sdk::Domain::field("approval_request_ids.to_review")
+                    .unwrap()
+                    .eq(true);
+                assert_eq!(quote.search(&mut tx, &filter).await.unwrap().ids(), [id]);
+                erp_addon_approvals::documents::decide(&mut tx, &quote, approve, "Checked")
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                drop(tx);
+                super::purchase_approvals::run_automatic_action(&orm).await;
+                let mut tx = start(seller).await;
+                let quote = tx
+                    .env()
+                    .records("sale.order")
+                    .unwrap()
+                    .browse([id])
+                    .unwrap();
+                assert_eq!(
+                    text(&mut tx, &quote, "state").await,
+                    if approve { "sale" } else { "cancel" }
+                );
+                tx.rollback().await.unwrap();
+            }
+            db.cleanup().await.unwrap();
+            return;
+        }
+        let accept = async |tx: &mut Transaction, id: i64| {
+            let orders = tx.env().records("sale.order").unwrap();
+            let Value::Json(detail) = orders
+                .call::<_, Value>(tx, "portal_quotation", (id,))
+                .await
+                .unwrap()
+            else {
+                panic!("missing portal offer")
+            };
+            let revision = detail["revision"].as_str().unwrap().to_owned();
+            orders
+                .call::<_, ()>(tx, "portal_accept_quotation", (id, revision, true))
+                .await
+        };
+
+        let mut tx = start(customer).await;
+        accept(&mut tx, ordinary).await.unwrap();
+        assert!(accept(&mut tx, guarded).await.is_err());
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = start(seller).await;
+        let quote = tx
+            .env()
+            .records("sale.order")
+            .unwrap()
+            .browse([guarded])
+            .unwrap();
+        assert_eq!(quote.cell(&mut tx, "signed_on").await.unwrap(), Cell::Null);
+        assert!(
+            tx.query(
+                "SELECT 1 FROM ir_approval_request WHERE target_model='sale.order'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        act(&mut tx, &quote, "action_confirm").await.unwrap();
+        assert_eq!(text(&mut tx, &quote, "state").await, "sent");
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = start(customer).await;
+        assert!(accept(&mut tx, guarded).await.is_err());
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        let mut tx = start(reviewer).await;
+        let quote = tx
+            .env()
+            .records("sale.order")
+            .unwrap()
+            .browse([guarded])
+            .unwrap();
+        erp_addon_approvals::documents::decide(&mut tx, &quote, true, "")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = start(customer).await;
+        accept(&mut tx, guarded).await.unwrap();
+        accept(&mut tx, guarded).await.unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = start(seller).await;
+        let quote = tx
+            .env()
+            .records("sale.order")
+            .unwrap()
+            .browse([guarded])
+            .unwrap();
+        assert_eq!(text(&mut tx, &quote, "state").await, "sale");
+        assert_eq!(
+            text(&mut tx, &quote, "signed_by").await,
+            "Signature customer"
+        );
+        assert_eq!(tx.query("SELECT id FROM ir_approval_request WHERE target_model='sale.order' AND state='executed'
+            AND document_id=$1 AND requester_id=$2",&[&guarded,&seller]).await.unwrap().len(),1);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}

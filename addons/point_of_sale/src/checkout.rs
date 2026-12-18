@@ -327,7 +327,9 @@ pub(crate) async fn submit(s: &Records, tx: &mut Transaction, j: &J) -> Result<J
         change,
     )
     .await?;
-    if !late {
+    if late {
+        crate::reviews::submit(tx, &r).await?;
+    } else {
         settle(tx, &s, &r, j, &q, pay, false).await?;
     }
     let fact = if late {
@@ -337,6 +339,32 @@ pub(crate) async fn submit(s: &Records, tx: &mut Transaction, j: &J) -> Result<J
     };
     events::append(tx, &s, fact).await?;
     receipt_result(&r, tx).await
+}
+
+pub(crate) async fn settle_late(tx: &mut Transaction, r: &Records, to: &Records) -> Result<()> {
+    let from = r.related(tx, "session_id").await?;
+    advance(to, tx).await?;
+    let cart = json(&text(r.sudo(true).cell(tx, "payload").await?)?)?;
+    let name = text(r.cell(tx, "name").await?)?;
+    let q = pricing::quote(&from, tx, &cart, Some(&name)).await?;
+    let stored: J = erp_sdk::serde_json::from_str(&text(r.sudo(true).cell(tx, "pricing").await?)?)
+        .map_err(|_| invalid("Invalid stored receipt."))?;
+    if q["lines"] != stored["lines"] {
+        return Err(invalid(
+            "Offline receipt allocations differ from its original quote.",
+        ));
+    }
+    let cfg = to.related(tx, "config_id").await?;
+    let (pay, _) = payments(tx, &cfg, &cart, decimal(&q["total"])?, false).await?;
+    settle(tx, to, r, &cart, &q, pay, false).await?;
+    r.sudo(true)
+        .write(
+            tx,
+            RawVals::new().set_cell("state", Cell::Str("paid".into())),
+        )
+        .await?;
+    events::append(tx, to, Fact::Paid(r.int()?)).await?;
+    Ok(())
 }
 
 #[methods(PosOrder, addon = "point_of_sale")]
@@ -418,28 +446,12 @@ impl PosOrder {
                     "Reconcile a pending receipt to an open shift of its original register.",
                 ));
             }
-            advance(&to, tx).await?;
-            let cart = json(&text(r.sudo(true).cell(tx, "payload").await?)?)?;
-            let name = text(r.cell(tx, "name").await?)?;
-            let q = pricing::quote(&from, tx, &cart, Some(&name)).await?;
-            let stored: J =
-                erp_sdk::serde_json::from_str(&text(r.sudo(true).cell(tx, "pricing").await?)?)
-                    .map_err(|_| invalid("Invalid stored receipt."))?;
-            if q["lines"] != stored["lines"] {
-                return Err(invalid(
-                    "Offline receipt allocations differ from its original quote.",
-                ));
+            if !crate::reviews::decide(tx, &r).await? {
+                settle_late(tx, &r, &to).await?;
             }
-            let cfg = to.related(tx, "config_id").await?;
-            let (pay, _) = payments(tx, &cfg, &cart, decimal(&q["total"])?, false).await?;
-            settle(tx, &to, &r, &cart, &q, pay, false).await?;
-            r.sudo(true)
-                .write(
-                    tx,
-                    RawVals::new().set_cell("state", Cell::Str("paid".into())),
-                )
-                .await?;
-            events::append(tx, &to, Fact::Paid(r.int()?)).await?;
+            if r.cell(tx, "settlement_session_id").await? != Cell::Id(session_id) {
+                return Err(invalid("The open shift changed. Reopen the receipt."));
+            }
             Ok(response(receipt_result(&r, tx).await?))
         })
         .await

@@ -9,7 +9,8 @@ access_allocation_own,allocation own,model_hr_leave_allocation,base.group_user,r
 access_allocation_manager,allocation manager,model_hr_leave_allocation,base.group_user,r,"[('employee_id.parent_id.user_id','=',user.id)]"
 access_allocation_hr,allocation hr,model_hr_leave_allocation,hr.group_hr_user,cr,
 access_request_own,request own,model_hr_leave_request,base.group_user,cru,"[('employee_id.user_id','=',user.id)]"
-access_request_manager,request manager,model_hr_leave_request,base.group_user,r,"[('employee_id.parent_id.user_id','=',user.id)]"
+access_request_manager,request manager,model_hr_leave_request,base.group_user,r,"[('employee_id.leave_reviewer_id','=',False),('employee_id.parent_id.user_id','=',user.id)]"
+access_request_reviewer,assigned leave review,model_hr_leave_request,base.group_user,r,"[('employee_id.leave_reviewer_id','=',user.id),('state','=','submitted'),('has_approval','=',True),('hr_first','=',False)]"
 access_request_hr,request hr,model_hr_leave_request,hr.group_hr_user,cru,
 access_slot_hr,slot hr,model_hr_leave_slot,hr.group_hr_user,r,
 access_import_manage,import manage,model_hr_leave_import,hr.group_hr_manager,crud,"[('create_uid','=',user.id)]"

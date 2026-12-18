@@ -14,6 +14,9 @@
 //! may decide it now. Policies control RPC entry calls, not records: writes a method
 //! makes on other models, jobs and `System` calls never consult them.
 
+mod authority;
+pub use authority::skipped_steps;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_sdk::serde_json::Value as Json;
@@ -96,9 +99,28 @@ pub struct IrApprovalPolicy {
         required = true
     )]
     pub outcome: Option<Arc<str>>,
+    /// Native policies protect the RPC. Document integrations own the other two modes.
+    #[field(selection, default = "native", selection = [
+        ("native", "Operation"), ("workflow", "Workflow"), ("additional", "Additional")
+    ])]
+    pub review_mode: Option<Arc<str>>,
+    #[field(boolean, string = "Execute automatically on final approval")]
+    pub auto_execute: bool,
+    #[field(boolean, string = "Cancel the document on rejection")]
+    pub auto_cancel: bool,
+    /// Serialized, validated document domain on this immutable revision.
+    #[field(text)]
+    pub applies_when: Option<Arc<str>>,
     /// Ordered review stages. An empty plan uses the legacy approver users and groups.
     #[field(json, string = "Review stages")]
     pub review_steps: Option<Json>,
+    /// Only a direct authenticated user can exercise a published grant.
+    #[field(selection, selection = [
+        ("independent", "Require independent approval"),
+        ("own", "Skip own approval steps"),
+        ("through", "Skip through authorized level")
+    ], default = "independent", string = "Requester authority")]
+    pub requester_authority: Option<Arc<str>>,
     /// Named users who may decide; a referenced user cannot be deleted.
     #[field(
         many2many,
@@ -160,6 +182,8 @@ impl PolicyRevisionId {
 pub struct EligibleApprovers {
     users: Box<[UserId]>,
     pub(crate) companies: Box<[CompanyId]>,
+    pub(crate) first_step: Option<i32>,
+    pub(crate) skipped: BTreeMap<i32, String>,
 }
 
 impl EligibleApprovers {
@@ -193,7 +217,7 @@ pub enum PolicyOutcome {
         /// The selected revision.
         revision: PolicyRevisionId,
     },
-    /// The call needs a decision by one of `approvers` (never empty).
+    /// Open a receipt, even when requester authority covers every applicable stage.
     Approve {
         /// The selected revision.
         revision: PolicyRevisionId,
@@ -379,6 +403,9 @@ struct Stored {
     model: Option<String>,
     method: Option<String>,
     outcome: Outcome,
+    authority: String,
+    steps: Option<Json>,
+    native: bool,
 }
 
 impl Stored {
@@ -405,7 +432,8 @@ impl Stored {
 
 /// The columns [`stored`] reads, of `ir_approval_policy p`.
 const COLUMNS: &str = "p.id::int8, p.name, p.active, p.company_id::int8, p.principal_kind, p.effect, \
-     p.model, p.method, p.outcome";
+     p.model, p.method, p.outcome, coalesce(p.requester_authority,'independent'), p.review_steps, \
+     coalesce(p.review_mode,'native')";
 
 fn unreadable(column: &str) -> Error {
     Error::internal(format!(
@@ -453,6 +481,9 @@ fn stored(row: &Row) -> Result<Stored> {
         model: optional(6, "model")?,
         method: optional(7, "method")?,
         outcome,
+        authority: text(9, "requester_authority")?,
+        steps: row.try_get(10).map_err(|_| unreadable("review_steps"))?,
+        native: text(11, "review_mode")? == "native",
     };
     check_combination(&revision)?;
     Ok(revision)
@@ -460,6 +491,20 @@ fn stored(row: &Row) -> Result<Stored> {
 
 /// The combinations the minimum delivery refuses, whatever wrote the row.
 fn check_combination(revision: &Stored) -> Result<()> {
+    if revision.authority != "independent"
+        && (!matches!(revision.authority.as_str(), "own" | "through")
+            || revision.kind != PrincipalKind::User
+            || revision.outcome != Outcome::Approve
+            || revision
+                .steps
+                .as_ref()
+                .and_then(Json::as_array)
+                .is_none_or(Vec::is_empty))
+    {
+        return Err(
+            revision.refuse("requester authority requires a staged user approval revision.")
+        );
+    }
     if revision.method.is_some() && revision.model.is_none() {
         return Err(revision.refuse("a method selector needs a model."));
     }
@@ -498,16 +543,29 @@ async fn check_steps(
     if steps.len() > 16 || revision.outcome != Outcome::Approve || named != 0 {
         return Err(revision.refuse("only an Approve revision may define up to 16 stages; staged revisions use the recipients of each stage."));
     }
+    let none = vec![false; steps.len()];
+    skipped_steps(&revision.authority, steps, &none, &none)?;
     let mut users = BTreeSet::new();
     let mut groups = BTreeSet::new();
     for (i, step) in steps.iter().enumerate() {
         let bad = |reason: &str| revision.refuse(&format!("review stage {} {reason}", i + 1));
         let obj = step.as_object().ok_or_else(|| bad("must be an object."))?;
-        if obj
-            .keys()
-            .any(|k| !matches!(k.as_str(), "name" | "user_ids" | "group_ids"))
-        {
+        if obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "name" | "user_ids" | "group_ids" | "covers" | "include_when"
+            )
+        }) {
             return Err(bad("contains an unsupported field."));
+        }
+        if let Some(condition) = obj.get("include_when")
+            && condition
+                .as_array()
+                .is_none_or(|v| revision.native && !v.is_empty())
+        {
+            return Err(bad(
+                "needs a document workflow and a valid condition array.",
+            ));
         }
         if obj
             .get("name")
@@ -561,7 +619,7 @@ async fn check_revisions(env: &Env, tx: &mut Transaction, ids: &[i64]) -> Result
     let max_approvers = crate::approval_settings::max_approvers(tx).await?;
     let sql = format!(
         "SELECT {COLUMNS}, (SELECT count(*) FROM ir_approval_policy_users_rel r WHERE r.policy_id = p.id) \
-         + (SELECT count(*) FROM ir_approval_policy_groups_rel g WHERE g.policy_id = p.id), p.review_steps \
+         + (SELECT count(*) FROM ir_approval_policy_groups_rel g WHERE g.policy_id = p.id), coalesce(p.applies_when, '') <> '', coalesce(p.auto_execute OR p.auto_cancel,false) \
          FROM ir_approval_policy p WHERE p.id = ANY($1::int8[]) ORDER BY p.id"
     );
     let rows = tx.query(&sql, &[&ids]).await?;
@@ -569,9 +627,32 @@ async fn check_revisions(env: &Env, tx: &mut Transaction, ids: &[i64]) -> Result
     let mut needs_approval_schema = false;
     for row in &rows {
         let revision = stored(row)?;
-        let named: i64 = row.try_get(9).map_err(|_| unreadable("approvers"))?;
-        let stages: Option<Json> = row.try_get(10).map_err(|_| unreadable("review_steps"))?;
-        let staged = check_steps(tx, &revision, stages.as_ref(), named, max_approvers).await?;
+        if !revision.native
+            && !env
+                .registry()
+                .addons()
+                .iter()
+                .any(|a| a.name == "approvals")
+        {
+            return Err(revision.refuse("requires the Approvals app for document review."));
+        }
+        if revision.native
+            && row
+                .try_get::<_, bool>(13)
+                .map_err(|_| unreadable("applies_when"))?
+        {
+            return Err(revision.refuse("requires a document workflow to evaluate conditions."));
+        }
+        if revision.native
+            && row
+                .try_get::<_, bool>(14)
+                .map_err(|_| unreadable("auto_execute"))?
+        {
+            return Err(revision.refuse("automatic actions require a document workflow."));
+        }
+        let named: i64 = row.try_get(12).map_err(|_| unreadable("approvers"))?;
+        let staged =
+            check_steps(tx, &revision, revision.steps.as_ref(), named, max_approvers).await?;
         check_selector(env, tx, &revision)?;
         if revision.outcome != Outcome::Approve && named > 0 {
             return Err(revision.refuse("only an Approve revision names approvers."));
@@ -613,6 +694,24 @@ async fn check_revisions(env: &Env, tx: &mut Transaction, ids: &[i64]) -> Result
              approve.",
             labels.get(&policy).ok_or_else(|| unreadable("policy_id"))?
         )));
+    }
+    // A widened call can select these two routes simultaneously. A company-only
+    // admin must not learn the other revision's name or reviewers.
+    if !tx.query(
+        "SELECT FROM ir_approval_policy a JOIN ir_approval_policy b ON b.id<>a.id
+         AND a.principal_kind=b.principal_kind AND a.effect=b.effect
+         AND a.company_id IS DISTINCT FROM b.company_id
+         AND (a.model IS NULL OR b.model IS NULL OR a.model=b.model)
+         AND (a.method IS NULL OR b.method IS NULL OR a.method=b.method)
+         WHERE a.id=ANY($1::bigint[]) AND a.active AND b.active
+         AND a.outcome='approve' AND b.outcome='approve'
+         AND coalesce(a.review_mode,'native')='native' AND coalesce(b.review_mode,'native')='native'
+         AND (a.company_id IS NULL OR EXISTS(SELECT FROM res_company WHERE id=a.company_id AND active))
+         AND (b.company_id IS NULL OR EXISTS(SELECT FROM res_company WHERE id=b.company_id AND active))
+         LIMIT 1", &[&ids]).await?.is_empty() {
+        return Err(Error::validation(
+            "Different approval routes would apply to the same multi-company operation. Use a shared operation workflow or separate company document workflows.",
+        ));
     }
     if needs_approval_schema {
         let schema = tx
@@ -788,6 +887,18 @@ fn check_selector(env: &Env, tx: &Transaction, revision: &Stored) -> Result<()> 
     }
 }
 
+/// Check the current operation policy before invoking a protected method from a job.
+///
+/// # Errors
+/// Refuses denied calls and calls requiring interactive approval. Propagates resolver errors.
+pub async fn require_background_call(
+    env: &Env,
+    tx: &mut Transaction,
+    call: &ApprovalCall,
+) -> Result<()> {
+    allow_background(resolve(env, tx, call).await?)
+}
+
 fn allow_background(outcome: PolicyOutcome) -> Result<()> {
     match outcome {
         PolicyOutcome::Unmanaged | PolicyOutcome::Allow { .. } => Ok(()),
@@ -812,7 +923,7 @@ impl IrApprovalPolicy {
     ) -> Result<()> {
         let call =
             ApprovalCall::on_records(&model, &method, &[Some(CompanyId::new(target_company)?)])?;
-        allow_background(resolve(this.env(), tx, &call).await?)
+        require_background_call(this.env(), tx, &call).await
     }
 
     /// Check the new revisions. A refusal after the insert poisons the transaction (F1),
@@ -980,13 +1091,6 @@ fn select(candidates: &[Stored], company: i64) -> Result<Option<&Stored>> {
     Ok(chosen)
 }
 
-fn named(choice: Option<&Stored>) -> String {
-    choice.map_or_else(
-        || "no revision".to_owned(),
-        |r| format!("revision {}", r.id),
-    )
-}
-
 /// The refusal a requester who may not read the revisions involved gets. It carries no error
 /// source: the detail stays in the server log only (`erp::approvals`), so no debug rendering of
 /// the error can show it (review r1, D-c; amendment 2026-11-13).
@@ -1047,9 +1151,8 @@ pub(crate) fn current_effect(env: &Env, tx: &Transaction, call: &ApprovalCall) -
 /// validated active companies ([`Transaction::companies`]), plus, for a widened call
 /// ([`ApprovalCall::widened`]: a create, a record without a company, no target record), every
 /// company the subject is allowed in, plus the companies the call names
-/// ([`ApprovalCall::target_companies`], supplied by the dispatch). Every one must select the same
-/// revision, so neither choosing the current company nor dropping one from the active set selects
-/// a weaker revision. A method revision written for another effect than the method has now (an
+/// ([`ApprovalCall::target_companies`], supplied by the dispatch). Across companies, a denial
+/// takes precedence over approval, and one approval route protects the whole call. A method revision written for another effect than the method has now (an
 /// override raised it) refuses the call: it is never passed over. Revisions are read with plain
 /// SQL, whatever the caller may see; a refusal caused by them names them only to a caller who may
 /// read them in its active companies ([`UNAPPROVABLE`] otherwise, without the detail). For
@@ -1079,7 +1182,7 @@ pub(crate) fn current_effect(env: &Env, tx: &Transaction, call: &ApprovalCall) -
 /// `Validation` for a service principal, a call without companies or with more than
 /// [`MAX_COMPANIES`] (a widened call counts
 /// every company the subject is allowed in); for companies that
-/// select different revisions, two revisions of equal specificity, a stale method revision, a
+/// select incompatible approval routes, two revisions of equal specificity, a stale method revision, a
 /// stored revision with an unknown or unsupported value, and an Approve revision without any
 /// eligible approver or with more than [`MAX_APPROVERS`] (the detail, or [`UNAPPROVABLE`] for a
 /// caller who may not read the revisions); `Programming` for `system`, `public` and `link`
@@ -1139,17 +1242,31 @@ async fn decide(
         Outcome::Allow => PolicyOutcome::Allow { revision },
         Outcome::Deny => PolicyOutcome::Deny { revision },
         Outcome::Approve => {
-            let approvers = eligible_approvers(tx, revision, &excluded, &companies)
+            let direct = kind == PrincipalKind::User
+                && env.principal().actor().is_none()
+                && env.principal().scope().is_none()
+                && chosen.authority != "independent";
+            let authority = direct.then_some((&chosen, env.principal().subject()));
+            let approvers = route(tx, revision, &excluded, &companies, authority)
                 .await
                 .map_err(|e| config(vec![chosen.id], e))?;
-            if approvers.is_empty() {
-                return Err(config(
-                    vec![chosen.id],
-                    chosen.refuse(
-                        "no eligible approver other than the requester is configured for this \
-                         call.",
-                    ),
-                ));
+            if let Some(step) = approvers.first_step
+                && approvers.is_empty()
+            {
+                let reason = if chosen
+                    .steps
+                    .as_ref()
+                    .and_then(Json::as_array)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    format!(
+                        "no eligible approver other than the requester is configured for stage {step}. Assign another eligible internal user."
+                    )
+                } else {
+                    "no eligible approver other than the requester is configured for this call."
+                        .to_string()
+                };
+                return Err(config(vec![chosen.id], chosen.refuse(&reason)));
             }
             PolicyOutcome::Approve {
                 revision,
@@ -1169,7 +1286,8 @@ async fn select_revision(
     let company_ids = bounded(companies)?;
     // method revisions of any effect: one of another effect than the method's is stale
     let sql = format!(
-        "SELECT {COLUMNS} FROM ir_approval_policy p WHERE p.active AND p.principal_kind = $5 \
+        "SELECT {COLUMNS} FROM ir_approval_policy p WHERE p.active AND coalesce(p.review_mode,'native')='native' AND p.principal_kind = $5 \
+         AND (p.company_id IS NULL OR EXISTS(SELECT FROM res_company WHERE id=p.company_id AND active)) \
          AND (p.effect = $1 OR (p.model = $3 AND p.method = $4)) \
          AND (p.company_id IS NULL OR p.company_id = ANY($2::int8[])) \
          AND (p.model IS NULL OR p.model = $3) AND (p.method IS NULL OR p.method = $4) ORDER BY p.id"
@@ -1208,30 +1326,44 @@ async fn select_revision(
             )),
         ));
     }
-    let (first, rest) = company_ids
-        .split_first()
-        .ok_or_else(|| Error::validation(NO_COMPANIES))?;
-    let choice = select(&candidates, *first).map_err(|e| config(all.clone(), e))?;
-    for company in rest {
-        let other = select(&candidates, *company).map_err(|e| config(all.clone(), e))?;
-        if other.map(|r| r.id) != choice.map(|r| r.id) {
-            let why = if call.widened() {
-                "this call is resolved for every company you are allowed in, so these revisions \
-                 must agree"
-            } else {
-                "call with one active company"
-            };
-            return Err(config(
-                choice.iter().chain(other.iter()).map(|r| r.id).collect(),
-                Error::validation(format!(
-                    "The companies of this call select different approval policy revisions \
-                     (company {first}: {}, company {company}: {}); {why}.",
-                    named(choice),
-                    named(other)
-                )),
-            ));
+    let mut approval: Option<&Stored> = None;
+    let mut allowed = None;
+    let mut missing = false;
+    let mut conflict = None;
+    for company in company_ids {
+        let Some(other) = select(&candidates, company).map_err(|e| config(all.clone(), e))? else {
+            missing = true;
+            continue;
+        };
+        match other.outcome {
+            Outcome::Deny => return Ok(Some(other.clone())),
+            Outcome::Allow => allowed = Some(other),
+            Outcome::Approve => {
+                if let Some(previous) = approval
+                    && previous.id != other.id
+                {
+                    conflict = Some(vec![previous.id, other.id]);
+                }
+                approval = Some(other);
+            }
         }
     }
+    // Existing installations or a reactivated company may still contain incompatible
+    // routes. Never let the caller choose which signature to collect.
+    if let Some(ids) = conflict {
+        return Err(config(
+            ids,
+            Error::validation(
+                "Multiple approval routes match this operation. Ask an administrator to publish one shared workflow.",
+            ),
+        ));
+    }
+    // Agents require an explicit grant in every company.
+    let choice = if missing && kind == PrincipalKind::Agent {
+        None
+    } else {
+        approval.or(allowed)
+    };
     Ok(choice.cloned())
 }
 
@@ -1274,8 +1406,8 @@ pub async fn check_managed_password(
 
 /// Every company the subject is allowed in (`res_company_users_rel`), read with plain SQL
 /// in `tx`. The same source as the principal resolver's company list
-/// (`erp_security::resolver::SUBJECT_SQL`), without its filter on archived companies: a superset,
-/// which can only add refusals, never turn one into `Unmanaged`. The user's default company
+/// (`erp_security::resolver::SUBJECT_SQL`), including its filter on archived companies.
+/// The user's default company
 /// (`res_users.company_id`) is read too: base keeps it among the rows
 /// (`res_users::check_user_companies`), but a row written outside the ORM cannot drop it from the
 /// set (review RVFIX r1, finding 2). The subject is the user whose
@@ -1288,7 +1420,7 @@ async fn allowed_companies(subject: UserId, tx: &mut Transaction) -> Result<Vec<
         .query(
             "SELECT c.cid FROM (SELECT r.cid::int8 AS cid FROM res_company_users_rel r \
              WHERE r.user_id = $1::int8 UNION SELECT u.company_id::int8 FROM res_users u \
-             WHERE u.id = $1::int8 AND u.company_id IS NOT NULL) c ORDER BY 1 LIMIT $2::int8",
+             WHERE u.id = $1::int8 AND u.company_id IS NOT NULL) c JOIN res_company active_company ON active_company.id=c.cid AND active_company.active ORDER BY 1 LIMIT $2::int8",
             &[&subject.get(), &limit],
         )
         .await?;
@@ -1339,6 +1471,86 @@ pub async fn eligible_approvers(
     excluded: &[UserId],
     companies: &[CompanyId],
 ) -> Result<EligibleApprovers> {
+    route(tx, revision, excluded, companies, None).await
+}
+
+async fn route(
+    tx: &mut Transaction,
+    revision: PolicyRevisionId,
+    excluded: &[UserId],
+    companies: &[CompanyId],
+    authority: Option<(&Stored, UserId)>,
+) -> Result<EligibleApprovers> {
+    // For direct users, resolve membership first. Only then remove the requester from
+    // every reviewer set. Impersonated and delegated calls always take the old path.
+    let mut stages = eligible_stage_users(
+        tx,
+        revision,
+        if authority.is_some() { &[] } else { excluded },
+        companies,
+    )
+    .await?;
+    let skipped = if let Some((chosen, user)) = authority {
+        let plan = chosen
+            .steps
+            .as_ref()
+            .and_then(Json::as_array)
+            .ok_or_else(|| unreadable("review_steps"))?;
+        let qualifies = stages
+            .iter_mut()
+            .map(|ids| {
+                if let Ok(index) = ids.binary_search(&user.get()) {
+                    ids.remove(index);
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect::<Vec<_>>();
+        skipped_steps(&chosen.authority, plan, &qualifies, &vec![true; plan.len()])?
+    } else {
+        BTreeMap::new()
+    };
+    let mut first = Vec::new();
+    let mut first_step = None;
+    for (position, users) in (1_i32..).zip(stages) {
+        if skipped.contains_key(&position) {
+            continue;
+        }
+        if users.is_empty() {
+            first_step = Some(position);
+            first.clear();
+            break;
+        }
+        if first_step.is_none() {
+            first_step = Some(position);
+            first = users;
+        }
+    }
+    let ids = first
+        .into_iter()
+        .map(UserId::new)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(EligibleApprovers {
+        users: ids.into_boxed_slice(),
+        companies: companies.into(),
+        first_step,
+        skipped,
+    })
+}
+
+/// Resolve current membership for each stage, in order. An empty stage is returned
+/// to the caller, which must reject it if it remains required after routing.
+///
+/// # Errors
+/// Refuses an unknown or non-approval revision, invalid company scope and over-limit
+/// reviewer sets. Availability is evaluated for all supplied companies.
+pub async fn eligible_stage_users(
+    tx: &mut Transaction,
+    revision: PolicyRevisionId,
+    excluded: &[UserId],
+    companies: &[CompanyId],
+) -> Result<Vec<Vec<i64>>> {
     let company_ids = bounded(companies)?;
     let max_approvers = crate::approval_settings::max_approvers(tx).await?;
     let excluded = excluded.iter().map(|u| u.get()).collect::<Vec<_>>();
@@ -1370,9 +1582,8 @@ pub async fn eligible_approvers(
             revision.get()
         )));
     }
-    let mut first = Vec::new();
-    let mut ready = true;
-    for (idx, row) in rows.iter().enumerate() {
+    let mut all = Vec::with_capacity(rows.len());
+    for row in &rows {
         let named: i64 = row.try_get("named").map_err(|_| unreadable("approvers"))?;
         if named > limit {
             return Err(Error::validation(format!(
@@ -1400,22 +1611,9 @@ pub async fn eligible_approvers(
                 revision.get()
             )));
         }
-        ready &= !users.is_empty();
-        if idx == 0 {
-            first = users;
-        }
+        all.push(users);
     }
-    if !ready {
-        first.clear();
-    }
-    let ids = first
-        .into_iter()
-        .map(UserId::new)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(EligibleApprovers {
-        users: ids.into_boxed_slice(),
-        companies: companies.into(),
-    })
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -1432,6 +1630,8 @@ mod tests {
         let approvers = EligibleApprovers {
             users: Box::new([UserId::new(5)?]),
             companies: Box::new([]),
+            first_step: Some(1),
+            skipped: BTreeMap::new(),
         };
         for blocked in [
             PolicyOutcome::Deny { revision },

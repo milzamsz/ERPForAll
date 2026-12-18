@@ -299,7 +299,7 @@ impl CashWizard {
     }
 }
 
-async fn open_shift(order: &Records, tx: &mut Transaction) -> Result<Option<i64>> {
+pub(crate) async fn open_shift(order: &Records, tx: &mut Transaction) -> Result<Option<i64>> {
     let origin = order.related(tx, "session_id").await?;
     let config = relation(origin.cell(tx, "config_id").await?)?;
     let found = order

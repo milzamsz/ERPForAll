@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
+erp-addon-hr.workspace = true
+erp-addon-web-gantt.workspace = true
 erp-addon-account = { workspace = true }
 erp-addon-account-mail = { workspace = true }
 erp-addon-analytic = { workspace = true }
@@ -19,15 +21,20 @@ erp-addon-mail = { workspace = true }
 erp-addon-product = { workspace = true }
 erp-addon-product-mail = { workspace = true }
 erp-addon-purchase = { workspace = true }
+erp-addon-purchase-approvals.workspace = true
+erp-addon-purchase-hr.workspace = true
+erp-addon-approvals.workspace = true
 erp-addon-purchase-mail = { workspace = true }
 erp-addon-purchase-payment-status = { workspace = true }
 erp-addon-purchase_stock = { workspace = true }
+erp-addon-purchase-three-way-match = { workspace = true }
 erp-addon-reporting = { workspace = true }
 erp-addon-utm.workspace = true
 erp-addon-crm.workspace = true
 erp-addon-sale_crm.workspace = true
 erp-addon-trade_history_migration.workspace = true
 erp-addon-sale = { workspace = true }
+erp-addon-sale-approvals.workspace = true
 erp-addon-sale-payment-status.workspace = true
 erp-addon-sale_stock = { workspace = true }
 erp-addon-sales_team = { workspace = true }

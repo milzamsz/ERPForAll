@@ -8,7 +8,7 @@ kind: "task"
 module: "purchase"
 version: "next"
 lang: "id"
-source_hash: "28ec9e6358bd99ef23bb78a5061a55afa50c7a5a0b264a3fb8d1fbf7f4d883da"
+source_hash: "9cf273e5aa120417c248dee984f5990452d1bbc6abf5a68f8fc6a9c446e1c47c"
 models: []
 rpc: []
 spec_ids: []
@@ -30,8 +30,10 @@ Fitur **Purchase Requests** (`purchase` terintegrasi dengan `account` dan `accou
 ## Membuat dan Menyetujui Permintaan Pembelian
 
 1. Buka **Purchase → Orders → Purchase Requests** lalu klik **+ New**.
-2. Lengkapi bagian kepala dokumen: referensi **Request**, **Budget Date**, opsional **Suggested Vendor**, serta pastikan **Company** aktif sudah tepat.
-3. Tambahkan satu atau beberapa baris permintaan yang mencantumkan produk atau uraian kebutuhan, jumlah diminta, estimasi harga satuan, serta akun beban/aset atau pusat biaya analitik yang sesuai.
+2. Periksa **Company** dan **Budget Date**. **Requested By** menunjukkan siapa yang membuat permintaan. Jika Purchase terintegrasi dengan HR, **Department** otomatis terisi sesuai data karyawan pembuat permintaan di perusahaan tersebut. Anda dapat mengubah departemen selama permintaan masih berupa draf. Jika karyawan kemudian pindah departemen, permintaan sebelumnya tetap mencantumkan departemen semula.
+3. Pilih jenis pengadaan pada **Procurement Type**. Pilihannya mencakup aset, barang dagang atau bahan baku, dan jasa. Isi produk, jumlah, dan estimasi harga satuan pada setiap baris.
+   * **Vendor** otomatis terisi dengan pemasok dari pembelian terakhir produk tersebut yang sudah dikonfirmasi di perusahaan yang sama. Anda dapat mengganti atau mengosongkannya. Jika kolom ini kosong, sistem menggunakan **Suggested Vendor** dari permintaan pembelian saat Anda menyiapkan RFQ.
+   * Jika kontrol anggaran aktif, pilih **Budget Line** agar dana wajib dicadangkan pada pos tersebut. Periksa periode anggaran, pusat biaya atau distribusi analitik, serta aset CIP untuk konstruksi dalam pengerjaan. Persetujuan gagal jika sistem tidak dapat mencadangkan dana pada pos yang dipilih. Kontrol anggaran lain yang relevan tetap berlaku.
 4. Ajukan permintaan untuk persetujuan. Selama masih berstatus **Draft**, belum ada dana anggaran yang terpakai.
 5. Begitu penyetuju berwenang menyetujui permintaan tersebut, ERPForAll otomatis memeriksa baris anggaran yang cocok dan membuat **Budget Reservation** sebesar estimasi yang disetujui:
    * **Mode Informasi**: Mencatat saldo tercadang tanpa memblokir transaksi.
@@ -43,7 +45,9 @@ Fitur **Purchase Requests** (`purchase` terintegrasi dengan `account` dan `accou
 <a id="converting-to-orders-and-bills"></a>
 ## Mengonversi Permintaan ke Pesanan Pembelian dan Tagihan Pemasok
 
-Setelah disetujui, tim pembelian dapat meminta penawaran ke beberapa pemasok maupun membandingkan penawaran alternatif tanpa menyerap anggaran tambahan—draf RFQ, penawaran terkirim, dan perjanjian pembelian tidak dihitung ganda terhadap dana yang telah dicadangkan.
+1. Pada permintaan yang sudah disetujui, klik **Create RFQ**. Hapus centang **Quote** pada baris yang ingin dilewati. Pilih pemasok untuk setiap baris yang dicentang dan isi **Qty to Quote**.
+2. Klik **Create or Update RFQs**. Untuk setiap pemasok, ERPForAll menambahkan barang atau jasa ke RFQ terbaru yang masih berupa draf atau sudah dikirim, dengan perusahaan dan mata uang yang sama. Jika belum ada RFQ yang sesuai, sistem membuat RFQ baru. Saat memeriksa sisa kebutuhan, perhitungkan juga jumlah yang sudah tercantum pada RFQ pemasok tersebut.
+3. Klik **RFQs / Purchase Orders** pada permintaan pembelian untuk meninjau dokumen terkait. Setiap baris menampilkan RFQ dan PO terkait, **RFQ Qty**, **PO Qty**, serta **Remaining Qty**. Anda dapat meminta penawaran dari beberapa pemasok untuk kebutuhan yang sama. Hanya pesanan yang sudah dikonfirmasi yang mengurangi sisa kebutuhan dan mengubah cadangan anggaran menjadi komitmen.
 
 Saat tim pembelian mengonversi jumlah permintaan yang disetujui menjadi **Purchase Order** terkonfirmasi lalu memposting **Vendor Bill** terkait, saldo anggaran berpindah secara bertahap dalam mata uang perusahaan anggaran tersebut:
 

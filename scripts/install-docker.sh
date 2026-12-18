@@ -15,7 +15,7 @@ Run ERPForAll locally using Docker Engine, Docker Compose v2 and curl.
   --pg-version MAJOR   PostgreSQL major (18 or later, default 18 on first install)
   --modules LIST       Comma-separated module names (default web,contacts)
   --without-demo       Start without sample transactions (default includes demos)
-  --tag TAG            Public ghcr.io/indoerp/erpforall tag (default 1.0.0 on first install)
+  --tag TAG            Public ghcr.io/indoerp/erpforall tag (default 1.1.0 on first install)
   --image REF          Full pullable image, including a tag or @sha256 digest
   -h, --help           Show this help
 
@@ -114,7 +114,7 @@ if [[ ! -f port ]]; then
 fi
 port=$(cat port)
 [[ ! $requested_port || $port == "$requested_port" ]] || die "this installation uses port $port"
-if [[ ! -f image-source ]]; then record image-source "${requested_image:-ghcr.io/indoerp/erpforall:1.0.0}"; fi
+if [[ ! -f image-source ]]; then record image-source "${requested_image:-ghcr.io/indoerp/erpforall:1.1.0}"; fi
 source_image=$(cat image-source)
 [[ ! $requested_image || $source_image == "$requested_image" ]] || die "this installation uses $source_image; use a separate state directory for another image"
 

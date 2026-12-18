@@ -859,6 +859,7 @@ async fn ui_orm(db: &TestDb, installed: &Orm) -> Orm {
 struct ExpenseActors {
     claimant: i64,
     manager: i64,
+    reviewer: i64,
     accountant: i64,
     employee: i64,
     partner: i64,
@@ -875,6 +876,7 @@ impl ExpenseActors {
             ("UAT expense claimant", false),
             ("UAT expense manager", false),
             ("UAT expense finance", true),
+            ("UAT expense reviewer", false),
         ] {
             let partner = create(
                 tx,
@@ -930,6 +932,7 @@ impl ExpenseActors {
             claimant: identities[0].0,
             manager: identities[1].0,
             accountant: identities[2].0,
+            reviewer: identities[3].0,
             employee: employee.int().unwrap(),
             partner: identities[0].1,
         }
@@ -1100,12 +1103,100 @@ async fn verify_separate_roles(
             Context::new().with_company_id(company),
         )
     };
-    let mut legacy = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut legacy = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
     let pending=legacy.query("SELECT id FROM ir_approval_request WHERE target_model='hr.expense' AND document_id=$1 AND state='pending'", &[&id]).await.unwrap();
     assert_eq!(pending.len(), 1);
     let pending_id: i64 = pending[0].get(0);
+    // HR redirects this pending request to an employee-specific reviewer. The
+    // old manager loses the claim and the replacement cannot edit the expense.
+    let employee = legacy
+        .env()
+        .records("hr.employee")
+        .unwrap()
+        .browse([people.employee])
+        .unwrap();
+    employee
+        .write(
+            &mut legacy,
+            RawVals::new().set_cell("expense_reviewer_id", Cell::Id(people.reviewer)),
+        )
+        .await
+        .unwrap();
     legacy.commit().await.unwrap();
     drop(legacy);
+    let mut tx = actor(people.manager).await.unwrap();
+    let claim = tx
+        .env()
+        .records("hr.expense")
+        .unwrap()
+        .browse([id])
+        .unwrap();
+    assert!(claim.cell(&mut tx, "name").await.is_err());
+    assert!(
+        claim
+            .call::<_, ()>(&mut tx, "action_approve", ())
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    let mut tx = actor(people.reviewer).await.unwrap();
+    let claim = tx
+        .env()
+        .records("hr.expense")
+        .unwrap()
+        .browse([id])
+        .unwrap();
+    assert_eq!(
+        claim.cell(&mut tx, "may_review").await.unwrap(),
+        Cell::Bool(true)
+    );
+    assert_eq!(approval_receipt(&mut tx, &claim).await.0, pending_id);
+    assert!(
+        claim
+            .write(&mut tx, RawVals::new().set_cell("amount_total", amount(1)))
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    // Clearing the override restores the original route on the same receipt.
+    let mut legacy = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let employee = legacy
+        .env()
+        .records("hr.employee")
+        .unwrap()
+        .browse([people.employee])
+        .unwrap();
+    employee
+        .write(
+            &mut legacy,
+            RawVals::new().set_cell("expense_reviewer_id", Cell::Null),
+        )
+        .await
+        .unwrap();
+    legacy.commit().await.unwrap();
+    drop(legacy);
+    let mut tx = actor(people.reviewer).await.unwrap();
+    let stale = tx
+        .env()
+        .records("approval.request.view")
+        .unwrap()
+        .browse([pending_id])
+        .unwrap();
+    assert!(stale.cell(&mut tx, "name").await.is_err());
+    assert!(
+        stale
+            .call::<_, ()>(&mut tx, "action_approve", ())
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
     let mut tx = actor(people.accountant).await.unwrap();
     let claim = tx
         .env()
@@ -1139,7 +1230,8 @@ async fn verify_separate_roles(
         .unwrap()
         .browse([id])
         .unwrap();
-    let (_, receipt) = approval_receipt(&mut tx, &claim).await;
+    let (restored, receipt) = approval_receipt(&mut tx, &claim).await;
+    assert_eq!(restored, pending_id);
     receipt
         .call::<_, ()>(
             &mut tx,
@@ -1253,3 +1345,6 @@ mod ledger_dimension_bench;
 
 #[path = "expenses/historical.rs"]
 mod historical;
+
+#[path = "expenses/reimbursement_review.rs"]
+mod reimbursement_review;

@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { clientLanguage, languageTag } from "@erpforall/client";
 export const papers = { A4: [210, 297], A5: [148, 210], Letter: [216, 279], "80": [80, 200], "58": [58, 200] } as const;
 export type Paper = keyof typeof papers;
 export type Kind = "text" | "field" | "image" | "line" | "box" | "table" | "barcode" | "qr" | "page" | "receipt";
@@ -178,7 +179,17 @@ export function starter(target = "sale.order", paper: Paper = "A4"): Doc {
 
 const formats = ["plain", "amount", "number", "date", "upper"];
 const colour = /^#[a-f\d]{6}$/i;
-const raster = /^data:image\/(png|jpeg);base64,[a-zA-Z0-9+/]+={0,2}$/;
+// Live previews can render a block before the whole layout is validated.
+export function rasterSource(text: string): string {
+  const invalid = "Choose an embedded PNG or JPEG logo.";
+  if (typeof text !== "string" || text.length > 512000) throw new Error(invalid);
+  const match = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(text);
+  if (!match || match[2]!.length % 4 !== 0) throw new Error(invalid);
+  const bytes = atob(match[2]!);
+  if (match[1] === "png" && bytes.startsWith("\x89PNG\r\n\x1a\n")) return "data:image/png;base64," + btoa(bytes);
+  if (match[1] === "jpeg" && bytes.startsWith("\xff\xd8\xff")) return "data:image/jpeg;base64," + btoa(bytes);
+  throw new Error(invalid);
+}
 const oneOf = (s: unknown, choices: string[]) => typeof s === "string" && choices.includes(s);
 const validKey = (f: string, roll: boolean) =>
   typeof f === "string" && (f === "" || (roll ? receiptFields.includes(f) : fieldKey.test(f)));
@@ -234,11 +245,12 @@ export function validate(l: Layout): void {
       !validKey(b.field, roll) ||
       !validKey(b.when, roll) ||
       typeof b.text !== "string" ||
-      (b.type === "image" ? !raster.test(b.text) : b.text.length > 4000) ||
+      (b.type !== "image" && b.text.length > 4000) ||
       !Array.isArray(b.columns) ||
       b.columns.length > 10
     )
       fail("Check block sizes, colors, styles and data bindings.");
+    if (b.type === "image") rasterSource(b.text);
     ids.add(b.id);
     if ((b.type === "field" || b.type === "table") && !b.field) fail("Choose a data field.");
     if (
@@ -309,22 +321,43 @@ export function sample(doc: Doc): Row {
         : {}),
   };
 }
-const amount = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const quantity = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
-export function formatValue(raw: unknown, format: Format): string {
+interface Formatters {
+  amount: Intl.NumberFormat;
+  quantity: Intl.NumberFormat;
+  date: Intl.DateTimeFormat;
+}
+// One formatter set per application language, never one shared formatter that would keep the first
+// language of the session. A layout printed in one language cannot change the next one.
+const formatters = new Map<string, Formatters>();
+function formattersFor(locale: string | undefined): Formatters {
+  const tag = languageTag(locale ?? clientLanguage());
+  let set = formatters.get(tag);
+  if (!set) {
+    set = {
+      amount: new Intl.NumberFormat(tag, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+      quantity: new Intl.NumberFormat(tag, { maximumFractionDigits: 6 }),
+      date: new Intl.DateTimeFormat(tag, { dateStyle: "medium", timeZone: "UTC" }),
+    };
+    formatters.set(tag, set);
+  }
+  return set;
+}
+/** `locale` is the application language (a `res.lang` code such as `id_ID`); it is normalised to the
+ *  tag form Intl expects. A caller without one gets the client's selected language, the same fallback
+ *  `t` uses, so a value never follows the browser's language. An explicit invalid tag fails inside
+ *  Intl instead of falling back to that default. */
+export function formatValue(raw: unknown, format: Format, locale?: string): string {
   if (raw == null || raw === false) return "";
   const v = Array.isArray(raw) ? raw[1] : raw;
   if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") return "";
   const s = String(v);
   if (format === "upper") return s.toUpperCase();
   if (format === "date" && /^\d{4}-\d\d-\d\d/.test(s))
-    return new Date(s.slice(0, 10) + "T00:00:00Z").toLocaleDateString(undefined, {
-      dateStyle: "medium",
-      timeZone: "UTC",
-    });
+    return formattersFor(locale).date.format(new Date(s.slice(0, 10) + "T00:00:00Z"));
   if ((format === "amount" || format === "number") && /^-?\d+(?:\.\d+)?$/.test(s)) {
+    const f = formattersFor(locale);
     // Intl accepts decimal strings without the intermediate loss of precision of Number(s).
-    return (format === "amount" ? amount : quantity).format(s as `${number}`);
+    return (format === "amount" ? f.amount : f.quantity).format(s as `${number}`);
   }
   return s;
 }

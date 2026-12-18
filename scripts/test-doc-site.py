@@ -13,6 +13,25 @@ spec.loader.exec_module(build)
 
 
 class GuideTests(unittest.TestCase):
+    def test_comments_preserve_prose_and_line_numbers(self):
+        lint = build.ADAPTER.DocSiteValidator().extract_and_validate_anchors
+        body = '<!-- note\n## Example\n<div>\n    -->\n<a id="intro"></a>\n## Intro\n<!-- one --><!-- two --><br>'
+        anchors, errors = lint(body, "guide.md")
+        self.assertEqual(anchors, ["intro"])
+        self.assertEqual([(e.code, e.line) for e in errors], [("ERR_FORBIDDEN_RAW_HTML", 7)])
+
+    def test_comment_markers_in_code_cannot_hide_html(self):
+        lint = build.ADAPTER.DocSiteValidator().extract_and_validate_anchors
+        for example in ("`<!--`", "```md\n<!--\n```", "    <!--"):
+            with self.subTest(example=example):
+                _, errors = lint(example + "\n<br>\n-->", "guide.md")
+                self.assertEqual([e.code for e in errors], ["ERR_FORBIDDEN_RAW_HTML"])
+
+    def test_unclosed_comment_does_not_swallow_later_html(self):
+        lint = build.ADAPTER.DocSiteValidator().extract_and_validate_anchors
+        _, errors = lint("Intro\n<!-- note\n<br>", "guide.md")
+        self.assertEqual([e.line for e in errors], [2, 3])
+
     def test_publication_scope(self):
         public = ["README.md", "docs/install.md", "addons/README.md", "addons/hr_leave/README.md"]
         private = ["AGENTS.md", "docs/design/README.md", "docs/status.md", "vendor/a/README.md",

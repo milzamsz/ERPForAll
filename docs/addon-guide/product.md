@@ -344,7 +344,7 @@ Performance and persistent-fence storage costs are unmeasured and deferred to mi
 <a id="boundary-hook-n6"></a>
 ## Boundary Hook N6: the cost method
 
-Cost valuation addons (`stock_account`, `erp-stockval`) supply `standard_price` per row without writing the product
+The `valuation` addon supplies `standard_price` per row without writing the product
 row on every receipt. The hook is an ordinary overridable model method on `product.product`:
 
 ```rust
@@ -378,8 +378,12 @@ pricelist rules (no fallback to the template cost when the variant cost is 0). C
 Limit: a direct read of the `standard_price` field of a variant is the stored value; code that needs the valued cost
 must call the method.
 
-`standard_price` is a plain stored float for now. Odoo stores it per company (SPEC-PRODUCT-061); the ORM does not yet
-store a numeric value in a company-dependent column, so that case is open.
+The variant form labels the stored company-specific `standard_price` as **Fallback Cost** when
+`valuation` is installed. **Cost** (`inventory_cost`) and the template cost use the active company's
+effective, published primary book. With positive stock, the hook divides total carrying value by total
+quantity across warehouses. Free stock can have a cost of zero. An empty or missing pool uses the
+fallback. FIFO issues still consume their layers, and standard-cost postings still use the approved
+dated standard and book variances independently.
 
 <a id="variant-limit"></a>
 ## Variant limit and lazy generation
@@ -396,10 +400,12 @@ unlinked, or archived when something still refers to them. An active variant com
 Templates own `uom_ids`; variants own `extra_uom_ids`. Native methods in
 `erp_addon_product::packaging` expose `_get_available_uoms`, `_get_main_uom` and
 `_has_multiple_uoms` through ordinary addon dispatch. Empty template input has no
-available units. Combos never report multiple-unit support. Global multi-unit
-feature state comes from the designated superuser's effective `uom.group_uom`
-membership through UoM's `_is_uom_feature_enabled` hook; a caller's membership is
-not the global setting. This classification grants no extra model access.
+available units. Combos never report multiple-unit support. Enable **Multiple
+measurement units** under Purchase settings and select **Additional Units** on
+the product. Each unit must convert to the inventory unit. UoM's
+`_is_uom_feature_enabled` checks the global setting on the internal user group
+and preserves existing installations that enable `uom.group_uom` through the
+system user. The setting grants no extra model access.
 
 Before replacing a template's main unit, product checks caller write authority,
 registers the target unit, then calls variant `_update_uom(to_uom_id)` with

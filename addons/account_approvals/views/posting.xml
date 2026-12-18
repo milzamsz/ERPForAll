@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="view_invoice_review" model="ir.ui.view">
+    <field name="name">account.move.invoice.review</field>
+    <field name="model">account.move</field>
+    <field name="inherit_id" ref="account.view_invoice_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='action_post']" position="after">
+        <button name="action_posting_review" type="object" string="Approval history" invisible="not posting_review_visible"/>
+        <button name="action_withdraw_posting_review" type="object" string="Withdraw review" invisible="not posting_review_withdrawable"/>
+      </xpath>
+      <xpath expr="//sheet" position="inside">
+        <field name="posting_review_visible" invisible="1"/>
+        <field name="posting_review_withdrawable" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="view_move_review" model="ir.ui.view">
+    <field name="name">account.move.move.review</field>
+    <field name="model">account.move</field>
+    <field name="inherit_id" ref="account.view_move_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='action_post']" position="after">
+        <button name="action_posting_review" type="object" string="Approval history" invisible="not posting_review_visible"/>
+        <button name="action_withdraw_posting_review" type="object" string="Withdraw review" invisible="not posting_review_withdrawable"/>
+      </xpath>
+      <xpath expr="//sheet" position="inside">
+        <field name="posting_review_visible" invisible="1"/>
+        <field name="posting_review_withdrawable" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="view_amendment_review" model="ir.ui.view">
+    <field name="name">account.budget.amendment.review</field>
+    <field name="model">account.budget.amendment</field>
+    <field name="inherit_id" ref="account.view_account_budget_amendment_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='action_approve']" position="after">
+        <button name="action_budget_history" type="object" string="Approval history" invisible="not budget_review_visible"/>
+      </xpath>
+      <xpath expr="//sheet" position="inside">
+        <field name="budget_review_visible" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="view_budget_review" model="ir.ui.view">
+    <field name="name">account.budget.review</field>
+    <field name="model">account.budget</field>
+    <field name="inherit_id" ref="account.view_account_budget_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//button[@name='action_budget_validate']" position="after">
+        <button name="action_budget_history" type="object" string="Approval history" invisible="not review_visible"/>
+      </xpath>
+      <xpath expr="//sheet" position="inside">
+        <field name="review_visible" invisible="1"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="move_approval_search" model="ir.ui.view">
+    <field name="name">account.move.approval.search</field>
+    <field name="model">account.move</field>
+    <field name="inherit_id" ref="account.view_move_search"/>
+    <field name="arch" type="xml">
+      <xpath expr="//search" position="inside">
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="invoice_approval_search" model="ir.ui.view">
+    <field name="name">account.move.approval.search</field>
+    <field name="model">account.move</field>
+    <field name="inherit_id" ref="account.view_invoice_search"/>
+    <field name="arch" type="xml">
+      <xpath expr="//search" position="inside">
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="budget_approval_search" model="ir.ui.view">
+    <field name="name">account.budget.approval.search</field>
+    <field name="model">account.budget</field>
+    <field name="arch" type="xml">
+      <search>
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </search>
+    </field>
+  </record>
+  <record id="amendment_approval_search" model="ir.ui.view">
+    <field name="name">account.budget.amendment.approval.search</field>
+    <field name="model">account.budget.amendment</field>
+    <field name="arch" type="xml">
+      <search>
+        <separator/>
+        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
+      </search>
+    </field>
+  </record>
+</erp>

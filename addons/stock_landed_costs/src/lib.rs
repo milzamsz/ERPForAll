@@ -16,6 +16,11 @@ erp_sdk::addon!(
     depends = ["base", "stock", "stock_account", "purchase_stock"]
 );
 
+erp_sdk::sequence_documents!(
+    "stock_landed_costs",
+    ("stock.landed.cost", "stock.landed.cost", "name"),
+);
+
 fn db_err(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("A landed cost record could not be read.").with_source(e)
 }

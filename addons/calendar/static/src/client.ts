@@ -14,6 +14,7 @@ import {
 import { field, meetingEditor, select, type CalendarForm } from "./editor.js";
 import {
   dateAt,
+  defaultSlotRange,
   instant,
   shiftDay,
   slots,
@@ -23,6 +24,18 @@ import {
   type Person,
 } from "./time.js";
 import { calendarRecords } from "./projection.js";
+
+/** `HH:MM` from a time input as minutes from midnight; `undefined` for a missing or malformed value. */
+function clockMinutes(value: string): number | undefined {
+  const match = /^(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return undefined;
+  const hours = Number(match[1]),
+    minutes = Number(match[2]);
+  return hours < 24 && minutes < 60 ? hours * 60 + minutes : undefined;
+}
+function clockValue(minutes: number): string {
+  return String(Math.floor(minutes / 60)).padStart(2, "0") + ":" + String(minutes % 60).padStart(2, "0");
+}
 
 export function meetingCalendar(
   env: CalendarProjectionEnvironment,
@@ -286,6 +299,21 @@ export function meetingCalendar(
     }
     const result = el("div", undefined, "calendar-chips");
     result.setAttribute("aria-live", "polite");
+    const from = el("input"),
+      to = el("input");
+    from.type = to.type = "time";
+    from.step = to.step = "1800";
+    from.value = clockValue(defaultSlotRange.start);
+    to.value = clockValue(defaultSlotRange.end);
+    const range = el("div", undefined, "calendar-search-range");
+    range.append(
+      field(t("Search from"), from),
+      field(t("Search to"), to),
+      el(
+        "p",
+        t("This range applies to this search only. It does not change stored working hours."),
+      ),
+    );
     const duration = select(
       [
         ["30", t("30 minutes")],
@@ -293,45 +321,74 @@ export function meetingCalendar(
       ],
       "30",
     );
+    // An edit invalidates both the visible slots and any pending availability read.
+    function invalidateResults() {
+      ++intent;
+      result.replaceChildren();
+    }
+    panel.addEventListener("input", invalidateResults);
+    panel.addEventListener("change", invalidateResults);
     panel.append(
       field(t("Colleagues"), who),
       field(t("Date"), when),
+      range,
       field(t("Duration"), duration),
       button(
         t("Find times"),
         async () => {
-          if (!when.value) throw new Error(t("Choose a date."));
+          const search = begin();
+          if (search === undefined) return;
+          result.replaceChildren();
+          const day = when.value;
+          if (!day) throw new Error(t("Choose a date."));
           const users = Array.from(who.selectedOptions, (o) => Number(o.value));
           if (!users.length)
             throw new Error(t("Choose at least one colleague."));
+          const start = clockMinutes(from.value),
+            end = clockMinutes(to.value);
+          if (start === undefined || end === undefined)
+            throw new Error(t("Enter a search start and end time."));
+          const minutes = Number(duration.value);
+          // Refuse an impossible search before the read; this also rejects a missing local start time.
+          slots(day, zone, [], minutes, new Date(), { start, end });
+          const matchesSearch = () =>
+            current(search) &&
+            body.isConnected &&
+            when.value === day &&
+            clockMinutes(from.value) === start &&
+            clockMinutes(to.value) === end &&
+            Number(duration.value) === minutes &&
+            Array.from(who.selectedOptions, (o) => Number(o.value)).join(",") === users.join(",");
           const bounds = {
-            start: utc(dateAt(when.value, 0, zone)),
-            end: utc(dateAt(shiftDay(when.value, 1), 0, zone)),
+            start: utc(dateAt(day, 0, zone)),
+            end: utc(dateAt(shiftDay(day, 1), 0, zone)),
           };
           const busy = (await call("availability", { ...bounds, users })) as {
             start: string;
             end: string;
           }[];
-          const values = slots(
-            when.value,
-            zone,
-            busy,
-            Number(duration.value),
-            new Date(),
+          // The dialog, date, range or colleague selection may have changed while the read was in flight.
+          if (!matchesSearch()) return;
+          const values = slots(day, zone, busy, minutes, new Date(), { start, end });
+          const selected = people.filter(
+            (p) => users.includes(p.id) && p.id !== env.userId,
           );
-          result.replaceChildren();
           for (const value of values)
             result.append(
               button(clock.format(value), () => {
-                const selected = people.filter(
-                  (p) => users.includes(p.id) && p.id !== env.userId,
-                );
-                return edit(value, undefined, selected, Number(duration.value));
+                if (!matchesSearch()) return;
+                return edit(value, undefined, selected, minutes);
               }),
             );
           if (!values.length)
             result.append(
-              el("p", t("No shared working-time slots on this date.")),
+              el(
+                "p",
+                t("No shared free time between {from} and {to} on this date.", {
+                  from: clock.format(dateAt(day, start, zone)),
+                  to: clock.format(dateAt(day, end, zone)),
+                }),
+              ),
             );
         },
         true,

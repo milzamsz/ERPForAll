@@ -16,6 +16,11 @@ const POLICY_FIELDS: &[&str] = &[
     "method",
     "outcome",
     "review_steps",
+    "review_mode",
+    "requester_authority",
+    "auto_execute",
+    "auto_cancel",
+    "applies_when",
     "approver_user_ids",
     "approver_group_ids",
 ];
@@ -169,6 +174,29 @@ async fn sync(tx: &mut Transaction, policies: &Records, creating: bool) -> Resul
             .set_cell("effect", text_cell(text(&row, "effect")))
             .set_cell("model_id", id_cell(model_id))
             .set_cell("model", text_cell(technical))
+            .set_cell(
+                "review_mode",
+                Cell::Str(text(&row, "review_mode").unwrap_or_else(|| Arc::from("native"))),
+            )
+            .set_cell(
+                "requester_authority",
+                Cell::Str(
+                    text(&row, "requester_authority").unwrap_or_else(|| Arc::from("independent")),
+                ),
+            )
+            .set_cell("applies_when", text_cell(text(&row, "applies_when")))
+            .set_cell(
+                "auto_execute",
+                Cell::Bool(matches!(row.get("auto_execute"), Some(Value::Bool(true)))),
+            )
+            .set_cell(
+                "auto_cancel",
+                Cell::Bool(matches!(row.get("auto_cancel"), Some(Value::Bool(true)))),
+            )
+            .set_cell(
+                "acknowledge_extra",
+                Cell::Bool(text(&row, "review_mode").as_deref() == Some("additional")),
+            )
             .set_cell("method", text_cell(text(&row, "method")))
             .set_cell("policy_id", Cell::Id(policy_id))
             .set_commands("step_ids", step_commands);
@@ -226,12 +254,17 @@ async fn read_steps(tx: &mut Transaction, env: &Env, row: &Data) -> Result<Vec<C
         let users = existing_references(tx, env, "res.users", json_ids(step, "user_ids")?).await?;
         let groups =
             existing_references(tx, env, "res.groups", json_ids(step, "group_ids")?).await?;
-        commands.push(Command::create(step_values(
-            Some(Arc::from(label)),
-            sequence(index)?,
-            users,
-            groups,
-        )));
+        commands.push(Command::create(
+            step_values(Some(Arc::from(label)), sequence(index)?, users, groups)
+                .set_cell(
+                    "include_when",
+                    text_cell(step.get("include_when").map(|v| Arc::from(v.to_string()))),
+                )
+                .set_cell(
+                    "covers",
+                    text_cell(step.get("covers").map(|v| Arc::from(v.to_string()))),
+                ),
+        ));
     }
     Ok(commands)
 }

@@ -88,7 +88,10 @@ pub(super) async fn advance(
     }
     // Exported historical lines can have generated aliases. In both cases the live
     // external ID, its model and the membership of the receipted PO must agree.
-    let header_name = originals::alias(order_ref)?;
+    let (header_module, header_name) = match order_ref.strip_prefix("__export__.") {
+        Some(name) if !name.is_empty() => ("__export__", name),
+        _ => ("__import__", originals::alias(order_ref)?),
+    };
     let (module, line_name) = line_ref
         .split_once('.')
         .filter(|(ns, name)| matches!(*ns, "__import__" | "__export__") && !name.is_empty())
@@ -96,9 +99,9 @@ pub(super) async fn advance(
     let records = tx
         .query(
             "SELECT h.res_id::bigint, l.res_id::bigint FROM ir_model_data h, ir_model_data l
-         WHERE h.module='__import__' AND h.name=$1 AND h.model='purchase.order'
-           AND l.module=$2 AND l.name=$3 AND l.model='purchase.order.line' FOR SHARE OF h,l",
-            &[&header_name, &module, &line_name],
+         WHERE h.module=$1 AND h.name=$2 AND h.model='purchase.order'
+           AND l.module=$3 AND l.name=$4 AND l.model='purchase.order.line' FOR SHARE OF h,l",
+            &[&header_module, &header_name, &module, &line_name],
         )
         .await?;
     let [bound] = records.as_slice() else {
@@ -118,6 +121,9 @@ pub(super) async fn advance(
     ] {
         r.check_access(tx, op).await?;
         r.lock_for_update(tx, false).await?;
+    }
+    if header_module == "__export__" {
+        require_single_purchase_alias(tx, oid).await?;
     }
     if env
         .registry()

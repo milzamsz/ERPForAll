@@ -58,7 +58,7 @@ export class Canvas {
       (100 * Math.min((this.viewport.clientWidth - 76) / w, (this.viewport.clientHeight - 86) / h)) / (96 / 25.4),
     );
   }
-  render(l: Layout, row: Row): void {
+  render(l: Layout, row: Row, locale?: string): void {
     this.dispose();
     const p = sheet(l);
     this.paper = p;
@@ -97,7 +97,7 @@ export class Canvas {
       if (b.hidden) continue;
       let node: HTMLElement;
       try {
-        node = draw(b, row);
+        node = draw(b, row, 1, 1, locale);
       } catch {
         node = el("div", "Check data", "rd-block rd-invalid");
         node.dataset["id"] = b.id;

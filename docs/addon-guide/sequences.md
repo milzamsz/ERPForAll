@@ -126,7 +126,7 @@ PostgreSQL reports it at `REPEATABLE READ`, because the row changed after the wa
 runs your unit of work again, and the new attempt draws the next number. Keep such draws inside `Orm::run` and
 near the end of the unit, so a retry repeats little work. If the limit runs out first, the error is `Lock`/`55P03`
 with `Condition::LockTimeout`, and its message names the sequence. Match on the condition, not on the SQLSTATE.
-The wait mode does not apply to standard sequences, which take no row lock. An unknown stored value is an error;
+The wait mode does not apply to standard sequences, whose draws share a configuration lock. An unknown stored value is an error;
 the draw never falls back to `nowait`.
 
 <a id="standard-at-run-time"></a>
@@ -136,12 +136,42 @@ A standard sequence creates, changes and removes a PostgreSQL sequence object wi
 database role may not do that while it runs (as on a deployment, where only installs and upgrades create
 objects), the database refuses the statement for missing privilege. That refusal is a `UserError`, not a database
 error: it says the server cannot create (change, remove) database sequences while it runs and that the "No gap"
-implementation works. Every other database error of these statements passes unchanged. Only code meets this
-refusal: users, the administrator included, may read sequences but not create, change or remove them, so their
-request is refused by access first. Numbering an addon creates
-at run time should therefore be gapless (`implementation = 'no_gap'`, usually `wait_mode = 'lock_timeout'`);
-numbering created by an install or upgrade may stay standard. Inventory does this for operation types
-(the Inventory topology guide, "Numbering made while the server runs").
+implementation works. Every other database error of these statements passes unchanged. An addon that creates numbering at runtime should use
+`implementation = "no_gap"` and usually `wait_mode = "lock_timeout"`. Installation and upgrades can
+still provision standard sequences.
+
+<a id="configuring-document-numbers"></a>
+## Configuring document numbers
+
+In Sales, Purchase or Inventory settings for a company, **Document numbering** opens the same
+sequence list as **Settings → Technical → Sequences**. Settings administrators can create and edit
+sequences and date ranges. They cannot delete either. Other internal users retain read access.
+
+1. To give one company its own series, create a sequence with the shared series' code, such as
+   `purchase.order`, and choose the company. One active sequence per code and scope is allowed.
+   For a transfer, edit the sequence linked to its operation type.
+2. Enter a prefix, suffix and padding. For example, `PO/JKT/%(year)s/` with padding 5 and next
+   number 12 previews `PO/JKT/2026/00012` in 2026. The preview renders the next reference without
+   consuming it. Use `%(y)s`, `%(month)s`, `%(day)s` and `%%` for a short year, month, day and percent.
+3. New sequences use **No gap**. To edit a standard counter, its increment or its period policy,
+   choose **No gap** first. Conversion is one-way for administrators. It reads the actual next number
+   including each existing date range under the sequence lock. The request role runs no schema changes
+   and leaves the unused PostgreSQL object with its owner.
+4. For yearly or monthly resets, enable date ranges and include year and, for monthly resets, month
+   in the format. A range's dates are inclusive and cannot overlap. Existing ranges keep their dates
+   and counters. New automatic ranges use the parent next number as their seed. Use `%(range_year)s`
+   or `%(range_month)s` for the start of a custom range.
+
+Editing a counter cannot move it backwards. A format change checks the next reference against
+existing documents in the sequence scope, including archived documents. A save that would reuse
+an existing reference fails. Earlier documents keep their names. Runtime configuration changes leave
+the actor, time, old and new values in the Settings audit under `base.sequence.<id>` or
+`base.sequence.<id>.range.<id>`. System provisioning and ordinary draws do not write configuration history.
+
+Declare the document field to check in the owning addon with
+`erp_sdk::sequence_documents!("sale", ("sale.order", "sale.order", "name"))`. The three values
+are the lookup code, model and field. Use an empty code for a sequence drawn by a direct link.
+The code on an editable record cannot designate an arbitrary model to search.
 
 <a id="drawing-a-number"></a>
 ## Drawing a number
@@ -188,14 +218,15 @@ fn main() {
   is not one of the selected companies." Superuser mode draws whatever the company. (Odoo has no company rule on
   `ir.sequence` and draws by id whatever the company.)
 - **Date.** `None` takes the context's `ir_sequence_date`, else today. A sequence with `use_date_range` that has no
-  range for the date gets one for that year, between its neighbours, as Odoo creates it.
+  range for the date gets one for that year or month, between its neighbours.
 - **Refusals.** No sequence for the code, neither the company's nor a shared one: `UserError` "No sequence with the
   code 'sale.order' exists for company 3 or for all companies." A missing record: `UserError` "The sequence 42
   does not exist." Neither call returns an empty string or a placeholder, so a document is never saved without its
   number. (Odoo's `next_by_code` returns `False` here; `erp_orm::sequence::next_by_code` keeps that answer as
   `None` for parity, the `draw_*` calls refuse.)
 - **Concurrency.** Two transactions never receive the same number. A `standard` sequence draws from a PostgreSQL
-  sequence without a row lock: the numbers of transactions that roll back are lost, so the series has gaps. A
+  sequence. A shared lock allows concurrent draws and protects a configuration change. Numbers of transactions
+  that roll back are lost, so the series has gaps. A
   `no_gap` sequence locks its row (or its date range) until the transaction ends, so drawers take turns as
   described in [the wait mode](#gapless-sequences-the-wait-mode): `nowait` refuses the second drawer at once,
   `lock_timeout` makes it wait and `Orm::run` retries it. Draw near the end of the unit of work.

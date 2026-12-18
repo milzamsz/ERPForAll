@@ -25,7 +25,7 @@ Set up a clean company or explore a demo. The default local workspace opens at *
 | Install with | Choose this when | What you need |
 | --- | --- | --- |
 | [Guided setup](#guided-setup) | Choose applications in the browser, start a company and manage separate local workspaces. | Checkout of `main`, Python 3.10+, Bash, curl and Docker Compose v2 with `linux/amd64` support |
-| [Native binary](#native-binary) | You want to run the published release on the host. The bundle includes the ERP server, addons and web client. | Linux x86_64 or macOS on Apple Silicon, Bash, Python 3, curl, and PostgreSQL 18+ or Docker |
+| [Native binary](#native-binary) | You want to run the published release on the host. The bundle includes the ERP server, addons and web client. | Linux or macOS on x86_64 or ARM64, Bash, Python 3, curl, and PostgreSQL 18+ or Docker |
 | [Docker](#docker) | You want the application and its database in containers. The public image is ready to pull. | Bash, curl and Docker with Compose v2 and `linux/amd64` support |
 | [Source](#source) | You want to change an addon, work on the framework or build a specific commit. | Linux x86_64 or Apple Silicon macOS, Rust via rustup, a C toolchain, and PostgreSQL 18+ or Docker |
 
@@ -62,7 +62,7 @@ To install a particular version, add `--tag TAG` using a tag from [GitHub Releas
 
 ### Docker
 
-On a fresh install, the installer pulls ERPForAll 1.0.0 from GHCR and starts it alongside your selected PostgreSQL version (18 by default). The default demo includes Contacts. For a fresh company, use [`--modules` and `--without-demo`](docs/docker-image.md#choose-the-initial-apps). The database and configuration persist across restarts.
+On a fresh install, the installer pulls ERPForAll 1.1.0 from GHCR and starts it alongside your selected PostgreSQL version (18 by default). The default demo includes Contacts. For a fresh company, use [`--modules` and `--without-demo`](docs/docker-image.md#choose-the-initial-apps). The database and configuration persist across restarts.
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/IndoERP/ERPForAll/main/scripts/install-docker.sh &&
@@ -96,7 +96,7 @@ Change the initial password. For a shared deployment, configure HTTPS, separate 
 
 ## What works today
 
-The [addon catalog](addons/README.md) lists 103 addons, including applications, integrations and developer examples. Each database has its own selection. Open **Apps** to install the workflows your team needs. For example, start with Purchase to compare quotations. Add Purchase Stock to receive an order, then Purchase Bill Matching to compare the order, receipt and vendor bill.
+The [addon catalog](addons/README.md) lists 106 addons, including applications, integrations and developer examples. Each database has its own selection. Open **Apps** to install the workflows your team needs. For example, start with Purchase to compare quotations. Add Purchase Stock to receive an order, then Purchase Bill Matching to compare the order, receipt and vendor bill.
 
 ### Sales, marketing and customer service
 
@@ -115,6 +115,7 @@ The [addon catalog](addons/README.md) lists 103 addons, including applications, 
 | Inventory | Receive, transfer and deliver stock. Use Stock Barcode to scan receipts or count inventory, and Stock Card to trace a product's opening balance, movements and closing quantity for a warehouse. [Stock Barcode](addons/stock_barcode/) · [Stock Card](addons/stock_card/) |
 | Manufacturing | Choose an effective bill of materials or recipe, release the order and record component consumption and finished output. The Manufacturing Suite adds capacity planning, shop-floor barcode entry, inspection, subcontracting and lot traceability. [Manufacturing guide](docs/manufacturing.md) |
 | Accounting and reporting | Allocate a vendor bill across cost centers and projects, post it, and match its payment on a bank statement. Review aged receivables and the trial balance. At period close, post due deferrals in a batch and reconcile remaining balances to journal entries as of a chosen date. [Deferrals](docs/feature-settings.md#deferrals) · [Analytic dimensions](docs/analytic-dimensions.md) · [Financial reports](docs/workspace.md#check-a-financial-report) |
+| [Shareholders and dividends](addons/account_dividend/README.md) | Record dated ownership, check group and outside interests, and post an approved cash dividend by legal shareholder. Trace the gross split through a holding company without creating duplicate payables. |
 
 ### People, projects and shared records
 
@@ -124,7 +125,7 @@ The [addon catalog](addons/README.md) lists 103 addons, including applications, 
 | Employees, attendance and leave | Find an employee in the org chart and plan their shifts. Employees check in and out, including overnight shifts. HR can correct an interval with a reason and review its history. Leave requests go to the approver. [Attendance](docs/hr-attendance.md) · [Workforce guide](docs/workforce.md) |
 | Payroll | Assign a salary structure to employment contracts, calculate a batch, review payslips and approve pay. Payroll Accounting posts the approved batch to a journal. Indonesian payroll rules and bank exports are separate addons. [Payroll guide](docs/payroll.md) |
 | Projects, timesheets and expenses | Plan project tasks, submit a weekly timesheet and review it as the employee's manager. With Billable Timesheets, approved service time can be billed. Employees can submit expense claims with receipts for approval and reimbursement. [Timesheets](docs/timesheets.md) · [Expenses](docs/expenses.md) |
-| Documents, signatures and approvals | Organize files in workspaces and link them to business records. Assign PDF fields to signers and retain the completed document and evidence. Route business changes for approval and use Chatter for conversations on the record. [Documents and Sign](docs/documents-and-sign.md) · [Approvals](addons/approvals/) |
+| Documents, signatures and approvals | Organize files in workspaces and link them to business records. Assign PDF fields to signers and retain the completed document and evidence. Route business changes for approval and use Chatter for conversations on the record. [Documents and Sign](docs/documents-and-sign.md) · [Approvals](docs/user/approvals-workflows-and-inbox.md) |
 
 ### Explore records and work with AI
 

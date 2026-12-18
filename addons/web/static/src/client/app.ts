@@ -201,6 +201,7 @@ interface Menu {
 const MAX_CLIENT_STATE_BYTES = 16384;
 type ClientResult = Extract<ActionResult, { kind: "client" }>;
 type SourceView = ClientActionEnvironment["sourceView"];
+type FormNavigation = { stack?: boolean; returnTo?: BreadcrumbItem };
 type MountedClient = { key: string; name: string; handle: ClientActionHandle };
 
 /** The `[id, type]` view requests of a window action, in action order. */
@@ -848,6 +849,7 @@ export class HumanApp {
       screenModel: () => this.screenModel,
       screenSelection: () => this.listSelection?.() ?? [],
       screenActions: () => screenActions(this.content, screenActive),
+      hasApp: module => this.rootMenuIds.some(id => this.menus.get(id)?.module === module),
       findMenus: query => !query.trim() ? [] : searchMenus(this.menuDestinations, query).slice(0, 6).map(entry => ({
         label: entry.path,
         open: () => {
@@ -1512,11 +1514,16 @@ export class HumanApp {
     for (const id of serverRoots) walk(id, 0);
     if (visited.size !== menus.size) throw new ClientError("server", "Unreachable menu nodes.");
     this.menus = menus;
+    // The legacy receipt root remains addressable for bookmarked menus and the clock.
+    // It is no longer a launchable app, even in an existing user's saved app order.
+    displayRoots = displayRoots.filter(id => menus.get(id)?.module !== "approvals");
     this.menuDestinations = indexMenus(displayRoots, menus);
     this.rootMenuIds = displayRoots;
     // Settings identity ties follow server order, independent of a personal home-menu reorder.
     this.settingsRootMenuIds = serverRoots;
-    if (refreshHeader || this.approvalsMenu()) this.renderHeader(this.headerBootstrap);
+    if (refreshHeader || this.approvalsMenu() || systrayItems.entries().some(([, item]) => item.requiresApp)) {
+      this.renderHeader(this.headerBootstrap);
+    }
     this.headerMenuSearchReady?.();
   }
 
@@ -1722,7 +1729,7 @@ export class HumanApp {
     const builtin = loadPrintReports(this.rpc, model, { background: true });
     const provider = printLayouts();
     const loading: Promise<PrintableReport[]> = provider
-      ? Promise.all([builtin, provider.reports(this.rpc, this.currentCompanyId, model).catch(error => {
+      ? Promise.all([builtin, provider.reports(this.rpc, this.currentCompanyId, model, this.editorLocale.lang).catch(error => {
         this.reportError(error);
         if (this.printReports.get(model) === loading) this.printReports.delete(model);
         return [];
@@ -2748,7 +2755,7 @@ export class HumanApp {
     }
   }
 
-  private async navigate(route: Route, initial = false, fromHistory = false, invocation?: { caller: RecordState; generation: number }, options?: { autosave?: boolean; target?: "current" | "main" | "new"; showRefusedPage?: boolean; stack?: boolean; sourceView?: SourceView }): Promise<void> {
+  private async navigate(route: Route, initial = false, fromHistory = false, invocation?: { caller: RecordState; generation: number }, options?: FormNavigation & { autosave?: boolean; target?: "current" | "main" | "new"; showRefusedPage?: boolean; sourceView?: SourceView }): Promise<void> {
     if(this.debug)route={...route,debug:"1"};
     // The page's companies stay in the address: a route that names none (a menu, a breadcrumb, addon code) keeps
     // them, so a reload or a copied link opens the same companies. A history entry is restored as it was recorded.
@@ -2767,7 +2774,7 @@ export class HumanApp {
     const previousGeneration = this.generation, previousList = this.listContext, previousTrail = [...this.breadcrumbs.items];
     let committed = false;
     let pendingDialog: Extract<ActionResult, { kind: "window" }> | undefined;
-    if (options?.target === "main" || !route.action) {
+    if (options?.target === "main" || options?.returnTo || !route.action) {
       this.breadcrumbs.clear();
     }
     if (route.action !== this.current.action || route.method_action !== this.current.method_action) {
@@ -2945,7 +2952,8 @@ export class HumanApp {
                   if (!action) throw new ClientError("permission", "This Settings menu is unavailable or has no action. Reload Settings or contact your administrator.");
                   await this.navigate({ action: String(action.action), menu: String(action.menu) }, false, false, undefined, { showRefusedPage: false });
                 } else {
-                  await this.navigate({ action: String(target.id), ...(target.res_id === null ? {} : { id: String(target.res_id), view_type: "form" as const }) }, false, false, undefined, { showRefusedPage: false });
+                  const returnTo = { id: crumbId(route), title: actionTitle, route, url: routeUrl(route), isFormView: false };
+                  await this.navigate({ action: String(target.id), ...(target.res_id === null ? {} : { id: String(target.res_id), view_type: "form" as const }) }, false, false, undefined, { showRefusedPage: false, returnTo });
                 }
               }
             }
@@ -3010,7 +3018,7 @@ export class HumanApp {
           } : view;
           nextRecord = new RecordState(this.rpc, model, formViewMeta.fields, context);
           await nextRecord.load(route.id ? rpcId(route.id) : undefined);
-          nextDispose = this.formView(staging, controls, panel, actionTitle, nextRecord, formViewMeta, route, views as [number | null, string][], context, options?.stack === true);
+          nextDispose = this.formView(staging, controls, panel, actionTitle, nextRecord, formViewMeta, route, views as [number | null, string][], context, options);
           stagedDisposers.push(nextDispose);
         }
       }
@@ -6213,7 +6221,7 @@ export class HumanApp {
     if(this.live(binding))await this.consumeAction(normalized,state,binding,refresh,source,activeContext);
   }
 
-  private formView(staging: HTMLElement, controls: HTMLElement, panel: HTMLElement, actionTitle: string, state: RecordState, view: View, route: Route, availableViews?: [number | null, string][], context = this.context, stack = false): () => void {
+  private formView(staging: HTMLElement, controls: HTMLElement, panel: HTMLElement, actionTitle: string, state: RecordState, view: View, route: Route, availableViews: [number | null, string][], context = this.context, { stack = false, returnTo }: FormNavigation = {}): () => void {
     const titleField = view.fields.find(f => f.name === "name" && f.kind === "char") || view.fields.find(f => f.kind === "char");
     // Built while its navigation stages, so the current generation is this form's.
     const fieldNavigation = this.pageNavigation(this.generation, route, () => {
@@ -6261,7 +6269,7 @@ export class HumanApp {
 
     panel.classList.add("control-panel-form");
     const toolsArea = panel.querySelector("[data-control-tools]");
-    if (toolsArea && availableViews && availableViews.length > 1) {
+    if (toolsArea && availableViews.length > 1) {
       const viewSwitcher = el("div", undefined, "view-switcher");
       for (const [, vType] of availableViews) {
         if (switchable(vType)) {
@@ -6335,6 +6343,14 @@ export class HumanApp {
       archiveBtn.hidden = !archivable || state.id === undefined || !canEdit;
     };
 
+    // Opening a form-only action without the record id starts a new record. Keep its real caller instead.
+    const overview = defaultViewType(availableViews, undefined) === "form" ? undefined : listRouteOf(route);
+    const leaveForm = (): Promise<void> => {
+      if (availableViews.some(([, type]) => type === "list")) return this.navigate({ ...route, id: undefined, view_type: "list" });
+      const related = route.method_action ? this.methodActions.get(route.method_action) : undefined;
+      return this.navigate(this.breadcrumbs.previous?.route ?? related?.origin ?? overview ?? {});
+    };
+
     // Default theme: the record menu sits beside the record name in the breadcrumb (set once it is built below).
     let recordMenu: HTMLElement | undefined;
     let syncPageHeading: (() => void) | undefined;
@@ -6356,18 +6372,14 @@ export class HumanApp {
       if (returning) this.breadcrumbs.truncateTo(crumb.id);
       // A record opened from a form goes on top of that form, once: later renders (after a save) replace it. Only on the
       // form being left: a form crumb left over under a client screen or a service page is not that page.
-      const oneRecord = stack;
-      const stacked = oneRecord && !returning && this.breadcrumbs.current?.isFormView === true && this.pageCrumb() !== undefined;
+      const stacked = stack && !returning && this.breadcrumbs.current?.isFormView === true && this.pageCrumb() !== undefined;
       stack = false;
       if (stacked) this.breadcrumbs.push(crumb);
       else {
         if (this.breadcrumbs.items.length === 0 || this.breadcrumbs.current?.route.action !== route.action) {
           this.breadcrumbs.clear();
-          // A one-record result that starts the trail gets the action's crumb only when that crumb opens a list (or another
-          // multi-record view), not a blank form.
-          if (!oneRecord || !availableViews || availableViews.some(([, type]) => type === "list") || availableViews[0]?.[1] !== "form") {
-            this.breadcrumbs.push({ id: crumbId(route), title: actionTitle, route: listRouteOf(route), url: routeUrl(listRouteOf(route)), isFormView: false });
-          }
+          if (overview) this.breadcrumbs.push({ id: crumbId(route), title: actionTitle, route: overview, url: routeUrl(overview), isFormView: false });
+          else if (returnTo) this.breadcrumbs.push(returnTo);
         }
         if (this.breadcrumbs.current?.isFormView) this.breadcrumbs.replaceCurrent(crumb);
         else this.breadcrumbs.push(crumb);
@@ -6595,7 +6607,7 @@ export class HumanApp {
 
     const discard = async (): Promise<void> => {
       state.discard();
-      if (!state.id) await this.navigate({ ...route, id: undefined, view_type: "list" });
+      if (!state.id) await leaveForm();
       else {
         const toRead = readMode(true);
         render();
@@ -6766,7 +6778,7 @@ export class HumanApp {
         } finally {
           this.busy = false;
         }
-        await this.navigate({ ...route, id: undefined, view_type: "list" });
+        await leaveForm();
       }), "dropdown-item form-delete-btn danger");
       actionMenu.append(deleteBtn);
     }

@@ -636,7 +636,7 @@ enum AdminRead {
     /// Read only, granted in revision r3 (lead decision 2026-10-25): the screen opens, and the
     /// test checks that create, write and unlink are refused.
     ReadOnly,
-    /// Full access for the system group, granted: `ir.config_parameter`,
+    /// System group administration for numbering (no delete), `ir.config_parameter`,
     /// whose secret keys stay hidden (probed separately), and the server and scheduled actions
     /// an administrator writes.
     Managed,
@@ -723,7 +723,7 @@ const TECHNICAL_SCREENS: [Screen; 26] = {
             "technical_sequence_action",
             "ir.sequence",
             "technical_sequence",
-            ReadOnly,
+            Managed,
         ),
         s(
             "technical_seq_ranges_menu",
@@ -731,7 +731,7 @@ const TECHNICAL_SCREENS: [Screen; 26] = {
             "technical_seq_range_action",
             "ir.sequence.date_range",
             "technical_seq_range",
-            ReadOnly,
+            Managed,
         ),
         s(
             "technical_data_menu",
@@ -1409,7 +1409,6 @@ async fn secret_parameter_probes(
 struct ProbeIds {
     partner_model: i64,
     partner_email_field: i64,
-    sequence: i64,
 }
 
 /// For a read-only technical model: valid `create` values and `write` values, so a refusal
@@ -1423,11 +1422,6 @@ fn write_probe(model: &str, ids: &ProbeIds) -> (serde_json::Value, serde_json::V
             renamed,
         ),
         "decimal.precision" => (json!({"name": "Refused precision", "digits": 3}), renamed),
-        "ir.sequence" => (json!({"name": "Refused sequence"}), renamed),
-        "ir.sequence.date_range" => (
-            json!({"sequence_id": ids.sequence, "date_from": "2027-01-01", "date_to": "2027-12-31"}),
-            json!({"number_next": 42}),
-        ),
         "ir.model.data" => (
             json!({"module": "technical_test", "name": "refused", "model": "res.partner"}),
             json!({"noupdate": true}),
@@ -1989,7 +1983,6 @@ async fn technical_menu_and_views() {
     let probe_ids = ProbeIds {
         partner_model,
         partner_email_field,
-        sequence,
     };
     let model_label = |model: &str| -> String {
         let spec = init.orm.registry().model(model).unwrap();
@@ -2429,9 +2422,8 @@ async fn technical_menu_and_views() {
         );
         read_probes += 1;
     }
-    // the nine read-only models of the lead's r3 decision plus the managed ones
-    // (`ir.config_parameter`, `ir.actions.server`, `ir.cron`); two of the read-only ones, the
-    // sequence models, answer an internal user (probed above as 200)
+    // Seven read-only and five managed models. Both sequence models are also
+    // readable by internal users.
     assert_eq!(read_probes, 12, "internal-user read probes");
 
     drop(client);

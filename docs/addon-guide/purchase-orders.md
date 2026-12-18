@@ -82,6 +82,16 @@ sequence for the code the create is refused, naming the code and the company.
 <a id="lines"></a>
 ## Lines and amounts
 
+Enable **Multiple measurement units** under **Settings → Purchase → Products**. On the product form,
+choose the inventory unit and list the other convertible units in **Additional Units**. For example,
+a product stocked in pieces can also be ordered in packs of six and cartons of 24. Define each ratio
+in **Units of measure**. The inventory unit remains the default when a product is selected.
+
+Purchase requests and purchase orders offer the inventory unit, enabled packaging units for the
+template and variant, and applicable vendor units for that company. Sales orders exclude vendor-only
+units. Both the line picker and the server reject unlisted, archived or incompatible alternatives.
+Editing an unrelated field retains a historical line's existing unit.
+
 `purchase.order.line` holds product, description, quantity, unit, planned date, unit price, discount and taxes.
 What a create leaves out is filled from the product and the order:
 

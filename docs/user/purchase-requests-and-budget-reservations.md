@@ -29,8 +29,10 @@ spec_ids: []
 ## Creating and Approving Purchase Requests
 
 1. Open **Purchase → Orders → Purchase Requests** and click **+ New**.
-2. Fill the request header: **Request** reference, **Budget Date**, optional **Suggested Vendor**, and verify the active **Company**.
-3. Add one or more request lines specifying the product or description, requested quantity, estimated unit cost, and applicable expense/capital account or analytic cost center.
+2. Check **Company** and **Budget Date**. **Requested By** identifies the creator. With the Purchase and HR integration, **Department** defaults from the creator’s employee record in that company. You can change the department in draft. A later employee transfer leaves earlier requests unchanged.
+3. Choose **Procurement Type** for an asset, goods for resale or raw materials, or a service. Add the product, quantity and estimated unit cost to each item.
+   * **Vendor** defaults to the supplier on the latest confirmed purchase of that product in the same company. You can change it or leave it empty. The **Suggested Vendor** on the request fills any blank vendors when you prepare quotes.
+   * With budget controls enabled, select a **Budget Line** to require a reservation against it. Check the budget period, cost center or analytic distribution and, for construction in progress, the CIP asset. Approval fails if the selected line receives no reservation. Other applicable budget controls still apply.
 4. Submit the request for approval. While in **Draft**, no budget funds are consumed.
 5. Once an authorized approver approves the request, ERPForAll automatically checks the matching budget line and creates a **Budget Reservation** for the approved estimated amount:
    * **Informational mode**: Records the reserved balance without blocking.
@@ -42,7 +44,9 @@ spec_ids: []
 <a id="converting-to-orders-and-bills"></a>
 ## Converting Requests to Purchase Orders and Vendor Bills
 
-After approval, buyers can request quotations from multiple suppliers or compare alternatives without consuming extra budget funds—draft RFQs, sent quotations, and blanket agreements do not double-count against the reservation.
+1. On an approved request, click **Create RFQ**. Clear **Quote** on items to skip. Choose a vendor for each selected item and enter **Qty to Quote**.
+2. Click **Create or Update RFQs**. For each vendor, ERPForAll adds the items to the newest draft or sent RFQ in the same company and currency, or creates a new RFQ. Include quantities already on that vendor’s RFQ when checking the remaining demand.
+3. Open **RFQs / Purchase Orders** on the request to review the documents. Each item shows the linked RFQs and POs, **RFQ Qty**, **PO Qty**, and **Remaining Qty**. Competing quotes can cover the same demand. Only confirmed orders reduce remaining demand and convert the reservation to a commitment.
 
 When a buyer converts approved request quantities into a confirmed **Purchase Order** and later posts a linked **Vendor Bill**, budget balances transition stage by stage in the budget's company currency:
 

@@ -201,7 +201,7 @@ async fn post_original(
         let adopting = doc.with_context([(LOOKUP_CONTEXT, Value::Int(mid))]);
         // Invoke the whole addon method chain. Confirmed purchase and sales orders
         // own posting checks which are outside Accounting's base implementation.
-        Box::pin(adopting.call::<_, ()>(tx, "action_post", ())).await?;
+        Box::pin(adopting.call::<_, ()>(tx, "_post_required", ())).await?;
         if commercial_parent.is_some() {
             Box::pin(commercial_parent::check_posted_header(tx, mid)).await?;
         }

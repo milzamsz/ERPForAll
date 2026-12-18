@@ -88,7 +88,7 @@
     </field>
   </record>
   <record id="metrics" model="ir.actions.act_window"><field name="name">Daily Campaign Performance</field><field name="res_model">mailing.performance</field><field name="view_mode">list,pivot,graph</field><field name="view_id" ref="metrics_list"/></record>
-  <menuitem id="mailings_menu" name="Email Marketing" groups="mass_mailing.group_metrics" web_icon="lucide:mail" sequence="65"/>
+  <menuitem id="mailings_menu" name="Email Marketing" groups="mass_mailing.group_metrics" web_icon="base,static/description/icons/mass_mailing.svg" sequence="65"/>
   <menuitem id="campaigns_menu" name="Campaigns" parent="mailings_menu" action="campaigns" groups="mass_mailing.group_marketer" sequence="10"/>
   <menuitem id="lists_menu" name="Mailing Lists" parent="mailings_menu" action="lists" groups="mass_mailing.group_marketer" sequence="20"/>
   <menuitem id="contacts_menu" name="Contacts" parent="mailings_menu" action="contacts" groups="mass_mailing.group_marketer" sequence="30"/>

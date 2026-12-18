@@ -101,13 +101,8 @@ class MarkdownLink:
     end: int
 
 
-def extract_markdown_links(text: str) -> list[MarkdownLink]:
-    """Scan inline CommonMark destinations, preserving byte-independent string replacement spans.
-
-    Fenced/indented code and matching code spans are ignored. Destinations support
-    escaped punctuation, angle delimiters, balanced parentheses and optional titles.
-    Input is bounded by the same 1 MiB page limit as the document validator.
-    """
+def markdown_prose(text: str) -> str:
+    """Mask code blocks and spans while preserving character offsets."""
     if len(text.encode('utf-8')) > MAX_FILE_BYTES:
         raise ValueError('Markdown input exceeds 1 MiB')
     active = {number for number, _ in prose_lines(text)}
@@ -134,7 +129,36 @@ def extract_markdown_links(text: str) -> list[MarkdownLink]:
         if close is not None:
             mask[run.start():close.end()] = [' '] * (close.end() - run.start())
             consumed_until = close.end()
-    visible = ''.join(mask)
+    return ''.join(mask)
+
+
+def strip_html_comments(text: str) -> tuple[str, int | None]:
+    """Keep source line numbers and report the opening line of any unfinished comment."""
+    if '<!--' not in text:
+        return text, None
+    prose = markdown_prose(text)
+    parts = []
+    offset = 0
+    while (start := prose.find('<!--', offset)) != -1:
+        # A closing delimiter inside a comment is literal, even on an indented line.
+        end = text.find('-->', start + 4)
+        if end == -1:
+            return ''.join(parts) + text[offset:], text.count('\n', 0, start) + 1
+        parts.append(text[offset:start])
+        parts.append('\n' * text.count('\n', start, end))
+        offset = end + 3
+    return ''.join(parts) + text[offset:], None
+
+
+def extract_markdown_links(text: str) -> list[MarkdownLink]:
+    """Scan inline CommonMark destinations, preserving byte-independent string replacement spans.
+
+    Fenced/indented code and matching code spans are ignored. Destinations support
+    escaped punctuation, angle delimiters, balanced parentheses and optional titles.
+    Input is bounded by the same 1 MiB page limit as the document validator.
+    """
+    visible = markdown_prose(text)
+    mask = list(visible)
     newlines = [index for index, character in enumerate(text) if character == '\n']
     definitions = {}
     definition_pattern = re.compile(r'^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]*)>|([^\s]+))', re.MULTILINE)
@@ -1107,6 +1131,12 @@ class DocSiteValidator:
         anchors: list[str] = []
         seen_anchors: set[str] = set()
 
+        body_text, unfinished = strip_html_comments(body_text)
+        if unfinished is not None:
+            errors.append(ValidationError(
+                code="ERR_FORBIDDEN_RAW_HTML", file=file_path, line=unfinished,
+                message="Unclosed HTML comment",
+            ))
         lines = body_text.splitlines()
         total_lines = len(lines)
         anchor_lines: set[int] = set()
@@ -1190,22 +1220,11 @@ class DocSiteValidator:
             if link.start > 0 and body_text[link.start - 1] == '<' and body_text[link.end:link.end + 1] == '>':
                 html_prose[link.start - 1:link.end + 1] = [' '] * (link.end - link.start + 2)
         html_lines = ''.join(html_prose).splitlines()
-        active_lines = {number - 1 for number, _ in prose_lines(body_text)}
         for idx in range(total_lines):
-            if idx not in active_lines:
+            if idx not in active_lines or idx in anchor_lines:
                 continue
-            line = html_lines[idx]
             line_num = idx + 1
-            stripped = line.strip()
-
-            if idx in anchor_lines:
-                continue
-
-            # Strip HTML comments <!-- ... -->
-            clean_line = re.sub(r'<!--.*?-->', '', line)
-
-            # Search for remaining HTML tags
-            clean_line = re.sub(r'`+[^`]*`+', '', clean_line)
+            clean_line = re.sub(r'`+[^`]*`+', '', html_lines[idx])
             clean_line = re.sub(r'<(?:[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*|[^<>\s]+@[^<>\s]+)>', '', clean_line)
             for m in HTML_TAG_RE.finditer(clean_line):
                 tag_content = m.group(0)

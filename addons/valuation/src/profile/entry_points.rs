@@ -15,6 +15,15 @@ erp_sdk::feature_gates!(&[(
 
 fn items() -> Result<Vec<PanelItemDecl>> {
     Ok(vec![
+        PanelItemDecl::module_toggle(
+            "valuation.module_approvals",
+            "Install My approvals",
+            "approvals",
+        )?
+        .app("account")?
+        .block("Inventory accounting")?
+        .sequence(16)
+        .access(&["base.group_system"])?,
         PanelItemDecl::menu_link(
             "valuation.posting_books",
             "Configure inventory accounting",
