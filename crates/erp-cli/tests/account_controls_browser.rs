@@ -494,14 +494,14 @@ async fn finance_pages_render_the_access_each_role_has() {
             {
                 "name": "multi_admin_list_active_in_a_has_no_company_b_invoice",
                 "cookies": w.who("multi-admin"),
-                "path": format!("{list}&cids={}", w.a),
+                "path": format!("{list}?cids={}", w.a),
                 "open": true,
                 "forbidden": [MARK_B, "Controls Customer B"]
             },
             {
                 "name": "multi_admin_list_active_in_b_has_no_company_a_invoice",
                 "cookies": w.who("multi-admin"),
-                "path": format!("{list}&cids={}", w.b),
+                "path": format!("{list}?cids={}", w.b),
                 "open": true,
                 "forbidden": [MARK_A, "Controls Customer A"]
             }

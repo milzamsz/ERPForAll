@@ -117,6 +117,8 @@ async function runCheck(check) {
   } catch (error) {
     result.status = "failed";
     result.error = String(error?.message ?? error);
+    result.url = page.url();
+    result.pageText = (await page.locator("body").innerText().catch(() => "")).slice(0, 1200);
     await page.screenshot({ path: path.join(dir, `${check.name}.png`), fullPage: true }).catch(() => {});
   } finally {
     await context.close();
