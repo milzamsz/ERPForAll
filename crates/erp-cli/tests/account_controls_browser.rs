@@ -35,7 +35,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const PASSWORD: &str = "controls fixture password";
 const MARK_A: &str = "CTL-REF-OF-COMPANY-A-5521";
 const MARK_B: &str = "CTL-REF-OF-COMPANY-B-7731";
 
@@ -120,6 +119,7 @@ fn session(
     company: i64,
     extra: &[&str],
 ) -> String {
+    let password = erp_testkit::fixtures::password();
     let mut group_ids: Vec<i64> = extra.iter().map(|name| group(groups, name)).collect();
     group_ids.push(group(groups, "base.group_user"));
     let created = call(
@@ -129,7 +129,7 @@ fn session(
         "create",
         within(
             json!({"vals_list": [{
-                "name": user, "login": user, "password": PASSWORD,
+                "name": user, "login": user, "password": password,
                 "company_id": company, "company_ids": [[6, 0, [company]]],
                 "group_ids": [[6, 0, group_ids]]
             }]}),
@@ -137,7 +137,7 @@ fn session(
         ),
     );
     ok(&created, &format!("create {user}"));
-    login(fixture.port, fixture.db.name(), user, PASSWORD)
+    login(fixture.port, fixture.db.name(), user, &password)
 }
 
 /// The rendered-page fixture: two companies and their posted invoices, the sessions the checks use.
@@ -441,18 +441,19 @@ async fn finance_pages_render_the_access_each_role_has() {
                 "name": "sales_opens_company_a_invoice_is_refused",
                 "cookies": w.who("sales"),
                 "path": invoice(w.a_inv),
-                "denied": true,
+                "denied": "This screen is not open to your account.",
                 "forbidden": [MARK_A, "Controls Customer A"]
             },
             {
                 "name": "db_accountant_opens_company_a_invoice_is_refused",
                 "cookies": w.who("db-accountant"),
                 "path": invoice(w.a_inv),
-                "denied": true,
+                "denied": "The record belongs to a company outside your allowed companies.",
                 "forbidden": [MARK_A, "Controls Customer A"]
             },
             {
                 "name": "accountant_own_draft_shows_confirm_and_actions",
+                "issue": "#64",
                 "cookies": w.who("accountant"),
                 "path": invoice(w.a_draft),
                 "open": true,
@@ -462,6 +463,7 @@ async fn finance_pages_render_the_access_each_role_has() {
             },
             {
                 "name": "accountant_own_invoice_shows_print_and_downloads_pdf",
+                "issue": "#64",
                 "cookies": w.who("accountant"),
                 "path": invoice(w.a_inv),
                 "open": true,
@@ -473,6 +475,8 @@ async fn finance_pages_render_the_access_each_role_has() {
                 "name": "sales_print_of_company_a_invoice_downloads_nothing",
                 "cookies": w.who("sales"),
                 "path": invoice(w.a_inv),
+                "denied": "This screen is not open to your account.",
+                "forbidden": [MARK_A, "Controls Customer A"],
                 "noDownload": {"report": "Invoice"}
             },
             {
@@ -494,15 +498,17 @@ async fn finance_pages_render_the_access_each_role_has() {
             {
                 "name": "multi_admin_list_active_in_a_has_no_company_b_invoice",
                 "cookies": w.who("multi-admin"),
-                "path": format!("{list}?cids={}", w.a),
+                "path": format!("{list}/list?cids={}", w.a),
                 "open": true,
+                "present": ["Controls Customer A"],
                 "forbidden": [MARK_B, "Controls Customer B"]
             },
             {
                 "name": "multi_admin_list_active_in_b_has_no_company_a_invoice",
                 "cookies": w.who("multi-admin"),
-                "path": format!("{list}?cids={}", w.b),
+                "path": format!("{list}/list?cids={}", w.b),
                 "open": true,
+                "present": ["Controls Customer B"],
                 "forbidden": [MARK_A, "Controls Customer A"]
             }
         ]),

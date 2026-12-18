@@ -4,10 +4,11 @@
 //
 // Input (stdin, JSON): `origin` and `checks`. A check has `name`, `cookies` (the role's session), `path` (the
 // action route, numeric ids) and one of:
-//   - `denied`: the page shows the access-denied text and none of `forbidden` (text the role must not see);
+//   - `denied`: the exact text the refusal page must show, and none of `forbidden` (text the role must not see);
 //   - `open`: the page loads a form or list; `menus` opens each named menu (`Actions`, `Print`, `Export`'s
 //     menu is the list's `Actions`); then `shows` and `hides` are exact visible control names, read after the
-//     menus are open, and `forbidden` text must be absent from the page;
+//     menus are open, `present` text must be in the page, and `forbidden` text must be absent from the page;
+//   - `issue` (optional): a known open defect this check is expected to fail on; reported with a failure, never a skip;
 //   - `download`: clicking the named button saves a file whose first bytes are `%PDF`;
 //   - `noDownload`: clicking the named button starts no download within a 3 second window.
 // Every named control must exist for a check to pass (a missing button is a failure, never a skip).
@@ -65,17 +66,29 @@ async function runCheck(check) {
   const result = { name: check.name, path: check.path, observed: {} };
   try {
     await page.goto(`${origin}${check.path}`, { waitUntil: "networkidle" });
-    const body = await page.locator("body").innerText();
     if (check.denied) {
-      await page.getByText("Access is restricted", { exact: true }).waitFor();
+      await page.getByText(check.denied).first().waitFor();
+      const body = await page.locator("body").innerText();
       for (const marker of check.forbidden ?? []) {
         assert.ok(!body.includes(marker), `${check.name}: refused page shows ${marker}`);
       }
-      result.observed.denied = true;
+      result.observed.denied = check.denied;
     }
     if (check.open) {
-      for (const menu of check.menus ?? []) await openMenu(page, menu);
+      for (const menu of check.menus ?? []) {
+        if (menu === "Actions") {
+          // The Export item is added once the server's export-rights call answers; wait for that answer.
+          const rights = page.waitForResponse((response) => response.url().includes("erp_impex_rights"));
+          await openMenu(page, menu);
+          await rights;
+        } else {
+          await openMenu(page, menu);
+        }
+      }
       const names = await visibleNames(page);
+      for (const text of check.present ?? []) {
+        await page.getByText(text, { exact: true }).first().waitFor();
+      }
       result.observed.names = names;
       for (const name of check.shows ?? []) {
         assert.ok(names.includes(name), `${check.name}: ${name} not shown; shown ${JSON.stringify(names)}`);
@@ -84,6 +97,9 @@ async function runCheck(check) {
         assert.ok(!names.includes(name), `${check.name}: ${name} shown; shown ${JSON.stringify(names)}`);
       }
       const after = await page.locator("body").innerText();
+      for (const text of check.present ?? []) {
+        assert.ok(after.includes(text), `${check.name}: ${text} not on the page`);
+      }
       for (const marker of check.forbidden ?? []) {
         assert.ok(!after.includes(marker), `${check.name}: page shows ${marker}`);
       }
@@ -102,7 +118,8 @@ async function runCheck(check) {
       result.observed.downloadBytes = bytes.length;
     }
     if (check.noDownload) {
-      await openMenu(page, "Print");
+      // On a refused page there is no Print menu; the check then asserts only that nothing downloads.
+      if ((await page.getByRole("button", { name: "Print", exact: true }).count()) > 0) await openMenu(page, "Print");
       const item = page.getByRole("menuitem", { name: check.noDownload.report, exact: true });
       const offered = (await item.count()) > 0;
       result.observed.printItemOffered = offered;
@@ -116,6 +133,7 @@ async function runCheck(check) {
     result.status = "passed";
   } catch (error) {
     result.status = "failed";
+    if (check.issue) result.issue = check.issue;
     result.error = String(error?.message ?? error);
     result.url = page.url();
     result.pageText = (await page.locator("body").innerText().catch(() => "")).slice(0, 1200);
