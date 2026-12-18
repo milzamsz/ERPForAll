@@ -8,6 +8,7 @@
 //   - `open`: the page loads a form or list; `menus` opens each named menu (`Actions`, `Print`, `Export`'s
 //     menu is the list's `Actions`); then `shows` and `hides` are exact visible control names, read after the
 //     menus are open, `present` text must be in the page, and `forbidden` text must be absent from the page;
+//   - `list` (optional): the page is a list; its Actions menu waits for the export-rights answer before reading;
 //   - `issue` (optional): a known open defect this check is expected to fail on; reported with a failure, never a skip;
 //   - `download`: clicking the named button saves a file whose first bytes are `%PDF`;
 //   - `noDownload`: clicking the named button starts no download within a 3 second window.
@@ -76,11 +77,14 @@ async function runCheck(check) {
     }
     if (check.open) {
       for (const menu of check.menus ?? []) {
-        if (menu === "Actions") {
-          // The Export item is added once the server's export-rights call answers; wait for that answer.
-          const rights = page.waitForResponse((response) => response.url().includes("erp_impex_rights"));
-          await openMenu(page, menu);
-          await rights;
+        // A list's Actions menu adds Export/Import only once the export-rights call answers, so a "hides" check
+        // must wait for that answer or it passes before the item could appear. Attached to the click, so a
+        // missing answer is a failed check, not an unhandled rejection.
+        if (menu === "Actions" && check.list) {
+          await Promise.all([
+            page.waitForResponse((response) => response.url().includes("erp_impex_rights")),
+            openMenu(page, menu),
+          ]);
         } else {
           await openMenu(page, menu);
         }

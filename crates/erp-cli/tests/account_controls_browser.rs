@@ -484,6 +484,7 @@ async fn finance_pages_render_the_access_each_role_has() {
                 "cookies": w.who("readonly"),
                 "path": list.clone(),
                 "open": true,
+                "list": true,
                 "menus": ["Actions"],
                 "hides": ["Export"]
             },
@@ -492,6 +493,7 @@ async fn finance_pages_render_the_access_each_role_has() {
                 "cookies": w.who("exporter"),
                 "path": list.clone(),
                 "open": true,
+                "list": true,
                 "menus": ["Actions"],
                 "shows": ["Export"]
             },
