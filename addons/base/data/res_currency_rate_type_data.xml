@@ -4,7 +4,7 @@
   <record id="rate_type_spot" model="res.currency.rate.type">
     <field name="code">spot</field>
     <field name="name">Spot</field>
-    <field name="date_rule">strictly_before</field>
+    <field name="date_rule">on_or_before</field>
     <field name="later_fallback" eval="True"/>
     <field name="sequence">10</field>
   </record>

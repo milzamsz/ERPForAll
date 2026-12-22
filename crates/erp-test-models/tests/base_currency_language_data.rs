@@ -82,7 +82,7 @@ async fn installed_rate_types_have_their_date_rules() {
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
     let want = [
-        ("spot", "strictly_before", true),
+        ("spot", "on_or_before", true),
         ("monthly_average", "on_or_before", false),
         ("closing", "on_or_before", false),
         ("historical", "strictly_before", false),

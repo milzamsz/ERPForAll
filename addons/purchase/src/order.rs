@@ -377,7 +377,7 @@ impl PurchaseOrder {
                             tx,
                             company,
                             date.date(),
-                            RateDateRule::StrictlyBefore,
+                            RateDateRule::OnOrBefore,
                             &[reference, currency],
                         )
                         .await?;

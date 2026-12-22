@@ -1780,7 +1780,11 @@ async fn date_rule_and_fallback_come_from_the_type() {
     let eur = currency(&mut tx, "EUR", "0.01").await;
     let root = company(&mut tx, "RootCorp", usd, None).await;
     // tax values differ from spot's, so an untyped call that read tax rows would show
-    for (code, first, second) in [("spot", "2.0", "4.0"), ("tax", "20.0", "40.0")] {
+    for (code, first, second) in [
+        ("spot", "2.0", "4.0"),
+        ("tax", "20.0", "40.0"),
+        ("budget", "3.0", "5.0"),
+    ] {
         typed_rate(&mut tx, code, eur, Some(root), "2026-03-01", first)
             .await
             .unwrap();
@@ -1814,11 +1818,15 @@ async fn date_rule_and_fallback_come_from_the_type() {
     .await
     .unwrap();
     assert_eq!(used(&on), (dec("4.0"), RateOrigin::Preceding));
-    // the typed call: spot is strictly before, tax is on or before
+    // the typed call: budget is strictly before, spot and tax are on or before
+    let budget = typed_book(&mut tx, root, "2026-03-02", "budget", &[usd, eur])
+        .await
+        .unwrap();
+    assert_eq!(used(&budget), (dec("3.0"), RateOrigin::Preceding));
     let spot = typed_book(&mut tx, root, "2026-03-02", "spot", &[usd, eur])
         .await
         .unwrap();
-    assert_eq!(used(&spot), (dec("2.0"), RateOrigin::Preceding));
+    assert_eq!(used(&spot), (dec("4.0"), RateOrigin::Preceding));
     let tax = typed_book(&mut tx, root, "2026-03-02", "tax", &[usd, eur])
         .await
         .unwrap();
@@ -2213,5 +2221,47 @@ async fn spot_protection_preserves_access_checks() {
     );
     tx.rollback().await.unwrap();
     drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// The upgrade moves the spot type to the rate of the day and leaves every other type alone.
+#[tokio::test]
+async fn the_upgrade_applies_spot_rates_on_their_day() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    tx.execute(
+        "UPDATE res_currency_rate_type SET date_rule = 'strictly_before' \
+         WHERE code IN ('spot', 'budget')",
+        &[],
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        erp_addon_base::migrations::spot_rates_apply_on_their_day(
+            &mut tx,
+            &erp_sdk::migrations::SemverVersion::new(1, 36, 0),
+        )
+        .await
+        .unwrap();
+        let rules: Vec<(String, String)> = tx
+            .query(
+                "SELECT code, date_rule FROM res_currency_rate_type \
+                 WHERE code IN ('spot', 'budget') ORDER BY code",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("budget".to_owned(), "strictly_before".to_owned()),
+                ("spot".to_owned(), "on_or_before".to_owned())
+            ]
+        );
+    }
+    tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
