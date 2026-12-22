@@ -167,7 +167,10 @@ and its tree, not the months between two dates. Two units that create the same n
 waits for the first one's commit and then fails with a serialization failure. Inside a retried unit of work (`Orm::run`,
 as the RPC layer runs every call) the retry finds the period and posts; a caller that runs the unit itself without a
 retry sees that failure and posts again. A date beyond the horizon setting, a lock date and a closed or locked period
-still refuse.
+still refuse. `action_post` moves an entry dated on or before a fiscal-year, sales, purchase or tax lock date to the
+first open date. It refuses an entry dated on or before the hard lock date, and the whole batch with it: the user
+chooses a later date. Deferral, recurring and depreciation schedules set their own dates, so a hard lock date moves
+their entries like the other lock dates. A hard-locked period refuses every entry.
 Other writers that ask `period_admission` directly still get `NoPeriod` for a missing period.
 
 Call once per batch in the same transaction that writes the records. State is private to the call;

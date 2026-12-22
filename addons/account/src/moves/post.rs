@@ -18,6 +18,7 @@
 //! exists, so a posted entry never returns to draft or to cancelled: it is reversed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
@@ -29,7 +30,7 @@ use crate::fiscal::calendar::{add_months, next_day, previous_day};
 use crate::fiscal::settings::FiscalCalendar;
 use crate::journal::{AccountJournal, JournalSequence};
 use crate::locking::{
-    JournalClass, LockCheck, LockRefusal, LockVerdict, TaxImpact, check_lock_dates,
+    JournalClass, LockCheck, LockField, LockRefusal, LockVerdict, TaxImpact, check_lock_dates,
 };
 use crate::numbering::{LockWait, NumberRequest, assign_numbers};
 
@@ -71,7 +72,8 @@ pub const POSTED_LINE_WRITABLE: [&str; 2] = ["name", "date_maturity"];
 #[methods(AccountMove, addon = "account")]
 impl AccountMove {
     /// Posts the draft entries: every check is collected and refused together, an entry dated in
-    /// a soft-locked period is re-dated, then the entries and their lines become posted in one
+    /// a soft-locked period is re-dated and one on or before the hard lock date is refused, then
+    /// the entries and their lines become posted in one
     /// statement and unnamed entries take the next numbers of their journals (
     /// -044, -048, -054).
     #[method]
@@ -408,6 +410,45 @@ fn require_posting_features(
 /// database errors.
 pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     post_or_submit(tx, moves, false).await
+}
+
+/// The entries an automatic schedule (deferral, recurring entry, depreciation) is posting in this
+/// transaction. Nobody typed their dates, so a hard lock date moves them to the first open date
+/// like the other lock dates; every other entry is refused.
+#[derive(Default)]
+struct ScheduledEntries(Arc<Mutex<BTreeSet<i64>>>);
+
+/// Marks `ids` as scheduled until it is dropped.
+pub(crate) struct ScheduledPosting {
+    entries: Arc<Mutex<BTreeSet<i64>>>,
+    ids: Vec<i64>,
+}
+
+impl ScheduledPosting {
+    pub(crate) fn enter(tx: &mut Transaction, moves: &Records) -> Result<Self> {
+        let entries = Arc::clone(&tx.extension::<ScheduledEntries>().0);
+        let ids = moves.ids();
+        entries
+            .lock()
+            .map_err(|_| Error::internal("The scheduled posting scope is poisoned."))?
+            .extend(&ids);
+        Ok(Self { entries, ids })
+    }
+}
+
+impl Drop for ScheduledPosting {
+    fn drop(&mut self) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in &self.ids {
+            entries.remove(id);
+        }
+    }
+}
+
+/// [`post_moves`] for the entries of an automatic schedule: a hard lock date re-dates them.
+pub(crate) async fn post_scheduled_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
+    let _scheduled = ScheduledPosting::enter(tx, moves)?;
+    post_moves(tx, moves).await
 }
 
 // Only interactive confirmation and the full-refund wizard can leave a durable draft.
@@ -2045,7 +2086,9 @@ pub(crate) async fn preview_date(tx: &mut Transaction, env: &Env, id: i64) -> Re
         .ok_or_else(|| Error::missing("Bill no longer exists."))
 }
 
-/// The re-dated entries are checked again and a
+/// The accounting date of each entry: its own date, or the first open one when a lock date refuses
+/// it. A hard lock date refuses the entry instead, unless a schedule posts it
+/// ([`ScheduledPosting`]). The re-dated entries are checked again and a
 /// refusal of the new date (a period that is not open) is final. The entries of `taxed` reach
 /// the tax report, so the tax lock date binds them too.
 ///
@@ -2104,12 +2147,29 @@ async fn accounting_dates(
             numbered.insert(row.try_get::<_, i64>(0).map_err(db)?);
         }
     }
+    let scheduled = tx
+        .extension::<ScheduledEntries>()
+        .0
+        .lock()
+        .map_err(|_| Error::internal("The scheduled posting scope is poisoned."))?
+        .clone();
     let mut dates = Vec::with_capacity(headers.len());
     let mut moved = Vec::new();
     for (index, (header, verdict)) in headers.iter().zip(verdicts).enumerate() {
         match verdict {
             LockVerdict::Allowed => dates.push(header.date),
             LockVerdict::Refused(LockRefusal::Dates { violations, .. }) => {
+                if !scheduled.contains(&header.id)
+                    && let Some(hard) = violations.iter().find(|v| v.field() == LockField::Hard)
+                {
+                    return Err(Error::validation(format!(
+                        "The {} is dated {}, on or before the hard lock date {}. Choose a later \
+                         accounting date.",
+                        header.label(),
+                        header.date,
+                        hard.through()
+                    )));
+                }
                 let latest = violations
                     .iter()
                     .map(|v| v.through())
