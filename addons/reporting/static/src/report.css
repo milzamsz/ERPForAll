@@ -212,3 +212,16 @@
     .report-banded :is(.report-col, .report-cell) { width: 40%; white-space: normal; overflow-wrap: anywhere; }
   }
 }
+
+.report-center { padding: 16px; color: var(--text); }
+.report-center h1 { font-size: 20px; margin: 0 0 16px; }
+.report-center form, .report-center header, .report-center footer { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 16px; }
+.report-center form label:first-child { flex: 1; min-width: min(220px, 100%); }
+.report-center input, .report-center select { min-height: 32px; padding: 4px 8px; color: var(--text); background: var(--surface); border: 1px solid var(--input-line); border-radius: var(--radius-control); }
+.report-center article { padding: 16px 0; border-top: 1px solid var(--line); line-height: 1.45; }
+.report-center h2 { margin: 0; font-size: 17px; }
+.report-center small, .report-center [role="status"] { color: var(--label); font-size: 13px; }
+.report-center summary { cursor: pointer; }
+.report-center details { margin: 8px 0; }
+.report-center dt { font-weight: 600; }
+.report-center dd { margin: 0 0 8px; }

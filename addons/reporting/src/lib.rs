@@ -13,6 +13,7 @@ erp_sdk::addon!(name = "reporting", depends = ["base", "web"]);
 
 mod client_action;
 pub mod definition;
+pub mod discovery;
 pub mod export;
 mod formula;
 pub mod functions;
@@ -22,6 +23,7 @@ pub mod options;
 pub mod provider;
 pub mod runtime;
 pub mod settings;
+pub use erp_addon_base::report_storage as storage;
 
 pub use models::{
     ReportingReport, ReportingReportColumn, ReportingReportExpression, ReportingReportLine,

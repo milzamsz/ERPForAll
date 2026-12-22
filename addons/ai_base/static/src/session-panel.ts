@@ -18,7 +18,8 @@
  * (4, plan §5.2). Rendering the message thread itself is AI1.ASSIST-TURN's pair
  * slice and stays out of scope.
  */
-import { icon, type IconName } from "@erpforall/client";
+import { t } from "./conversation-i18n.js";
+import { clientLanguage, icon, languageTag, type IconName } from "@erpforall/client";
 import {
   anchorFromContext, archiveSession, deleteSession, exportSession, forkSession, resumeSession,
   searchSessions, type OpenRecordAnchor, type ResumeSessionResult, type RpcLike, type SessionSummary,
@@ -45,8 +46,6 @@ export interface SessionPanelHandle {
 }
 
 const SEARCH_DEBOUNCE_MS = 300;
-const UNTITLED = "Untitled session";
-const activityFormatter = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
 function control(label: string, glyph: IconName, className = "icon-button"): HTMLButtonElement {
   const button = document.createElement("button");
@@ -58,15 +57,10 @@ function control(label: string, glyph: IconName, className = "icon-button"): HTM
   return button;
 }
 
-function formatActivity(value: string): string {
+function formatActivity(value: string, formatter: Intl.DateTimeFormat): string {
   const time = Date.parse(value);
-  return Number.isFinite(time) ? activityFormatter.format(time) : value;
+  return Number.isFinite(time) ? formatter.format(time) : value;
 }
-
-/** A `erp.ai.<code>` code the server can refuse with, mapped to user copy (house rule: no codes, no jargon). */
-const AI_REFUSALS: Record<string, string> = {
-  session_delete_pending: "Deleting sessions isn't available yet.",
-};
 
 /**
  * The one place a failure becomes user copy: a known `erp.ai.<code>` refusal is mapped to its
@@ -76,15 +70,17 @@ const AI_REFUSALS: Record<string, string> = {
 function describeSessionError(error: unknown): string {
   if (error instanceof Error && error.message) {
     const code = /^erp\.ai\.([a-z0-9_]+)(?::|$)/.exec(error.message)?.[1];
-    if (code !== undefined) return AI_REFUSALS[code] ?? "The session store refused the request.";
+    if (code === "session_delete_pending") return t("Deleting sessions isn't available yet.");
+    if (code !== undefined) return t("The session store refused the request.");
     return error.message;
   }
-  return "The session store refused the request.";
+  return t("The session store refused the request.");
 }
 
 /** The one place a session row is drawn; a row is rebuilt wholesale on every list render. */
 export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
   const rpc = options.rpc;
+  const activityFormatter = new Intl.DateTimeFormat(languageTag(clientLanguage()), {month: "short", day: "numeric"});
   let sessions: SessionSummary[] = [];
   let aboutSessions: SessionSummary[] = [];
   let anchor: OpenRecordAnchor | null = null;
@@ -103,14 +99,14 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
   panel.className = "ai-session-panel";
   panel.id = "ai-session-panel";
   panel.setAttribute("role", "region");
-  panel.setAttribute("aria-label", "Sessions");
+  panel.setAttribute("aria-label", t("Sessions"));
 
   const head = document.createElement("header");
   head.className = "ai-session-head";
-  const back = control("Back to chat", "chevron-left");
+  const back = control(t("Back to chat"), "chevron-left");
   back.addEventListener("click", () => options.onClose?.());
   const heading = document.createElement("h2");
-  heading.textContent = "Sessions";
+  heading.textContent = t("Sessions");
   head.append(back, heading);
 
   const toolbar = document.createElement("div");
@@ -118,8 +114,8 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
   const search = document.createElement("input");
   search.type = "search";
   search.className = "ai-session-search";
-  search.placeholder = "Search by title or your message";
-  search.setAttribute("aria-label", "Search sessions");
+  search.placeholder = t("Search by title or your message");
+  search.setAttribute("aria-label", t("Search sessions"));
   search.addEventListener("input", () => {
     query = search.value;
     clearTimeout(debounce);
@@ -133,7 +129,7 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     includeArchived = archivedCheck.checked;
     void load();
   });
-  archivedToggle.append(archivedCheck, document.createTextNode("Show archived"));
+  archivedToggle.append(archivedCheck, document.createTextNode(t("Show archived")));
   toolbar.append(search, archivedToggle);
 
   const status = document.createElement("p");
@@ -145,7 +141,7 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
   body.className = "ai-session-body";
   body.tabIndex = 0;
   body.setAttribute("role","region");
-  body.setAttribute("aria-label","Session list");
+  body.setAttribute("aria-label",t("Session list"));
 
   panel.append(head, toolbar, status, body);
 
@@ -175,8 +171,8 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     title.type = "button";
     title.className = "ai-session-title";
     title.dataset["sessionAction"] = "title";
-    title.textContent = session.title || UNTITLED;
-    title.setAttribute("aria-label", `Resume ${session.title || UNTITLED}`);
+    title.textContent = session.title || t("Untitled session");
+    title.setAttribute("aria-label", t("Resume {title}", {title: title.textContent}));
     if (session.id === activeId) title.setAttribute("aria-current", "true");
     title.addEventListener("click", () => { void resume(session); });
 
@@ -184,12 +180,12 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     meta.className = "ai-session-meta";
     const time = document.createElement("span");
     time.className = "ai-session-time";
-    time.textContent = formatActivity(session.last_event_at);
+    time.textContent = formatActivity(session.last_event_at, activityFormatter);
     meta.append(time);
     if (session.state === "archived") {
       const badge = document.createElement("span");
       badge.className = "ai-session-badge";
-      badge.textContent = "Archived";
+      badge.textContent = t("Archived");
       meta.append(badge);
     }
     if (session.anchor) {
@@ -197,10 +193,10 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
       anchorNote.className = "ai-session-anchor" + (session.anchor.available ? "" : " ai-session-anchor-missing");
       if (session.anchor.available) {
         anchorNote.append(icon("target"));
-        anchorNote.append(document.createTextNode(`About ${session.anchor.model} #${session.anchor.res_id}`));
+        anchorNote.append(document.createTextNode(t("About {model} #{id}", {model: session.anchor.model, id: session.anchor.res_id})));
       } else {
         anchorNote.append(icon("lock"));
-        anchorNote.append(document.createTextNode("Anchor not available"));
+        anchorNote.append(document.createTextNode(t("Anchor not available")));
       }
       meta.append(anchorNote);
     }
@@ -208,15 +204,15 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
 
     const actions = document.createElement("div");
     actions.className = "ai-session-actions";
-    const fork = control("Fork session", "git-branch");
+    const fork = control(t("Fork session"), "git-branch");
     fork.dataset["sessionAction"] = "fork";
     fork.addEventListener("click", () => { void forkOne(session); });
-    const archive = session.state === "archived" ? control("Restore session", "archive-restore") : control("Archive session", "archive");
+    const archive = session.state === "archived" ? control(t("Restore session"), "archive-restore") : control(t("Archive session"), "archive");
     archive.dataset["sessionAction"] = "archive";
     archive.addEventListener("click", () => {
       void (session.state === "archived" ? restoreOne(session) : archiveOne(session));
     });
-    const exportBtn = control("Export session", "file-text");
+    const exportBtn = control(t("Export session"), "file-text");
     exportBtn.dataset["sessionAction"] = "export";
     exportBtn.addEventListener("click", () => { void exportOne(session); });
     const del = document.createElement("button");
@@ -224,14 +220,14 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     del.dataset["sessionAction"] = "delete";
     if (confirmingDelete === session.id) {
       del.className = "icon-button ai-session-delete-confirm";
-      del.setAttribute("aria-label", "Confirm delete");
-      del.title = "Delete this session permanently";
+      del.setAttribute("aria-label", t("Confirm delete"));
+      del.title = t("Delete this session permanently");
       del.append(icon("trash"));
-      del.append(document.createTextNode("Confirm"));
+      del.append(document.createTextNode(t("Confirm")));
     } else {
       del.className = "icon-button";
-      del.setAttribute("aria-label", "Delete session");
-      del.title = "Delete session";
+      del.setAttribute("aria-label", t("Delete session"));
+      del.title = t("Delete session");
       del.append(icon("trash"));
     }
     del.addEventListener("click", () => {
@@ -266,17 +262,17 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     wrap.className = "ai-session-empty";
     if (loading) {
       const note = document.createElement("p");
-      note.textContent = "Loading sessions…";
+      note.textContent = t("Loading sessions…");
       wrap.append(note);
       return wrap;
     }
     const note = document.createElement("p");
-    note.textContent = query ? "No sessions match your search." : "No sessions yet.";
+    note.textContent = query ? t("No sessions match your search.") : t("No sessions yet.");
     wrap.append(note);
     if (!query) {
       const hint = document.createElement("p");
       hint.className = "ai-session-empty-hint";
-      hint.textContent = "Ask the assistant a question to start a session.";
+      hint.textContent = t("Ask the assistant a question to start a session.");
       wrap.append(hint);
     }
     return wrap;
@@ -287,11 +283,11 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     wrap.className = "ai-session-error";
     wrap.setAttribute("role", "alert");
     const note = document.createElement("p");
-    note.textContent = error ?? "Could not load sessions.";
+    note.textContent = error ?? t("Could not load sessions.");
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = "erp-button erp-button-secondary";
-    retry.textContent = "Retry";
+    retry.textContent = t("Retry");
     retry.addEventListener("click", () => { void load(); });
     wrap.append(note, retry);
     return wrap;
@@ -307,8 +303,8 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     // above the general group; a session never appears in both groups.
     const aboutIds = new Set(aboutSessions.map(session => session.id));
     const rest = sessions.filter(session => !aboutIds.has(session.id));
-    if (aboutSessions.length) body.append(group("About this record", aboutSessions));
-    if (rest.length) body.append(group("Sessions", rest));
+    if (aboutSessions.length) body.append(group(t("About this record"), aboutSessions));
+    if (rest.length) body.append(group(t("Sessions"), rest));
     if (marker) {
       const target = body.querySelector<HTMLElement>(`.ai-session-row[data-session-id="${marker.id}"] [data-session-action="${marker.action}"]`);
       (target ?? search).focus();
@@ -389,7 +385,7 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     void act(async () => {
       await forkSession(rpc, session.id);
       await load(true);
-      return { message: "Forked as a new session." };
+      return { message: t("Forked as a new session.") };
     });
   }
 
@@ -397,7 +393,7 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     void act(async () => {
       await archiveSession(rpc, session.id, "archived");
       await load(true);
-      return { message: "Session archived." };
+      return { message: t("Session archived.") };
     });
   }
 
@@ -405,7 +401,7 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
     void act(async () => {
       await archiveSession(rpc, session.id, "open");
       await load(true);
-      return { message: "Session restored." };
+      return { message: t("Session restored.") };
     });
   }
 
@@ -422,14 +418,14 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
       }
       confirmingDelete = null;
       await load(true);
-      return { message: "Session deleted." };
+      return { message: t("Session deleted.") };
     });
   }
 
   function exportOne(session: SessionSummary): void {
     void act(async () => {
       const result = await exportSession(rpc, session.id);
-      if (typeof URL.createObjectURL !== "function") throw new Error("This browser cannot save the export.");
+      if (typeof URL.createObjectURL !== "function") throw new Error(t("This browser cannot save the export."));
       const blob = new Blob([result.content], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -440,7 +436,7 @@ export function sessionPanel(options: SessionPanelOptions): SessionPanelHandle {
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      return { message: "Session exported." };
+      return { message: t("Session exported.") };
     });
   }
 

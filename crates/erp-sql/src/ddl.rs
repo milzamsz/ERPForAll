@@ -484,30 +484,42 @@ pub fn create_index_on_only(statement: &str, name: &str, table: &str) -> Option<
 
 /// The index of one partition for a parent index declared by `statement` (an index statement of
 /// `name` on `table` built by this module): `CREATE INDEX CONCURRENTLY IF NOT EXISTS
-/// <partition_index> ON <partition> …`, the same definition as the parent's. `None` for any
-/// other statement.
+/// <partition_index> ON <schema>.<partition> …`, the same definition as the parent's. PostgreSQL
+/// creates the index in the table's schema and requires an unqualified index name here.
+/// `None` for any other statement.
 pub fn create_partition_index_concurrently(
     statement: &str,
     name: &str,
     table: &str,
+    schema: &str,
     partition: &str,
     partition_index: &str,
 ) -> Option<String> {
     let (kind, rest) = split_index_statement(statement, name, table)?;
     Some(format!(
-        "{kind}CONCURRENTLY IF NOT EXISTS {} ON {}{rest}",
+        "{kind}CONCURRENTLY IF NOT EXISTS {} ON {}.{}{rest}",
         quote(partition_index),
+        quote(schema),
         quote(partition)
     ))
 }
 
-/// `ALTER INDEX <parent_index> ATTACH PARTITION <partition_index>`: when every partition of the
-/// table has one attached, the parent index becomes valid.
-pub fn attach_partition_index(parent_index: &str, partition_index: &str) -> String {
+/// Attach the index from the partition's own schema to the parent index in the current schema.
+pub fn attach_partition_index(parent_index: &str, schema: &str, partition_index: &str) -> String {
     format!(
-        "ALTER INDEX {} ATTACH PARTITION {}",
+        "ALTER INDEX {} ATTACH PARTITION {}.{}",
         quote(parent_index),
+        quote(schema),
         quote(partition_index)
+    )
+}
+
+/// Remove a leftover index in the partition's schema during a stepwise build.
+pub fn drop_partition_index_concurrently(schema: &str, name: &str) -> String {
+    format!(
+        "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+        quote(schema),
+        quote(name)
     )
 }
 
@@ -528,44 +540,45 @@ pub fn clear_index_comment(name: &str) -> String {
     format!("COMMENT ON INDEX {} IS NULL", quote(name))
 }
 
-/// Every partition of table `$1` (current schema), pending detaches included, in name order.
+/// OID, schema and name of every partition of table `$1` (current schema), pending detaches included.
 pub const PARTITIONS_QUERY: &str = "\
-SELECT p.relname::text
+SELECT p.oid, pn.nspname::text, p.relname::text
   FROM pg_inherits i
   JOIN pg_class parent ON parent.oid = i.inhparent
   JOIN pg_class p ON p.oid = i.inhrelid
+  JOIN pg_namespace pn ON pn.oid = p.relnamespace
   JOIN pg_namespace n ON n.oid = parent.relnamespace
  WHERE n.nspname = current_schema() AND parent.relname = $1::text
- ORDER BY 1";
+ ORDER BY 3, 2";
 
-/// The indexes of the pairs `(partition, index name)` given as the parallel arrays `$1` and `$2`
-/// (`text[]`, current schema) that exist as an index of that partition itself (a same-named index
+/// Schema and name of the indexes of the pairs `(partition OID, index name)` given as parallel
+/// arrays `$1` and `$2` (`oid[]`, `text[]`) that exist on that partition itself (a same-named index
 /// of another table is never listed) and are attached to no parent index: what a crash between a
 /// partition index's build and its attach leaves behind. Partitions are plain tables (schema sync
 /// refuses a sub-partitioned one, `partition/sync.rs`), so their indexes are `relkind 'i'`.
 pub const UNATTACHED_INDEXES_QUERY: &str = "\
-SELECT c.relname::text
-  FROM unnest($1::text[], $2::text[]) AS w(part, idx)
-  JOIN pg_namespace n ON n.nspname = current_schema()
-  JOIN pg_class t ON t.relnamespace = n.oid AND t.relname::text = w.part
-  JOIN pg_class c ON c.relnamespace = n.oid AND c.relname::text = w.idx AND c.relkind = 'i'
-  JOIN pg_index x ON x.indexrelid = c.oid AND x.indrelid = t.oid
+SELECT n.nspname::text, c.relname::text
+  FROM unnest($1::oid[], $2::text[]) AS w(part, idx)
+  JOIN pg_index x ON x.indrelid = w.part
+  JOIN pg_class c ON c.oid = x.indexrelid AND c.relname::text = w.idx AND c.relkind = 'i'
+  JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE NOT EXISTS (SELECT FROM pg_inherits i WHERE i.inhrelid = c.oid)
- ORDER BY 1";
+ ORDER BY 2, 1";
 
 /// The partitions of table `$1` (current schema) that have no index attached to the index `$2`
 /// of the parent yet, in name order: the partitions a stepwise index build still has to cover.
 pub const PARTITIONS_WITHOUT_INDEX_QUERY: &str = "\
-SELECT p.relname::text
+SELECT p.oid, pn.nspname::text, p.relname::text
   FROM pg_inherits i
   JOIN pg_class parent ON parent.oid = i.inhparent
   JOIN pg_class p ON p.oid = i.inhrelid
+  JOIN pg_namespace pn ON pn.oid = p.relnamespace
   JOIN pg_namespace n ON n.oid = parent.relnamespace
   JOIN pg_class pidx ON pidx.relname = $2::text AND pidx.relnamespace = n.oid
  WHERE n.nspname = current_schema() AND parent.relname = $1::text AND NOT i.inhdetachpending
    AND NOT EXISTS (SELECT FROM pg_index x JOIN pg_inherits xi ON xi.inhrelid = x.indexrelid
                     WHERE x.indrelid = p.oid AND xi.inhparent = pidx.oid)
- ORDER BY 1";
+ ORDER BY 3, 2";
 
 /// Fill NULL cells of a column with an SQL literal, one batch per statement: the rows above id
 /// `$1` (an `int8` cursor, `0` to start) holding a NULL, at most `$2` (an `int8`) of them, lowest
@@ -1025,7 +1038,9 @@ fn foreign_key_statement(
         quote(table),
         quote(&foreign_key_name(table, column)),
         quote(column),
-        quote(target),
+        target
+            .strip_prefix("erp_keys.")
+            .map_or_else(|| quote(target), |t| format!("erp_keys.{}", quote(t))),
         quote("id"),
         ondelete.sql(),
     )
@@ -1288,10 +1303,17 @@ mod tests {
             Some("CREATE UNIQUE INDEX IF NOT EXISTS \"t_u\" ON ONLY \"t\" (a, \"ts\")")
         );
         assert_eq!(
-            create_partition_index_concurrently(&create, "t_u", "t", "t_p1", "t_p1__t_u")
-                .as_deref(),
+            create_partition_index_concurrently(
+                &create,
+                "t_u",
+                "t",
+                "one\"two",
+                "t_p1",
+                "t_p1__t_u"
+            )
+            .as_deref(),
             Some(
-                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \"t_p1__t_u\" ON \"t_p1\" \
+                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \"t_p1__t_u\" ON \"one\"\"two\".\"t_p1\" \
                  (a, \"ts\")"
             )
         );
@@ -1320,8 +1342,12 @@ mod tests {
         assert!(!is_unique_constraint("CHECK (a > 0)"));
         assert!(!is_unique_constraint("é"));
         assert_eq!(
-            attach_partition_index("n", "p"),
-            "ALTER INDEX \"n\" ATTACH PARTITION \"p\""
+            attach_partition_index("n", "a.b", "p"),
+            "ALTER INDEX \"n\" ATTACH PARTITION \"a.b\".\"p\""
+        );
+        assert_eq!(
+            drop_partition_index_concurrently("a.b", "p"),
+            "DROP INDEX CONCURRENTLY IF EXISTS \"a.b\".\"p\""
         );
     }
 

@@ -1,13 +1,12 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { renderConversationText } from "./reply-formatting.js";
+import { t } from "./conversation-i18n.js";
 
 type Cell = string | number | boolean | null;
 type DraftHost = {
   openDraft?(xmlId: string, defaults: Readonly<Record<string, string>>): Promise<void>;
   run(job: () => Promise<void>): void;
 };
-const quotation = { action: "sale.action_quotations", label: "sales quotation", fields: { client_order_ref: "Customer reference", origin: "Source document", note: "Terms and conditions" } };
-const rfq = { action: "purchase.purchase_rfq", label: "request for quotation", fields: { origin: "Source document" } };
 
 // The reply format is a versioned display grammar. The model supplies data, never markup or actions.
 const formats = [
@@ -82,13 +81,13 @@ export function slides(view: Record<string, unknown>): HTMLElement | undefined {
   const region = tag("section"), content = tag("div"), controls = tag("div"), pageNumber = tag("span");
   region.className = "ai-answer-deck"; region.tabIndex = 0; region.setAttribute("aria-label", String(view["title"]));
   controls.className = "ai-answer-slide-controls"; pageNumber.setAttribute("aria-live", "polite");
-  const previous = button("Previous", () => show(page - 1)), next = button("Next", () => show(page + 1));
+  const previous = button(t("Previous"), () => show(page - 1)), next = button(t("Next"), () => show(page + 1));
   function show(index: number) {
     page = Math.max(0, Math.min(deck.length - 1, index));
     const slide = deck[page]!, list = tag("ul");
     for (const point of slide.points) list.append(tag("li", point));
     content.replaceChildren(tag("h4", slide.heading), list);
-    pageNumber.textContent = `Slide ${page + 1} of ${deck.length}`;
+    pageNumber.textContent = t("Slide {page} of {total}", {page: page + 1, total: deck.length});
     previous.disabled = page === 0; next.disabled = page === deck.length - 1;
   }
   region.addEventListener("keydown", event => {
@@ -97,6 +96,9 @@ export function slides(view: Record<string, unknown>): HTMLElement | undefined {
   controls.append(previous, pageNumber, next); region.append(content, controls); show(0); return region;
 }
 function draft(view: Record<string, unknown>, env?: DraftHost): HTMLElement | undefined {
+  const quotation = { action: "sale.action_quotations", label: t("Open sales quotation draft"),
+    fields: { client_order_ref: t("Customer reference"), origin: t("Source document"), note: t("Terms and conditions") } };
+  const rfq = { action: "purchase.purchase_rfq", label: t("Open request for quotation draft"), fields: { origin: t("Source document") } };
   const target = view["form"] === "quotation" ? quotation : view["form"] === "rfq" ? rfq : undefined;
   if (!target || !obj(view["fields"])) return;
   const entries = Object.entries(view["fields"]);
@@ -110,7 +112,7 @@ function draft(view: Record<string, unknown>, env?: DraftHost): HTMLElement | un
   card.append(values);
   if (env?.openDraft) {
     const open = env.openDraft;
-    card.append(button("Open " + target.label + " draft", () => env.run(() => open(target.action, fields))));
+    card.append(button(target.label, () => env.run(() => open(target.action, fields))));
   }
   return card;
 }
@@ -129,14 +131,14 @@ export function renderReply(container: HTMLElement, text: string, env?: DraftHos
   try { view = JSON.parse(match[1]!); } catch { container.textContent = text; return; }
   if (!obj(view) || view["version"] !== 1 || !label(view["title"])) { container.textContent = text; return; }
   if (sourcedFigures && (view["type"] === "table" || view["type"] === "chart")) {
-    container.textContent = "Request a live report to view figures from ERP records.";
+    container.textContent = t("Request a live report to view figures from ERP records.");
     return;
   }
   let recordLink: HTMLElement | undefined;
   if (view["type"] === "record" && label(view["model"]) && label(view["reference"])) {
     const reference = view["reference"].trim();
     const open = lookup?.(view["model"], reference);
-    if (open && env) recordLink = button("Open " + reference, () => env.run(open));
+    if (open && env) recordLink = button(t("Open {title}", {title: reference}), () => env.run(open));
     else if (!env) recordLink = tag("p", reference);
   }
   const content = view["type"] === "table" ? table(view) : view["type"] === "chart" ? chart(view) :

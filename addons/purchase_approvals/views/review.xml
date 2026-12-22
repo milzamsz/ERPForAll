@@ -46,7 +46,7 @@
     <field name="arch" type="xml">
       <xpath expr="//search" position="inside">
         <separator/>
-        <filter name="to_approve" string="To Approve" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
+        <filter name="to_review" string="To Review" groups="base.group_user" domain="[('approval_request_ids.to_review', '=', True)]"/>
         <filter name="waiting_approval" string="Waiting Approval" groups="base.group_user" domain="[('approval_request_ids.state', '=', 'pending')]"/>
       </xpath>
     </field>

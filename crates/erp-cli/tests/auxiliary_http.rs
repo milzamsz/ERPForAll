@@ -789,6 +789,33 @@ async fn favorites(
             "{expected}: {body}"
         );
     }
+    // Shared layouts retain a symbolic user condition and a presentation
+    // independent of the author. An old favorite has no column preference.
+    assert!(first.get("columns").is_none());
+    let mut layout = params("Assigned to me", false, true);
+    layout["columns"] = json!(["name", "user_id"]);
+    layout["sort"] = json!("name desc");
+    layout["domain"] = json!([["user_id", "=", "@me"]]);
+    let (status, saved) = save(principal_a, layout.clone()).await;
+    assert_eq!(status, 200, "{saved}");
+    let shared = named(&list(principal_b).await, "Assigned to me").unwrap();
+    for row in [saved, shared] {
+        assert_eq!(row["columns"], layout["columns"]);
+        assert_eq!(row["sort"], json!(["name desc"]));
+        assert_eq!(row["domain"], layout["domain"]);
+        assert_eq!(row["group_by"], layout["group_by"]);
+    }
+    for (key, value) in [
+        ("sort", json!("name asc, id desc")),
+        ("columns", json!(["name", "name"])),
+        ("columns", json!(["no_such_field"])),
+        ("domain", json!([["company_id", "=", "@me"]])),
+    ] {
+        let mut bad = layout.clone();
+        bad["name"] = json!("Invalid layout");
+        bad[key] = value;
+        assert_ne!(save(principal_a, bad).await.0, 200);
+    }
     // A shared favorite is visible to the other user, and its name cannot be taken twice.
     let (status, team) = save(principal_a, params("Team", false, true)).await;
     assert_eq!(status, 200, "{team}");

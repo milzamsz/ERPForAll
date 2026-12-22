@@ -145,6 +145,24 @@ mod tests {
     }
 
     #[test]
+    fn erx_reports_are_recognized_before_executing_a_tool_batch() {
+        let mut alias = example(None);
+        alias.target = "erx.work.agent_brief".into();
+        let aliases = Aliases::from([(alias.key.clone(), alias)]);
+        let check = |key: &str, args: Json| {
+            let call = ToolCall::new(ToolCallId::new("review").unwrap(), key.into(), args).unwrap();
+            super::super::erx::is_report(&call, &aliases)
+        };
+        assert!(check("company_lookup", json!({})));
+        assert!(check("run_action", json!({"name":"erx.execution.preview"})));
+        assert!(!check(
+            "run_action",
+            json!({"name":"sale.order.action_confirm"})
+        ));
+        assert!(!check("find_actions", json!({"query":"erx"})));
+    }
+
+    #[test]
     fn model_alias_fixes_the_target_and_retains_the_provider_call_id() -> Result<()> {
         let alias = example(Some("product.template"));
         let id = ToolCallId::new("lookup_1").unwrap();

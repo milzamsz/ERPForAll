@@ -197,6 +197,18 @@ test("a stored line saved through the form is written as one2many commands", asy
   expect(state.values["book_ids"]).toEqual([{ id: 2, title: "Earthsea" }]);
 });
 
+test.each([[false, false], [false, true], [true, false]])("line lists respect create=%s and delete=%s independently", async (canCreate, canDelete) => {
+  const owner = books(), view: View = { ...formView, fields: [owner], nodes: [] };
+  const parent: Description = { model: "library.author", fields: new Map(), views: new Map([["form", view]]) };
+  const list: View = { type: "list", mode: "record", nodes: [], fields: [title, year], canCreate, canDelete };
+  await attachSubviews(parent, view, async () => ({ model: "library.book", fields: new Map(subview.fields), views: new Map([["list", list], ["form", formView]]) }));
+  const { node } = render([{ id: 1, title: "Editable" }], vi.fn(), undefined, owner);
+  expect(Boolean(node.querySelector(".x2many-add"))).toBe(canCreate);
+  expect(Boolean(node.querySelector(".x2many-detail-add"))).toBe(canCreate);
+  expect(Boolean(node.querySelector(".x2many-remove"))).toBe(canDelete);
+  expect(node.querySelector(".x2many-open-form")).not.toBeNull();
+});
+
 test("one2many metadata requires its inverse, and the comodel views hide it", async () => {
   const raw = (relationField: string | null) => ({ wire_major: 1, registry_version: "r1", description_version: "d1", model: "library.author",
     fields: { "library.author": { book_ids: { type: "one2many", label: "Books", required: false, readonly: false, selection: null, relation: "library.book", relation_field: relationField } } },

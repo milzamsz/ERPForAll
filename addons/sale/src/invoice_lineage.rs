@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erp_addon_account::moves::{AccountMove, AccountMoveLine};
+use erp_addon_account::moves::{AccountMove, AccountMoveLine, INVOICED_UNITS_SQL};
 use erp_sdk::BigInt;
 use erp_sdk::prelude::*;
 use erp_sdk::{FieldOp, Operation};
@@ -158,6 +158,49 @@ impl SalesInvoiceItem {
             out.set(index, SalesInvoiceItem::SALE_BUNDLE_SLOT, slot)?;
         }
         Ok(())
+    }
+
+    /// Reconnect the commercial association without altering a posted accounting line.
+    #[method]
+    async fn _adopt_original_sale_sources(
+        this: &RecordSet<AccountMoveLine>,
+        tx: &mut Transaction,
+        original: BTreeMap<i64, i64>,
+    ) -> Result<()> {
+        if !this.env().su() {
+            return Err(Error::access(
+                "Original invoice associations require the migration service.",
+            ));
+        }
+        let items = this.as_records();
+        let desired = items
+            .ids()
+            .into_iter()
+            .map(|id| {
+                original
+                    .get(&id)
+                    .copied()
+                    .and_then(RecId::from_real)
+                    .map(|line| (Some(line), None))
+                    .ok_or_else(|| Error::validation("Missing original sales line."))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if original.len() != desired.len()
+            || !tx
+                .query(
+                    "SELECT 1 FROM sale_invoice_item WHERE invoice_item_id=ANY($1) LIMIT 1",
+                    &[&items.ids()],
+                )
+                .await?
+                .is_empty()
+        {
+            return Err(Error::validation(
+                "An original invoice item is ambiguous or already assigned.",
+            ));
+        }
+        assign_sources(tx, items, desired).await?;
+        tx.invalidate_records(items, Some(&["sale_line_id", "sale_bundle_slot"]))
+            .await
     }
 
     #[method]
@@ -700,21 +743,10 @@ async fn accepted_installment(
     let ordered = num(&source.cell(tx, "product_uom_qty").await?, "quantity")?;
     let original =
         crate::bundle::unit_prices(&data, price, discount, ordered, data.rounding)?[index];
-    let rows=tx.query(
-        "SELECT COALESCE(SUM(sign*i.quantity),0),
-                COALESCE(SUM(sign*ROUND(i.quantity*i.price_unit/$3::numeric)*$3::numeric),0)
-           FROM sale_invoice_item k JOIN account_move_line i ON i.id=k.invoice_item_id
-           JOIN account_move m ON m.id=i.move_id
-           CROSS JOIN LATERAL (SELECT CASE m.move_type WHEN 'out_refund' THEN -1 ELSE 1 END AS sign) direction
-          WHERE k.sale_line_id=$1 AND k.bundle_slot=$2 AND m.state IN ('draft','posted')
-            AND m.move_type IN ('out_invoice','out_refund')",
-        &[&source.int()?, &slot,&data.rounding],
-    ).await?;
-    let row = rows
-        .first()
-        .ok_or_else(|| Error::invariant("Missing package invoice balance."))?;
-    let billed = row.try_get(0).map_err(decode)?;
-    let amount = row.try_get(1).map_err(decode)?;
+    let (billed, amount) = component_balances(tx, source.int()?, data.rounding)
+        .await?
+        .remove(&slot)
+        .unwrap_or_default();
     let qty = num(&item.cell(tx, "quantity").await?, "invoice quantity")?;
     let item_price = num(&item.cell(tx, "price_unit").await?, "invoice unit price")?;
     let item_discount = num(&item.cell(tx, "discount").await?, "invoice discount")?;
@@ -768,6 +800,39 @@ async fn check_links(tx: &mut Transaction, ids: Vec<i64>, owner: &'static str) -
     Ok(())
 }
 
+const INVOICE_ITEMS: &str = "
+    SELECT k.sale_line_id AS line_id, i.id, i.analytic_reversal_line_id, i.quantity,
+           m.state, m.move_type='out_refund' AS refund
+      FROM sale_invoice_item k JOIN account_move_line i ON i.id=k.invoice_item_id
+      JOIN account_move m ON m.id=i.move_id
+     WHERE k.sale_line_id=ANY($1) AND i.display_type='product'
+       AND m.move_type IN ('out_invoice','out_refund') AND m.state IN ('draft','posted')";
+
+/// Package credits keep the original slot and installment price. Reserve the
+/// same units for both the package count and the next installment's value.
+pub(crate) async fn component_balances(
+    tx: &mut Transaction,
+    line: i64,
+    rounding: Decimal,
+) -> Result<BTreeMap<i64, (Decimal, Decimal)>> {
+    let sql = format!(
+        "WITH items AS ({INVOICE_ITEMS}), units AS ({INVOICED_UNITS_SQL})
+         SELECT k.bundle_slot, SUM(u.quantity),
+                SUM(ROUND(u.quantity * k.bundle_price / $2::numeric) * $2::numeric)
+           FROM units u JOIN sale_invoice_item k ON k.invoice_item_id=u.item_id
+          WHERE k.bundle_slot IS NOT NULL GROUP BY k.bundle_slot"
+    );
+    let rows = tx.query(&sql, &[&vec![line], &rounding]).await?;
+    let mut balances = BTreeMap::new();
+    for row in rows {
+        let slot = row.try_get(0).map_err(decode)?;
+        let billed = row.try_get(1).map_err(decode)?;
+        let amount = row.try_get(2).map_err(decode)?;
+        balances.insert(slot, (billed, amount));
+    }
+    Ok(balances)
+}
+
 /// Group only the requested sales lines. Sales may see its own invoiced quantity without
 /// gaining any access to the journal, invoice header, price or payment data.
 pub(crate) async fn quantities(
@@ -775,17 +840,29 @@ pub(crate) async fn quantities(
     tx: &mut Transaction,
 ) -> Result<BTreeMap<RecId, Decimal>> {
     let ids = this.as_records().ids();
-    let rows = tx
-        .query(
-            "SELECT link.sale_line_id::int8, SUM(CASE m.move_type WHEN 'out_invoice'
-        THEN l.quantity ELSE -l.quantity END)::text FROM sale_invoice_item link JOIN account_move_line l ON l.id=link.invoice_item_id
-        JOIN account_move m ON m.id=l.move_id
-        WHERE link.sale_line_id=ANY($1) AND l.display_type='product'
-        AND m.move_type IN ('out_invoice','out_refund') AND m.state IN ('draft','posted')
-        GROUP BY link.sale_line_id",
-            &[&ids],
-        )
-        .await?;
+    // Stored sales quantities can recompute before the ORM writes an edited draft
+    // invoice or credit quantity. The aggregate must see that edit.
+    let items = this.env().records("account.move.line")?;
+    let quantity = items.spec().field_id("quantity").ok_or_else(|| {
+        Error::programming("Sales invoicing requires account.move.line.quantity.")
+    })?;
+    tx.flush_fields(items.model_id(), &[quantity]).await?;
+    // The commercial unit is the package. Never add keyboards and mice as if both were packages.
+    let sql = format!(
+        "WITH items AS ({INVOICE_ITEMS}), units AS ({INVOICED_UNITS_SQL}),
+         totals AS (
+             SELECT u.line_id, k.bundle_slot, SUM(u.quantity) AS qty
+             FROM units u JOIN sale_invoice_item k ON k.invoice_item_id=u.item_id
+             GROUP BY u.line_id, k.bundle_slot
+         )
+         SELECT line_id::int8, qty::text FROM totals WHERE bundle_slot IS NULL
+         UNION ALL
+         SELECT s.id::int8, MIN(FLOOR(COALESCE(b.qty,0)/(part->>'qty')::numeric))::text
+         FROM sale_order_line s CROSS JOIN LATERAL jsonb_array_elements(s.bundle_snapshot->'parts') part
+         LEFT JOIN totals b ON b.line_id=s.id AND b.bundle_slot=(part->>'slot')::bigint
+         WHERE s.id=ANY($1) AND s.bundle_snapshot->>'mode'='pick' GROUP BY s.id"
+    );
+    let rows = tx.query(&sql, &[&ids]).await?;
     let mut result = BTreeMap::new();
     for row in rows {
         let id: i64 = row.try_get(0).map_err(decode)?;
@@ -796,18 +873,6 @@ pub(crate) async fn quantities(
             Error::validation("The invoiced sales quantity exceeds the decimal range.")
         })?;
         result.insert(id, quantity);
-    }
-    // The commercial unit is the package. Never add keyboards and mice as if both were packages.
-    let rows=tx.query("SELECT s.id, MIN(FLOOR(COALESCE(b.qty,0)/(part->>'qty')::numeric))::numeric
-        FROM sale_order_line s CROSS JOIN LATERAL jsonb_array_elements(s.bundle_snapshot->'parts') part
-        LEFT JOIN LATERAL(SELECT SUM(CASE m.move_type WHEN 'out_refund' THEN -l.quantity ELSE l.quantity END) qty
-           FROM sale_invoice_item k JOIN account_move_line l ON l.id=k.invoice_item_id JOIN account_move m ON m.id=l.move_id
-           WHERE k.sale_line_id=s.id AND k.bundle_slot=(part->>'slot')::bigint AND m.state IN ('draft','posted') AND m.move_type IN ('out_invoice','out_refund')) b ON true
-        WHERE s.id=ANY($1) AND s.bundle_snapshot->>'mode'='pick' GROUP BY s.id",&[&ids]).await?;
-    for row in rows {
-        let id = RecId::from_real(row.try_get(0).map_err(decode)?)
-            .ok_or_else(|| Error::invariant("Invalid package line."))?;
-        result.insert(id, row.try_get(1).map_err(decode)?);
     }
     Ok(result)
 }

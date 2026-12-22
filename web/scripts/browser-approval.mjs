@@ -32,6 +32,12 @@ try {
   const workflows = `${origin}/erp/action-${configurationAction}?menu=${configurationMenu}`;
   const button = (page, name) => page.getByRole("button", { name, exact: true });
   const row = (page, name) => page.getByRole("row").filter({ has: page.getByText(name, { exact: true }) });
+  async function checkDecision(page, stage, user) {
+    const decision = row(page, stage);
+    // An eligible approver may also be the person who made the decision.
+    await decision.locator('td[data-column="state"]').getByText("Approved", { exact: true }).waitFor();
+    await decision.locator('td[data-column="decider_name"]').getByText(user, { exact: true }).waitFor();
+  }
   const screenshot = async (page, name) => {
     if (screenshots) await page.screenshot({ path: join(screenshots, `approval-${name}.png`), animations: "disabled" });
   };
@@ -135,7 +141,7 @@ try {
   await compliance.getByLabel("My approvals, 1 to review", { exact: true }).click();
   await row(compliance, requestName).click();
   await button(compliance, "Approve").waitFor();
-  await row(compliance, "Team manager").getByText(reviewer, { exact: true }).waitFor();
+  await checkDecision(compliance, "Team manager", reviewer);
   await screenshot(compliance, "progress");
   await button(compliance, "Approve").click();
   await button(compliance, "Approve").waitFor({ state: "hidden" });
@@ -143,12 +149,20 @@ try {
   const written = sender.waitForResponse(r => r.url().endsWith("/res.users/web_save") && r.status() === 200);
   await pending.getByRole("button", { name: "Check approval" }).click();
   await written;
-  // The original request bookmark still opens the completed native form for its requester.
-  await sender.goto(`${origin}/erp/action-${legacyRequestAction}?id=${id}&view_type=form`);
-  await row(sender, "Compliance").getByText(finalReviewer, { exact: true }).waitFor();
-  assert.notEqual(new URL(sender.url()).pathname, `/erp/action-${legacyRequestAction}`);
-  assert.equal(await button(sender, "Approve").count(), 0);
-  await fit(sender);
+  // Saving preferences reloads the original tab. Open the old bookmark in the same session.
+  const bookmark = await sender.context().newPage();
+  await bookmark.goto(`${origin}/erp/action-${legacyRequestAction}?id=${id}&view_type=form`);
+  await checkDecision(bookmark, "Compliance", finalReviewer);
+  assert.notEqual(new URL(bookmark.url()).pathname, `/erp/action-${legacyRequestAction}`);
+  assert.equal(await button(bookmark, "Approve").count(), 0);
+  // The read-only approval.request.view has no active field. Check the rendered menu with its CSS.
+  await bookmark.locator(".record-menu-btn").click();
+  const actions = bookmark.locator(".form-action-menu");
+  await actions.locator(".form-reload-btn").waitFor();
+  assert.equal(await actions.locator(".form-archive-btn").count(), 0);
+  assert.equal(await actions.locator(".form-duplicate-btn").isVisible(), false);
+  await bookmark.keyboard.press("Escape");
+  await fit(bookmark);
 
   await approver.setViewportSize({ width: 1280, height: 800 });
   await approver.goto(workflows);

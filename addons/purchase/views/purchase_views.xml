@@ -84,8 +84,9 @@
     <field name="model">purchase.order</field>
     <field name="priority" eval="10"/>
     <field name="arch" type="xml">
-      <list>
+      <list edit="1">
         <field name="name" string="Reference"/>
+        <field name="partner_ref" readonly="0"/>
         <field name="partner_id"/>
         <field name="date_order"/>
         <field name="date_approve"/>

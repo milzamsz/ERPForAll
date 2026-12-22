@@ -110,6 +110,8 @@ export async function attachSubviews(description: Description, view: View, load:
       const inverse = (candidate: Field): boolean => candidate.name === field.relationField;
       subview = {
         model: relation,
+        canCreate: (list ?? form)?.canCreate !== false,
+        canDelete: (list ?? form)?.canDelete !== false,
         list: (list?.fields ?? form?.fields ?? []).filter(candidate => !inverse(candidate)),
         form: form?.mode === "record" ? form : undefined,
         fields: target.fields
@@ -504,15 +506,17 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           openBtn.setAttribute("aria-label", `Open form: ${lineLabel(line, subview)}`);
           rowActions.append(openBtn);
         }
-        const remove = button("", () => {
-          if (editState?.rowKey === rKey) clearInlineEdit(subview, field.name);
-          liveItems = liveItems.filter((_, i) => i !== index);
-          change(liveItems);
-        }, "x2many-remove icon-button");
-        remove.tabIndex = -1;
-        remove.append(icon("trash"));
-        remove.setAttribute("aria-label", `Remove ${lineLabel(line, subview)}`);
-        rowActions.append(remove);
+        if (subview?.canDelete !== false) {
+          const remove = button("", () => {
+            if (editState?.rowKey === rKey) clearInlineEdit(subview, field.name);
+            liveItems = liveItems.filter((_, i) => i !== index);
+            change(liveItems);
+          }, "x2many-remove icon-button");
+          remove.tabIndex = -1;
+          remove.append(icon("trash"));
+          remove.setAttribute("aria-label", `Remove ${lineLabel(line, subview)}`);
+          rowActions.append(remove);
+        }
         cell.append(rowActions);
         row.append(cell);
       }
@@ -520,7 +524,7 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
     });
     table.append(head, body);
 
-    if (editable && subview) {
+    if (editable && subview && subview.canCreate !== false) {
       const footer = table.createTFoot(), cell = footer.insertRow().insertCell();
       cell.colSpan = width; cell.className = "x2many-entry";
       const actions = el("div", undefined, "x2many-entry-actions");

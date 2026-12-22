@@ -271,6 +271,23 @@ test("a systray record without a menu opens its default form from the app grid",
   } finally { systrayItems.remove(key); }
 });
 
+test("a systray source action must match the active company before server admission", async () => {
+  let systray: SystrayEnvironment | undefined;
+  const key = "test.systray_source";
+  registerSystrayItem(key, { render(env) { systray = env; return { node: document.createElement("span"), dispose() {} }; } });
+  try {
+    const {root, calls} = await start();
+    calls.length = 0;
+    const action = {type:"ir.actions.act_window", name:"Company", res_model:"res.company", res_id:9,
+      views:[[null,"form"]], target:"current"};
+    await expect(systray!.open!(action,{sourceCompanyId:2})).rejects.toThrow("original company");
+    expect(calls).toEqual([]);
+    await systray!.open!(action,{sourceCompanyId:1});
+    await opened(root, "Company record");
+    expect(calls).toContain("res.users/erp_normalize_action_result");
+  } finally { systrayItems.remove(key); }
+});
+
 test("a related record refused by the server keeps the source form", async () => {
   denyRelatedRecord = true;
   const { root } = await start(() => null);

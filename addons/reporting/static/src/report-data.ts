@@ -63,19 +63,19 @@ export function obj(value: unknown, what: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`The server answered ${what} in an unknown form.`);
   return value as Record<string, unknown>;
 }
-function arr(value: unknown, what: string): unknown[] {
+export function arr(value: unknown, what: string): unknown[] {
   if (!Array.isArray(value)) throw new Error(`The server answered ${what} in an unknown form.`);
   return value;
 }
-function str(value: unknown, what: string): string {
+export function str(value: unknown, what: string): string {
   if (typeof value !== "string") throw new Error(`The server answered ${what} in an unknown form.`);
   return value;
 }
-function num(value: unknown, what: string): number {
+export function num(value: unknown, what: string): number {
   if (typeof value !== "number" || !Number.isInteger(value)) throw new Error(`The server answered ${what} in an unknown form.`);
   return value;
 }
-function bool(value: unknown, what: string): boolean {
+export function bool(value: unknown, what: string): boolean {
   if (typeof value !== "boolean") throw new Error(`The server answered ${what} in an unknown form.`);
   return value;
 }

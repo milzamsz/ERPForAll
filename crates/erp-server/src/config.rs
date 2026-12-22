@@ -103,6 +103,7 @@ struct RawConfig {
     startup_limits: RawStartupLimits,
     bind: SocketAddr,
     public_origin: String,
+    mcp_oauth: Option<McpOAuth>,
     #[serde(default)]
     portal_return_paths: BTreeSet<String>,
     proxy_mode: ProxyMode,
@@ -324,6 +325,14 @@ enum ProxyMode {
     Direct,
     Authenticated,
 }
+/// A single pre-registered public MCP client. There is no client secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct McpOAuth {
+    pub client_id: String,
+    pub redirect_uri: String,
+}
+
 /// Validated configuration. Secret content is omitted from Debug and parser errors.
 pub struct ServerConfig {
     database: String,
@@ -339,6 +348,7 @@ pub struct ServerConfig {
     startup_limits: StartupLimits,
     bind: SocketAddr,
     origin: String,
+    pub(crate) mcp_oauth: Option<McpOAuth>,
     portal_return_paths: BTreeSet<String>,
     proxy: ProxyGate,
     addons: Vec<PathBuf>,
@@ -550,6 +560,27 @@ impl ServerConfig {
         RedirectPolicy::new(&raw.public_origin, &["list", "form"])
             .map_err(|_| ConfigError::Invalid)?;
         let origin = url::Url::parse(&raw.public_origin).map_err(|_| ConfigError::Invalid)?;
+        if let Some(client) = &raw.mcp_oauth {
+            let redirect =
+                url::Url::parse(&client.redirect_uri).map_err(|_| ConfigError::Invalid)?;
+            if origin.scheme() != "https"
+                || redirect.scheme() != "https"
+                || !redirect.username().is_empty()
+                || redirect.password().is_some()
+                || redirect.fragment().is_some()
+                || redirect.query().is_some()
+                || redirect.as_str() != client.redirect_uri
+                || client.redirect_uri.len() > 2048
+                || client.client_id.is_empty()
+                || client.client_id.len() > 96
+                || !client
+                    .client_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(ConfigError::Invalid);
+            }
+        }
         for path in &raw.portal_return_paths {
             let Some(route) = path.strip_prefix("/portal/") else {
                 return Err(ConfigError::Invalid);
@@ -652,6 +683,7 @@ impl ServerConfig {
             startup_limits,
             bind: raw.bind,
             origin: origin.origin().ascii_serialization(),
+            mcp_oauth: raw.mcp_oauth,
             portal_return_paths: raw.portal_return_paths,
             proxy,
             addons: raw.addons_path.iter().map(|path| resolve(path)).collect(),
@@ -876,6 +908,7 @@ impl erp_orm::node::SharedSettings for ServerConfig {
             startup_limits: _,
             bind: _,
             origin,
+            mcp_oauth,
             portal_return_paths,
             proxy,
             addons: _,
@@ -913,6 +946,10 @@ impl erp_orm::node::SharedSettings for ServerConfig {
         }
         out.shared_str("server.database", database)?;
         out.shared_str("server.public_origin", origin)?;
+        if let Some(client) = mcp_oauth {
+            out.shared_str("server.mcp_oauth.client_id", &client.client_id)?;
+            out.shared_str("server.mcp_oauth.redirect_uri", &client.redirect_uri)?;
+        }
         if !portal_return_paths.is_empty() {
             out.shared_str(
                 "server.portal_return_paths",

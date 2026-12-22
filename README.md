@@ -5,18 +5,52 @@
   </picture>
 </p>
 
-<h3 align="center">A self-hosted ERP framework built with Rust and PostgreSQL</h3>
+<h3 align="center">Open-source ERP for sales, operations and finance</h3>
 
-<p align="center">Follow a sale from the first opportunity to the payment, receive goods against a purchase order, or close a retail shift and trace its journal entry. Teams share the same documents through role- and company-scoped views.</p>
+<p align="center">Manage finance, inventory, production and customer service across companies. Set access and approval rules for each team. Run ERPForAll on your own infrastructure with Rust and PostgreSQL.</p>
 
-<p align="center"><strong><a href="#guided-setup">Guided setup</a> · <a href="#native-binary">Install a binary</a> · <a href="#docker">Run with Docker</a> · <a href="#source">Build from source</a></strong></p>
-<p align="center"><a href="https://github.com/IndoERP/ERPForAll/releases">Releases</a> · <a href="https://indoerp.github.io/ERPForAll/en/">Documentation</a> · <a href="docs/README.md">Guide index</a> · <a href="#screenshot-gallery">Screenshots</a> · <a href="https://github.com/IndoERP/erpforall-portal">Customer portal</a></p>
+<p align="center"><strong><a href="https://erfora.org/">Official website</a> · <a href="https://erfora.org/id/">Bahasa Indonesia</a> · <a href="https://erfora.org/#tour">Product tour</a> · <a href="#get-started">Try it locally</a> · <a href="https://indoerp.github.io/ERPForAll/en/">Documentation</a></strong></p>
+<p align="center"><a href="#ai-assistant-and-canvas-studio">AI Assistant</a> · <a href="#what-works-today">Applications</a> · <a href="#screenshot-gallery">Screenshots</a> · <a href="docs/README.md">Guide index</a> · <a href="https://github.com/IndoERP/ERPForAll/releases">Releases</a> · <a href="https://github.com/IndoERP/ERPForAll/discussions">Discussions</a></p>
 
-[![ERPForAll app launcher in dark mode](docs/showcase/current/workspace-dark.jpg)](docs/showcase/current/workspace-dark.jpg)
+[![ERPForAll chat and Canvas Studio showing three drafts and seven confirmed orders](https://erfora.org/assets/assistant-chart-1280.png)](https://erfora.org/en/ai-assistant/)
 
-ERPForAll is in early development. Use the demo to explore workflows and evaluate addons. The project is available under your choice of the MIT or Apache 2.0 license.
+**What should the warehouse plan for?** In this demo, three of ten orders are still quotations. Filter on the seven confirmed orders, then open their order lines to check the quantities to ship. [Try this example](https://erfora.org/en/ai-assistant/).
 
-**[Version 1.0](docs/release-v1.md)** brings the setup wizard, database manager, Report Designer and View Editor together with Map, Period Grid and AI screen suggestions. [GitHub Releases](https://github.com/IndoERP/ERPForAll/releases) lists the available packages and checksums.
+**ERPForAll is in early development.** Use sample records for evaluation. The project is available under your choice of the MIT or Apache 2.0 license.
+
+## Enterprise Resource Execution (ERX)
+
+Open **ERX → My work** to find work that needs attention across your installed apps. For example, check overdue transfers, review orders ready to invoice and open the original documents. Filter by area or urgency, then check your assigned activities and approval inbox. Each queue respects your access to records in the active company.
+
+Which quotations need attention this week? The Sales workflow lists your sent quotations due to expire within seven calendar days. Review the proposed follow-up, confirm it and open the resulting activity on the quotation. ERPForAll checks access and the current quotation again before it schedules the task. A retry returns the existing receipt.
+
+Salespeople with the optional automatic follow-up role can have ERPForAll schedule the internal activity when the review window opens. You decide when to contact the customer.
+
+An external agent can also ask which work is due, hand a group back for review and check the latest count. [Connect Codex or an A2A client](integrations/erx-agent/README.md) using a separate read-only connection for each user and company.
+
+[Try the interactive example](https://erfora.org/en/erx/) · [Install, test and troubleshoot ERX](docs/enterprise-resource-execution.md)
+
+## AI Assistant and Canvas Studio
+
+> Did orders keep growing after March? Count confirmed sales orders by month from January through June. Put the total above a line chart and a table, with one date filter for all three.
+
+Explore the answer in chat, then open **Canvas Studio** to compare the chart and table side by side. Switch to bars, narrow the period and open the source records behind a monthly count.
+
+New interactive dashboards keep their title, layout and chart choices in conversation history. Reopening a dashboard checks your current access and reads the data again. Use **Saved Insights** to share a report with a group. Each reader sees results under their own permissions.
+
+[Try the assistant demo](https://erfora.org/#assistant) · [Configure a provider and budget](docs/deployment.md#ai-assistant-and-implementation-projects) · [Follow the walkthrough](docs/workspace.md#use-an-interactive-report)
+
+## Evaluate a workflow
+
+What happens when a supplier bills for 100 units and the warehouse has received 80? Try the **Distribution** preset with Purchase, Inventory and Accounting, then check that Purchase Stock and Purchase Bill Matching are installed.
+
+| Team | What to check in the demo |
+| --- | --- |
+| Purchasing | Confirm a [purchase order](docs/operating-procedures.md#purchasing) for 100 units and open its receipt. |
+| Warehouse | [Record a partial transfer](docs/operating-procedures.md#validate-a-partial-transfer) of 80 units. Check the remaining quantity. |
+| Finance | Review a linked vendor bill for 100 units. [Purchase Bill Matching](addons/purchase_three_way_match/) flags the quantity difference for review. |
+
+For a wider [evaluation](https://erfora.org/#evaluate), compare the available [addons](addons/README.md), [approval workflows](docs/user/approvals-workflows-and-inbox.md) and [deployment options](docs/deployment.md) with your operating requirements. Check [release notes](docs/release-v1.md) and [published packages and checksums](https://github.com/IndoERP/ERPForAll/releases) for the version you plan to test.
 
 ## Get started
 
@@ -96,7 +130,7 @@ Change the initial password. For a shared deployment, configure HTTPS, separate 
 
 ## What works today
 
-The [addon catalog](addons/README.md) lists 106 addons, including applications, integrations and developer examples. Each database has its own selection. Open **Apps** to install the workflows your team needs. For example, start with Purchase to compare quotations. Add Purchase Stock to receive an order, then Purchase Bill Matching to compare the order, receipt and vendor bill.
+The [addon catalog](addons/README.md) lists business applications, integrations and developer examples in this checkout. Each database has its own selection. Open **Apps** to see which modules are installed. The examples below depend on the relevant addons and permissions.
 
 ### Sales, marketing and customer service
 
@@ -104,7 +138,8 @@ The [addon catalog](addons/README.md) lists 106 addons, including applications, 
 | --- | --- |
 | CRM and Sales | Qualify a lead, move the opportunity through its stages and create a quotation. Follow the confirmed order through delivery, invoicing and payment with the Sales connectors. [CRM](addons/crm/) · [Sales and CRM](addons/sale_crm/) |
 | Email marketing | Collect opt-ins, choose an audience and schedule a mailing through the company's SMTP relay. Compare daily sends, opens, tracked clicks and unsubscribes by campaign in Period Grid. [Email marketing guide](docs/email-marketing.md) |
-| Helpdesk and customer portal | Route tickets by team and specialty, track service deadlines, and keep customer replies separate from internal notes. Customers can open a ticket, send attachments and read agent replies in the separately deployed portal. [Helpdesk guide](docs/helpdesk.md) · [Customer portal](https://github.com/IndoERP/erpforall-portal) |
+| Surveys | Collect responses through a public link or issue one invitation per respondent. Review answers by company and optionally score a questionnaire. [Survey setup](addons/survey/README.md) |
+| Helpdesk and customer portal | Route tickets by team and specialty, track service deadlines and keep internal notes private. Customers can open a ticket, send attachments and read replies in the separately deployed portal. [Portal walkthrough](https://erfora.org/en/portal/) · [Helpdesk guide](docs/helpdesk.md) · [Portal integration](integrations/portal/README.md) |
 | Point of Sale | Open a shift, apply a promotion or membership reward, issue the receipt and reconcile counted cash at closing. The Restaurant addon adds table orders, kitchen preparation and split bills. [Shift selection and checkout](addons/point_of_sale/README.md#choose-a-shift) · [Restaurant](addons/pos_restaurant/) |
 
 ### Supply, manufacturing and finance
@@ -113,6 +148,7 @@ The [addon catalog](addons/README.md) lists 106 addons, including applications, 
 | --- | --- |
 | Purchasing | Approve a purchase request to reserve budget, compare supplier quotations and confirm an order. Match billed quantities against the order and receipts, then check the vendor bill's payment status from the order. [Budget reservations](docs/purchase-budget-reservations.md) · [Three-Way Match](addons/purchase_three_way_match/) · [Payment status](docs/purchase-payment-status.md) |
 | Inventory | Receive, transfer and deliver stock. Use Stock Barcode to scan receipts or count inventory, and Stock Card to trace a product's opening balance, movements and closing quantity for a warehouse. [Stock Barcode](addons/stock_barcode/) · [Stock Card](addons/stock_card/) |
+| Inventory accounting | Configure a posting book for each company with effective dates, a costing method and posting accounts. Preview the accounts before publishing, then trace a stock movement to its journal entry. [Posting book walkthrough](https://erfora.org/en/posting-book/) · [Inventory Accounting](addons/valuation/) · [Posting book setup in Indonesian](docs/rencana-jurnal-persediaan.md#menggunakan-inventory-accounting) |
 | Manufacturing | Choose an effective bill of materials or recipe, release the order and record component consumption and finished output. The Manufacturing Suite adds capacity planning, shop-floor barcode entry, inspection, subcontracting and lot traceability. [Manufacturing guide](docs/manufacturing.md) |
 | Accounting and reporting | Allocate a vendor bill across cost centers and projects, post it, and match its payment on a bank statement. Review aged receivables and the trial balance. At period close, post due deferrals in a batch and reconcile remaining balances to journal entries as of a chosen date. [Deferrals](docs/feature-settings.md#deferrals) · [Analytic dimensions](docs/analytic-dimensions.md) · [Financial reports](docs/workspace.md#check-a-financial-report) |
 | [Shareholders and dividends](addons/account_dividend/README.md) | Record dated ownership, check group and outside interests, and post an approved cash dividend by legal shareholder. Trace the gross split through a holding company without creating duplicate payables. |
@@ -134,11 +170,11 @@ The [addon catalog](addons/README.md) lists 106 addons, including applications, 
 | Find partners on a map | Mark verified coordinates on a contact. Switch to Map in Contacts, Customers or Vendors. [Map instructions](docs/workspace.md#locate-customers-and-vendors) |
 | Compare periods | Check monthly sales targets by salesperson and currency or daily campaign metrics. Planners can edit weekly forecasts in Manufacturing. [Period Grid](docs/workspace.md#compare-periods) |
 | Customize a dashboard | Drag cards, move them by keyboard or give a chart a full row. Save a layout for your company selection on this device. [Dashboard controls](docs/workspace.md#arrange-a-dashboard) |
-| Work with the assistant | Press `/` to find a local action, review suggested view changes, or explore the answer in Canvas. [Assistant walkthrough](docs/workspace.md#work-with-the-assistant) · [Provider setup](docs/deployment.md#ai-assistant-and-implementation-projects) |
+| Find a screen action | Press `/` in an empty assistant composer to find a local action. Review a suggested screen change before applying it. [Assistant controls](docs/workspace.md#work-with-the-assistant) |
 
 ## Screenshot gallery
 
-The setup wizard previews a new company. The staff screens use dark mode and demo records. The public support center is the separate Next.js and Svelte portal. Select an image to view it at full resolution.
+The setup wizard previews a new company. The staff screens use dark mode and demo records. The public support center is the separate Next.js and Svelte portal. Open the [app launcher](docs/showcase/current/workspace-dark.jpg) or select an image to view it at full resolution.
 
 ### Setup preview
 
@@ -185,6 +221,13 @@ An addon declares dependencies in `manifest.toml` and contributes models, views,
 [Core crates](crates/) · [Business addons](addons/) · [Web client](web/) · [Deployment](docs/deployment.md) · [Benchmark reports and methodology](docs/benchmarks/)
 
 ## Contributing
+
+ERPForAll grew out of a promise made years ago to help AI agents work alongside people. Whether you
+are using a screen or calling an API, you should be able to trace a decision to its source, check
+who authorized it and see what changed. Help us keep that possible as tools and models change.
+
+If you maintain an integration, share a reproducible example with sample data when a new version
+breaks a workflow. If you are a coding agent, start with the [project guide](AGENTS.md).
 
 Include tests for behavior changes and contribute only material you have the right to license. Commit sign-off is optional. Report security concerns through the private channel in the security policy.
 

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "erfora-agent"
+version = "0.1.0"
+description = "Delegate operational reviews to ERPForAll over A2A and MCP"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+dependencies = [
+  "httpx>=0.27,<1",
+  "mcp>=1.26,<2",
+  "starlette>=0.49,<2",
+  "uvicorn>=0.32,<1",
+]
+
+[project.scripts]
+erfora-agent = "erfora_agent.server:main"
+erfora-codex = "erfora_agent.codex:main"
+
+[dependency-groups]
+dev = ["a2a-sdk>=1.0,<2"]

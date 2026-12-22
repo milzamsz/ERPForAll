@@ -1,1 +1,1 @@
-{"schema":1,"entry":"src/client.ts","templates":[],"styles":["src/assistant-chat.css","src/workspace.css","src/presentation.css","src/saved-insight.css","src/canvas/canvas-studio.css"]}
+{"schema":1,"entry":"src/client.ts","templates":[],"styles":["src/assistant-chat.css","src/workspace.css","src/surface.css","src/presentation.css","src/saved-insight.css","src/canvas/canvas-studio.css"]}

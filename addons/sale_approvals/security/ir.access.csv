@@ -1,0 +1,5 @@
+id,name,model_id/id,group_id/id,operation,domain
+automation_manager,Manage follow-up revisions,model_sale_quotation_automation,sales_team.group_sale_manager,cru,
+automation_admin,Read reviewed revisions,model_sale_quotation_automation,base.group_system,r,
+automation_runs,Read follow-up runs,model_sale_quotation_automation_run,sales_team.group_sale_manager,r,
+automation_runs_admin,Read scheduled follow-up runs,model_sale_quotation_automation_run,base.group_system,r,

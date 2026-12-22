@@ -43,6 +43,17 @@ ERPForAll provides a built-in **Import / Export** menu on list views so teams ca
 5. **Commit Records (`Import`)**:
    * Click **Import** to create or update the records in one validated batch. Once complete, ERPForAll shows the imported count and refreshes the list view automatically.
 
+<a id="batch-monitor"></a>
+## Batch monitor
+
+1. Map and test a sample file in **Import records**. Open **Batch monitor**, name the mapping and click **Save current mapping**. Choose a new name if the columns, delimiter or worksheet change.
+2. Select the saved mapping and up to 200 CSV or Excel files (10 MiB each). Choose **Queue files**. Each file runs independently. Refresh to check progress after a connection interruption.
+3. Expand **Attempts** to inspect the history. Correct rejected files without renaming them, select them again and choose **Retry failed files only**. The monitor skips successful files even if you select them again. Use a new name only for genuinely new business data.
+
+The monitor shows your 200 most recent files for the current model and company. A logical file is identified by company, model, source, mapping profile and file name. Successful content cannot be replaced in place. A failed attempt can be replaced explicitly and remains in the history.
+
+If files stay queued, ask the administrator to check that a job runner processes `web.import_batch`. The runner can run separately or in the application with `jobs_run_in_app = true`.
+
 <a id="configurable-export"></a>
 ## Exporting Filtered Lists to CSV or Excel
 

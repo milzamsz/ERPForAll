@@ -5,6 +5,7 @@
 mod support;
 
 use erp_orm::reflection::reflect_models;
+use erp_registry::{FieldDecl, ModelDecl};
 use erp_test_models::{base_users, test_defaults};
 use erp_testkit::Harness;
 
@@ -15,10 +16,135 @@ async fn reflection_harness() -> Harness {
         &erp_data::model_data::ADDON,
         &test_defaults::ADDON,
     ])
-    .with_decls([erp_data::ir_model_data_decl()])
+    .with_decls([
+        erp_data::ir_model_data_decl(),
+        ModelDecl::new("test_defaults", "test_defaults.collisions")
+            .description("Selection keys sharing an XML ID")
+            .fields(
+                const {
+                    &[FieldDecl::selection(
+                        "state",
+                        &[("a.b", "First"), ("a b", "Other"), ("a.b", "Last")],
+                    )]
+                },
+            ),
+    ])
     .build()
     .await
     .expect("harness")
+}
+
+// An UPDATE within the same transaction keeps xmin, but changes the tuple's ctid.
+async fn reflected_tuples(tx: &mut erp_orm::Transaction) -> Vec<String> {
+    tx.query(
+        "SELECT array_agg(ctid::text ORDER BY tableoid, id) FROM (
+             SELECT tableoid, id, ctid FROM ir_model UNION ALL
+             SELECT tableoid, id, ctid FROM ir_model_fields UNION ALL
+             SELECT tableoid, id, ctid FROM ir_model_fields_selection UNION ALL
+             SELECT tableoid, id, ctid FROM ir_model_relation UNION ALL
+             SELECT tableoid, id, ctid FROM ir_model_data
+         ) AS reflected",
+        &[],
+    )
+    .await
+    .unwrap()[0]
+        .try_get(0)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn repeated_reflection_preserves_tuple_versions_and_last_selection_binding() {
+    let h = reflection_harness().await;
+    let mut tx = h.begin().await.unwrap();
+    reflect_models(&mut tx).await.unwrap();
+    let before = reflected_tuples(&mut tx).await;
+    let queries = tx.query_count();
+    reflect_models(&mut tx).await.unwrap();
+    assert!(
+        tx.query_count() - queries <= 5,
+        "at most one query per reflection table"
+    );
+    assert_eq!(before, reflected_tuples(&mut tx).await);
+    let rows = tx
+        .query(
+            "SELECT s.value, s.sequence, s.name->>'en_US', s.id = d.res_id
+         FROM ir_model_fields_selection s JOIN ir_model_fields f ON s.field_id = f.id
+         JOIN ir_model_data d ON d.module = 'test_defaults'
+           AND d.name = 'selection__test_defaults_collisions__state__a_b'
+         WHERE f.model = 'test_defaults.collisions' AND f.name = 'state' ORDER BY s.id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].try_get::<_, &str>(0).unwrap(), "a.b");
+    assert_eq!(rows[0].try_get::<_, i32>(1).unwrap(), 2);
+    assert_eq!(rows[0].try_get::<_, &str>(2).unwrap(), "Last");
+    assert!(rows[0].try_get::<_, bool>(3).unwrap());
+    assert_eq!(rows[1].try_get::<_, &str>(0).unwrap(), "a b");
+    assert_eq!(rows[1].try_get::<_, i32>(1).unwrap(), 1);
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn reflection_repairs_drift_in_place_without_resetting_translations_or_noupdate() {
+    let h = reflection_harness().await;
+    let mut tx = h.begin().await.unwrap();
+    reflect_models(&mut tx).await.unwrap();
+    let ids = tx
+        .query(
+            "SELECT m.id, f.id, s.id, d.id FROM ir_model m
+         JOIN ir_model_fields f ON f.model_id = m.id
+         JOIN ir_model_fields_selection s ON s.field_id = f.id
+         JOIN ir_model_data d ON d.model = 'ir.model.fields.selection' AND d.res_id = s.id
+         WHERE m.model = 'test_defaults.item' AND f.name = 'state' AND s.value = 'opt_a'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let [model, field, selection, xml] = [0, 1, 2, 3].map(|i| ids[0].try_get::<_, i64>(i).unwrap());
+    tx.execute(
+        "UPDATE ir_model SET state = 'manual', name = 'Changed', transient = true WHERE id = $1",
+        &[&model],
+    )
+    .await
+    .unwrap();
+    tx.execute("UPDATE ir_model_fields SET relation = '', selectable = false, translate = true WHERE id = $1", &[&field]).await.unwrap();
+    tx.execute(
+        r#"UPDATE ir_model_fields_selection SET sequence = 91,
+           name = '{"en_US":"Old","id_ID":"Pilihan A"}' WHERE id = $1"#,
+        &[&selection],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE ir_model_data SET model = 'ir.model', res_id = NULL, noupdate = true WHERE id = $1",
+        &[&xml],
+    )
+    .await
+    .unwrap();
+    tx.execute("DELETE FROM ir_model_data WHERE module = 'test_defaults' AND name = 'field_test_defaults_item__state'", &[]).await.unwrap();
+    reflect_models(&mut tx).await.unwrap();
+    let repaired = tx
+        .query(
+            "SELECT 1 FROM ir_model m
+         JOIN ir_model_fields f ON f.model_id = m.id
+         JOIN ir_model_fields_selection s ON s.field_id = f.id
+         JOIN ir_model_data d ON d.model = 'ir.model.fields.selection' AND d.res_id = s.id
+         JOIN ir_model_data x ON x.model = 'ir.model.fields' AND x.res_id = f.id
+         WHERE m.id = $1 AND f.id = $2 AND s.id = $3 AND d.id = $4 AND d.noupdate
+           AND m.state = 'base' AND m.name = 'Test Defaults Item' AND NOT m.transient
+           AND f.relation IS NULL AND f.selectable AND NOT f.translate
+           AND s.sequence = 0 AND s.name->>'en_US' = 'Option A' AND s.name->>'id_ID' = 'Pilihan A'
+           AND x.module = 'test_defaults' AND x.name = 'field_test_defaults_item__state'",
+            &[&model, &field, &selection, &xml],
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaired.len(), 1);
+    drop(tx);
+    h.cleanup().await.unwrap();
 }
 
 #[tokio::test]

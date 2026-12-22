@@ -187,7 +187,7 @@ async function fetchActivityMenu(rpc: RpcClient, context: Record<string, unknown
 type ApprovalUpdate = { id: number; step: number; status: "review" | "failed" | "approved" | "denied" };
 const approvalLabels = { review: "Needs your review", failed: "Automatic action failed", approved: "Approved", denied: "Declined" };
 
-async function fetchApprovalActivity(rpc: RpcClient, context: Record<string, unknown> | undefined) {
+export async function fetchApprovalActivity(rpc: RpcClient, context: Record<string, unknown> | undefined) {
   const raw = await rpc.call(APPROVAL_MODEL, "erp_queue", { scope: "activity", offset: 0, limit: 0, context: context ?? {} }, { background: true });
   const answer = raw as { total?: unknown; items?: unknown; updates?: unknown } | null;
   if (typeof answer?.total !== "number" || !Number.isSafeInteger(answer.total) || answer.total < 0

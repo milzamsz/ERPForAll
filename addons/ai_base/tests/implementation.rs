@@ -33,6 +33,7 @@ fn every_shipped_addon_has_reviewed_coverage_or_an_explicit_platform_exclusion()
     assert!(matches!(coverage("customer_extension"), Coverage::Unknown));
     assert!(matches!(coverage("web"), Coverage::Platform));
     assert!(matches!(coverage("web_gantt"), Coverage::Platform));
+    assert!(matches!(coverage("account_htap"), Coverage::Platform));
 }
 
 #[test]
@@ -56,10 +57,17 @@ fn business_domains_have_a_master_data_entry_and_measurable_acceptance() {
     for (addon, expected) in [
         ("crm", "crm.pipeline"),
         ("sale_crm", "crm.lead"),
+        ("sale_approvals", "sale.order"),
+        ("erx", "sale.order"),
+        ("survey", "survey.survey"),
+        ("purchase_approvals", "purchase.order"),
+        ("purchase_hr", "purchase.request"),
         ("purchase_stock", "purchase.order"),
         ("quality_control", "quality.point"),
         ("hr", "hr.department"),
         ("account", "account.journal"),
+        ("account_approvals", "account.move"),
+        ("account_dividend", "account.share.register"),
         ("calendar", "calendar.event"),
         ("calendar_leave", "hr.leave.holiday"),
         ("hr_leave", "hr.leave.type"),

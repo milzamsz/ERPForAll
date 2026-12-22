@@ -286,7 +286,8 @@ test("dropping multiple files invalidates the previous preview before another im
   const drop = new Event("drop", { bubbles: true, cancelable: true });
   Object.defineProperty(drop, "dataTransfer", { value: { files: [new File([], "first.csv"), new File([], "second.csv")] } });
   dialog.querySelector(".impex-upload")!.dispatchEvent(drop);
-  expect(dialog.querySelector('[role="alert"]')?.textContent).toContain("Drop one file at a time.");
+  expect(dialog.querySelector('.impex-import-feedback [role="alert"]')?.textContent).toContain("Drop one file at a time.");
+  expect(dialog.querySelector('.impex-batch [role="alert"]')?.textContent).toBe("");
   expect(importButton(dialog).disabled).toBe(true);
   expect(testButton(dialog).disabled).toBe(true);
   expect(mappings(dialog)).toHaveLength(0);
@@ -331,7 +332,8 @@ test("An unusable first worksheet keeps the other worksheets available for previ
     return { header: [], rows: [], row_count: 0, sheet: "Notes", sheets, sheet_error: "The Notes sheet contains no column names." };
   });
   chooseFile(dialog, "notes.xlsx");
-  await vi.waitFor(() => expect(dialog.querySelector("[role='alert']")?.textContent).toContain("The Notes sheet contains no column names."));
+  await vi.waitFor(() => expect(dialog.querySelector('.impex-import-feedback [role="alert"]')?.textContent).toContain("The Notes sheet contains no column names."));
+  expect(dialog.querySelector('.impex-batch [role="alert"]')?.textContent).toBe("");
   const worksheet = [...dialog.querySelectorAll<HTMLSelectElement>(".impex-file-settings select")][1]!;
   expect(worksheet.value).toBe("Notes");
   expect(testButton(dialog).disabled).toBe(true);

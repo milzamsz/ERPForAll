@@ -786,17 +786,17 @@ async fn test_action_archive_and_unarchive() {
         .unwrap();
 
     let err_arch = na.action_archive(&mut tx).await.unwrap_err();
-    assert_eq!(err_arch.kind(), ErrorKind::Programming);
+    assert_eq!(err_arch.kind(), ErrorKind::UserError);
     assert_eq!(
         err_arch.message(),
-        "No 'active' field on model test_copy.no_active"
+        "This record type does not support archiving."
     );
 
     let err_unarch = na.action_unarchive(&mut tx).await.unwrap_err();
-    assert_eq!(err_unarch.kind(), ErrorKind::Programming);
+    assert_eq!(err_unarch.kind(), ErrorKind::UserError);
     assert_eq!(
         err_unarch.message(),
-        "No 'active' field on model test_copy.no_active"
+        "This record type does not support unarchiving."
     );
 
     tx.rollback().await.unwrap();

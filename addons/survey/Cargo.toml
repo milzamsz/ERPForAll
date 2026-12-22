@@ -1,0 +1,19 @@
+[package]
+name = "erp-addon-survey"
+description = "Company questionnaires, invitations and scored responses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+erp-sdk.workspace = true
+erp-addon-mail.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

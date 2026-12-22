@@ -78,7 +78,7 @@ export interface Field {
 }
 /** The embedded list and line form of a one2many, from the comodel's own default views. The
  *  inverse many2one is left out of both: the server sets it from the parent record. */
-export interface Subview { model: string; list: readonly Field[]; form: View | undefined; fields: ReadonlyMap<string, Field> }
+export interface Subview { model: string; canCreate?: boolean; canDelete?: boolean; list: readonly Field[]; form: View | undefined; fields: ReadonlyMap<string, Field> }
 /** Chatter slot of a record form (addendum): flags are data only; no mail UI exists yet. */
 export interface ChatterNode { kind: "chatter"; reloadOnPost: boolean; reloadOnAttachment: boolean; reloadOnActivity: boolean; reloadOnFollower: boolean; openAttachments: boolean; hasActivities: boolean }
 export type Node = { kind: "field"; field: Field; label: string; widget: string } | { kind: "group"; label: string; columns: number; colspan: number; children: Node[] }

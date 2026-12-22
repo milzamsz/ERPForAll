@@ -647,6 +647,7 @@ enum Lookup {
 /// Everything decided before the first transaction.
 #[derive(Clone)]
 struct Plan<'a> {
+    previous_error: Option<Error>,
     assistant: bool,
     mcp_business: Option<&'a crate::mcp::Request>,
     callback: bool,
@@ -1334,7 +1335,8 @@ impl RpcService {
                 &bound.kwargs_json,
             )
         });
-        let plan = Plan {
+        let mut plan = Plan {
+            previous_error: None,
             assistant: call.assistant,
             mcp_business: mcp_business.as_ref(),
             callback: call.callback,
@@ -1395,7 +1397,11 @@ impl RpcService {
                             .await;
                         return Err(Box::new((failure, debug)));
                     }
-                    let pause = self.backoff(attempt);
+                    let pause = if erp_orm::Transaction::has_retry_locks(&error) {
+                        Duration::ZERO
+                    } else {
+                        self.backoff(attempt)
+                    };
                     if Instant::now() + pause >= plan.deadline {
                         // the next attempt could not finish in time: the last error stands
                         let failure: RpcFailure = error.into();
@@ -1403,10 +1409,13 @@ impl RpcService {
                             .await;
                         return Err(Box::new((failure, debug)));
                     }
-                    tokio::time::sleep(pause).await;
+                    if !pause.is_zero() {
+                        tokio::time::sleep(pause).await;
+                    }
                     if error.is_superseded() {
                         orm = self.orms.current().map_err(|e| plain(e.into()))?;
                     }
+                    plan.previous_error = Some(error);
                     // the ORM may have been replaced: the gates, the key check and the binding
                     // were decided on the first registry's declaration, so a retry runs only when
                     // the new one declares the same effect, receiver and parameters
@@ -1561,6 +1570,9 @@ impl RpcService {
         let mut options = BeginOptions::for_principal(plan.principal.clone())
             .context(plan.bound.context.context.clone())
             .operation_identity(plan.identity.clone());
+        if let Some(error) = &plan.previous_error {
+            options = options.retry_after(error);
+        }
         if let Some(request) = plan.request {
             options = options.request(request.clone());
         }
@@ -1583,6 +1595,9 @@ impl RpcService {
                     let mut options = erp_orm::CredentialOptions::new()
                         .context(plan.bound.context.context.clone())
                         .operation_identity(plan.identity.clone());
+                    if let Some(error) = &plan.previous_error {
+                        options = options.retry_after(error);
+                    }
                     if let Some(request) = plan.request {
                         options = options.request(request.clone());
                     }
@@ -2218,10 +2233,17 @@ impl RpcService {
         } else {
             &value
         };
+        // Analytical readers can retain exact decimal text through JSON parsers.
+        let exact_numbers = matches!(
+            plan.route.method(),
+            "web_read_group" | "formatted_read_group" | "web_search_read"
+        ) && plan.bound.context.context.get("json_exact_numbers")
+            == Some(Value::Bool(true));
         let body = match output::serialize_html(
             value,
             reports.as_deref(),
             usize::try_from(limit).unwrap_or(usize::MAX),
+            exact_numbers,
         ) {
             Ok(body) => body,
             Err(WriteError::TooLarge) => {

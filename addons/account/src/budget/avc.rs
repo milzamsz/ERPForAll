@@ -7,6 +7,7 @@ use erp_sdk::prelude::*;
 
 use super::{db, refresh_budget_lines};
 mod allocation;
+mod preview;
 mod procurement;
 use allocation::Basis;
 use erp_addon_analytic::dimensions::{Share, parse_distribution};
@@ -425,6 +426,7 @@ async fn reconcile_linked_bills(
     tx: &mut Transaction,
     changed_moves: &[i64],
     posting_moves: &[i64],
+    apply: bool,
 ) -> Result<std::collections::BTreeMap<i64, Decimal>> {
     let mut released = std::collections::BTreeMap::new();
     if changed_moves.is_empty() || tx.registry().model("purchase.direct.bill.line").is_none() {
@@ -462,7 +464,10 @@ async fn reconcile_linked_bills(
         let source_ordered: Decimal = row.try_get(7).map_err(db)?;
         let (_, source_open, _) = procurement::commitment_balance(source_ordered, net);
         let previous_source: Option<Decimal> = row.try_get(8).map_err(db)?;
-        if prior != open || previous_source != Some(source_open) {
+        if prior != open {
+            *released.entry(budget).or_default() += prior - open;
+        }
+        if apply && (prior != open || previous_source != Some(source_open)) {
             changed_source = true;
             tx.execute(
                 "UPDATE account_budget_commitment SET liquidated_amount=$2,open_amount=$3,state=$4,source_open_amount=$5,source_ordered_amount=$6,
@@ -470,9 +475,6 @@ async fn reconcile_linked_bills(
                 &[&id, &billed, &open, &state,&source_open,&source_ordered],
             )
             .await?;
-            if prior != open {
-                *released.entry(budget).or_default() += prior - open;
-            }
         }
     }
     if changed_source {
@@ -504,7 +506,7 @@ pub async fn restore_commitments_and_refresh_for_reset_moves(
     if !lock_budget_lines_for_moves(tx, move_ids).await? {
         return Ok(());
     }
-    let changes = reconcile_linked_bills(tx, move_ids, &[]).await?;
+    let changes = reconcile_linked_bills(tx, move_ids, &[], true).await?;
     refresh_budget_lines(tx, &changes.into_keys().collect::<Vec<_>>()).await
 }
 
@@ -522,6 +524,60 @@ async fn lock_budget_lines_for_moves(tx: &mut Transaction, move_ids: &[i64]) -> 
         )
         .await?;
     Ok(!rows.is_empty())
+}
+
+/// Signed actuals per matched budget and the moves responsible for them.
+/// The preview and posting must use the same date, dimensions and rounding.
+async fn move_spend(
+    tx: &mut Transaction,
+    move_ids: &[i64],
+    dates: &[Date],
+) -> Result<std::collections::BTreeMap<i64, (Decimal, std::collections::BTreeSet<i64>)>> {
+    let lines = tx
+        .query(
+            "WITH md AS (SELECT * FROM unnest($1::int8[], $2::date[]) AS t(move_id, eff_date)) \
+             SELECT l.id::int8, l.company_id::int8, md.eff_date, l.account_id::int8, \
+                    l.analytic_account_id::int8, l.asset_id::int8, COALESCE(l.balance, 0), \
+                    COALESCE(a.internal_group, '')::text, l.move_id::int8, l.analytic_distribution \
+             FROM md \
+             JOIN account_move_line l ON l.move_id = md.move_id \
+             JOIN account_account a ON a.id = l.account_id \
+             WHERE l.account_id IS NOT NULL \
+               AND COALESCE(l.balance, 0) <> 0 \
+               AND (a.internal_group IN ('expense', 'asset') OR l.asset_id IS NOT NULL) \
+             ORDER BY l.id",
+            &[&move_ids, &dates],
+        )
+        .await?;
+    let mut postings =
+        std::collections::BTreeMap::<i64, (Decimal, std::collections::BTreeSet<i64>)>::new();
+    for row in lines {
+        let company_id: i64 = row.try_get(1).map_err(db)?;
+        let date: Date = row.try_get(2).map_err(db)?;
+        let account_id: i64 = row.try_get(3).map_err(db)?;
+        let analytic_id: Option<i64> = row.try_get(4).map_err(db)?;
+        let asset_id: Option<i64> = row.try_get(5).map_err(db)?;
+        let spend: Decimal = row.try_get(6).map_err(db)?;
+        let move_id: i64 = row.try_get(8).map_err(db)?;
+        let raw: Option<Json> = row.try_get(9).map_err(db)?;
+        let shares = parse_distribution(raw.as_ref(), analytic_id)?;
+        for bl in matching_budget_lines(
+            tx,
+            company_id,
+            date,
+            Some(account_id),
+            &shares,
+            asset_id,
+            &[],
+        )
+        .await?
+        {
+            let (sum, docs) = postings.entry(bl.id).or_default();
+            *sum += bl.basis.amount(spend, bl.rounding)?;
+            docs.insert(move_id);
+        }
+    }
+    Ok(postings)
 }
 
 /// Evaluates real-time AVC on journal entries / vendor bills being posted (`post_moves`),
@@ -551,65 +607,24 @@ pub(crate) async fn apply_move_avc(
         return Ok(Vec::new());
     }
     // An invoice must liquidate an existing obligation even after AVC was switched off.
-    let released = reconcile_linked_bills(tx, &move_ids, &move_ids).await?;
+    let released = reconcile_linked_bills(tx, &move_ids, &move_ids, true).await?;
     if !enabled {
         return Ok(released.into_keys().collect());
     }
-    let lines = tx
-        .query(
-            "WITH md AS (SELECT * FROM unnest($1::int8[], $2::date[]) AS t(move_id, eff_date)) \
-             SELECT l.id::int8, l.company_id::int8, md.eff_date, l.account_id::int8, \
-                    l.analytic_account_id::int8, l.asset_id::int8, COALESCE(l.balance, 0), \
-                    COALESCE(a.internal_group, '')::text, l.move_id::int8, l.analytic_distribution \
-             FROM md \
-             JOIN account_move_line l ON l.move_id = md.move_id \
-             JOIN account_account a ON a.id = l.account_id \
-             WHERE l.account_id IS NOT NULL \
-               AND COALESCE(l.balance, 0) <> 0 \
-               AND (a.internal_group IN ('expense', 'asset') OR l.asset_id IS NOT NULL) \
-             ORDER BY l.id",
-            &[&move_ids, &dates],
-        )
-        .await?;
+    let mut postings = move_spend(tx, &move_ids, &dates).await?;
     let mut touched_budget_lines: Vec<_> = released.keys().copied().collect();
     let can_override = has_override_right(tx, env).await?;
-    let mut postings =
-        std::collections::BTreeMap::<i64, (Decimal, std::collections::BTreeSet<i64>)>::new();
     // A linked credit can reopen a commitment in another fiscal period from the
     // posted actual. Include that line even if no journal item matches its period.
     for (&id, delta) in &released {
         if *delta < Decimal::ZERO {
-            postings.insert(id, (Decimal::ZERO, move_ids.iter().copied().collect()));
+            postings
+                .entry(id)
+                .or_insert_with(|| (Decimal::ZERO, move_ids.iter().copied().collect()));
         }
     }
     let mut warnings_by_move = std::collections::BTreeMap::<i64, Vec<String>>::new();
     let mut blocks = Vec::new();
-    for row in lines {
-        let company_id: i64 = row.try_get(1).map_err(db)?;
-        let date: Date = row.try_get(2).map_err(db)?;
-        let account_id: i64 = row.try_get(3).map_err(db)?;
-        let analytic_id: Option<i64> = row.try_get(4).map_err(db)?;
-        let asset_id: Option<i64> = row.try_get(5).map_err(db)?;
-        let spend: Decimal = row.try_get(6).map_err(db)?;
-        let move_id: i64 = row.try_get(8).map_err(db)?;
-        let raw: Option<Json> = row.try_get(9).map_err(db)?;
-        let shares = parse_distribution(raw.as_ref(), analytic_id)?;
-        for bl in matching_budget_lines(
-            tx,
-            company_id,
-            date,
-            Some(account_id),
-            &shares,
-            asset_id,
-            &[],
-        )
-        .await?
-        {
-            let (sum, docs) = postings.entry(bl.id).or_default();
-            *sum += bl.basis.amount(spend, bl.rounding)?;
-            docs.insert(move_id);
-        }
-    }
     for (id, (spend, docs)) in postings {
         touched_budget_lines.push(id);
         let verdict = verdict_on_change(

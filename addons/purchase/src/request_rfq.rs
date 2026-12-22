@@ -21,6 +21,13 @@ pub struct RequestRfq {
     )]
     pub request_id: Option<RecId>,
     #[field(
+        many2one,
+        comodel = "res.partner",
+        ondelete = "set null",
+        string = "Vendor"
+    )]
+    pub vendor_id: Option<RecId>,
+    #[field(
         one2many,
         comodel = "purchase.request.rfq.line",
         inverse_name = "wizard_id",
@@ -110,7 +117,7 @@ pub(super) async fn open(tx: &mut Transaction, request: &Records) -> Result<Valu
             vendor => vendor.clone(),
         };
         let (unit, remaining, _) = source.quote_terms(tx, &env, &precision).await?;
-        entries.push(Command::create(
+        entries.push(
             RawVals::new()
                 .set_cell("request_line_id", Cell::Id(line))
                 .set_cell("selected", Cell::Bool(true))
@@ -118,7 +125,7 @@ pub(super) async fn open(tx: &mut Transaction, request: &Records) -> Result<Valu
                 .set_cell("uom_id", Cell::Id(unit))
                 .set_cell("remaining_qty", Cell::Decimal(remaining))
                 .set_cell("product_qty", Cell::Decimal(remaining)),
-        ));
+        );
     }
     if entries.is_empty() {
         return Err(Error::user(
@@ -129,21 +136,70 @@ pub(super) async fn open(tx: &mut Transaction, request: &Records) -> Result<Valu
         .records("purchase.request.rfq")?
         .create(
             tx,
-            vec![
-                RawVals::new()
-                    .set_cell("request_id", Cell::Id(id))
-                    .set_commands("line_ids", entries),
-            ],
+            vec![RawVals::new().set_cell("request_id", Cell::Id(id))],
         )
+        .await?;
+    // Only this action can populate the fixed set of rows. All values were
+    // derived from readable demand above. Elevation keeps the buyer as creator.
+    let wizard_id = wizard.int()?;
+    for entry in &mut entries {
+        entry.insert("wizard_id".into(), Cell::Id(wizard_id));
+    }
+    env.sudo(true)
+        .records("purchase.request.rfq.line")?
+        .create(tx, entries)
         .await?;
     Ok(Value::Json(Arc::new(json!({
         "type":"ir.actions.act_window", "name":"Create RFQs", "target":"new",
-        "res_model":"purchase.request.rfq", "res_id":wizard.int()?, "views":[[false,"form"]]
+        "res_model":"purchase.request.rfq", "res_id":wizard_id, "views":[[false,"form"]]
     }))))
+}
+
+#[methods(RequestRfqLine, addon = "purchase")]
+impl RequestRfqLine {
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<RequestRfqLine>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        if vals
+            .iter()
+            .any(|(name, _)| !matches!(name, "selected" | "vendor_id" | "product_qty"))
+            || vals.iter_commands().next().is_some()
+        {
+            return Err(Error::validation(
+                "Only the selection, vendor and quantity can change on an item to quote.",
+            ));
+        }
+        sup.call(tx, this.as_records(), (vals,)).await
+    }
 }
 
 #[methods(RequestRfq, addon = "purchase")]
 impl RequestRfq {
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<RequestRfq>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        if vals.contains("request_id")
+            || vals.commands("line_ids").is_some_and(|commands| {
+                commands
+                    .iter()
+                    .any(|command| !matches!(command, Command::Update(..)))
+            })
+        {
+            return Err(Error::validation(
+                "Keep the original request and items. Clear Quote to skip an item.",
+            ));
+        }
+        sup.call(tx, this.as_records(), (vals,)).await
+    }
+
     #[method]
     #[rpc(effect = write)]
     async fn action_confirm(this: &RecordSet<RequestRfq>, tx: &mut Transaction) -> Result<Value> {
@@ -164,6 +220,7 @@ impl RequestRfq {
             entries.check_access(tx, Operation::Read).await?;
             entries.lock_for_update(tx, true).await?;
             let mut available: BTreeSet<_> = request_exposure::lines_for_requests(tx, &request.ids()).await?.into_iter().collect();
+            let header = wizard.cell(tx, "vendor_id").await?;
             let mut groups = BTreeMap::<i64, BTreeMap<i64, (i64, Decimal)>>::new();
             for entry in entries.iter() {
                 if entry.cell(tx, "selected").await? != Cell::Bool(true) {
@@ -173,8 +230,12 @@ impl RequestRfq {
                 if !available.remove(&line) {
                     return Err(Error::validation("Select each item once and only from this purchase request."));
                 }
-                let Cell::Id(vendor) = entry.cell(tx, "vendor_id").await? else {
-                    return Err(Error::validation("Choose a vendor for each selected item."));
+                let vendor = match header {
+                    Cell::Id(id) => id,
+                    _ => match entry.cell(tx, "vendor_id").await? {
+                        Cell::Id(id) => id,
+                        _ => return Err(Error::validation("Choose a vendor in the header or for each selected item.")),
+                    },
                 };
                 let Cell::Decimal(quantity) = entry.cell(tx, "product_qty").await? else {
                     return Err(Error::validation("Enter the quantity to quote."));

@@ -600,25 +600,13 @@ pub(crate) async fn invoice_balance(
     let persisted = line.browse([real.get()])?;
     let stock: BTreeMap<i64, (Decimal, Decimal)> =
         persisted.call(tx, "_bundle_shipping", ()).await?;
-    let rows = tx.query(
-        "SELECT k.bundle_slot,
-                SUM(sign * i.quantity),
-                SUM(sign * ROUND(i.quantity * i.price_unit / $2::numeric) * $2::numeric)
-           FROM sale_invoice_item k
-           JOIN account_move_line i ON i.id=k.invoice_item_id
-           JOIN account_move m ON m.id=i.move_id
-           CROSS JOIN LATERAL (SELECT CASE m.move_type WHEN 'out_refund' THEN -1 ELSE 1 END AS sign) direction
-          WHERE k.sale_line_id=$1 AND k.bundle_slot IS NOT NULL
-            AND m.state IN ('draft','posted') AND m.move_type IN ('out_invoice','out_refund')
-          GROUP BY k.bundle_slot",
-        &[&real.get(), &data.rounding],
-    ).await?;
+    let balances =
+        crate::invoice_lineage::component_balances(tx, real.get(), data.rounding).await?;
     let mut billed = BTreeMap::new();
     let mut billed_amount = BTreeMap::new();
-    for row in rows {
-        let slot = row.try_get(0).map_err(invalid)?;
-        billed.insert(slot, row.try_get(1).map_err(invalid)?);
-        billed_amount.insert(slot, row.try_get(2).map_err(invalid)?);
+    for (slot, (qty, amount)) in balances {
+        billed.insert(slot, qty);
+        billed_amount.insert(slot, amount);
     }
     Ok(Balance {
         outstanding: remaining(policy, ordered, data, &stock, &billed)?,

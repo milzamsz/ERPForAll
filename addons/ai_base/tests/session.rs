@@ -1781,3 +1781,165 @@ async fn native_catalog_keeps_ids_settings_and_drafts_across_registry_loads() {
     drop(tx);
     h.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn assistant_controls_bind_one_owner_turn_and_revision_per_step() {
+    use erp_addon_ai_base::{conversation, operation};
+    let h = harness().await;
+    let company = seed_company(&h, "Contoh").await;
+    seed_user(&h, 7, company).await;
+    seed_user(&h, 8, company).await;
+    let begin = |uid| {
+        h.orm().begin_with(
+            erp_sdk::UserId::new(uid).unwrap(),
+            erp_sdk::Context::new().with_company_id(company),
+        )
+    };
+    let turn = erp_sdk::Uuid::from_bytes([41; 16]);
+    let other_turn = erp_sdk::Uuid::from_bytes([42; 16]);
+    let mut tx = begin(7).await.unwrap();
+    let session = conversation::begin(&mut tx, None, turn, "Update the selected document")
+        .await
+        .unwrap();
+    let first = "res.company.first";
+    let second = "res.company.second";
+    let aliases = std::collections::BTreeMap::new();
+    assert!(
+        operation::bind_actions(
+            &mut tx,
+            session,
+            turn,
+            &[first.into(), first.into()],
+            &aliases
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        operation::bind_actions(&mut tx, session, turn, &["missing_alias".into()], &aliases)
+            .await
+            .is_err()
+    );
+    operation::bind_actions(
+        &mut tx,
+        session,
+        turn,
+        &[first.into(), second.into()],
+        &aliases,
+    )
+    .await
+    .unwrap();
+    assert!(
+        operation::control(&mut tx, session, turn, Some("res.company.write"), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        operation::control(&mut tx, session, other_turn, Some(first), None)
+            .await
+            .is_err()
+    );
+    let action = operation::control(&mut tx, session, turn, Some(first), None)
+        .await
+        .unwrap();
+    let next = operation::control(&mut tx, session, turn, Some(second), None)
+        .await
+        .unwrap();
+    let args = json!({"ids":[company]}).to_string();
+    let replaced = operation::preview(&mut tx, session, turn, &action, "{}")
+        .await
+        .unwrap();
+    let approved = operation::preview(&mut tx, session, turn, &action, &args)
+        .await
+        .unwrap();
+    let sibling = operation::preview(&mut tx, session, turn, &next, "{}")
+        .await
+        .unwrap();
+    assert!(
+        operation::control(&mut tx, session, turn, None, Some(&replaced))
+            .await
+            .is_err()
+    );
+    let bound = operation::control(&mut tx, session, turn, None, Some(&approved))
+        .await
+        .unwrap();
+    assert_eq!(bound.arguments.as_deref(), Some(args.as_str()));
+    assert_eq!(bound.name, first);
+    let next = operation::control(&mut tx, session, turn, None, Some(&sibling))
+        .await
+        .unwrap();
+    assert_eq!(next.name, second);
+    let key = erp_sdk::Uuid::from_bytes([43; 16]).to_string();
+    operation::confirm(&mut tx, session, turn, &next, &key)
+        .await
+        .unwrap();
+    let consumed = operation::control(&mut tx, session, turn, None, Some(&sibling))
+        .await
+        .unwrap();
+    assert!(consumed.arguments.is_none());
+    assert!(
+        operation::preview(&mut tx, session, turn, &next, "{}")
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut foreign = begin(8).await.unwrap();
+    assert!(
+        operation::control(&mut foreign, session, turn, None, Some(&approved))
+            .await
+            .is_err()
+    );
+    foreign.rollback().await.unwrap();
+    drop(foreign);
+    let mut editor = h.begin().await.unwrap();
+    editor
+        .execute(
+            "INSERT INTO ai_capability(kind,key,version,draft_version,default_enabled)
+        VALUES('tool','compose_ui',1,0,false)
+        ON CONFLICT(kind,key) DO UPDATE SET default_enabled=false",
+            &[],
+        )
+        .await
+        .unwrap();
+    editor
+        .execute(
+            "UPDATE res_company SET name='Contoh edited' WHERE id=$1",
+            &[&company],
+        )
+        .await
+        .unwrap();
+    editor.commit().await.unwrap();
+    drop(editor);
+    let mut tx = begin(7).await.unwrap();
+    assert!(
+        operation::bind_actions(&mut tx, session, turn, &[], &aliases)
+            .await
+            .is_err()
+    );
+    assert!(operation::claim(&mut tx, &key).await.is_err());
+    let stale = operation::control(&mut tx, session, turn, None, Some(&approved))
+        .await
+        .unwrap();
+    assert!(
+        operation::confirm(
+            &mut tx,
+            session,
+            turn,
+            &stale,
+            &erp_sdk::Uuid::from_bytes([44; 16]).to_string()
+        )
+        .await
+        .is_err()
+    );
+    tx.execute("UPDATE ai_submission SET ui_proposal=jsonb_set(ui_proposal,ARRAY[$2::text,'expires'],to_jsonb(clock_timestamp()-interval '1 second')) WHERE session_id=$1",
+        &[&session,&first]).await.unwrap();
+    assert!(
+        operation::control(&mut tx, session, turn, None, Some(&approved))
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}

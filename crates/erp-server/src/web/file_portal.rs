@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Capability-authenticated document exchanges. Credentials travel in a header, never a URL.
+//! Capability-authenticated exchanges. Credentials travel in a header, never a request URL.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::TryStreamExt;
@@ -10,6 +10,28 @@ use tokio::io::AsyncRead;
 pub enum FilePortal {
     Sign,
     Share,
+    Survey,
+}
+
+impl FilePortal {
+    async fn message(self, body: Body) -> HttpResult<PortalOperation> {
+        let limit = match self {
+            Self::Sign => 3 * 1024 * 1024,
+            Self::Share => 256 * 1024,
+            // Allow 512 KiB of files after base64 expansion plus the other answers.
+            Self::Survey => 1024 * 1024,
+        };
+        let bytes = to_bytes(body, limit).await.map_err(|_| match self {
+            Self::Survey => response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Survey response exceeds 1 MiB.",
+            ),
+            _ => bad("Document request too large."),
+        })?;
+        Ok(PortalOperation::Message(
+            serde_json::from_slice(&bytes).map_err(|_| bad("Invalid JSON request."))?,
+        ))
+    }
 }
 
 pub enum PortalOperation {
@@ -54,7 +76,7 @@ impl WebApp {
         body: Body,
         auth: &Auth,
     ) -> HttpResult<Response> {
-        let missing = || response(StatusCode::NOT_FOUND, "Document link unavailable.");
+        let missing = || response(StatusCode::NOT_FOUND, "Link unavailable.");
         let api = self
             .document_portal
             .as_ref()
@@ -134,19 +156,7 @@ impl WebApp {
                 if one(headers, "content-type")? != Some("application/json") {
                     return Err(bad("Expected JSON."));
                 }
-                let bytes = to_bytes(
-                    body,
-                    if portal == FilePortal::Sign {
-                        3 * 1024 * 1024
-                    } else {
-                        256 * 1024
-                    },
-                )
-                .await
-                .map_err(|_| bad("Document request too large."))?;
-                PortalOperation::Message(
-                    serde_json::from_slice(&bytes).map_err(|_| bad("Invalid document request."))?,
-                )
+                portal.message(body).await?
             } else {
                 return Err(missing());
             };
@@ -222,5 +232,38 @@ impl WebApp {
             HeaderValue::from_static("nosniff"),
         );
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn survey_action_accepts_encoded_files_with_a_bounded_json_body() {
+        let data = base64::engine::general_purpose::STANDARD.encode(vec![0; 512 * 1024]);
+        let mut request = serde_json::json!({
+            "action": "submit",
+            "answers": [{"question_id": 1, "value": {"name": "sample.pdf", "data": data}}]
+        })
+        .to_string();
+        assert!(
+            FilePortal::Share
+                .message(Body::from(request.clone()))
+                .await
+                .is_err()
+        );
+        request.extend(std::iter::repeat_n(' ', 1024 * 1024 - request.len()));
+        assert!(matches!(
+            FilePortal::Survey
+                .message(Body::from(request.clone()))
+                .await,
+            Ok(PortalOperation::Message(_))
+        ));
+        request.push(' ');
+        assert!(matches!(
+            FilePortal::Survey.message(Body::from(request)).await,
+            Err(reply) if reply.status() == StatusCode::PAYLOAD_TOO_LARGE
+        ));
     }
 }

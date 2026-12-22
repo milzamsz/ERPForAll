@@ -1,6 +1,8 @@
 # ERPForAll documentation
 
-[Search the documentation](https://indoerp.github.io/ERPForAll/en/) or open the [Indonesian user manual](https://indoerp.github.io/ERPForAll/id/next/user/operations-guide/). The site publishes the guides from `main` alongside the English and Indonesian manuals. For an older release, check the instructions at its Git tag.
+[Official website](https://erfora.org/) · [Search the documentation](https://indoerp.github.io/ERPForAll/en/) · [Panduan pengguna Bahasa Indonesia](https://indoerp.github.io/ERPForAll/id/next/user/operations-guide/)
+
+These guides follow `main`. For a released version, check the instructions at its Git tag. If you are evaluating ERPForAll, start with the [product tour](https://erfora.org/#tour), choose a workflow and try it with sample data.
 
 ## Install and sign in
 
@@ -14,11 +16,14 @@
 
 ## Work in ERPForAll
 
+[Enterprise Resource Execution (ERX)](enterprise-resource-execution.md) walks through scheduling and verifying a follow-up on an expiring quotation.
+
 [Everyday procedures](operating-procedures.md) give steps and checks for common tasks. The [workspace guide](workspace.md) explains dashboards, Map, Period Grid, report drill-down and AI controls. [Browse screenshots](showcase/README.md) to see the views.
 
 | Team | Guides |
 | --- | --- |
-| Sales and marketing | [Quotations and orders](operating-procedures.md#sales) · [Quota grids](workspace.md#compare-periods) · [Email marketing](email-marketing.md) |
+| Sales and marketing | [Quotations and orders](operating-procedures.md#sales) · [Quota grids](workspace.md#compare-periods) · [Email marketing](email-marketing.md) · [Surveys](../addons/survey/README.md) |
+| Reporting and approvals | [Interactive reports in Canvas Studio](workspace.md#use-an-interactive-report) · [Financial reports](workspace.md#check-a-financial-report) · [Approval workflows and inbox](user/approvals-workflows-and-inbox.md) |
 | Support and recruiting | [Helpdesk](helpdesk.md) · [Ticket gateway](../integrations/portal/README.md) · [Recruitment and onboarding](workforce.md#recruitment-and-onboarding) · [Customer and careers portal](https://github.com/IndoERP/erpforall-portal) |
 | Retail | [Registers, shifts and returns](../addons/point_of_sale/README.md) · [Product bundles](product-bundles.md) |
 | Purchasing | [Orders and taxes](operating-procedures.md#purchasing) · [Budget reservations](purchase-budget-reservations.md) · [Payment status](purchase-payment-status.md) |

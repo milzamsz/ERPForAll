@@ -34,6 +34,7 @@ mod access;
 mod error;
 mod path;
 pub mod registry;
+mod reviewed;
 mod run;
 pub mod runners;
 mod script;
@@ -41,7 +42,9 @@ mod tree;
 
 pub use error::{RunLimit, ServerActionError};
 pub use registry::{RunnerCtx, RunnerDecl, RunnerFn, SERVER_ACTION_RUNNERS, check_runners};
+pub use reviewed::schedule_reviewed;
 pub use run::run_server_action;
+pub use script::reviewed_selection;
 pub use tree::ServerAction;
 pub(crate) use tree::column_error;
 

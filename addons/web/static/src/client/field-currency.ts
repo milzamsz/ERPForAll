@@ -91,7 +91,7 @@ export function monetaryControl(options: FieldControlOptions): FieldControl {
       child = scalarControl({ ...options, field: { ...field, options: { ...config, digits: [20, digits ?? currency.digits] } }, change: value => {
         if (value !== false && typeof value !== "number") throw new ClientError("server", "Invalid monetary amount.");
         validateMonetaryAmount(value, currency.digits); options.change(value);
-      } });
+      } }, value => validateMonetaryAmount(value, currency.digits));
       const value = child.node.querySelector<HTMLElement>("input,.field-read-value");
       if (value && !config.no_symbol && amount !== false) {
         const symbol = el("span", currency.symbol, "field-currency-symbol"); symbol.setAttribute("aria-hidden", "true");

@@ -50,6 +50,8 @@ struct Exchange {
 struct RequestedAccess {
     read_only: bool,
     #[serde(default, deserialize_with = "when_present")]
+    company_ids: Option<Vec<i64>>,
+    #[serde(default, deserialize_with = "when_present")]
     models: Option<Vec<String>>,
     #[serde(default, deserialize_with = "when_present")]
     methods: Option<Vec<String>>,
@@ -90,6 +92,7 @@ enum ConnectionAuthority {
 struct RequestedConnection {
     access: ConnectionAuthority,
     expires: Option<DateTime>,
+    company_ids: Option<Vec<i64>>,
 }
 impl RequestedAccess {
     fn checked(self, audience: Audience) -> HttpResult<RequestedConnection> {
@@ -118,6 +121,7 @@ impl RequestedAccess {
             })
             .transpose()?;
         Ok(RequestedConnection {
+            company_ids: self.company_ids,
             access: ConnectionAuthority::Mcp(
                 McpAccess::new(self.read_only, self.models, self.methods).map_err(issue_refusal)?,
             ),
@@ -190,6 +194,7 @@ pub(super) async fn exchange(
         let policy = erp_orm::IntakeAccess::new(definition)
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, "Invalid form intake definition."))?;
         restrictions = Some(RequestedConnection {
+            company_ids: None,
             access: ConnectionAuthority::Intake(policy),
             expires: None,
         });
@@ -290,6 +295,7 @@ async fn issue_key(
         Audience::Rpc => (KeyKind::User, super::KeyScope::Rpc),
         Audience::Mcp => (KeyKind::Agent, super::KeyScope::Mcp),
     };
+    let companies = restrictions.as_ref().and_then(|r| r.company_ids.clone());
     let expires = restrictions.as_ref().and_then(|r| r.expires);
     let request = if expires.is_some() {
         IssueRequest::new(login.uid(), device_name, kind, scope, expires)
@@ -317,6 +323,23 @@ async fn issue_key(
         )
         .await
         .map_err(session_refusal)?;
+    if let Some(companies) = companies
+        && !begun
+            .tx
+            .env()
+            .principal()
+            .resolution()
+            .all_companies()
+            .iter()
+            .map(|id| id.get())
+            .eq(companies)
+    {
+        begun.tx.rollback().await.map_err(failure)?;
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Companies changed. Reload your connections and review access again.",
+        ));
+    }
     if let Err(error) = begun.tx.audit_origin(AuditOrigin::Auth) {
         let _ = begun.tx.rollback().await;
         return Err(failure(error));

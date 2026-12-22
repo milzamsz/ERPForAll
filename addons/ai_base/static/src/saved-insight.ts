@@ -1,63 +1,53 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
-import { icon, type ClientActionEnvironment, type ClientActionHandle } from "@erpforall/client";
-import { renderBarChart, renderLineChart, type ChartPoint } from "./canvas/canvas-chart.js";
+import { clientLanguage, icon, type ClientActionEnvironment, type ClientActionHandle } from "@erpforall/client";
+import { assistantSession, readHistoryPolicy } from "./assistant-session.js";
+import { renderBarChart, renderLineChart } from "./canvas/canvas-chart.js";
+import { chartDetails, measureDisplay } from "./canvas/dashboard-metrics.js";
+import { disposeSurfaceTree, renderSurface } from "./surface.js";
+import { display, object, readPanel } from "./surface-data.js";
 
-function object(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid report response.");
-  return raw as Record<string, unknown>;
-}
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
   return node;
 }
-function display(value: unknown): string {
-  if (Array.isArray(value) && value.length === 2 && typeof value[1] === "string") return value[1];
-  if (value === null) return "—";
-  if (typeof value === "number" && Number.isFinite(value)) return value.toLocaleString();
-  if (typeof value === "string" || typeof value === "boolean") return String(value);
-  throw new Error("Invalid report cell.");
-}
-function list(raw: unknown, allowEmpty = false): string[] {
-  if (!Array.isArray(raw) || (!allowEmpty && !raw.length) || !raw.every(value => typeof value === "string" && value.length)) {
-    throw new Error("Invalid report fields.");
-  }
-  return raw as string[];
+function openSource(env: ClientActionEnvironment, company: number, signal: AbortSignal, title: string, model: string, domain: unknown[]) {
+  if (signal.aborted) return;
+  env.run(() => env.open({ type: "ir.actions.act_window", name: title, res_model: model, views: [[false, "list"], [false, "form"]],
+    domain, target: "current" }, { sourceCompanyId: company }));
 }
 
-async function panel(env: ClientActionEnvironment, raw: unknown, company: number, signal: AbortSignal) {
-  const spec = object(raw);
-  const model = spec["model"], title = spec["title"];
-  const args = object(spec["args"]);
-  const domain = args["domain"];
-  const groups = list(args["groupby"], true), measures = list(args["aggregates"]).filter(field => field !== "__count");
-  const context = { allowed_company_ids: [company] };
-  const active = object(args["context"])["allowed_company_ids"];
-  if (typeof model !== "string" || typeof title !== "string" || !Array.isArray(domain) ||
-      !Array.isArray(active) || active.length !== 1 || active[0] !== company) {
-    throw new Error("Reopen this report in its current company.");
-  }
-  const flat = groups.length !== 1 || String(args["order"] ?? "").includes(":");
-  const method = flat ? "formatted_read_group" : "web_read_group";
-  const limit = spec["limit"];
-  if (spec["method"] !== method || typeof limit !== "number" || !Number.isSafeInteger(limit) ||
-      limit < 1 || args["limit"] !== limit + Number(flat)) throw new Error("Invalid report query.");
-  const answer = await env.rpc.call(model, method, { ...args, context }, { signal });
-  const values = flat ? answer : object(answer)["groups"];
-  if (!Array.isArray(values) || values.length > limit + Number(flat)) throw new Error("Invalid grouped report.");
-  const rows = values.slice(0, limit);
-  const total = flat ? null : object(answer)["length"];
-  if (!flat && (typeof total !== "number" || !Number.isSafeInteger(total) || total < rows.length)) throw new Error("Invalid group count.");
-  const labels = object(spec["labels"]);
+/** A reusable layout can suggest a new request but cannot replay the author's action. */
+async function startSavedWorkflow(env: ClientActionEnvironment, name: string, signal: AbortSignal) {
+  const {currentCompanyId: company, csrfToken: token, userId} = env;
+  const unavailable = () => new Error("Reopen AI Assistant in your current company.");
+  if (!company || !token || !userId || !env.navigate) throw unavailable();
+  const response = await fetch("/erp/ai/assistant/status", {
+    credentials: "same-origin", redirect: "error", cache: "no-store", signal,
+  });
+  if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) throw unavailable();
+  const status = object(await response.json());
+  if (signal.aborted) return;
+  if (status["available"] !== true) throw unavailable();
+  const history = object(status["history"]);
+  const action = history["workspace_action_id"];
+  if (typeof action !== "number" || !Number.isSafeInteger(action) || action <= 0) throw unavailable();
+  const chat = assistantSession(env.rpc, company, token, {userId, history: readHistoryPolicy(history)});
+  if (chat.busy) throw new Error("Wait for the current assistant request to finish.");
+  const request = `Prepare a form for ${name}. Ask me for the target and details before making changes.`;
+  const draft = chat.readDock().draft.trimEnd();
+  chat.updateDock({mode:"expanded", draft: draft.endsWith(request) ? draft : [draft, request].filter(Boolean).join("\n")});
+  await env.navigate({action:String(action)});
+}
+
+function panel(env: ClientActionEnvironment, query: Awaited<ReturnType<typeof readPanel>>, company: number, signal: AbortSignal) {
+  const {definition: {title, model, domain, groupby: groups, aggregates: measures, limit, visualization},
+    data: {series, total_groups: total, records: rows, formats}, labels} = query;
   const section = element("section"); section.className = "ai-insight-panel";
   section.append(element("h2", title));
-  const source = element("button", typeof spec["source"] === "string" ? spec["source"] : model);
+  const source = element("button", query.source);
   source.type = "button"; source.className = "ai-workspace-reference"; source.title = "Open source records";
-  const drillDown = (extra: unknown[]) => {
-    if (signal.aborted) return;
-    env.run(() => env.open({ type: "ir.actions.act_window", name: title, res_model: model, views: [[false, "list"], [false, "form"]],
-      domain: [...domain, ...extra], target: "current" }, { sourceCompanyId: company }));
-  };
+  const drillDown = (extra: unknown[]) => openSource(env, company, signal, title, model, [...domain, ...extra]);
   source.onclick = () => drillDown([]);
   const provenance = element("div"); provenance.className = "ai-insight-source";
   provenance.append(source);
@@ -74,44 +64,36 @@ async function panel(env: ClientActionEnvironment, raw: unknown, company: number
   if (!axis) {
     const column = element("th", "Scope"); column.scope = "col"; head.append(column);
   }
-  const series: ChartPoint[] = [];
-  const visualization = spec["visualization"] ?? "table";
-  if (!["table","bar","line"].includes(String(visualization))) throw new Error("Unsupported report visualization.");
   for (const key of [...groups, ...measures]) {
     const label = labels[key];
     if (typeof label !== "string") throw new Error("Report column label is missing.");
     const th = element("th", label); th.scope = "col"; head.append(th);
   }
   const body = table.createTBody();
-  for (const item of rows) {
-    const row = object(item);
+  const lang = env.editorLocale?.lang ?? clientLanguage();
+  const amount = measureDisplay(formats, lang);
+  const cell = (row: Record<string, unknown>, key: string) => formats && Object.hasOwn(formats, key)
+    ? amount(row, key) : display(row[key], lang);
+  for (const row of rows) {
     const tr = body.insertRow();
     const extra = row["__extra_domain"];
     if (!Array.isArray(extra)) throw new Error("This result has no source domain.");
-    const groupLabel = axis ? display(row[axis]) : "All matching records";
-    if (visualization !== "table") {
-      const amount = row[measures[0]!];
-      const metric = typeof amount === "number" || (typeof amount === "string" && amount.trim()) ? Number(amount) : NaN;
-      if (Number.isFinite(metric)) {
-        series.push({label: groups.length ? groups.map(key => display(row[key])).join(" · ") : groupLabel, value:metric});
-      } else if (amount !== false && amount !== null) {
-        throw new Error("This measure has no numeric chart value.");
-      }
-    }
+    const groupLabel = axis ? cell(row, axis) : "All matching records";
     const group = element("button", groupLabel); group.type = "button"; group.className = "ai-workspace-reference";
     group.onclick = () => drillDown(extra);
     const heading = element("th"); heading.scope = "row"; heading.append(group); tr.append(heading);
     for (const key of [...groups.slice(1), ...measures]) {
-      tr.insertCell().textContent = display(row[key]);
+      tr.insertCell().textContent = cell(row, key);
     }
   }
-  if (series.length) {
+  if (visualization !== "table" && series.length) {
     const chart = visualization === "line" ? renderLineChart : renderBarChart;
-    section.append(chart({title: `${title} · ${String(labels[measures[0]!] ?? measures[0])}`, series}));
+    section.append(chart({title: `${title} · ${String(labels[measures[0]!] ?? measures[0])}`,
+      series: chartDetails(series, query.data, lang), lang}));
   }
   const region = element("div"); region.className = "ai-insight-table"; region.append(table); section.append(region);
   if (typeof total === "number" && rows.length < total) section.append(element("p", `Showing ${rows.length} of ${total} groups.`));
-  if (flat && values.length > limit) section.append(element("p", `Showing the first ${limit} ${limit === 1 ? "group" : "groups"}.`));
+  if (total === null) section.append(element("p", `Showing the first ${limit} ${limit === 1 ? "group" : "groups"}.`));
   return section;
 }
 
@@ -129,14 +111,25 @@ export async function savedInsight(env: ClientActionEnvironment): Promise<Client
   async function load() {
     active?.abort();
     const controller = new AbortController(); active = controller; const { signal } = controller;
+    disposeSurfaceTree(contents);
     refresh.disabled = true; contents.replaceChildren(); contents.setAttribute("aria-busy", "true");
     try {
       const def = object(await env.rpc.call("ai.insight", "erp_analysis_queries", { ids: [id], context: { allowed_company_ids: [company] } }, { signal }));
       if (signal.aborted) return;
-      if (typeof def["name"] !== "string" || !Array.isArray(def["panels"]) || !def["panels"].length || def["panels"].length > 8) throw new Error("Invalid saved dashboard.");
+      if (typeof def["name"] !== "string" || !Array.isArray(def["panels"]) || (!def["surface"] && !def["panels"].length) || def["panels"].length > 8) throw new Error("Invalid saved dashboard.");
       title.textContent = def["name"];
-      const sections = await Promise.all(def["panels"].map(raw => panel(env, raw, company!, signal)));
-      if (!signal.aborted) contents.replaceChildren(...sections);
+      const panels = await Promise.all(def["panels"].map(raw => readPanel(env.rpc, raw, company!, signal)));
+      if (signal.aborted) return;
+      if (def["surface"] !== undefined) {
+        const surface = {...object(def["surface"]), panels: panels.map(p => p.definition)};
+        contents.replaceChildren(renderSurface({title: def["name"], definition: JSON.stringify({surface}), data: panels.map(p => p.data)}, {
+          rpc: env.rpc, company: company!, run: env.run, open: env.open, token: env.csrfToken,
+          openSource: (title, model, domain) => openSource(env, company!, signal, title, model, domain),
+          startWorkflow: name => env.run(() => startSavedWorkflow(env, name, signal)),
+        }));
+      } else {
+        contents.replaceChildren(...panels.map(p => panel(env, p, company!, signal)));
+      }
     } catch (error) {
       if (!signal.aborted) {
         const failure = element("p", error instanceof Error ? error.message : "Unable to load the report.");
@@ -148,5 +141,5 @@ export async function savedInsight(env: ClientActionEnvironment): Promise<Client
   }
   refresh.onclick = () => { void load(); };
   await load();
-  return { dispose() { active?.abort(); root.remove(); } };
+  return { dispose() { active?.abort(); disposeSurfaceTree(contents); root.remove(); } };
 }

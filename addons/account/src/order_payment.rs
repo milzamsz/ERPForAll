@@ -9,7 +9,7 @@
 //!
 //! An invoice in the paid, in-payment or reversed state counts as settled whatever its residual.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use erp_sdk::prelude::*;
 
@@ -138,6 +138,25 @@ pub fn summarize(documents: &[Document], today: Date) -> Summary {
     }
 }
 
+/// The earliest maturity of the still-open payment-term lines of each document, for the readers
+/// that feed [`Document::due`].
+///
+/// A line is open when it is unreconciled and either unmatched with a non-zero booked balance or
+/// partially allocated with a non-zero residual, as the journal dashboard and follow-up count it.
+/// A line with no maturity falls back to the header due date, which the readers read alongside.
+/// If both dates are missing, the line cannot establish that the order is overdue.
+/// The query is joined to the caller's readable documents by the readers, so it never widens access.
+pub const EARLIEST_OPEN_MATURITY: &str = "SELECT l.move_id::int8, MIN(COALESCE(l.date_maturity, m.invoice_date_due)) \
+    FROM account_move_line l \
+    JOIN account_move m ON m.id = l.move_id \
+    WHERE l.move_id = ANY($1) AND l.display_type = 'payment_term' AND l.full_reconcile_id IS NULL \
+      AND (l.date_maturity IS NOT NULL OR m.invoice_date_due IS NOT NULL) \
+      AND ((NOT EXISTS (SELECT 1 FROM account_open_item o WHERE o.line_id = l.id) \
+            AND (l.balance <> 0 OR l.amount_currency <> 0)) \
+           OR EXISTS (SELECT 1 FROM account_open_item o WHERE o.line_id = l.id \
+                      AND (o.amount_residual <> 0 OR o.amount_residual_currency <> 0))) \
+    GROUP BY l.move_id";
+
 /// Check lineage of documents already filtered by the caller's ORM access.
 /// The supplied query returns only readable document ids whose full amount
 /// cannot be attributed to one order. It must not return other order ids or amounts.
@@ -157,6 +176,47 @@ pub async fn shared_documents(
             row.try_get::<_, i64>(0).map_err(|error| {
                 Error::db("Cannot verify order payment attribution.").with_source(error)
             })
+        })
+        .collect()
+}
+
+/// The due date of an invoice for overdue purposes: the earliest open instalment, or the header
+/// date when no open instalment carries a maturity.
+pub fn overdue_due(earliest_open: Option<Date>, header_due: Option<Date>) -> Option<Date> {
+    earliest_open.or(header_due)
+}
+
+/// The earliest open maturity of each readable document, keyed by document id.
+pub async fn earliest_open_maturities(
+    tx: &mut Transaction,
+    readable_ids: &[i64],
+) -> Result<BTreeMap<i64, Date>> {
+    if readable_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // ORM writes invalidate the order immediately but can still be pending when SQL reads it.
+    for (model, name) in [
+        ("account.move.line", "date_maturity"),
+        ("account.move", "invoice_date_due"),
+    ] {
+        let records = tx.env().records(model)?;
+        let field = records.spec().field_id(name).ok_or_else(|| {
+            Error::programming(format!("Order payment status requires {model}.{name}."))
+        })?;
+        tx.flush_fields(records.model_id(), &[field]).await?;
+    }
+    let ids = readable_ids.to_vec();
+    tx.query(EARLIEST_OPEN_MATURITY, &[&ids])
+        .await?
+        .iter()
+        .map(|row| {
+            let id = row.try_get::<_, i64>(0).map_err(|error| {
+                Error::db("Cannot read the open instalments of an order.").with_source(error)
+            })?;
+            let date = row.try_get::<_, Date>(1).map_err(|error| {
+                Error::db("Cannot read the open instalments of an order.").with_source(error)
+            })?;
+            Ok((id, date))
         })
         .collect()
 }
@@ -244,6 +304,20 @@ mod tests {
             residual: d(residual),
             due: None,
         }
+    }
+
+    #[test]
+    fn overdue_uses_the_earliest_open_instalment_over_the_header_date() {
+        let earliest = Date::from_ymd(2026, 11, 20);
+        let header = Date::from_ymd(2027, 1, 20);
+        assert_eq!(overdue_due(earliest, header), earliest);
+    }
+
+    #[test]
+    fn overdue_falls_back_to_the_header_date_without_an_open_instalment() {
+        let header = Date::from_ymd(2026, 5, 1);
+        assert_eq!(overdue_due(None, header), header);
+        assert_eq!(overdue_due(None, None), None);
     }
 
     #[test]

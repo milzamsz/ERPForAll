@@ -233,7 +233,7 @@ pub(crate) fn is_code(text: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
-fn is_label(text: &str) -> bool {
+pub(crate) fn is_label(text: &str) -> bool {
     text.len() <= 64
         && text.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && text
@@ -247,7 +247,7 @@ fn field<'a>(row: &'a Row, key: &str) -> Result<&'a Value> {
     row.get(key)
         .ok_or_else(|| Error::internal(format!("reporting: a definition read lacks {key}")))
 }
-fn text(row: &Row, key: &str) -> Result<String> {
+pub(crate) fn text(row: &Row, key: &str) -> Result<String> {
     match field(row, key)? {
         Value::Str(s) => Ok(s.to_string()),
         Value::False => Ok(String::new()),
@@ -256,7 +256,7 @@ fn text(row: &Row, key: &str) -> Result<String> {
         ))),
     }
 }
-fn int(row: &Row, key: &str) -> Result<i64> {
+pub(crate) fn int(row: &Row, key: &str) -> Result<i64> {
     match field(row, key)? {
         Value::Int(n) => Ok(*n),
         Value::False => Ok(0),
@@ -265,7 +265,7 @@ fn int(row: &Row, key: &str) -> Result<i64> {
         ))),
     }
 }
-fn flag(row: &Row, key: &str) -> Result<bool> {
+pub(crate) fn flag(row: &Row, key: &str) -> Result<bool> {
     match field(row, key)? {
         Value::Bool(b) => Ok(*b),
         Value::False => Ok(false),

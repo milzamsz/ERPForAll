@@ -41,7 +41,17 @@ impl Action {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BatchUpload {
+    pub source: String,
+    pub profile: String,
+    pub name: String,
+    pub retry: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExchangeUpload {
+    pub batch: Option<BatchUpload>,
     pub model: String,
     pub format: String,
     pub sheet: Option<String>,
@@ -259,12 +269,14 @@ impl WebApp {
         let tx = &mut begun.tx;
         let (mut reply, commit) = match request {
             ExchangeRequest::Upload(mode, options, file) => {
+                let batch = options.batch.is_some();
                 let result = match adapter.upload(tx, mode, options, file).await {
                     Ok(result) => result,
                     Err(e) => return Err(self.rpc_error(e).await),
                 };
                 // Failed loads roll back. Test always rolls back the actual loader transaction.
-                let commit = mode == ImportMode::Import && result["ids"].is_array();
+                let commit = mode == ImportMode::Import
+                    && (result["ids"].is_array() || batch && result["state"].is_string());
                 (json_response(StatusCode::OK, &result)?, commit)
             }
             ExchangeRequest::Download { template, options } => {

@@ -86,6 +86,7 @@ mod h18_storage_unit;
 mod h18_transport;
 #[cfg(test)]
 mod h18_transport_unit;
+pub mod import_batch;
 mod kanban_settings;
 mod metadata;
 pub use metadata::{VIEW_LAYOUTS, ViewLayoutExtension, installed_view};

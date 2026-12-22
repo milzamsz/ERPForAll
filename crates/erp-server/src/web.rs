@@ -848,8 +848,10 @@ impl WebApp {
         {
             return finish_response(busy(), true, || self.error_page_brand());
         }
-        if classified_path == routes::SESSION_API_KEY
-            && request.method() == Method::POST
+        if matches!(
+            classified_path.as_ref(),
+            routes::SESSION_API_KEY | routes::MCP_AUTHORIZE | routes::MCP_TOKEN
+        ) && request.method() == Method::POST
             && !self.login_available.load(Ordering::Acquire)
         {
             return finish_response(session_api_key::unavailable(), false, PageBrand::default);
@@ -860,9 +862,10 @@ impl WebApp {
                 | routes::PROVIDER_MODELS
                 | routes::ASSISTANT_STATUS
                 | routes::ASSISTANT_TURN
+                | routes::ASSISTANT_UI
                 | routes::SESSION_API_KEY
                 | routes::ATTACHMENT_UPLOAD
-                | routes::MCP
+                | routes::MCP | routes::MCP_RESOURCE | routes::MCP_ISSUER | routes::MCP_TOKEN
         )
             && impex::Action::from_path(&classified_path).is_none()
             && !classified_path.starts_with(routes::JSON2_PREFIX)
@@ -1067,6 +1070,7 @@ impl WebApp {
         for (root, portal) in [
             ("/erp/sign", FilePortal::Sign),
             ("/erp/shared-file", FilePortal::Share),
+            ("/erp/survey", FilePortal::Survey),
         ] {
             if let Some(suffix) = path.strip_prefix(root)
                 && (suffix.is_empty() || suffix.starts_with('/'))
@@ -1181,6 +1185,12 @@ impl WebApp {
         if path == routes::ATTACHMENT_UPLOAD {
             return self.attachment_upload(&parts, body, &auth).await;
         }
+        if matches!(
+            path,
+            routes::MCP_RESOURCE | routes::MCP_ISSUER | routes::MCP_AUTHORIZE | routes::MCP_TOKEN
+        ) {
+            return Box::pin(self.mcp_oauth(&parts, body, &auth)).await;
+        }
         if path == routes::MCP {
             let rpc = services.rpc.as_deref().ok_or_else(|| {
                 response(
@@ -1188,7 +1198,22 @@ impl WebApp {
                     "RPC composition is unavailable",
                 )
             })?;
-            return self.mcp(&parts, body, client, &auth, rpc).await;
+            let mut result = self.mcp(&parts, body, client, &auth, rpc).await;
+            if self.config.mcp_oauth.is_some()
+                && let Err(ref mut response) = result
+                && response.status() == StatusCode::UNAUTHORIZED
+            {
+                let challenge = format!(
+                    r#"Bearer resource_metadata="{}{}", scope="mcp.read""#,
+                    self.config.origin(),
+                    routes::MCP_RESOURCE
+                );
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_str(&challenge).map_err(|_| internal())?,
+                );
+            }
+            return result;
         }
         if path == routes::THREAD_SOCKET {
             return self.thread_socket(parts, auth).await;
@@ -1196,6 +1221,7 @@ impl WebApp {
         if matches!(
             path,
             routes::ASSISTANT_TURN
+                | routes::ASSISTANT_UI
                 | routes::PROVIDER_MODELS
                 | routes::ASSISTANT_STATUS
                 | routes::ASSISTANT_RESUME

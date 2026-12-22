@@ -344,7 +344,7 @@ export function createSearchMenuPanel(model: SearchModel, onUpdate: () => void, 
         remove.addEventListener("click", () => run(model.deleteFavorite(item.id), "Unable to delete this favorite."));
         line.append(remove);
       }
-      const note = item.problem ? `Cannot be applied: ${item.problem}.` : item.sort.length ? "Its list order is not applied." : "";
+      const note = item.problem ? `Cannot be applied: ${item.problem}.` : item.sort.length && !model.layout ? "Its list order is not applied." : "";
       if (note) {
         const muted = document.createElement("p");
         muted.className = "erp-search-section-status muted";
@@ -377,6 +377,8 @@ export function createSearchMenuPanel(model: SearchModel, onUpdate: () => void, 
       };
       form.append(name);
       const asDefault = option("Default filter", "erp-favorite-default"), shared = option("Shared", "erp-favorite-shared");
+      const layout = model.layout ? option("Include columns and sort", "erp-favorite-layout") : undefined;
+      if (layout) layout.checked = true;
       const save = document.createElement("button");
       save.type = "submit";
       save.className = "erp-btn erp-btn-sm erp-btn-primary";
@@ -386,7 +388,7 @@ export function createSearchMenuPanel(model: SearchModel, onUpdate: () => void, 
         event.preventDefault(); event.stopPropagation();
         if (!name.value.trim()) return;
         saveOpen = false;
-        run(model.saveFavorite(name.value, asDefault.checked, shared.checked), "Unable to save this favorite.");
+        run(model.saveFavorite(name.value, asDefault.checked, shared.checked, layout?.checked), "Unable to save this favorite.");
       });
       list.append(form);
     }

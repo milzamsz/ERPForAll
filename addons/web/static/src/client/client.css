@@ -3236,6 +3236,7 @@ body.bottom-sheet-open {
 .dropdown-header:has(> .erp-icon), .drawer-section-subtitle:has(> .erp-icon) { display: flex; align-items: center; gap: 8px; }
 .dropdown-header:first-child, .debug-section-header:first-child { padding-top: 4px; }
 :is(.dropdown-item, .debug-menu-item, .cog-menu-item, .action-menu-item, .user-menu-row, .user-menu-item) { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-height: 32px; padding: 4px 12px; font-size: 14px; line-height: 1.3; text-align: start; white-space: normal; cursor: pointer; text-decoration: none; }
+.form-action-menu .dropdown-item[hidden] { display: none; }
 :is(.dropdown-item, .debug-menu-item, .user-menu-row, .user-menu-item) { color: var(--text); background: transparent; border: 0; border-radius: var(--radius-control); }
 :is(.dropdown-item, .debug-menu-item, .user-menu-row, .user-menu-item):is(:hover, :focus-visible) { background: var(--hover); color: var(--text); }
 :is(.dropdown-item, .debug-menu-item, .user-menu-row, .user-menu-item).danger { color: var(--danger); }
@@ -6425,10 +6426,12 @@ button.statusbar-step.is-passed:hover, button.statusbar-step:not(.is-current):ho
 @media (prefers-reduced-motion: reduce) { .document-viewer .document-viewer-btn { transition: none; } }
 .erp-mail-chatter-file-thumbnail.is-viewable { cursor: zoom-in; }
 
+/* Let the shell allocate the space left below navigation and notices. Office Blue keeps its sidebar grid. */
+:where(.erp-client):has(> main > :is(.discuss-workspace, .client-fill-height)) { display: flex; flex-direction: column; height: 100dvh; }
+main:has(> :is(.discuss-workspace, .client-fill-height)) { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; }
+main > .client-fill-height { flex: 1 1 0; min-height: 0; }
 /* The same conversation surface lives in the shell popover or the Discuss workspace. */
 .control-panel[hidden], .systray .discuss-trigger[hidden] { display: none; }
-:where(.erp-client):has(> main > .discuss-workspace) { display: flex; flex-direction: column; height: 100dvh; }
-main:has(> .discuss-workspace) { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; }
 .discuss-panel {
   position: fixed; inset: calc(var(--app-bar-height) + 8px) 12px auto auto; z-index: 110;
   width: min(56rem, calc(100vw - 24px)); height: min(39rem, calc(100dvh - var(--app-bar-height) - 20px));
@@ -11263,3 +11266,25 @@ select.styled-select::picker-icon { display: none; }
   /* Same outer height as before (line box of 1.3em plus 2px padding on each side), whatever the font's cap height. */
   .field-badge { display: inline-block; padding-block: calc((1.3em + 4px - 1cap) / 2); text-box: trim-both cap alphabetic; }
 }
+
+/* The current server page is also the accessible fallback for small result sets. */
+:root .table-scroll.list-results.list-window { max-height: min(70dvh, 760px); overflow: auto; overflow-anchor: none; scroll-padding-block-start: 52px; }
+:root .list-results.list-window .list-table thead th { top: 0; }
+.list-table .list-spacer td { padding: 0; border: 0; }
+.list-table td[tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.list-table th.list-filterable > .sort-button { width: calc(100% - var(--column-touch-size, 28px)); vertical-align: middle; }
+.list-table .list-column-filter { width: var(--column-touch-size, 28px); min-height: var(--column-touch-size, 28px); padding: 3px; vertical-align: middle; color: var(--muted); }
+.list-table .list-column-filter:is(:hover, [aria-expanded=true]) { color: var(--accent); background: var(--hover); }
+.list-input-panel { display: grid; gap: 8px; padding: 12px; width: min(18rem, 78vw); }
+.list-input-panel .field-error:empty { display: none; }
+.list-input-panel :is(select, input) { min-width: 0; width: 100%; }
+.list-edit-actions { display: flex; gap: 8px; }
+.list-table td .list-edit { float: inline-end; margin-inline-start: 4px; }
+
+.list-table .list-record-selector:has(.list-row-actions) input[type=checkbox] { display: inline-grid; vertical-align: middle; margin-inline: 6px; }
+.list-table .list-row-actions { padding: 2px; width: 30px; min-height: 28px; vertical-align: middle; color: var(--muted); }
+.list-row-menu { display: grid; gap: 6px; min-width: min(12rem, 72vw); padding: 8px; }
+.list-row-menu button, .list-row-menu summary { display: block; text-align: start; width: 100%; padding: 6px 10px; cursor: pointer; }
+.list-row-menu summary { display: list-item; }
+.list-row-menu details button { padding-inline-start: 24px; }
+.list-row-menu strong { padding-inline: 10px; color: var(--muted); }

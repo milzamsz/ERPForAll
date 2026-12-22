@@ -1,0 +1,229 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="survey_list" model="ir.ui.view">
+    <field name="name">survey.survey.list</field>
+    <field name="model">survey.survey</field>
+    <field name="arch" type="xml">
+      <list string="Surveys">
+        <field name="title"/>
+        <field name="access_mode"/>
+        <field name="scoring"/>
+        <field name="certification"/>
+        <field name="company_id"/>
+        <field name="active"/>
+      </list>
+    </field>
+  </record>
+  <record id="survey_search" model="ir.ui.view">
+    <field name="name">survey.survey.search</field>
+    <field name="model">survey.survey</field>
+    <field name="arch" type="xml">
+      <search>
+        <field name="title"/>
+        <field name="company_id"/>
+        <filter name="public" string="Public link" domain="[('access_mode','=','public')]"/>
+        <filter name="invite" string="Invitation only" domain="[('access_mode','=','invite')]"/>
+        <separator/>
+        <filter name="scored" string="Scored" domain="[('scoring','=',True)]"/>
+        <separator/>
+        <filter name="archived" string="Archived" domain="[('active','=',False)]"/>
+      </search>
+    </field>
+  </record>
+  <record id="survey_form" model="ir.ui.view">
+    <field name="name">survey.survey.form</field>
+    <field name="model">survey.survey</field>
+    <field name="arch" type="xml">
+      <form string="Survey">
+        <header>
+          <button name="action_manage_questions" type="object" string="Manage questions"/>
+          <button name="action_issue_link" type="object" string="Create link" class="btn-primary" invisible="not active"/>
+          <button name="action_send_invitation" type="object" string="Invite by email" invisible="not active"
+                  prompt="text" prompt-label="Recipient email address" prompt-required="1" prompt-max="254"/>
+          <button name="action_responses" type="object" string="Responses"/>
+          <button name="action_results" type="object" string="Answers"/>
+          <button name="action_option_counts" type="object" string="Option counts"/>
+        </header>
+        <sheet>
+          <field name="id" invisible="1"/>
+          <div class="oe_title"><h1><field name="title" placeholder="Survey title"/></h1></div>
+          <group>
+            <group string="Access">
+              <field name="company_id" readonly="id"/>
+              <field name="access_mode" widget="radio"/>
+              <field name="active" widget="boolean_toggle"/>
+            </group>
+            <group string="Scoring">
+              <field name="scoring"/>
+              <field name="pass_mark" invisible="not scoring"/>
+              <field name="certification" invisible="not scoring"/>
+            </group>
+          </group>
+          <notebook>
+            <page name="questions" string="Questions">
+              <field name="question_ids"/>
+            </page>
+            <page name="invitations" string="Invitations">
+              <field name="invite_ids" readonly="1"/>
+            </page>
+          </notebook>
+        </sheet>
+        <chatter/>
+      </form>
+    </field>
+  </record>
+
+  <record id="question_list" model="ir.ui.view">
+    <field name="name">survey.question.list</field>
+    <field name="model">survey.question</field>
+    <field name="arch" type="xml">
+      <list string="Questions">
+        <field name="sequence"/>
+        <field name="title"/>
+        <field name="kind"/>
+        <field name="required"/>
+        <field name="survey_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="question_form" model="ir.ui.view">
+    <field name="name">survey.question.form</field>
+    <field name="model">survey.question</field>
+    <field name="arch" type="xml">
+      <form string="Question">
+        <sheet>
+          <field name="id" invisible="1"/>
+          <group>
+            <group>
+              <field name="survey_id" readonly="id"/>
+              <field name="title"/>
+              <field name="sequence"/>
+            </group>
+            <group>
+              <field name="kind"/>
+              <field name="required"/>
+            </group>
+          </group>
+          <field name="option_ids" invisible="kind in ['text','number','file']"/>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="option_list" model="ir.ui.view">
+    <field name="name">survey.option.list</field>
+    <field name="model">survey.option</field>
+    <field name="arch" type="xml">
+      <list string="Answer options">
+        <field name="question_id"/>
+        <field name="sequence"/>
+        <field name="title"/>
+        <field name="is_row"/>
+        <field name="correct"/>
+        <field name="count" string="Responses"/>
+      </list>
+    </field>
+  </record>
+  <record id="option_form" model="ir.ui.view">
+    <field name="name">survey.option.form</field>
+    <field name="model">survey.option</field>
+    <field name="arch" type="xml">
+      <form string="Answer option">
+        <header>
+          <button name="action_answers" type="object" string="View answers" invisible="not count"/>
+        </header>
+        <sheet>
+          <field name="id" invisible="1"/>
+          <group>
+            <group>
+              <field name="question_id" readonly="id"/>
+              <field name="title"/>
+              <field name="sequence"/>
+            </group>
+            <group>
+              <field name="is_row"/>
+              <field name="correct" invisible="is_row"/>
+              <field name="count" readonly="1" invisible="is_row"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="option_search" model="ir.ui.view">
+    <field name="name">survey.option.search</field>
+    <field name="model">survey.option</field>
+    <field name="arch" type="xml">
+      <search>
+        <field name="question_id"/>
+        <field name="title"/>
+        <filter name="by_question" string="Question" context="{'group_by':'question_id'}"/>
+      </search>
+    </field>
+  </record>
+
+  <record id="link_form" model="ir.ui.view">
+    <field name="name">survey.link.form</field>
+    <field name="model">survey.link</field>
+    <field name="arch" type="xml">
+      <form string="Copy survey link">
+        <group><field name="url" widget="CopyClipboardChar" readonly="1"/></group>
+        <footer><button special="cancel" string="Close"/></footer>
+      </form>
+    </field>
+  </record>
+  <record id="invite_list" model="ir.ui.view">
+    <field name="name">survey.invite.list</field>
+    <field name="model">survey.invite</field>
+    <field name="arch" type="xml">
+      <list string="Invitations" create="0" edit="0" delete="0">
+        <field name="survey_id"/>
+        <field name="email"/>
+        <field name="access_mode"/>
+        <field name="issuer_id"/>
+        <field name="create_date" string="Issued"/>
+        <field name="used"/>
+        <field name="revoked"/>
+      </list>
+    </field>
+  </record>
+  <record id="invite_form" model="ir.ui.view">
+    <field name="name">survey.invite.form</field>
+    <field name="model">survey.invite</field>
+    <field name="arch" type="xml">
+      <form string="Invitation" create="0" edit="0" delete="0">
+        <header>
+          <button type="object" name="action_revoke" string="Revoke link" invisible="used or revoked"
+                  confirm="Disable this link for everyone who received it?"/>
+        </header>
+        <sheet>
+          <group>
+            <group>
+              <field name="survey_id"/>
+              <field name="access_mode"/>
+              <field name="email"/>
+              <field name="issuer_id"/>
+              <field name="create_date" string="Issued"/>
+            </group>
+            <group>
+              <field name="used" invisible="access_mode == 'public'"/>
+              <field name="revoked"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="invite_search" model="ir.ui.view">
+    <field name="name">survey.invite.search</field>
+    <field name="model">survey.invite</field>
+    <field name="arch" type="xml">
+      <search>
+        <field name="survey_id"/>
+        <field name="email"/>
+        <filter name="outstanding" string="Outstanding" domain="[('used','=',False),('revoked','=',False)]"/>
+        <filter name="revoked" string="Revoked" domain="[('revoked','=',True)]"/>
+      </search>
+    </field>
+  </record>
+</erp>

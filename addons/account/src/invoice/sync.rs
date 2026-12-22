@@ -123,6 +123,7 @@ fn total(a: Decimal, b: Decimal) -> Result<Decimal> {
 struct Invoice {
     id: i64,
     move_type: Arc<str>,
+    price_only_credit: bool,
     company: i64,
     currency: i64,
     company_currency: i64,
@@ -233,6 +234,7 @@ async fn load_invoices(tx: &mut Transaction, env: &Env, move_ids: &[i64]) -> Res
     let invoice_dates = moves.cells(tx, "invoice_date").await?;
     let dues = moves.cells(tx, "invoice_date_due").await?;
     let reversal_accounts = moves.cells(tx, "reversal_control_account_id").await?;
+    let price_only = moves.cells(tx, "price_only_credit").await?;
     let dates = moves.cells(tx, "date").await?;
     let untaxed = moves.cells(tx, "amount_untaxed").await?;
     let taxes = moves.cells(tx, "amount_tax").await?;
@@ -246,6 +248,10 @@ async fn load_invoices(tx: &mut Transaction, env: &Env, move_ids: &[i64]) -> Res
         invoices.push(Invoice {
             id,
             move_type,
+            price_only_credit: flag(
+                nth(&price_only, i, "price_only_credit")?,
+                "price_only_credit",
+            )?,
             company: id_cell(Some(nth(&companies, i, "company_id")?), "company_id")?
                 .ok_or_else(|| missing("company"))?,
             currency: id_cell(Some(nth(&currencies, i, "currency_id")?), "currency_id")?
@@ -637,6 +643,32 @@ type TaxGroups<'a> = BTreeMap<InvoiceTaxKey, (Decimal, Arc<str>, Option<&'a Line
 
 mod historical_tax;
 
+/// A price correction uses the entire line adjustment as its tax base. Keep
+/// zero units on the item itself so linked orders retain their billed quantity.
+pub(super) fn compute_line(
+    price_only_credit: bool,
+    mut line: BaseLine<'_>,
+) -> Result<compute::LineTaxes> {
+    if price_only_credit {
+        if !line.quantity.is_zero() || !line.discount.is_zero() {
+            return Err(Error::validation(
+                "For a price-only credit, enter the line adjustment in Unit Price and keep Quantity and Discount at zero.",
+            ));
+        }
+        if line
+            .taxes
+            .iter()
+            .any(|tax| matches!(tax.kind, TaxKind::Simple(AmountType::Fixed)))
+        {
+            return Err(Error::validation(
+                "A price-only credit cannot include a fixed tax per unit.",
+            ));
+        }
+        line.quantity = Decimal::ONE;
+    }
+    compute::compute(&line)
+}
+
 async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode) -> Result<()> {
     let invoices = load_invoices(tx, env, move_ids).await?;
     if invoices.is_empty() {
@@ -719,13 +751,16 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
                         .ok_or_else(|| Error::invariant(format!("tax {t} was not loaded")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let result = compute::compute(&BaseLine {
-                price_unit: line.price_unit,
-                quantity: line.quantity,
-                discount: line.discount,
-                taxes: &defs,
-                increment,
-            })?;
+            let result = compute_line(
+                invoice.price_only_credit,
+                BaseLine {
+                    price_unit: line.price_unit,
+                    quantity: line.quantity,
+                    discount: line.discount,
+                    taxes: &defs,
+                    increment,
+                },
+            )?;
             untaxed = total(untaxed, result.total_excluded)?;
             let base_account = line.account.ok_or_else(|| {
                 Error::invariant(format!("invoice line {} has no account", line.id))

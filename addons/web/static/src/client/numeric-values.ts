@@ -159,3 +159,42 @@ export function percentFromFraction(fraction: number): number { return shiftDeci
 
 /** Percent a user typed to the stored fraction (7 becomes 0.07), exact in decimal. */
 export function fractionFromPercent(percent: number): number { return shiftDecimal(percent, -2); }
+
+/** Editor-only arithmetic. Keep decimal operands exact until the result has passed
+ * the same round-trip checks as a value entered directly in the field. */
+export function previewFormula(input: string, kind: NumericKind, locale: NumericLocale, digits?: number): number | undefined {
+  if (input.length > INPUT_LIMIT) throw new ClientError("validation", "Numeric input exceeds 256 characters.");
+  const expression = input.trim();
+  if (!/[+*/-]/.test(expression.slice(1))) return undefined;
+  const match = /^([+-]?[^+*/-]+)([+*/-])\s*([+-]?[^+*/-]+)$/.exec(expression);
+  if (!match) throw new ClientError("validation", "Enter two numbers and one operator (+, -, * or /).");
+  function ratio(text: string): [bigint, bigint] {
+    const value = parseNumeric(text.trim(), "float", locale);
+    if (value === false) throw new ClientError("validation", "Enter both numbers.");
+    const [whole, fraction = ""] = decimalText(Math.abs(value)).split(".");
+    return [BigInt(whole! + fraction) * (value < 0 ? -1n : 1n), 10n ** BigInt(fraction.length)];
+  }
+  const [a, b] = ratio(match[1]!), [c, d] = ratio(match[3]!);
+  let numerator: bigint, denominator = b * d;
+  switch (match[2]) {
+    case "+": numerator = a * d + c * b; break;
+    case "-": numerator = a * d - c * b; break;
+    case "*": numerator = a * c; break;
+    case "/":
+      if (!c) throw new ClientError("validation", "Cannot divide by zero.");
+      numerator = a * d; denominator = b * c; break;
+    default: throw new ClientError("validation", "Unsupported operator.");
+  }
+  if (kind === "integer" && numerator % denominator) throw new ClientError("validation", "The result must be a whole number.");
+  const places = kind === "integer" ? 0 : digits ?? DISPLAY_DIGITS_LIMIT;
+  formatNumeric(false, kind, locale, places);
+  const scaled = numerator * 10n ** BigInt(places);
+  if (scaled % denominator) throw new ClientError("validation", `The result needs more than ${places} decimal places.`);
+  const result = scaled / denominator;
+  const raw = (result < 0n ? -result : result).toString().padStart(places + 1, "0");
+  const decimal = places ? raw.slice(0, -places) + locale.decimal_point + raw.slice(-places) : raw;
+  if (Math.abs(Number(numerator / denominator)) > Number.MAX_SAFE_INTEGER) throw new ClientError("validation", "The result is outside the safe numeric range.");
+  const value = parseNumeric((result < 0n ? "-" : "") + decimal, kind, locale);
+  if (value === false) throw new ClientError("validation", "Enter both numbers.");
+  return value;
+}

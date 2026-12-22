@@ -1190,14 +1190,14 @@ test("declared list tabs count the base search, filter actual rows and ignore a 
     await vi.waitFor(() => expect(limits.at(-1)).toBe(50));
     expect(rowDomains.at(-1)).toEqual([["name", "ilike", "match"], ["priority", "=", "high"]]);
     tabs.querySelector<HTMLButtonElement>('[data-tab-token="value:normal"]')!.click();
-    await vi.waitFor(() => expect(root.querySelector(".list-table tbody button")?.textContent).toBe("match normal"));
+    await vi.waitFor(() => expect(root.querySelector(".list-table tbody [data-record-open]")?.textContent).toBe("match normal"));
     deferCount = true; high.click();
     await vi.waitFor(() => expect(releaseCount).toBeTypeOf("function"));
     tabs.querySelector<HTMLButtonElement>('[data-tab-token="value:normal"]')!.click();
     await vi.waitFor(() => expect(tabs.getAttribute("aria-busy")).toBe("false"));
     releaseCount!();
     await new Promise(resolve => setTimeout(resolve, 0));
-    expect(root.querySelector(".list-table tbody button")?.textContent).toBe("match normal");
+    expect(root.querySelector(".list-table tbody [data-record-open]")?.textContent).toBe("match normal");
     expect(tabs.querySelector('[aria-selected="true"]')?.textContent).toBe("Normal1");
     expect(document.querySelector(".client-error-dialog")).toBeNull();
     failCount = true; high.click();
@@ -1211,7 +1211,7 @@ test("declared list tabs count the base search, filter actual rows and ignore a 
     expect(document.querySelector(".client-error-dialog")).not.toBeNull();
     document.querySelector<HTMLButtonElement>("[data-error-close]")!.click();
     tabs.querySelector<HTMLButtonElement>('[data-tab-token="value:normal"]')!.click();
-    await vi.waitFor(() => expect(root.querySelector(".list-table tbody button")?.textContent).toBe("match normal"));
+    await vi.waitFor(() => expect(root.querySelector(".list-table tbody [data-record-open]")?.textContent).toBe("match normal"));
     releaseCount = undefined; deferCount = true; high.click();
     await vi.waitFor(() => expect(releaseCount).toBeTypeOf("function"));
     root.querySelector<HTMLButtonElement>(".brand")!.click();
@@ -3933,12 +3933,22 @@ test("the command palette lists authorized menus, finds Notes from 'No', and hin
 
 
 
-/** An existing, archivable record in the default theme; `writes` collects every write-method call. */
-async function startArchivableForm(rootFlags: Record<string, boolean> = {}): Promise<{ root: HTMLElement; writes: string[] }> {
+/** An existing record in the default theme. Track writes from the form's record menu. */
+async function startArchivableForm(rootFlags: Record<string, boolean> = {}, control: "field" | "button" | "none" = "field"): Promise<{ root: HTMLElement; writes: string[] }> {
   history.replaceState(null, "", "/erp/action-20?id=5&view_type=form");
   const writes: string[] = [];
   const note = description.fields["test.note"];
-  const archivable = {
+  const archivable = control === "none" ? description : control === "button" ? {
+    ...description,
+    views: description.views.map(view => view.type !== "form" ? view : {
+      ...view, nodes: [
+        { kind: "form", record_mode: "record", children: [1, 3], ...rootFlags },
+        { kind: "header", children: [2] },
+        { kind: "button", name: "action_archive", button_type: "object", label: "Archive record", variant: "secondary", confirm: "Archive this record?", modifiers: { readonly: null, required: null, invisible: null } },
+        view.nodes[1]
+      ]
+    })
+  } : {
     ...description, fields: { "test.note": { ...note, active: { type: "boolean", label: "Active", required: false, readonly: false, relation: null, relation_field: null, selection: null } } },
     views: description.views.map(view => view.type !== "form" ? view : {
       ...view, nodes: [{ kind: "form", record_mode: "record", children: [1, 2], ...rootFlags }, view.nodes[1],
@@ -3953,7 +3963,7 @@ async function startArchivableForm(rootFlags: Record<string, boolean> = {}): Pro
     } : (path.endsWith("erp_load_web_action") || path.endsWith("erp_load_web_action_views")) ? actionMetadata(path, {
       wire_major: 1, id: 20, name: "Notes", model: "test.note", target: "current", views: [{ id: 1, type: "form" }, { id: 2, type: "list" }], domain: null, context: null
     }, archivable) : path.endsWith("get_views") ? archivable
-      : path.endsWith("web_read") ? [{ id: 5, name: "Existing note", active: true }]
+      : path.endsWith("web_read") ? [{ id: 5, name: "Existing note", ...(control === "field" ? { active: true } : {}) }]
       : [];
     return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
   }));
@@ -3963,6 +3973,18 @@ async function startArchivableForm(rootFlags: Record<string, boolean> = {}): Pro
   await vi.waitFor(() => expect(root.querySelector(".form-actions-dropdown")).not.toBeNull());
   return { root, writes };
 }
+
+test("a form without active offers no generic Archive command", async () => {
+  const { root } = await startArchivableForm({}, "none");
+  expect(root.querySelector(".form-archive-btn")).toBeNull();
+  expect(root.querySelector(".form-reload-btn")).not.toBeNull();
+});
+
+test("an explicit archive button survives when the form omits active", async () => {
+  const { root } = await startArchivableForm({}, "button");
+  expect(root.querySelector(".form-archive-btn")).toBeNull();
+  expect(root.querySelector('[data-focus-key="button:action_archive"]')?.textContent).toContain("Archive record");
+});
 
 /// CYCLE3 MUST 1: after an unknown action outcome the record menu cannot send a write, in the default theme too.
 test("an unknown action outcome disables the record menu writes and their jobs refuse", async () => {
@@ -3981,12 +4003,17 @@ test("an unknown action outcome disables the record menu writes and their jobs r
 /// The server narrows create/edit/delete to the caller's model rights (`get_views`); the form then offers none of the
 /// record commands those rights refuse.
 test("a form whose caller may not create, write or delete offers no New, Duplicate, Archive or Delete", async () => {
-  const { root } = await startArchivableForm({ create: false, edit: false, delete: false });
+  const { root, writes } = await startArchivableForm({ create: false, edit: false, delete: false });
   const content = root.querySelector<HTMLElement>("[data-client-content]")!;
   expect([...content.querySelectorAll("button")].some(button => button.textContent === "New")).toBe(false);
   root.querySelector<HTMLButtonElement>(".record-menu-btn")!.click();
   expect(root.querySelector<HTMLElement>(".form-duplicate-btn")!.hidden).toBe(true);
-  expect(root.querySelector<HTMLElement>(".form-archive-btn")!.hidden).toBe(true);
+  const archive = root.querySelector<HTMLButtonElement>(".form-archive-btn")!;
+  expect(archive.hidden).toBe(true);
+  // A hidden command must also refuse a direct click before confirmation or RPC.
+  archive.click();
+  expect(document.querySelector("dialog[open]")).toBeNull();
+  expect(writes).toEqual([]);
   expect(root.querySelector(".form-delete-btn")).toBeNull();
   expect(root.querySelector<HTMLElement>(".form-reload-btn")!.hidden).toBe(false);
   // without the write right the record is shown read-only
@@ -4509,4 +4536,74 @@ test("Edit layout opens the authorized editor for the active stored view without
   app = new HumanApp(host(), bootstrap);
   await app.start();
   expect(document.querySelector(".edit-layout-btn")).toBeNull();
+});
+
+test("list keys cross page boundaries, open a fresh tab and preserve native checkbox keys", async () => {
+  history.replaceState(null, "", "/erp/action-20");
+  const log = { unlink: [] as number[][], offsets: [] as number[] };
+  vi.stubGlobal("fetch", pagedFetch(81, log));
+  const open = vi.spyOn(window, "open").mockReturnValue(null);
+  const root = host();
+  app = new HumanApp(root, bootstrap);
+  await app.start();
+  const key = (target: Element, key: string, modifiers: KeyboardEventInit = {}) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
+  expect(key(root.querySelector(".list-row-select")!, "ArrowDown")).toBe(true);
+  expect(root.querySelector(".list-edit")).toBeNull();
+  expect(key(root.querySelector("[data-record-open='40']")!, "ArrowDown")).toBe(false);
+  await vi.waitFor(() => expect(document.activeElement?.closest("tr")?.dataset["id"]).toBe("41"));
+  key(document.activeElement!, "Enter", { ctrlKey: true });
+  key(document.activeElement!, "Enter", { metaKey: true });
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(open).toHaveBeenCalledWith(expect.stringMatching(/\/41(\?|$)/), "_blank", "noopener,noreferrer");
+  key(document.activeElement!, "ArrowUp");
+  await vi.waitFor(() => expect(document.activeElement?.closest("tr")?.dataset["id"]).toBe("40"));
+  expect(log.offsets).toEqual([0, 40, 0]);
+});
+
+test("list edit opt-in uses normal onchange, keeps invalid input, cancels with Escape and saves one field", async () => {
+  history.replaceState(null, "", "/erp/action-20");
+  const source = pagedFetch(1, { unlink: [], offsets: [] });
+  const editable = { ...description, views: description.views.map(view => view.type !== "list" ? view : {
+    ...view, nodes: [{ kind: "list", edit: true, children: [1] }, { ...view.nodes[1],
+      modifiers: { invisible: null, required: null, readonly: { schema: 1, nodes: [{ kind: "literal", value: { kind: "bool", value: false } }] } }
+    }]
+  }) };
+  const writes: unknown[] = [], changes: unknown[] = [];
+  let value = "Note 1";
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (path.endsWith("erp_load_web_action_views")) {
+      const bundle = await (await source(path, init)).json();
+      return Response.json({ ...bundle, views: editable });
+    }
+    if (path.endsWith("get_views")) return Response.json(editable);
+    if (path.endsWith("web_search_read")) return Response.json({ length: 1, records: [{ id: 1, name: value }] });
+    if (path.endsWith("onchange")) {
+      changes.push(body.field_names);
+      return Response.json({ value: {} });
+    }
+    if (path.endsWith("web_save")) {
+      writes.push(body.vals); value = body.vals.name;
+      return Response.json([{ id: 1, name: value }]);
+    }
+    return source(path, init);
+  });
+  const root = host();
+  app = new HumanApp(root, bootstrap); await app.start();
+  const edit = root.querySelector<HTMLButtonElement>(".list-edit")!;
+  const input = () => document.querySelector<HTMLInputElement>(".list-input-panel input")!;
+  const save = () => document.querySelector<HTMLButtonElement>(".list-input-panel button.primary")!.click();
+  edit.click();
+  await vi.waitFor(() => expect(input()?.value).toBe("Note 1"));
+  input().value = ""; input().dispatchEvent(new Event("change")); save();
+  expect(input().matches(":invalid")).toBe(true);
+  input().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(input()).toBeNull());
+  expect(writes).toEqual([]); expect(changes).toEqual([]);
+  edit.closest("td")!.dispatchEvent(new KeyboardEvent("keydown", { key: "F2", bubbles: true }));
+  await vi.waitFor(() => expect(input()?.value).toBe("Note 1"));
+  input().value = "Corrected"; input().dispatchEvent(new Event("change")); save();
+  await vi.waitFor(() => expect(root.querySelector("[data-record-open='1']")?.textContent).toBe("Corrected"));
+  expect(changes).toEqual([["name"]]); expect(writes).toEqual([{ name: "Corrected" }]);
 });

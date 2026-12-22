@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "./conversation-i18n.js";
 import { icon, type ScreenAction, type SystrayEnvironment } from "@erpforall/client";
 
 type Choice = Pick<ScreenAction, "id" | "token">;
@@ -9,7 +10,7 @@ export function screenControls(env: SystrayEnvironment, editor: HTMLTextAreaElem
   trigger.type = "button";
   trigger.className = "ai-controls-trigger";
   trigger.append(icon("sliders-horizontal"));
-  trigger.title = "Screen actions and menus (/)";
+  trigger.title = t("Screen actions and menus (/)");
   trigger.setAttribute("aria-label", trigger.title);
   trigger.setAttribute("aria-expanded", "false");
   trigger.hidden = !env.screenActions && !env.findMenus;
@@ -20,8 +21,8 @@ export function screenControls(env: SystrayEnvironment, editor: HTMLTextAreaElem
   trigger.setAttribute("aria-controls", panel.id);
   const search = document.createElement("input");
   search.type = "search";
-  search.placeholder = "Find a control or menu…";
-  search.setAttribute("aria-label", "Find a control or menu");
+  search.placeholder = t("Find a control or menu…");
+  search.setAttribute("aria-label", t("Find a control or menu"));
   search.maxLength = 160;
   const list = document.createElement("div");
   list.className = "ai-controls-list";
@@ -51,7 +52,7 @@ export function screenControls(env: SystrayEnvironment, editor: HTMLTextAreaElem
   const proposal = (choice: Choice, label = live(choice)?.label) => {
     const stale = () => {
       node.disabled = true;
-      node.textContent = "Screen changed. Open actions to choose again.";
+      node.textContent = t("Screen changed. Open actions to choose again.");
     };
     const node = button(label ?? "", () => {
       if (!live(choice)?.invoke()) { stale(); return; }
@@ -77,8 +78,8 @@ export function screenControls(env: SystrayEnvironment, editor: HTMLTextAreaElem
         list.append(item);
       }
     }
-    status.textContent = list.childElementCount ? "Local actions · No message sent" :
-      query ? "No matching controls or menus." : "Type to find a menu.";
+    status.textContent = list.childElementCount ? t("Local actions · No message sent") :
+      query ? t("No matching controls or menus.") : t("Type to find a menu.");
   };
   const open = () => {
     panel.hidden = false;

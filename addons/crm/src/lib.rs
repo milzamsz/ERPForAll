@@ -14,6 +14,8 @@ erp_sdk::addon!(
     ]
 );
 
+erp_sdk::monthly_table!("crm.lead", "create_date");
+
 pub mod lead;
 pub use lead::CrmLead;
 mod attainment;

@@ -385,12 +385,14 @@ fn one_submission_and_receipt_for_both_review_surfaces() {
         assert!(installed.post_commit.is_clean());
         assert!(installed.orm.registry().model("sale.order").is_none());
         let orm = policy_orm(&db, &installed.orm).await;
+        request_form_with_approvals(&people, &orm).await;
         people.settings(&orm).await;
         requests_in_both_surfaces(&people, &orm).await;
         let native_order = people.new_order(&orm, 100_000_000).await;
         people
             .confirm(&orm, people.buyer, native_order, "to approve")
             .await;
+        order_dashboard_with_approvals(&people, &orm).await;
         let revision = people.publish(&orm, "workflow").await;
         second.confirm_without_workflow(&orm).await;
         changed_order_requires_a_new_submission(&people, &orm).await;
@@ -644,6 +646,113 @@ async fn changed_order_requires_a_new_submission(people: &Buyers, orm: &Orm) {
     people.sign(orm, people.manager, id, true).await;
     people.sign(orm, people.finance, id, false).await;
     people.confirm(orm, people.buyer, id, "purchase").await;
+}
+
+/// The dashboard counts orders awaiting native approval even when the workflow
+/// bridge adds a separate search filter for the current user's assignments.
+async fn order_dashboard_with_approvals(people: &Buyers, orm: &Orm) {
+    use erp_orm::rpc::{Exposure, RpcArgs};
+    use erp_sdk::ValueMap;
+    use erp_views::wire::ViewNode;
+
+    let mut tx = people.start(orm, people.manager).await;
+    let action = xmlid(&mut tx, "purchase", "purchase_overview_action").await;
+    let list = xmlid(&mut tx, "purchase", "purchase_overview_list").await;
+    let search = xmlid(&mut tx, "purchase", "purchase_order_search").await;
+    let views = erp_addon_web::metadata_test_support::test_get_views(
+        &tx.env(),
+        &mut tx,
+        ORDERS,
+        vec![
+            Value::list([Value::Int(list), Value::str("list")]),
+            Value::list([Value::Int(search), Value::str("search")]),
+        ],
+        32 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let nodes = || views.views.iter().flat_map(|view| &view.nodes);
+    assert!(nodes().any(|node| {
+        matches!(node, ViewNode::SearchFilter { name, .. } if name == "to_review")
+    }));
+    let revision = nodes()
+        .find_map(|node| match node {
+            ViewNode::Dashboard { revision, .. } => Some(revision.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let orders = tx.env().records(ORDERS).unwrap();
+    let Exposure::Exposed(read) = tx
+        .exposure()
+        .get(orders.model_id(), "erp_read_dashboard")
+        .unwrap()
+        .clone()
+    else {
+        panic!("erp_read_dashboard is exposed")
+    };
+    let result = read
+        .call(
+            &mut tx,
+            orders,
+            RpcArgs::new(ValueMap::from_iter([
+                ("action_id".into(), Value::Int(action)),
+                ("view_id".into(), Value::Int(list)),
+                ("revision".into(), Value::str(revision)),
+                ("period".into(), Value::str("")),
+                ("domain_scope".into(), Value::list([])),
+            ])),
+        )
+        .await
+        .unwrap();
+    let answer = erp_fields::convert::value_to_json(&result).unwrap();
+    let count = answer["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "to_approve")
+        .unwrap();
+    assert_eq!(count["domain"], json!([["state", "=", "to approve"]]));
+    assert_eq!(count["value"], "1");
+    tx.rollback().await.unwrap();
+}
+
+/// The installed approval view inherits the request form at the old vendor field.
+/// Its review controls must still resolve without offering vendor selection on the request.
+async fn request_form_with_approvals(people: &Buyers, orm: &Orm) {
+    use erp_sdk::expr::{EvalContext, eval_ast, wire::ValidatedAst};
+
+    let mut tx = people.start(orm, people.buyer).await;
+    let result = erp_addon_web::metadata_test_support::test_get_views(
+        &tx.env(),
+        &mut tx,
+        "purchase.request",
+        vec![Value::list([Value::False, Value::str("form")])],
+        32 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let payload = serde_json::to_value(result).unwrap();
+    let nodes = payload["views"][0]["nodes"].as_array().unwrap();
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["field"]["name"] == "has_review")
+    );
+    for vendor in nodes
+        .iter()
+        .filter(|node| node["field"]["name"] == "vendor_id")
+    {
+        let condition = ValidatedAst::from_json(
+            &serde_json::to_vec(&vendor["modifiers"]["invisible"]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            eval_ast(condition.as_expr(), &EvalContext::standard())
+                .unwrap()
+                .is_truthy()
+        );
+    }
+    tx.rollback().await.unwrap();
 }
 
 async fn requests_in_both_surfaces(people: &Buyers, orm: &Orm) {

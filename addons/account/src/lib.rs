@@ -8,6 +8,19 @@ erp_sdk::addon!(
     exact_only = true
 );
 
+erp_sdk::monthly_table!(
+    "account.move",
+    "date",
+    columns = ["full_reversal_of_id", "state"],
+    globals = ["account_move_full_reversal"],
+);
+erp_sdk::monthly_table!(
+    "account.move.line",
+    "date",
+    columns = ["bill_source_line_id", "dimension_set_id"],
+    globals = ["account_move_line_bill_source_set"],
+);
+
 /// Feature group enabling Cost Center & Profit Center Controlling menus and fields.
 pub const COST_CENTER_GROUP: &str = "account.group_cost_center_controlling";
 /// Feature group enabling Fixed Assets & Construction in Progress (CIP) menus and fields.

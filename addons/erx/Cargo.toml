@@ -1,0 +1,13 @@
+[package]
+name = "erp-addon-erx"
+description = "Review expiring quotations and verify internal follow-up activities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+erp-sdk.workspace = true
+
+[lints]
+workspace = true

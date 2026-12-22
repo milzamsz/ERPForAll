@@ -281,6 +281,32 @@ fn finance_reader_opens_the_operational_and_capital_analytic_forms() {
     });
 }
 
+async fn check_budget_projection(
+    tx: &mut Transaction,
+    bill: &Records,
+    monitored: &[(i64, Decimal)],
+    change: i64,
+    open: i64,
+) {
+    let Value::Json(preview) = bill
+        .call::<_, Value>(tx, "preview_budget_impact", ())
+        .await
+        .unwrap()
+    else {
+        panic!("Expected budget preview")
+    };
+    let rows = preview["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), monitored.len());
+    for &(line, share) in monitored {
+        let row = rows.iter().find(|r| r["line_id"] == line).unwrap();
+        let amount = |field: &str| row[field].as_str().unwrap().parse::<Decimal>().unwrap();
+        assert_eq!(amount("actual_change"), Decimal::from(change) * share);
+        assert_eq!(amount("commitment_change"), -Decimal::from(change) * share);
+        assert_eq!(amount("projected_committed"), Decimal::from(open) * share);
+        assert_eq!(amount("change"), Decimal::ZERO);
+    }
+}
+
 fn procurement_to_ledger(parallel: bool, native: bool) {
     run(async move {
         let (_db, orm, _) = installed().await;
@@ -724,6 +750,42 @@ fn procurement_to_ledger(parallel: bool, native: bool) {
                 0
             );
         }
+        if !parallel {
+            let internal: i64 = tx
+                .query(
+                    "SELECT res_id FROM ir_model_data WHERE module='base' AND name='group_user'",
+                    &[],
+                )
+                .await
+                .unwrap()[0]
+                .get(0);
+            let employee = create(
+                &mut tx,
+                &env,
+                "res.users",
+                RawVals::new()
+                    .set_cell("name", text("Internal user"))
+                    .set_cell("login", text("budget-preview-employee"))
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_commands(
+                        "company_ids",
+                        [Command::set([RecId::from_real(company).unwrap()])],
+                    )
+                    .set_commands(
+                        "group_ids",
+                        [Command::set([RecId::from_real(internal).unwrap()])],
+                    ),
+            )
+            .await;
+            let denied = bill
+                .with_user(employee.ids()[0])
+                .call::<_, Value>(&mut tx, "preview_budget_impact", ())
+                .await
+                .unwrap_err();
+            assert_eq!(denied.kind(), erp_fields::ErrorKind::Access);
+        }
+        check_budget_projection(&mut tx, &bill, &monitored, 240, 240).await;
+        assigned(&mut tx, &monitored, (600, 480, 0)).await;
         bill.call::<(), ()>(&mut tx, "action_post", ())
             .await
             .unwrap();
@@ -789,6 +851,8 @@ fn procurement_to_ledger(parallel: bool, native: bool) {
             .unwrap()
             .browse([reverse_id])
             .unwrap();
+        check_budget_projection(&mut tx, &credit, &monitored, -240, 600).await;
+        assigned(&mut tx, &monitored, (500, 360, 240)).await;
         credit
             .call::<(), ()>(&mut tx, "action_post", ())
             .await

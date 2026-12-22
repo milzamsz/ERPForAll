@@ -679,20 +679,20 @@ impl PurchaseOrderLine {
     }
 }
 
-/// Per line: description, order number, product, unit, received quantity, billed quantity (draft
-/// and posted vendor bills; a linked bill is always a vendor bill) and ordered quantity.
+/// Per line: description, order number, product, unit, received quantity, net billed quantity,
+/// ordered quantity and the count of linked bill items. The bill items are those of
+/// [`crate::billing`]: draft and posted, bills adding and vendor credit notes subtracting.
 const LINE_CONSEQUENCES: &str = "SELECT l.id::int8, COALESCE(l.name, ''), o.name, l.product_id::int8, \
-    l.uom_id::int8, COALESCE(l.qty_received, 0)::numeric, COALESCE(b.billed, 0)::numeric, \
-    COALESCE(l.product_qty, 0)::numeric \
+    l.uom_id::int8, COALESCE(l.qty_received, 0)::numeric, COALESCE(b.net, 0)::numeric, \
+    COALESCE(l.product_qty, 0)::numeric, COALESCE(b.linked, 0)::int8 \
     FROM purchase_order_line l JOIN purchase_order o ON o.id = l.order_id \
-    LEFT JOIN (SELECT k.purchase_line_id, SUM(i.quantity) AS billed FROM purchase_direct_bill_line k \
-        JOIN account_move_line i ON i.id = k.bill_line_id JOIN account_move m ON m.id = i.move_id \
-        WHERE m.state IN ('draft', 'posted') GROUP BY k.purchase_line_id) b \
-    ON b.purchase_line_id = l.id WHERE l.id = ANY($1) ORDER BY l.id";
+    LEFT JOIN billed b ON b.line_id = l.id WHERE l.id = ANY($1) ORDER BY l.id";
 
-/// Refuses, on lines with received or billed goods, a new product or unit and a quantity below
-/// what was received or billed, naming the line and its order. Stricter than the reference, which
-/// checks neither on a write: the receipts and bills keep the line's product, unit and quantity.
+/// Refuses, on lines with received goods or linked bill items, a new product or unit, and a
+/// quantity below what was received or what the linked bills net to (bills less vendor credit
+/// notes), naming the line and its order. The identity guard holds while any linked item is active,
+/// a fully credited one included; the floor follows the net quantity. Stricter than the reference,
+/// which checks neither on a write: the receipts and bills keep the line's product, unit and quantity.
 async fn refuse_consequences(tx: &mut Transaction, lines: &Records, vals: &RawVals) -> Result<()> {
     let id_of = |field: &str| match vals.get(field) {
         Some(Cell::Id(id)) => Some(*id),
@@ -709,7 +709,11 @@ async fn refuse_consequences(tx: &mut Transaction, lines: &Records, vals: &RawVa
     // the write right first: the refusal names the line and its order
     lines.check_access(tx, erp_sdk::Operation::Write).await?;
     tx.flush().await?;
-    for row in tx.query(LINE_CONSEQUENCES, &[&lines.ids()]).await? {
+    let sql = format!(
+        "WITH billed AS ({}) {LINE_CONSEQUENCES}",
+        crate::billing::billed_lines_sql()
+    );
+    for row in tx.query(&sql, &[&lines.ids()]).await? {
         let line: String = row.try_get(1).map_err(db_error)?;
         // the first line of the description names the line, when it has one
         let line = match line.lines().next() {
@@ -720,9 +724,10 @@ async fn refuse_consequences(tx: &mut Transaction, lines: &Records, vals: &RawVa
         let product: Option<i64> = row.try_get(3).map_err(db_error)?;
         let unit: Option<i64> = row.try_get(4).map_err(db_error)?;
         let received: Decimal = row.try_get(5).map_err(db_error)?;
-        let billed: Decimal = row.try_get(6).map_err(db_error)?;
+        let net: Decimal = row.try_get(6).map_err(db_error)?;
         let ordered: Decimal = row.try_get(7).map_err(db_error)?;
-        if received.is_zero() && billed.is_zero() {
+        let linked: i64 = row.try_get(8).map_err(db_error)?;
+        if received.is_zero() && linked == 0 {
             continue;
         }
         let moved = (vals.contains("product_id") && id_of("product_id") != product)
@@ -733,9 +738,9 @@ async fn refuse_consequences(tx: &mut Transaction, lines: &Records, vals: &RawVa
             )));
         }
         // a raise or an unchanged quantity passes, even while still below the floor
-        let floor = received.max(billed);
+        let floor = received.max(net);
         if let Some(asked) = quantity.filter(|asked| *asked < floor && *asked < ordered) {
-            let hint = if received >= billed {
+            let hint = if received >= net {
                 "return the goods first"
             } else {
                 "correct the bill first"
@@ -744,7 +749,7 @@ async fn refuse_consequences(tx: &mut Transaction, lines: &Records, vals: &RawVa
                 "The quantity of the purchase order line{line} of {order} cannot go below what was received or billed ({} asked, {} received, {} billed); {hint}.",
                 asked.normalize(),
                 received.normalize(),
-                billed.normalize()
+                net.normalize()
             )));
         }
     }

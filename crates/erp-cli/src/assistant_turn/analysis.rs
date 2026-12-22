@@ -36,7 +36,7 @@ impl Read {
     }
 }
 
-fn chart_title(result: &Json) -> String {
+pub(super) fn chart_title(result: &Json) -> String {
     // Name the measure actually plotted. The source model is already shown in the provenance.
     let label = |field: &str| field.trim_end_matches("_id").replace('_', " ");
     let Some(measure) = result["aggregates"][0].as_str() else {
@@ -65,7 +65,16 @@ fn chart_title(result: &Json) -> String {
     title
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SurfaceRequest {
+    Dashboard,
+    Form,
+}
+
 pub(super) struct Analysis {
+    pub(super) surface: Option<SurfaceRequest>,
+    pub(super) counts_only: bool,
+    pub(super) timeline: Option<super::time_dashboard::Request>,
     wants_chart: bool,
     skip_chart: bool,
     wants_details: bool,
@@ -91,6 +100,50 @@ impl Analysis {
             choices
                 .iter()
                 .any(|choice| phrase.contains(&format!(" {choice} ")))
+        };
+        // Only prefer the negotiated interactive renderer for an explicit UI request.
+        let surface = if mentions(&[
+            "text only",
+            "teks saja",
+            "tanpa interaksi",
+            "static",
+            "statis",
+            "slides",
+            "slide",
+            "without a form",
+            "tanpa formulir",
+            "tanpa form",
+            "non interactive",
+            "simulation",
+            "simulasi",
+            "no dashboard",
+            "tanpa dashboard",
+            "tanpa dasbor",
+        ]) {
+            None
+        } else if mentions(&[
+            "formulir",
+            "editable form",
+            "blank form",
+            "form kosong",
+            "form input",
+            "a form",
+            "the form",
+        ]) {
+            Some(SurfaceRequest::Form)
+        } else if mentions(&[
+            "dashboard",
+            "dasbor",
+            "interaktif",
+            "interactive",
+            "two tabs",
+            "dua tab",
+            "2 tab",
+            "2 tabs",
+        ]) {
+            Some(SurfaceRequest::Dashboard)
+        } else {
+            None
         };
         let compares_data = mentions(&[
             "trend",
@@ -149,19 +202,30 @@ impl Analysis {
                 "what if",
                 "simulasi",
             ]);
-        let wants_details = mentions(&[
-            "underlying records",
-            "records behind",
-            "supporting records",
-            "include the records",
-            "include records",
-            "records behind the trend",
-            "record pendukung",
-            "transaksi pendukung",
-            "rincian transaksi",
-            "detail transaksi",
-            "data pendukung",
-        ]);
+        let counts_only = super::counts::requested(&words);
+        let wants_details = !counts_only
+            && mentions(&[
+                "underlying records",
+                "records behind",
+                "supporting records",
+                "include the records",
+                "include records",
+                "records behind the trend",
+                "record pendukung",
+                "transaksi pendukung",
+                "rincian transaksi",
+                "detail transaksi",
+                "data pendukung",
+            ]);
+        let timeline = if surface == Some(SurfaceRequest::Dashboard)
+            && wants_chart
+            && !counts_only
+            && !wants_details
+        {
+            super::time_dashboard::Request::detect(mentions)
+        } else {
+            None
+        };
         let dimension_terms = words
             .into_iter()
             .map(|term| match term.as_str() {
@@ -173,6 +237,9 @@ impl Analysis {
             })
             .collect();
         Self {
+            surface,
+            counts_only,
+            timeline,
             wants_chart,
             skip_chart,
             wants_details,
@@ -428,6 +495,24 @@ impl Analysis {
 mod tests {
     use super::*;
     use erp_sdk::ai::{DataSource, ToolCallId, ToolName};
+
+    #[test]
+    fn interactive_intent_respects_plain_text_and_static_requests() {
+        use SurfaceRequest::{Dashboard, Form};
+        for (question, request) in [
+            ("Buat dasbor interaktif dengan filter", Some(Dashboard)),
+            ("Chart and table in two tabs", Some(Dashboard)),
+            ("Sediakan formulir kosong dalam dua langkah", Some(Form)),
+            ("Show a blank form in chat", Some(Form)),
+            ("Describe the dashboard in text only", None),
+            ("Tampilkan grafik statis tanpa formulir", None),
+            ("Buat simulasi interaktif", None),
+            ("Filter orders by city", None),
+            ("How did sales perform?", None),
+        ] {
+            assert_eq!(Analysis::new(question).surface, request, "{question}");
+        }
+    }
 
     fn read(analysis: &mut Analysis, tool: &str, model: &str, domain: Json, result: Json) {
         let ids = result["records"]

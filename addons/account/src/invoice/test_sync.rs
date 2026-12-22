@@ -27,12 +27,65 @@ fn a_split_tax_adds_up_to_the_rounded_whole() {
 }
 
 #[test]
+fn a_price_only_credit_taxes_the_adjustment_once_without_returning_units() {
+    let increment = Increment::new(Decimal::ONE).unwrap();
+    let tax = TaxDef {
+        id: 1,
+        sequence: 1,
+        kind: TaxKind::Simple(AmountType::Percent),
+        amount: Decimal::from(10),
+        price_include: false,
+        include_base_amount: false,
+        is_base_affected: false,
+    };
+    let line = BaseLine {
+        price_unit: Decimal::from(100),
+        quantity: Decimal::ZERO,
+        discount: Decimal::ZERO,
+        taxes: std::slice::from_ref(&tax),
+        increment: &increment,
+    };
+    assert_eq!(
+        compute_line(false, line.clone()).unwrap().total_included,
+        Decimal::ZERO
+    );
+    let credit = compute_line(true, line.clone()).unwrap();
+    assert_eq!(credit.total_excluded, Decimal::from(100));
+    assert_eq!(credit.total_included, Decimal::from(110));
+
+    let fixed = TaxDef {
+        kind: TaxKind::Simple(AmountType::Fixed),
+        ..tax.clone()
+    };
+    for invalid in [
+        BaseLine {
+            quantity: Decimal::ONE,
+            ..line.clone()
+        },
+        BaseLine {
+            discount: Decimal::ONE,
+            ..line.clone()
+        },
+        BaseLine {
+            taxes: std::slice::from_ref(&fixed),
+            ..line
+        },
+    ] {
+        assert_eq!(
+            compute_line(true, invalid).unwrap_err().kind(),
+            ErrorKind::Validation
+        );
+    }
+}
+
+#[test]
 fn the_due_date_follows_the_invoice_date_until_set_later() {
     let day = |d: &str| Date::parse_odoo(d).unwrap();
     let mut invoice = Invoice {
         issued_tax: None,
         id: 1,
         move_type: "out_invoice".into(),
+        price_only_credit: false,
         company: 1,
         currency: 1,
         company_currency: 1,

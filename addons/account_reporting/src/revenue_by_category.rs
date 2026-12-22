@@ -264,134 +264,146 @@ impl Invoice {
         from_date: String,
         through_date: String,
     ) -> Result<Value> {
-        let from = optional_date(&from_date)?;
-        let through = optional_date(&through_date)?;
-        let env = this.env();
-        if env.su()
-            || env.principal().kind() != PrincipalKind::User
-            || env.principal().actor().is_some()
-            || env.principal().elevation() != env.sudo(false).principal().elevation()
-            || !tx.has_group(env, "base.group_user").await?
-        {
+        erp_addon_reporting::storage::read(this.env(), tx, async |tx| {
+            category_revenue(this, tx, from_date, through_date).await
+        })
+        .await
+    }
+}
+
+async fn category_revenue(
+    this: &RecordSet<Invoice>,
+    tx: &mut Transaction,
+    from_date: String,
+    through_date: String,
+) -> Result<Value> {
+    let from = optional_date(&from_date)?;
+    let through = optional_date(&through_date)?;
+    let env = this.env();
+    if env.su()
+        || env.principal().kind() != PrincipalKind::User
+        || env.principal().actor().is_some()
+        || env.principal().elevation() != env.sudo(false).principal().elevation()
+        || !tx.has_group(env, "base.group_user").await?
+    {
+        return Err(Error::access(
+            "This report requires a signed-in internal user.",
+        ));
+    }
+    let company = env
+        .company_id()?
+        .ok_or_else(|| Error::validation("Select a company to report its invoice revenue."))?;
+    let period = invoice_domain(company, from, through)?;
+    let invoices = env.records("account.move")?;
+    let lines = env.records("account.move.line")?;
+    for (records, fields) in [
+        (
+            &invoices,
+            ["company_id", "state", "move_type", "invoice_date", "date"].as_slice(),
+        ),
+        (
+            &lines,
+            ["company_id", "move_id", "display_type", "balance"].as_slice(),
+        ),
+    ] {
+        if !records.has_access(tx, Operation::Read).await? {
             return Err(Error::access(
-                "This report requires a signed-in internal user.",
+                "Read access to customer invoices and their lines is required.",
             ));
         }
-        let company = env
-            .company_id()?
-            .ok_or_else(|| Error::validation("Select a company to report its invoice revenue."))?;
-        let period = invoice_domain(company, from, through)?;
-        let invoices = env.records("account.move")?;
-        let lines = env.records("account.move.line")?;
-        for (records, fields) in [
-            (
-                &invoices,
-                ["company_id", "state", "move_type", "invoice_date", "date"].as_slice(),
-            ),
-            (
-                &lines,
-                ["company_id", "move_id", "display_type", "balance"].as_slice(),
-            ),
-        ] {
-            if !records.has_access(tx, Operation::Read).await? {
+        for field in fields {
+            if !tx
+                .has_field_access(env, records.model_name(), field, FieldOp::Read)
+                .await?
+            {
                 return Err(Error::access(
-                    "Read access to customer invoices and their lines is required.",
+                    "Read access to the financial measures and invoice filters is required.",
                 ));
-            }
-            for field in fields {
-                if !tx
-                    .has_field_access(env, records.model_name(), field, FieldOp::Read)
-                    .await?
-                {
-                    return Err(Error::access(
-                        "Read access to the financial measures and invoice filters is required.",
-                    ));
-                }
             }
         }
-        let company_record = env.records("res.company")?.browse([company])?;
-        let Cell::Id(currency) = company_record.cell(tx, "currency_id").await? else {
-            return Err(Error::invariant("Missing company currency."));
-        };
-        let Cell::Str(code) = env
-            .records("res.currency")?
-            .browse([currency])?
-            .cell(tx, "name")
-            .await?
-        else {
-            return Err(Error::invariant("Missing company currency code."));
-        };
-        let product_readable = tx
-            .has_field_access(env, "account.move.line", "product_id", FieldOp::Read)
-            .await?;
-        let mut report = Report::default();
-        let mut cursor = 0;
-        loop {
-            let page = invoices
-                .search_with(
-                    tx,
-                    &(period.clone() & Domain::field("id")?.gt(cursor)),
-                    &SearchOptions::new().order("id asc").limit(512),
-                )
-                .await?;
-            let ids = page.ids();
-            let Some(&last) = ids.last() else {
-                break;
-            };
-            cursor = last;
-            for (invoice, posting) in page
-                .cells(tx, "invoice_date")
-                .await?
-                .into_iter()
-                .zip(page.cells(tx, "date").await?)
-            {
-                report.observe_dates(invoice, posting)?;
-            }
-            let domain = Domain::from_json(&json!([
-                ["company_id", "=", company],
-                ["move_id", "in", ids],
-                ["display_type", "=", "product"]
-            ]))?;
-            if !product_readable {
-                report.partial |= lines.search_count(tx, &domain, Some(1)).await? > 0;
-                continue;
-            }
-            let grouped = lines
-                ._read_group(
-                    tx,
-                    ReadGroup::new(domain)
-                        .groupby(["product_id"])
-                        .aggregates(["__count", "balance:sum"]),
-                )
-                .await?;
-            let mut products = Vec::with_capacity(grouped.len());
-            for row in grouped.rows() {
-                let [
-                    GroupValue::Records(variant),
-                    GroupValue::Int(count),
-                    GroupValue::Decimal(balance),
-                ] = row.as_slice()
-                else {
-                    return Err(Error::invariant("Invalid product revenue group."));
-                };
-                products.push((
-                    variant.rec_ids().first().map(|id| id.get()),
-                    *count,
-                    *balance,
-                ));
-            }
-            let dims = Categories::read(
+    }
+    let company_record = env.records("res.company")?.browse([company])?;
+    let Cell::Id(currency) = company_record.cell(tx, "currency_id").await? else {
+        return Err(Error::invariant("Missing company currency."));
+    };
+    let Cell::Str(code) = env
+        .records("res.currency")?
+        .browse([currency])?
+        .cell(tx, "name")
+        .await?
+    else {
+        return Err(Error::invariant("Missing company currency code."));
+    };
+    let product_readable = tx
+        .has_field_access(env, "account.move.line", "product_id", FieldOp::Read)
+        .await?;
+    let mut report = Report::default();
+    let mut cursor = 0;
+    loop {
+        let page = invoices
+            .search_with(
                 tx,
-                env,
-                products.iter().filter_map(|(id, _, _)| *id).collect(),
+                &(period.clone() & Domain::field("id")?.gt(cursor)),
+                &SearchOptions::new().order("id asc").limit(512),
             )
             .await?;
-            for (product, count, balance) in products {
-                report.accumulate(dims.bucket(product)?, count, balance)?;
-            }
+        let ids = page.ids();
+        let Some(&last) = ids.last() else {
+            break;
+        };
+        cursor = last;
+        for (invoice, posting) in page
+            .cells(tx, "invoice_date")
+            .await?
+            .into_iter()
+            .zip(page.cells(tx, "date").await?)
+        {
+            report.observe_dates(invoice, posting)?;
         }
-        report.json(company, &code, from, through)
+        let domain = Domain::from_json(&json!([
+            ["company_id", "=", company],
+            ["move_id", "in", ids],
+            ["display_type", "=", "product"]
+        ]))?;
+        if !product_readable {
+            report.partial |= lines.search_count(tx, &domain, Some(1)).await? > 0;
+            continue;
+        }
+        let grouped = lines
+            ._read_group(
+                tx,
+                ReadGroup::new(domain)
+                    .groupby(["product_id"])
+                    .aggregates(["__count", "balance:sum"]),
+            )
+            .await?;
+        let mut products = Vec::with_capacity(grouped.len());
+        for row in grouped.rows() {
+            let [
+                GroupValue::Records(variant),
+                GroupValue::Int(count),
+                GroupValue::Decimal(balance),
+            ] = row.as_slice()
+            else {
+                return Err(Error::invariant("Invalid product revenue group."));
+            };
+            products.push((
+                variant.rec_ids().first().map(|id| id.get()),
+                *count,
+                *balance,
+            ));
+        }
+        let dims = Categories::read(
+            tx,
+            env,
+            products.iter().filter_map(|(id, _, _)| *id).collect(),
+        )
+        .await?;
+        for (product, count, balance) in products {
+            report.accumulate(dims.bucket(product)?, count, balance)?;
+        }
     }
+    report.json(company, &code, from, through)
 }
 
 #[cfg(test)]

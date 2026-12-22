@@ -72,13 +72,26 @@ fn session_aggregate_reads_purchase_order_groups_through_audited_rpc() {
             )])
             .records("purchase.order")
             .unwrap();
-        target
+        let order = target
             .create(
                 &mut tx,
                 vec![RawVals::new().set_cell("partner_id", Cell::Id(vendor))],
             )
             .await
-            .unwrap();
+            .unwrap()
+            .ids()[0];
+        // A line-less RFQ can have no total. Seed a value beyond JS integer precision
+        // so this read-path test detects even a one-cent loss in transit.
+        tx.flush().await.unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE purchase_order SET amount_total=9007199254740993.01 WHERE id::bigint=$1",
+                &[&order],
+            )
+            .await
+            .unwrap(),
+            1
+        );
         tx.commit().await.unwrap();
 
         let auth = Arc::new(
@@ -134,6 +147,33 @@ fn session_aggregate_reads_purchase_order_groups_through_audited_rpc() {
         assert!(!groups.is_empty(), "expected at least one aggregate group");
         assert_eq!(groups[0]["state"], "draft");
         assert!(groups[0]["__count"].as_i64().unwrap() >= 1);
+        assert_eq!(val["formats"]["id:count"]["kind"], "integer");
+
+        // Read the same value through the normal authorized aggregate route.
+        let amounts = erp_cli::assistant_read::aggregate_records(
+            &service,
+            auth.clone(),
+            cookie.clone(),
+            company,
+            &agg_tool(
+                "purchase.order",
+                json!(["currency_id"]),
+                json!(["amount_total:sum"]),
+                json!([["id", "=", order]]),
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        let values = amounts.data().value();
+        assert_eq!(
+            values["formats"]["amount_total:sum"],
+            json!({"kind":"monetary","currency_field":"currency_id"})
+        );
+        assert_eq!(
+            values["groups"][0]["amount_total:sum"],
+            "9007199254740993.01"
+        );
 
         // Canvas staging tool verification
         let canvas_tool = ToolCall::new(

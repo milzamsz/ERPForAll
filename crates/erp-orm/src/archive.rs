@@ -13,7 +13,7 @@ use crate::records::{Model, RecordSet, Records};
 impl Records {
     /// Archive currently active records by writing their active field to false.
     ///
-    /// Returns a programming error if the model has no active field; read/write access and
+    /// Returns a user error if the model has no active field. Read/write access and
     /// validation errors propagate. Already inactive records are not written.
     ///
     /// ```no_run
@@ -58,10 +58,11 @@ async fn base_toggle_active(
 ) -> Result<()> {
     let spec = records.spec();
     let Some(active_field_id) = spec.active_name else {
-        return Err(Error::programming(format!(
-            "No 'active' field on model {}",
-            records.model_name()
-        )));
+        return Err(Error::user(if target_active {
+            "This record type does not support unarchiving."
+        } else {
+            "This record type does not support archiving."
+        }));
     };
     if records.is_empty() {
         return Ok(());

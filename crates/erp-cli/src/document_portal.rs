@@ -3,6 +3,7 @@
 use erp_addon_base::attachments::{StageRequest, Uploader};
 use erp_addon_documents::public::{self as share, Purpose};
 use erp_addon_sign::recipient::{self, PublicReply};
+use erp_addon_survey::public as survey;
 use erp_fields::{Error, Result, Value};
 use erp_orm::{BeginOptions, BoxFuture, Context, Orm, SUPERUSER_ID, UserId};
 use erp_server::web::{DocumentPortal, FilePortal, PortalOperation, PortalReply};
@@ -28,6 +29,7 @@ impl DocumentPortal for BusinessFiles {
             .model(match portal {
                 FilePortal::Share => "documents.document",
                 FilePortal::Sign => "sign.request",
+                FilePortal::Survey => "survey.survey",
             })
             .is_some()
     }
@@ -45,6 +47,12 @@ impl DocumentPortal for BusinessFiles {
             (FilePortal::Sign, true) => {
                 include_str!("../../../addons/sign/static/public/client.js")
             }
+            (FilePortal::Survey, false) => {
+                include_str!("../../../addons/survey/static/public/index.html")
+            }
+            (FilePortal::Survey, true) => {
+                include_str!("../../../addons/survey/static/public/client.js")
+            }
         }
     }
     fn call<'a>(
@@ -56,6 +64,20 @@ impl DocumentPortal for BusinessFiles {
     ) -> BoxFuture<'a, Result<PortalReply>> {
         Box::pin(async move {
             let mut lookup = orm.begin(SUPERUSER_ID).await?;
+            if portal == FilePortal::Survey {
+                let PortalOperation::Message(message) = operation else {
+                    return Err(unavailable());
+                };
+                let action = serde_json::from_value(message)
+                    .map_err(|_| Error::validation("Invalid survey action."))?;
+                let (sender, company) = survey::issuer(&mut lookup, token, &action).await?;
+                lookup.commit().await?;
+                drop(lookup);
+                let mut tx = orm.begin_opts(issuer(sender, company)?).await?;
+                let reply = survey::execute(&mut tx, token, action).await?;
+                tx.commit().await?;
+                return Ok(PortalReply::Json(reply));
+            }
             if portal == FilePortal::Sign {
                 let PortalOperation::Message(message) = operation else {
                     return Err(unavailable());

@@ -40,6 +40,11 @@ try {
   }
   phase = "open preferences";
   await preferences();
+  phase = "server and example";
+  await account.getByRole("button", { name: "Copy server URL" }).click();
+  assert.ok(await page.evaluate(() => window.checkCopied(location.origin + "/erp/mcp")));
+  await account.getByRole("button", { name: "Copy configuration" }).click();
+  assert.ok(await account.locator(".mcp-panel pre").evaluate(node => window.checkCopied(node.textContent) && node.textContent.includes("<MCP_TOKEN>")));
   const name = "Browser acceptance " + randomUUID().slice(0, 8);
   await account.getByRole("button", { name: "New MCP connection" }).click();
   phase = "connection name";
@@ -62,6 +67,9 @@ try {
   await account.getByRole("button", { name: "Copy token" }).click();
   assert.ok(await once.evaluate(node => window.checkCopied(node.value)));
   let bearer = await once.inputValue();
+  phase = "check token";
+  await account.getByRole("button", { name: "Check connection" }).click();
+  await account.getByText("Connection verified. No business records changed.", { exact: true }).waitFor();
   const ping = async () => {
     const r = await fetch(origin + "/erp/mcp", { method: "POST", headers: {
       Authorization: "Bearer " + bearer, "Content-Type": "application/json" },
@@ -76,6 +84,8 @@ try {
   await preferences();
   await account.getByRole("button", { name: "Revoke " + name, exact:true }).waitFor();
   assert.equal(await once.count(),0);
+  await account.locator(".mcp-list li").filter({ hasText: name }).getByText(/Recent activity/).click();
+  await account.locator(".mcp-list").getByText(/ping/).first().waitFor();
   assert.ok(await account.evaluate((node, token) => !node.textContent.includes(token) && ![...node.querySelectorAll("input")].some(i => i.value === token), bearer));
   phase = "revoke";
   await account.getByRole("button", { name: "Revoke " + name, exact:true }).click();

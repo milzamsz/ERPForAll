@@ -125,6 +125,12 @@ impl Catalog {
     pub(crate) fn seal(&mut self) {
         self.sealed = true;
     }
+    pub(crate) fn has_offers(&self) -> bool {
+        !self.offers.is_empty()
+    }
+    pub(crate) fn offered(&self, name: &str) -> bool {
+        self.offers.contains_key(name)
+    }
     fn read_only(&self, name: &str) -> Result<bool> {
         self.offers.get(name).copied().ok_or_else(unavailable)
     }
@@ -232,30 +238,37 @@ impl Slots {
         }
         // The slot, rather than the provider's call ID or arguments, is the stable identity.
         // Changing a planned mutation during regeneration must collide with its original step.
+        let slot = u32::try_from(self.slots.len())
+            .map_err(spec_error)?
+            .to_be_bytes();
+        let key = Self::derive(b"erpforall.ai.operation.v1", request, &slot)?;
+        self.slots.insert(identity, key.clone());
+        Ok(key)
+    }
+
+    /// A turn can contain several forms. Edits cannot mint a second key for the same step.
+    pub(crate) fn form(request: Uuid, target: &str) -> Result<IdempotencyKey> {
+        Self::derive(b"erpforall.ai.form.v1", request, target.as_bytes())
+    }
+
+    fn derive(domain: &[u8], request: Uuid, slot: &[u8]) -> Result<IdempotencyKey> {
         let mut hash = Sha256::new();
-        hash.update(b"erpforall.ai.operation.v1");
+        hash.update(domain);
         hash.update(request.as_bytes());
-        hash.update(
-            u32::try_from(self.slots.len())
-                .map_err(spec_error)?
-                .to_be_bytes(),
-        );
+        hash.update(slot);
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&hash.finalize()[..16]);
         bytes[6] = (bytes[6] & 0x0f) | 0x80;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        let key =
-            IdempotencyKey::parse(&Uuid::from_bytes(bytes).to_string()).map_err(spec_error)?;
-        self.slots.insert(identity, key.clone());
-        Ok(key)
+        IdempotencyKey::parse(&Uuid::from_bytes(bytes).to_string()).map_err(spec_error)
     }
 }
 
-struct Arguments {
-    bytes: Vec<u8>,
-    ids: Vec<i64>,
+pub(crate) struct Arguments {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) ids: Vec<i64>,
 }
-fn arguments(text: &str) -> Result<Arguments> {
+pub(crate) fn arguments(text: &str) -> Result<Arguments> {
     if text.len() > 16384 {
         return Err(invalid());
     }
@@ -300,6 +313,7 @@ struct SessionCredential {
     target: String,
     alias: Option<(String, i32)>,
     write: bool,
+    form: bool,
     authority: Option<meter::Authority>,
     auth: Arc<Auth>,
     secret: Arc<SessionSecret>,
@@ -343,6 +357,9 @@ impl RpcCredential for SessionCredential {
                 self.write,
             )
             .await?;
+            if self.form {
+                operation::require_form(&mut tx, self.alias.is_some()).await?;
+            }
             Ok(tx)
         })
     }
@@ -381,19 +398,21 @@ impl AttemptHook for Claim {
 // consolidated sales even when the optional per-company breakdown exceeds the tool limit.
 fn action_result(name: &str, body: &[u8]) -> Result<Option<Json>> {
     const MAX_BYTES: usize = 16_384;
-    use crate::assistant_turn::category_revenue;
+    use crate::assistant_turn::{category_revenue, erx};
     let oversized = body.len() > MAX_BYTES;
     if oversized
         && !matches!(
             name,
-            company_scope::CONSOLIDATED_SALES | category_revenue::ACTION
+            company_scope::CONSOLIDATED_SALES | category_revenue::ACTION | erx::QUEUE
         )
     {
         return Ok(None);
     }
     let mut value: Json =
         serde_json::from_slice(body).map_err(|_| Error::invariant("Invalid ERP action result."))?;
-    if oversized && name == category_revenue::ACTION {
+    if oversized && name == erx::QUEUE {
+        erx::compact(&mut value, MAX_BYTES)?;
+    } else if oversized && name == category_revenue::ACTION {
         category_revenue::compact_result(&mut value, MAX_BYTES)?;
     } else if oversized {
         let report = value
@@ -441,12 +460,13 @@ impl Business<'_> {
             .await
             .map(|s| s.tx)
     }
-    async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         name: &str,
         args: &Arguments,
         key: Option<IdempotencyKey>,
         alias: Option<(&str, i32)>,
+        form: bool,
     ) -> Result<Json> {
         let (model, method) = name.rsplit_once('.').ok_or_else(invalid)?;
         let mut tx = self.begin().await?;
@@ -463,12 +483,13 @@ impl Business<'_> {
             target: name.to_owned(),
             alias: alias.map(|(k, v)| (k.to_owned(), v)),
             write: key.is_some(),
+            form,
             authority: self.authority.cloned(),
             auth: self.auth.clone(),
             secret: self.secret.clone(),
             company: self.company,
         }));
-        if let Some(key) = key {
+        if let Some(key) = key.clone() {
             rpc = rpc.idempotency_key(key).attempt_hook(Arc::new(Claim));
         }
         let reply = self.service.call(rpc).await;
@@ -476,6 +497,15 @@ impl Business<'_> {
         match (reply.status(), reply.approval_request_id()) {
             (200, _) => {
                 receipt["status"] = json!("completed");
+                if let Some(key) = key.as_ref() {
+                    let mut tx = self.begin().await?;
+                    let visible = operation::executed(&mut tx, key.as_str()).await?;
+                    tx.rollback().await?;
+                    // A form can receive only currently readable native record links.
+                    if form || visible["status"] != "completed" {
+                        return Ok(visible);
+                    }
+                }
                 if let Some(result) = action_result(name, reply.body())? {
                     receipt["result"] = result;
                 } else {
@@ -532,7 +562,9 @@ impl Business<'_> {
         } else {
             None
         };
-        let receipt = self.dispatch(&plan.name, &plan.args, key, alias).await?;
+        let receipt = self
+            .dispatch(&plan.name, &plan.args, key, alias, false)
+            .await?;
         let model = plan.name.rsplit_once('.').ok_or_else(invalid)?.0;
         let result = labelled(call, Some(model), plan.args.ids, receipt.clone())?;
         Ok((result, public_receipt(receipt)))
@@ -557,6 +589,7 @@ impl Business<'_> {
             &arguments(&args)?,
             Some(IdempotencyKey::parse(&key).map_err(spec_error)?),
             alias.as_ref().map(|(k, v)| (k.as_str(), *v)),
+            false,
         )
         .await
         .map(public_receipt)
@@ -564,8 +597,8 @@ impl Business<'_> {
 }
 
 pub(crate) struct Action {
-    name: String,
-    args: Arguments,
+    pub(crate) name: String,
+    pub(crate) args: Arguments,
     pub read_only: bool,
 }
 impl Action {

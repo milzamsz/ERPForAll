@@ -264,11 +264,16 @@ async fn process_book(
 ) -> Result<()> {
     let u = Unit::new(m.company, m.product, site, &p)?;
     if !tx.query("SELECT 1 FROM stock_cost_distribution WHERE move_line_id=$1 AND serial_id IS NOT DISTINCT FROM $2 AND book_id=$3 LIMIT 1",&[&m.line,&m.serial,&p.book_id]).await?.is_empty(){return Ok(());}
+    let method = costing::Method::parse(&p.method)?;
+    if inbound && method == costing::Method::Specific && m.lot.is_none() {
+        return Err(Error::validation(
+            "Specific identification requires a lot or serial number. Enable tracking and identify the received stock.",
+        ));
+    }
     crate::adjustment::check_open_period(tx, m.company, p.book_id, m.product, u.site, m.date)
         .await?;
     let (cur, inc) = currency(tx, m.company).await?;
     let balance = u.balance(tx, m.date, &p.method).await?;
-    let method = costing::Method::parse(&p.method)?;
     let mut po_line = None;
     let mut foreign = None;
     let mut std = None;

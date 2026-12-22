@@ -900,7 +900,10 @@ impl AccountJournal {
                 .filter(|j| j.company == company)
                 .cloned()
                 .collect();
-            let figures = figures(tx, &env, &partition, day.date, settings).await?;
+            let figures = erp_addon_base::report_storage::read(&env, tx, async |tx| {
+                figures(tx, &env, &partition, day.date, settings).await
+            })
+            .await?;
             for (i, journal) in journals
                 .iter()
                 .enumerate()

@@ -519,6 +519,20 @@ pub async fn issue(
     let id = ApiKeyId::new(column(row, 0)?).map_err(|error| {
         Error::programming("a later release insert returned an invalid key id").with_source(error)
     })?;
+    if request.scope == KeyScope::Mcp && caller == request.subject {
+        let companies = env
+            .principal()
+            .resolution()
+            .all_companies()
+            .iter()
+            .map(|id| id.get())
+            .collect::<Vec<_>>();
+        tx.execute(
+            "UPDATE res_users_apikeys SET mcp_companies=$2 WHERE id=$1",
+            &[&id.get(), &companies],
+        )
+        .await?;
+    }
     let owner = user_id(row, 1)?;
     let created_by = user_id(row, 2)?;
     let kind: String = column(row, 3)?;
@@ -625,7 +639,7 @@ fn expiry_limit(now: DateTime, maximum: Option<f64>) -> Result<(f64, i64)> {
 }
 
 /// The latest allowed expiry, cut to a whole second.
-fn policy_maximum(now: DateTime, maximum: Option<f64>) -> Result<DateTime> {
+pub(super) fn policy_maximum(now: DateTime, maximum: Option<f64>) -> Result<DateTime> {
     let (_, limit) = expiry_limit(now, maximum)?;
     Ok(DateTime::from_micros(
         limit - limit.rem_euclid(MICROS_PER_SECOND),

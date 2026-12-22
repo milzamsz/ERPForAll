@@ -340,12 +340,13 @@ async fn crashed_ready0_template_is_rebuilt_and_unreadable_comment_is_refused() 
         .query_one("SELECT pg_advisory_lock($1)", &[&tpl.lock_key()])
         .await
         .unwrap();
+    // Check selection without sweeping databases used by concurrent tests.
     let skipped_report = sweep(
         &url,
         &SweepOptions {
-            max_age: Duration::ZERO,
+            max_age: Duration::MAX,
             run_id: Some(run_id.clone()),
-            dry_run: false,
+            dry_run: true,
         },
     )
     .await

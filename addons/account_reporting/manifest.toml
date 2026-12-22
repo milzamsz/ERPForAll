@@ -4,7 +4,7 @@ summary = "Review financial statements, trial balance, journals and account move
 category = "Accounting"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.23.1"
+version = "1.25.0"
 required_migrations = [
     "migrations/1.18/pre-preserve_primary_report_labels.sql",
     "migrations/1.18/post-label_primary_assignment_report.sql",

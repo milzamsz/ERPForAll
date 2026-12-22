@@ -1,7 +1,12 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "./conversation-i18n.js";
+import { actionError, fieldLabel, modelLabel, readable, translator } from "./surface-i18n.js";
 import type { ScreenAction } from "@erpforall/client";
 import { conversationHistory, locateSubmission, type RpcLike } from "./session-contract.js";
 import { operations, type Operation } from "./operations.js";
+import { catalogId, surfaceComponentKeys, version } from "./surface/catalog.js";
+import { object, readPanel } from "./surface-data.js";
+import { isSurface, surfaceAnswer, type SurfaceAnswer } from "./surface-wire.js";
 
 type Choice = Pick<ScreenAction, "id" | "token">;
 export interface AssistantMessage {
@@ -38,19 +43,20 @@ export interface AssistantSession {
 }
 
 interface DockState { mode: "closed" | "expanded" | "minimized"; draft: string; scroll: number }
-interface HistoryPolicy { savedSessions?: boolean; turns: number; bytes: number; messageBytes: number }
+interface HistoryPolicy { uiCatalog?: string; savedSessions?: boolean; turns: number; bytes: number; messageBytes: number }
 interface Options { userId?: number; request?: typeof fetch; history: HistoryPolicy }
 const encoder = new TextEncoder();
 
 export function readHistoryPolicy(raw: unknown): HistoryPolicy {
-  if (!record(raw)) throw new Error("Could not load the assistant history limits.");
+  if (!record(raw)) throw new Error(t("Could not load the assistant history limits."));
   function bound(value: unknown, min: number, max: number): number {
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-      throw new Error("Invalid assistant history limit.");
+      throw new Error(t("Invalid assistant history limit."));
     }
     return value;
   }
   return {
+    ...(raw["ui_catalog"] === catalogId && {uiCatalog:catalogId}),
     ...(raw["saved_sessions"] === true && { savedSessions: true }),
     turns: bound(raw["turns"], 1, 200),
     bytes: bound(raw["bytes"], 4096, 2097152),
@@ -71,6 +77,47 @@ function dockState(value: unknown): value is DockState {
     && typeof value["scroll"] === "number" && Number.isFinite(value["scroll"]) && value["scroll"] >= 0;
 }
 
+type Revision = {replaces: string; canvas: SurfaceAnswer};
+
+// Only authenticated history carries revalidated query plans. Fetch fresh groups through the
+// same scoped read path as Saved Insights. Never restore a proposal, form, prefill or snapshot.
+async function reopenDashboard(saved: Record<string, unknown>, rpc: RpcLike, company: number,
+  signal: AbortSignal, revision?: Revision) {
+  const id = saved["surfaceId"], lang = saved["lang"], plans = saved["panels"], nodes = saved["components"];
+  const caption = saved["title"];
+  if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id) || (lang !== "id_ID" && lang !== "en_US") ||
+      (caption !== undefined && (typeof caption !== "string" || !caption.trim() || encoder.encode(caption).length > 160)) ||
+      !Array.isArray(plans) || !plans.length || plans.length > 8 || !Array.isArray(nodes) || nodes.length > 64) {
+    throw new Error("Invalid dashboard history.");
+  }
+  const translate = translator(lang);
+  const components = nodes.map(rawNode => {
+    const node = object(rawNode);
+    const kind = String(node["component"]);
+    if (kind === "ActionForm" || kind === "Artifact" || (caption === undefined && ["Text", "Alert", "Badge"].includes(kind))) {
+      throw new Error("Expected a read-only dashboard.");
+    }
+    // Only legacy receipts lack the original title, filter captions and page labels.
+    if (caption !== undefined) return node;
+    if (node["component"] === "Filter") return {...node, label:fieldLabel(readable(String(node["field"])), translate)};
+    if (Array.isArray(node["labels"])) {
+      return {...node, labels:node["labels"].map((kind, i) =>
+        ["Table", "Chart"].includes(kind) ? fieldLabel(kind, translate) : String(i + 1))};
+    }
+    return node;
+  });
+  const text = translate("Your interactive view is ready.");
+  if (revision?.replaces === id) return {canvas:revision.canvas, text};
+  const panels = await Promise.all(plans.map(plan => readPanel(rpc, plan, company, signal)));
+  signal.throwIfAborted();
+  const title = caption ?? translate("Dashboard") + " · " + modelLabel(panels[0]!.definition.model, translate);
+  const canvas = surfaceAnswer({version, createSurface: {
+    catalogId, surfaceId:id, sendDataModel:false, components,
+    dataModel:{title, lang, panels:panels.map(p => p.definition), data:panels.map(p => p.data), prefill:{}, artifacts:[]},
+  }}, id, undefined, caption === undefined ? null : saved["view"]);
+  return {canvas, text};
+}
+
 /** One live HTTP turn per authenticated shell and company, shared by its dock and workspace. */
 export function assistantSession(rpcKey: object, company: number, token: string, options: Options): AssistantSession {
   const cache = sessions.get(rpcKey) ?? new Map<string, AssistantSession>();
@@ -80,7 +127,8 @@ export function assistantSession(rpcKey: object, company: number, token: string,
   if (previous) return previous;
   const prefix = Number.isSafeInteger(options.userId) && Number(options.userId) > 0 ? "erp.session.ai." + id + "." : null;
   const policy = options.history;
-  let warning = "";
+  const draftWarning = () => t("Shorten this draft to keep it after a page reload.");
+  let warning: (() => string) | undefined;
   let ended = false;
   function read(suffix: string): unknown {
     if (!prefix) return null;
@@ -89,19 +137,19 @@ export function assistantSession(rpcKey: object, company: number, token: string,
       if (value === null) return null;
       // A prior release or a lowered setting may have left a larger tab value.
       if (value.length > 2097152) {
-        warning = "The previous assistant history exceeds the browser storage limit.";
+        warning = () => t("The previous assistant history exceeds the browser storage limit.");
         return null;
       }
       return JSON.parse(value);
     } catch {
-      warning = "This tab could not restore its previous chat.";
+      warning = () => t("This tab could not restore its previous chat.");
       return null;
     }
   }
   function save(suffix: string, value: unknown): void {
     if (!prefix || ended) return;
     try { window.sessionStorage.setItem(prefix + suffix, JSON.stringify(value)); }
-    catch { warning = "This browser cannot save the chat for a page reload."; }
+    catch { warning = () => t("This browser cannot save the chat for a page reload."); }
   }
 
   const savedId = read("conversation");
@@ -115,8 +163,8 @@ export function assistantSession(rpcKey: object, company: number, token: string,
   let entries: AssistantMessage[] = [];
   if (Array.isArray(rawMessages) && rawMessages.every(message)) {
     entries = rawMessages.map(item => item.state === "pending"
-      ? { role: "assistant", state: "error", text: "This tab reloaded before the reply arrived. The provider may have processed the question." } : item);
-  } else if (rawMessages !== null) { warning = "This tab could not restore its previous chat."; }
+      ? { role: "assistant", state: "error", text: t("This tab reloaded before the reply arrived. The provider may have processed the question.") } : item);
+  } else if (rawMessages !== null) { warning = () => t("This tab could not restore its previous chat."); }
   const rawDock = read("dock");
   let dock = dockState(rawDock) ? rawDock : emptyDock();
   const subscribers = new Set<() => void>();
@@ -196,29 +244,53 @@ export function assistantSession(rpcKey: object, company: number, token: string,
       if (pending || loading || ended) return;
       submission = retryText = undefined; save("submission", null);
       requestedCanvas = undefined; conversationId = undefined; save("conversation", null);
-      trimmed = false; save("truncated", false); warning = ""; entries = [];
+      trimmed = false; save("truncated", false); warning = undefined; entries = [];
       session.updateDock({draft:""}); publish();
     },
     async resume(id) {
-      if (pending || loading || ended) throw new Error("Wait for the current request to finish.");
-      if (!rpc || !Number.isSafeInteger(id) || id <= 0) throw new Error("Saved conversation unavailable.");
-      loading = true; publish();
+      if (pending || loading || ended) throw new Error(t("Wait for the current request to finish."));
+      if (!rpc || !Number.isSafeInteger(id) || id <= 0) throw new Error(t("Saved conversation unavailable."));
+      // Reopening the active conversation must discard earlier results even if access now fails.
+      if (conversationId === id) { entries = []; requestedCanvas = undefined; }
+      const controller = new AbortController();
+      pending = controller; loading = true; publish();
       try {
         const rows = await conversationHistory(rpc,id,company);
-        const restored = rows.map((row): AssistantMessage => {
+        const restored: AssistantMessage[] = [];
+        // Revisions share one answer in chat and Canvas. Start at the newest so we only
+        // query the current version, never matching dashboards by their display name.
+        let revision: Revision | undefined;
+        for (const row of rows.toReversed()) {
+          if (ended) return;
           if (!record(row) || (row["role"] !== "user" && row["role"] !== "assistant") || typeof row["text"] !== "string")
-            throw new Error("Invalid saved message.");
-          return {role:row["role"],text:row["text"],state:"ready", ...(row["operations"] !== undefined && {operations:operations(row["operations"])})};
-        });
+            throw new Error(t("Invalid saved message."));
+          if (row["role"] === "assistant" && row["dashboard"] !== undefined && row["operations"] === undefined &&
+              policy.savedSessions && policy.uiCatalog === catalogId) {
+            try {
+              const dashboard = object(row["dashboard"]);
+              const report = await reopenDashboard(dashboard, rpc, company, controller.signal, revision);
+              revision = dashboard["revise"] === true && typeof dashboard["replaces"] === "string"
+                ? {replaces:dashboard["replaces"], canvas:report.canvas} : undefined;
+              restored.push({role:"assistant", state:"ready", ...report});
+            } catch {
+              if (ended) return;
+              revision = undefined;
+              restored.push({role:"assistant", state:"error", text:t("This interactive view is unavailable. Ask for a fresh view or a text summary.")});
+            }
+          } else {
+            restored.push({role:row["role"], text:row["text"], state:"ready", ...(row["operations"] !== undefined && {operations:operations(row["operations"])})});
+          }
+        }
         if (!ended) {
           const switching = conversationId !== id;
-          entries = restored; conversationId = id; save("conversation",id); warning = "";
+          requestedCanvas = undefined;
+          entries = restored.reverse(); conversationId = id; save("conversation",id); warning = undefined;
           trimmed = false; save("truncated",false); if (switching) session.updateDock({draft:""});
         }
-      } finally { loading = false; if (!ended) publish(); }
+      } finally { pending = undefined; loading = false; if (!ended) publish(); }
     },
     async resumeOperation(approval) {
-      if (ended) throw new Error("This session has ended.");
+      if (ended) throw new Error(t("This session has ended."));
       const active = conversationId;
       const response = await (options.request ?? globalThis.fetch)("/erp/ai/assistant/resume", {
         method:"POST", credentials:"same-origin", redirect:"error", cache:"no-store",
@@ -226,8 +298,10 @@ export function assistantSession(rpcKey: object, company: number, token: string,
         body:JSON.stringify({company_id:company,approval_request_id:approval}),
       });
       const value:unknown = response.headers.get("content-type")?.includes("application/json") ? await response.json() : null;
-      if (!response.ok) throw new Error(record(value) && typeof value["message"] === "string" ? value["message"] : "Could not check approval.");
-      const updated = { ...operations([value])[0]!, approval_request_id: approval };
+      if (!response.ok) throw new Error(record(value) && typeof value["message"] === "string" ? value["message"] : t("Could not check approval."));
+      const updated = operations([value])[0]!;
+      // The RPC may have opened a different document review, with its own record and policy.
+      if (updated.status === "awaiting_approval") updated.approval_request_id ??= approval;
       if (!ended && active === conversationId) {
         entries = entries.map(message => message.operations?.some(item => item.approval_request_id === approval)
           ? {...message, operations:message.operations.map(item => item.approval_request_id === approval ? updated : item)}
@@ -237,9 +311,9 @@ export function assistantSession(rpcKey: object, company: number, token: string,
       return updated;
     },
     get persistenceWarning() {
-      if (warning) return warning;
-      if (currentExchangeTooLarge) return "This exchange is too large to restore after a reload.";
-      return trimmed ? "This tab keeps only the most recent exchanges." : "";
+      if (warning) return warning();
+      if (currentExchangeTooLarge) return t("This exchange is too large to restore after a reload.");
+      return trimmed ? t("This tab keeps only the most recent exchanges.") : "";
     },
     subscribe(changed) { subscribers.add(changed); return () => { subscribers.delete(changed); }; },
     subscribeDraft(changed) {
@@ -253,10 +327,10 @@ export function assistantSession(rpcKey: object, company: number, token: string,
       dock = { ...dock, ...patch };
       if (dock.draft.length > policy.messageBytes || encoder.encode(dock.draft).length > policy.messageBytes) {
         save("dock", { ...dock, draft: "" });
-        warning = "Shorten this draft to keep it after a page reload.";
+        warning = draftWarning;
       } else {
         save("dock", dock);
-        if (warning === "Shorten this draft to keep it after a page reload.") warning = "";
+        if (warning === draftWarning) warning = undefined;
       }
       if (draftChanged) for (const notify of draftSubscribers) notify(dock.draft);
     },
@@ -279,11 +353,12 @@ export function assistantSession(rpcKey: object, company: number, token: string,
         }
         history.push({ role: item.role, text: item.text });
       }
-      entries.push({ role: "user", text: prompt, state: "ready" }, { role: "assistant", text: "Waiting for reply…", state: "pending" });
+      entries.push({ role: "user", text: prompt, state: "ready" }, { role: "assistant", text: t("Waiting for reply…"), state: "pending" });
       publish();
       let reply: AssistantMessage;
       const text = providerText ?? prompt;
       const durable = Boolean(policy.savedSessions && options.userId);
+      const interactive = durable && policy.uiCatalog === catalogId;
       const offered = durable ? choices ?? [] : [];
       let requestId = (conversationId || ((policy.savedSessions || !history.length) && options.userId)) ? crypto.randomUUID().toString() : undefined;
       if (durable && requestId) {
@@ -297,6 +372,7 @@ export function assistantSession(rpcKey: object, company: number, token: string,
           method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store",
           headers: { "Content-Type": "application/json", "X-CSRF-Token": token },
           body: JSON.stringify({ message: text, company_id: company,
+            ...(interactive && {ui_catalog:catalogId, ui_components:surfaceComponentKeys()}),
             ...(offered.length && { screen_actions: offered.map(choice => choice.id) }),
             ...(conversationId ? {session_id:conversationId} : {history:policy.savedSessions ? [] : history}),
             ...(requestId && {request_id:requestId}) }), signal: pending.signal,
@@ -304,28 +380,40 @@ export function assistantSession(rpcKey: object, company: number, token: string,
         const data: unknown = response.headers.get("content-type")?.includes("application/json") ? await response.json() : null;
         if (!response.ok) {
           const reason = record(data) && typeof data["message"] === "string" ? data["message"].replace(/^erp\.ai\.[a-z_]+:\s*/, "").trim() : "";
-          throw new Error(reason ? reason[0]!.toUpperCase() + reason.slice(1) : "The assistant could not return a reply.");
+          throw new Error(reason ? actionError(reason[0]!.toUpperCase() + reason.slice(1)) : t("The assistant could not return a reply."));
         }
-        if (!record(data) || typeof data["text"] !== "string" || !data["text"].trim()) throw new Error("The provider returned an empty or invalid reply.");
+        if (!record(data) || typeof data["text"] !== "string" || !data["text"].trim()) throw new Error(t("The provider returned an empty or invalid reply."));
         const proposal = offered.find(choice => choice.id === data["screen_action"]);
-        if (data["screen_action"] !== undefined && !proposal) throw new Error("Unavailable screen action.");
+        if (data["screen_action"] !== undefined && !proposal) throw new Error(t("Unavailable screen action."));
         const canvases = data["canvases"];
         if (canvases !== undefined && (!Array.isArray(canvases) || !canvases.length || canvases.length > 12 ||
             !canvases.every(value => record(value) && typeof value["canvas_type"] === "string"))) {
-          throw new Error("Invalid Canvas outputs.");
+          throw new Error(t("Invalid Canvas outputs."));
         }
         if (data["session_id"] !== undefined) {
           const id = data["session_id"];
           if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || (conversationId && conversationId !== id))
-            throw new Error("Invalid conversation receipt.");
+            throw new Error(t("Invalid conversation receipt."));
           if (!ended) { conversationId = id; save("conversation",id); }
         }
         if (durable && !ended) { submission = retryText = undefined; save("submission", null); }
-        reply = { role: "assistant", text: data["text"], state: "ready", ...(proposal && { proposal }), ...(Array.isArray(canvases) ? {canvases} : {canvas:data["canvas"]}),
+        let canvas = data["canvas"], answer = data["text"];
+        if (data["ui"] !== undefined) {
+          try {
+            if (!interactive || !requestId || !data["session_id"] || canvases || canvas || typeof data["ui_revise"] !== "boolean") {
+              throw new Error("Unexpected assistant surface.");
+            }
+            const previous = data["ui_revise"] ? entries.findLast(item => isSurface(item.canvas) && item.canvas.revisable)?.canvas : undefined;
+            canvas = surfaceAnswer(data["ui"], requestId, isSurface(previous) ? previous : undefined);
+          } catch {
+            answer += "\n\n" + t("This interactive view is unavailable. Ask for a fresh view or a text summary.");
+          }
+        }
+        reply = { role: "assistant", text: answer, state: "ready", ...(proposal && { proposal }), ...(Array.isArray(canvases) ? {canvases} : {canvas}),
           ...(data["operations"] !== undefined && {operations:operations(data["operations"])}) };
       } catch (error) {
-        reply = { role: "assistant", state: "error", text: error instanceof TypeError ? "Connection lost. The provider may already have processed this question."
-          : error instanceof Error ? error.message : "The assistant could not return a reply." };
+        reply = { role: "assistant", state: "error", text: error instanceof TypeError ? t("Connection lost. The provider may already have processed this question.")
+          : error instanceof Error ? error.message : t("The assistant could not return a reply.") };
       } finally { pending = undefined; }
       if (!ended) { entries[entries.length - 1] = reply; publish(); }
     },
@@ -344,16 +432,16 @@ export function assistantSession(rpcKey: object, company: number, token: string,
         await session.resume(id);
         submission = retryText = undefined; save("submission", null);
       } else {
-        warning = "No saved receipt was found for the interrupted request. Check History before repeating it.";
+        warning = () => t("No saved receipt was found for the interrupted request. Check History before repeating it.");
         publish();
       }
     };
     void restore().catch(() => {
-      if (!ended) { warning = "This conversation could not be restored. Open History to retry."; publish(); }
+      if (!ended) { warning = () => t("This conversation could not be restored. Open History to retry."); publish(); }
     });
   }
   window.addEventListener("erp:session-ended", () => {
-    ended = true; workspaces.length = 0; requestedCanvas = undefined; pending?.abort(); pending = undefined; entries = []; dock = emptyDock();
+    ended = true; conversationId = undefined; workspaces.length = 0; requestedCanvas = undefined; pending?.abort(); pending = undefined; entries = []; dock = emptyDock();
     cache.delete(id);
     for (const notify of draftSubscribers) notify("");
     draftSubscribers.clear();

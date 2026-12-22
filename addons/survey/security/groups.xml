@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp noupdate="1">
+  <record id="privilege_survey" model="res.groups.privilege">
+    <field name="name">Surveys</field>
+    <field name="description">Manage questionnaires, issue invitations and read responses.</field>
+    <field name="placeholder">No access</field>
+  </record>
+  <record id="group_survey_manager" model="res.groups">
+    <field name="name">Survey Manager</field>
+    <field name="privilege_id" ref="privilege_survey"/>
+    <field name="implied_ids" eval="[Command.link(ref('base.group_user'))]"/>
+    <field name="implied_by_ids" eval="[Command.link(ref('base.group_system'))]"/>
+  </record>
+</erp>

@@ -280,6 +280,133 @@ async fn converted(
 }
 
 #[tokio::test]
+async fn partial_entry_edits_keep_the_opposite_side_and_selected_currency() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx).await;
+    // Explicit foreign amounts differ from the spot conversion (375 EUR).
+    let draft = moves(&tx, b.company)
+        .create(
+            &mut tx,
+            vec![entry(
+                &b,
+                day(2026, 6, 15),
+                vec![
+                    line(
+                        b.bank,
+                        b.eur,
+                        &[("entry_debit", "125"), ("amount_currency", "380")],
+                    ),
+                    line(
+                        b.income,
+                        b.eur,
+                        &[("entry_credit", "125"), ("amount_currency", "-380")],
+                    ),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    let lines = lines_of(&draft, &mut tx).await;
+    // The inline editor has not sent the foreign amount yet. The header
+    // preview must use the surviving debit from the stored line.
+    fn map<const N: usize>(entries: [(&str, Value); N]) -> Value {
+        Value::Map(std::sync::Arc::new(erp_sdk::ValueMap::from_iter(
+            entries.map(|(key, value)| (key.to_owned(), value)),
+        )))
+    }
+    let partial = |i: usize, side: &str| {
+        Value::list([
+            Value::Int(1),
+            Value::Int(lines[i].ids()[0]),
+            map([
+                (side, Value::Int(0)),
+                ("amount_currency", Value::Decimal(Decimal::ZERO)),
+            ]),
+        ])
+    };
+    let result = draft
+        .web_call(
+            &mut tx,
+            "onchange",
+            &map([
+                (
+                    "values",
+                    map([
+                        ("move_type", Value::str("entry")),
+                        ("state", Value::str("draft")),
+                        ("company_id", Value::Int(b.company)),
+                        ("currency_id", Value::Int(b.usd)),
+                        ("journal_id", Value::Int(b.journal)),
+                        ("amount_total", Value::Decimal(Decimal::ZERO)),
+                        (
+                            "line_ids",
+                            Value::list([partial(0, "entry_credit"), partial(1, "entry_debit")]),
+                        ),
+                    ]),
+                ),
+                ("field_names", Value::list([Value::str("line_ids")])),
+                ("fields_spec", map([("amount_total", map([]))])),
+            ]),
+        )
+        .await
+        .unwrap();
+    let changes = result.dict().unwrap().get("value").unwrap();
+    assert_eq!(
+        changes.dict().unwrap().get("amount_total").unwrap(),
+        Value::Decimal(num("125"))
+    );
+
+    let update = |i: usize, field: &'static str, value: &str| {
+        Command::update(
+            rid(lines[i].ids()[0]),
+            RawVals::new()
+                .set_cell("currency_id", Cell::Id(b.eur))
+                .set_cell(field, amount(value)),
+        )
+    };
+    for (commands, balance, foreign) in [
+        (
+            [
+                update(0, "entry_credit", "0"),
+                update(1, "entry_debit", "0"),
+            ],
+            "125",
+            "380",
+        ),
+        (
+            [
+                update(0, "entry_debit", "140"),
+                update(1, "entry_credit", "140"),
+            ],
+            "140",
+            "420",
+        ),
+    ] {
+        try_write(
+            &draft,
+            &mut tx,
+            RawVals::new().set_commands("line_ids", commands),
+        )
+        .await
+        .unwrap();
+        for (item, sign) in lines.iter().zip([num("1"), num("-1")]) {
+            assert_eq!(
+                item.cell(&mut tx, "currency_id").await.unwrap(),
+                Cell::Id(b.eur)
+            );
+            assert_eq!(decimal(item, &mut tx, "balance").await, sign * num(balance));
+            assert_eq!(
+                decimal(item, &mut tx, "amount_currency").await,
+                sign * num(foreign)
+            );
+        }
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_balance_is_derived_from_the_amount_in_currency() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();

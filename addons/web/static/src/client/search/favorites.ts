@@ -29,7 +29,7 @@ export function decodeFavorite(raw: unknown): FavoriteItem {
     return { ...base, domain: [], groupBy: [], sort: [], problem };
   }
   if (!Array.isArray(raw["domain"])) return invalid("favorite domain");
-  return { ...base, domain: structuredClone(raw["domain"]), groupBy: strings(raw["group_by"], "favorite grouping"), sort: strings(raw["sort"], "favorite sort") };
+  return { ...base, ...(raw["columns"] !== undefined && { columns: strings(raw["columns"], "favorite columns") }), domain: structuredClone(raw["domain"]), groupBy: strings(raw["group_by"], "favorite grouping"), sort: strings(raw["sort"], "favorite sort") };
 }
 
 /** The favorites of `model`'s list under the window action `actionId`, kept in `ir.filters`. */
@@ -41,6 +41,7 @@ export function favoriteStore(rpc: FavoriteRpc, model: string, actionId: number,
       return rows.map(decodeFavorite);
     },
     save: async draft => decodeFavorite(await rpc.call("ir.filters", "create_or_replace", {
+      ...(draft.columns && { columns: draft.columns, sort: draft.sort }),
       name: draft.name, model, action_id: actionId, domain: draft.domain, group_by: draft.groupBy, is_default: draft.isDefault, shared: draft.isShared, context
     }, { write: true })),
     remove: async id => { await rpc.call("ir.filters", "unlink", { ids: [Number(id)], context }, { write: true }); }

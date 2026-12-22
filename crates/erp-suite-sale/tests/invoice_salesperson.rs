@@ -16,6 +16,11 @@ use erp_orm::{Command, Context, Env, Orm, RawVals, Records, SUPERUSER_ID, Transa
 use erp_sdk::Value;
 use erp_testkit::{TemplateDb, TestDb};
 
+#[path = "invoice_salesperson/credit_limits.rs"]
+mod credit_limits;
+#[path = "invoice_salesperson/credit_races.rs"]
+mod credit_races;
+
 fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
     build_system(pool, false)
 }
@@ -880,6 +885,9 @@ mod invoiced_history;
 
 #[path = "invoice_salesperson/completed_receipts.rs"]
 mod completed_receipts;
+
+#[path = "invoice_salesperson/closed_sale_history.rs"]
+mod closed_sale_history;
 #[path = "invoice_salesperson/received_purchase.rs"]
 mod received_purchase;
 
@@ -888,3 +896,6 @@ mod sales_dashboard;
 
 #[path = "invoice_salesperson/service_period.rs"]
 mod service_period;
+
+#[path = "invoice_salesperson/fulfilled_sale.rs"]
+mod fulfilled_sale;

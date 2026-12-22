@@ -138,7 +138,7 @@ test("screen shortcuts respect a draft, change on navigation and wait for explic
   const input = document.querySelector("textarea")!;
   input.value = "Draf awal";
   input.dispatchEvent(new Event("input"));
-  expect(document.querySelector(".ai-chat-topics summary")?.textContent).toBe("Persediaan");
+  expect(document.querySelector(".ai-chat-topics summary")?.textContent).toBe("Inventory");
   const report = document.createElement("div");
   report.className = "report-screen";
   report.dataset["reportPeriod"] = "2026-12-31";
@@ -151,7 +151,7 @@ test("screen shortcuts respect a draft, change on navigation and wait for explic
   expect(document.activeElement).toBe(input);
   report.dataset["reportPeriod"] = "unexpected";
   document.dispatchEvent(new Event("erp:screen-changed"));
-  expect(document.querySelector(".ai-chat-topics summary")?.textContent).toBe("Laporan");
+  expect(document.querySelector(".ai-chat-topics summary")?.textContent).toBe("Reports");
   expect(request).toHaveBeenCalledOnce();
   chat.dispose();
 });

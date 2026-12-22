@@ -130,7 +130,7 @@ The total with taxes and
     <field name="model">sale.order</field>
     <field name="priority" eval="10"/>
     <field name="arch" type="xml">
-      <list string="Quotations">
+      <list string="Quotations" edit="1">
         <dashboard>
           <count name="quotations" string="Quotations" filter="draft" color="info"/>
           <count name="sales" string="Sales Orders" filter="sales" color="success"/>
@@ -138,6 +138,7 @@ The total with taxes and
         </dashboard>
         <field name="name" string="Number"/>
         <field name="date_order" string="Creation Date"/>
+        <field name="validity_date" readonly="0"/>
         <field name="partner_id"/>
         <field name="user_id" widget="many2one_avatar"/>
         <field name="team_id"/>
@@ -155,7 +156,7 @@ The total with taxes and
     <field name="model">sale.order</field>
     <field name="priority" eval="20"/>
     <field name="arch" type="xml">
-      <list string="Sales Orders">
+      <list string="Sales Orders" edit="1">
         <dashboard>
           <count name="quotations" string="Quotations" filter="draft" color="info"/>
           <count name="sales" string="Sales Orders" filter="sales" color="success"/>
@@ -163,6 +164,7 @@ The total with taxes and
         </dashboard>
         <field name="name" string="Number"/>
         <field name="date_order" string="Order Date"/>
+        <field name="validity_date" readonly="0"/>
         <field name="partner_id"/>
         <field name="user_id" widget="many2one_avatar"/>
         <field name="team_id"/>

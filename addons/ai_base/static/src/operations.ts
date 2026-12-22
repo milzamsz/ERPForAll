@@ -1,4 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { operationStatus } from "./surface-i18n.js";
+import { t } from "./conversation-i18n.js";
 import type { AssistantSession } from "./assistant-session.js";
 
 interface RecordTarget {
@@ -60,7 +62,7 @@ export function renderOperations(host: HTMLElement, items: readonly Operation[] 
     const name = document.createElement("strong");
     name.textContent = item.name;
     const state = document.createElement("span");
-    state.textContent = item.status.replaceAll("_", " ");
+    state.textContent = operationStatus(item.status);
     label.append(name, " · ", state);
     row.append(label);
     const addButton = (name: string, fn: (button: HTMLButtonElement) => void) => {
@@ -77,12 +79,12 @@ export function renderOperations(host: HTMLElement, items: readonly Operation[] 
       }));
     }
     const target = item.result ?? (item.ids.length === 1 ? {res_model:item.model, res_id:item.ids[0]!} : undefined);
-    if (target) link("Open record", item.name, target);
+    if (target) link(t("Open record"), item.name, target);
     const approval = item.approval_request_id;
     if (approval) row.dataset["approval"] = String(approval);
+    if (approval) link(t("View approval"), t("Approval"), {res_model:"approval.request.view", res_id:approval});
     if (item.status === "awaiting_approval" && approval) {
-      link("View approval", "Approval", {res_model:"ir.approval.request", res_id:approval});
-      addButton("Check approval", async button => {
+      addButton(t("Check approval"), async button => {
         const scope = row.closest('[role="log"]');
         button.disabled = true;
         try {
@@ -91,7 +93,7 @@ export function renderOperations(host: HTMLElement, items: readonly Operation[] 
             scope.querySelector<HTMLButtonElement>('[data-approval="' + approval + '"] button')?.focus();
           }
         } catch (error) {
-          label.textContent = error instanceof Error ? error.message : "Could not check approval.";
+          label.textContent = error instanceof Error ? error.message : t("Could not check approval.");
           button.disabled = false;
         }
       });

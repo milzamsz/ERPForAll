@@ -36,6 +36,7 @@ pub struct ProviderSpec {
     /// [`Snapshot::PerRequest`] unless set.
     pub snapshot: Snapshot,
     server_search: bool,
+    pub(crate) guide: Option<&'static crate::discovery::ReportGuide>,
 }
 
 impl ProviderSpec {
@@ -46,8 +47,16 @@ impl ProviderSpec {
             version,
             snapshot: Snapshot::PerRequest,
             server_search: false,
+            guide: None,
         }
     }
+    /// Describe this provider for the Report Center and assistant.
+    #[must_use]
+    pub const fn guide(mut self, guide: &'static crate::discovery::ReportGuide) -> Self {
+        self.guide = Some(guide);
+        self
+    }
+
     /// Declare that the provider applies the resolved search to the report's result.
     /// Screens and exports can then use that result without filtering display labels a second time.
     #[must_use]

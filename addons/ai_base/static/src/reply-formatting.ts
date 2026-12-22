@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "./conversation-i18n.js";
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
 
@@ -94,7 +95,7 @@ function tableControls(scroll: HTMLElement, table: HTMLTableElement): void {
   const section = document.createElement("div"), toolbar = document.createElement("div");
   section.className = "ai-chat-data"; toolbar.className = "ai-chat-data-tools";
   const field = document.createElement("input");
-  field.type = "search"; field.placeholder = "Cari di tabel"; field.setAttribute("aria-label", "Cari di tabel");
+  field.type = "search"; field.placeholder = t("Search this table"); field.setAttribute("aria-label", t("Search this table"));
   const counter = document.createElement("span");
   counter.setAttribute("role", "status");
   const more = document.createElement("button");
@@ -109,10 +110,11 @@ function tableControls(scroll: HTMLElement, table: HTMLTableElement): void {
       if (match) matches++;
     }
     if (table.tFoot) table.tFoot.hidden = Boolean(query);
-    counter.textContent = query ? matches + " dari " + rows.length + " baris" : rows.length + " baris";
+    counter.textContent = query ? t("{matches} of {count} rows", {matches, count: rows.length}) : t("{count} rows", {count: rows.length});
     more.hidden = matches <= previewRows;
     more.setAttribute("aria-expanded", String(expanded));
-    more.textContent = expanded ? "Tampilkan lebih sedikit" : "Tampilkan " + (matches - previewRows) + " baris lagi";
+    const count = matches - previewRows;
+    more.textContent = expanded ? t("Show less") : count === 1 ? t("Show {count} more row", {count}) : t("Show {count} more rows", {count});
   }
   field.oninput = () => { expanded = false; apply(); };
   more.onclick = () => { expanded = !expanded; apply(); };
@@ -123,7 +125,7 @@ function tableControls(scroll: HTMLElement, table: HTMLTableElement): void {
 /** Format prose only. Session storage, ERP views and operation controls consume the original reply. */
 export function renderConversationText(container: HTMLElement, text: string): void {
   if (!fitsFormattingBudget(text)) {
-    plainReply(container, text, "Long reply shown as plain text.");
+    plainReply(container, text, t("Long reply shown as plain text."));
     return;
   }
   try {
@@ -137,12 +139,12 @@ export function renderConversationText(container: HTMLElement, text: string): vo
       const pre = code.parentElement!;
       const details = document.createElement("details");
       const summary = document.createElement("summary");
-      summary.textContent = "Lihat sumber";
+      summary.textContent = t("View source");
       pre.replaceWith(table, details);
       details.append(summary, pre);
     }
     if (body.querySelectorAll("*").length > MAX_ELEMENTS) {
-      plainReply(container, text, "Long reply shown as plain text.");
+      plainReply(container, text, t("Long reply shown as plain text."));
       return;
     }
     for (const table of body.querySelectorAll("table")) {
@@ -153,7 +155,7 @@ export function renderConversationText(container: HTMLElement, text: string): vo
       scroll.className = "ai-reply-table";
       scroll.tabIndex = 0;
       scroll.setAttribute("role", "region");
-      scroll.setAttribute("aria-label", table.caption?.textContent?.trim() || "Conversation table");
+      scroll.setAttribute("aria-label", table.caption?.textContent?.trim() || t("Conversation table"));
       table.replaceWith(scroll);
       scroll.append(table);
       table.classList.add("list-table", "list-auto-layout");
@@ -164,6 +166,6 @@ export function renderConversationText(container: HTMLElement, text: string): vo
     prose.append(body);
     container.replaceChildren(prose);
   } catch {
-    plainReply(container, text, "Formatting unavailable. Showing the original reply.");
+    plainReply(container, text, t("Formatting unavailable. Showing the original reply."));
   }
 }

@@ -71,6 +71,7 @@ impl RetryPolicy {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RunOptions {
+    pub(super) admission: Option<super::admission::Key>,
     pub(super) begin: BeginOptions,
     pub(super) retry: RetryPolicy,
     lock: Option<Duration>,
@@ -83,6 +84,7 @@ impl RunOptions {
     /// Use the given transaction options and validated retry policy.
     pub fn new(begin: BeginOptions, retry: RetryPolicy) -> Self {
         Self {
+            admission: None,
             begin,
             retry,
             lock: None,
@@ -97,6 +99,17 @@ impl RunOptions {
             classified_commit: false,
             ..Self::new(begin, retry)
         }
+    }
+
+    /// Queue a top-level native write on a known resource before taking a
+    /// connection. Same ORM, namespace and ID share a FIFO queue. Admission is
+    /// bounded by the statement limit and cancellation releases the turn.
+    /// This schedules local work only. It neither grants access nor replaces
+    /// database locking, constraints or the normal retry policy.
+    #[must_use]
+    pub fn serialize_on(mut self, namespace: &'static str, id: i64) -> Self {
+        self.admission = Some((namespace, id));
+        self
     }
 
     /// Additionally retry only errors carrying both `55P03` and `Condition::LockTimeout`.
@@ -127,6 +140,14 @@ impl RunOptions {
     }
 
     pub(super) fn prepare(mut self, defaults: crate::Timeouts) -> Result<Self> {
+        if let Some((namespace, id)) = self.admission {
+            require_top_level_unit("RunOptions::serialize_on")?;
+            if namespace.is_empty() || id <= 0 || self.begin.intent.is_read() {
+                return Err(Error::programming(
+                    "serialized writes require a namespace, positive record ID and write intent",
+                ));
+            }
+        }
         if let Some(entry) = self.top_level {
             require_top_level_unit(entry)?;
         }

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erp_addon_sale::SaleOrder;
+use erp_addon_sale::{SaleOrder, SaleOrderLine};
 use erp_addon_stock::StockPicking;
 use erp_sdk::BigInt;
 use erp_sdk::prelude::*;
@@ -526,13 +526,17 @@ async fn ensure_warehouse_route(
     Ok(())
 }
 
+// Only an admitted order and its exact moves cross the Stock write boundary.
+// The caller remains the actor for the stock lifecycle and gains no Stock ACL.
+fn delivery_env(caller: &Env, company: i64) -> Env {
+    company_scope(caller, company)
+        .without_default_overrides()
+        .sudo(true)
+}
+
 impl Plan {
     async fn create(self, tx: &mut Transaction, caller: &Env) -> Result<()> {
-        // Only this admitted order and its exact moves cross the Stock write boundary.
-        // The caller remains the actor for the stock lifecycle and gains no Stock ACL.
-        let env = company_scope(caller, self.company)
-            .without_default_overrides()
-            .sudo(true);
+        let env = delivery_env(caller, self.company);
         let common = RawVals::new()
             .set_cell("company_id", Cell::Id(self.company))
             .set_cell("picking_type_id", Cell::Id(self.route.operation))
@@ -625,6 +629,67 @@ impl Plan {
         let order = caller.records("sale.order")?.browse([self.order])?;
         tx.invalidate_records(&order, Some(&["direct_delivery_id", "delivery_count"]))
             .await
+    }
+}
+
+#[extend(SaleOrderLine, addon = "sale_stock")]
+struct DeliveryDemand {}
+
+#[methods(SaleOrderLine, addon = "sale_stock")]
+impl DeliveryDemand {
+    /// Each split keeps the original move as its root. Only the original move
+    /// or its latest backorder can still be open. Never revive a closed shipment.
+    #[method(override)]
+    async fn _update_line_quantity(
+        this: &RecordSet<SaleOrderLine>,
+        tx: &mut Transaction,
+        quantity: Decimal,
+        sup: Super,
+    ) -> Result<()> {
+        let lines = this.as_records();
+        let () = sup.call(tx, lines, (quantity,)).await?;
+        lines.check_access(tx, Operation::Write).await?;
+        tx.flush().await?;
+        // The line still holds its previous ordered quantity here; the base writes the new one
+        // after this call. Shrinking reduces the open backorder to what remains; growing adds the
+        // delta to it, so a retry with an unchanged quantity adds nothing.
+        let rows = tx.query(
+            "SELECT l.company_id, m.id, GREATEST($2::numeric - COALESCE(l.qty_delivered, 0), 0),
+                    $2::numeric - l.product_uom_qty,
+                    COUNT(*) OVER (PARTITION BY l.id)
+             FROM sale_order_line l
+             JOIN sale_order o ON o.id=l.order_id AND o.company_id=l.company_id
+             JOIN sale_stock_delivery_link header ON header.order_id=o.id AND header.company_id=o.company_id
+             JOIN sale_stock_delivery_move_link link ON link.sale_line_id=l.id AND link.company_id=l.company_id
+             JOIN stock_move root ON root.id=link.move_id AND root.company_id=link.company_id AND root.picking_id=header.picking_id
+             JOIN stock_move m ON (m.id=root.id OR m.backorder_root_move_id=root.id) AND m.company_id=l.company_id
+             JOIN stock_picking p ON p.id=m.picking_id AND p.company_id=l.company_id AND p.return_id IS NULL
+             JOIN stock_location dest ON dest.id=m.location_dest_id AND dest.usage='customer'
+             WHERE l.id=ANY($1) AND l.product_uom_qty <> $2 AND o.state='sale' AND NOT o.locked
+               AND link.bundle_slot IS NULL AND m.product_id=l.product_id AND m.uom_id=l.product_uom_id
+               AND m.state NOT IN ('done','cancel') AND m.is_scrap IS NOT TRUE AND m.origin_returned_move_id IS NULL
+             ORDER BY m.picking_id, m.id",
+            &[&lines.ids(), &quantity],
+        ).await?;
+        for row in rows {
+            let company = row.try_get(0).map_err(decode)?;
+            let movement = row.try_get(1).map_err(decode)?;
+            let remaining: Decimal = row.try_get(2).map_err(decode)?;
+            let delta: Decimal = row.try_get(3).map_err(decode)?;
+            let open: i64 = row.try_get(4).map_err(decode)?;
+            let env = delivery_env(lines.env(), company);
+            if delta > Decimal::ZERO {
+                if open != 1 {
+                    return Err(Error::user(
+                        "This sales order line has more than one open delivery. Increase it in Inventory instead.",
+                    ));
+                }
+                trade_steps::increase_demand(tx, &env, movement, delta).await?;
+            } else {
+                trade_steps::reduce_demand(tx, &env, movement, remaining).await?;
+            }
+        }
+        Ok(())
     }
 }
 

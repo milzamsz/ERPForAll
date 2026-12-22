@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Surveys"
+summary = "Collect responses, score questionnaires and issue certificates"
+version = "1.0.1"
+license = "MIT OR Apache-2.0"
+author = "ERPForAll"
+category = "Productivity"
+application = true
+icon = "lucide:clipboard-list"
+depends = ["base", "web", "mail"]
+exact_only = true
+data = [
+    "security/groups.xml",
+    "security/ir.access.csv",
+    "views/survey.xml",
+    "views/results.xml",
+]

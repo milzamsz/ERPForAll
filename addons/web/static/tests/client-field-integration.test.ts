@@ -185,3 +185,52 @@ test("record form canEdit when explicitly false renders existing record as read-
   surface.dispose();
 });
 
+
+test("an IDR calculation only reaches onchange and save after explicit confirmation", async () => {
+  const amount = { ...base("amount", "monetary"), widget: "monetary", options: { currency_field: { model: "fixture.record", name: "currency_id" } } };
+  const currency = { ...base("currency_id", "many2one"), relation: "res.currency", readonly: true, invisible: true };
+  let stored: number | false = false;
+  const calls: string[] = [];
+  const rpc = new RpcClient(async (path, init) => {
+    const method = String(path).split("/").pop()!;
+    calls.push(method);
+    if (method === "web_save") {
+      const { vals } = JSON.parse(String(init?.body));
+      expect(vals).toEqual({ amount: 3000000 });
+      stored = vals.amount;
+    }
+    const reply = String(path).includes("/res.currency/") ? [{ id: 1, symbol: "Rp", position: "before", decimal_places: 0 }]
+      : method === "onchange" ? { value: {} } : [{ id: 7, amount: stored, currency_id: { id: 1 } }];
+    return new Response(JSON.stringify(reply), { headers: { "Content-Type": "application/json" } });
+  }, () => {});
+  const state = new RecordState(rpc, "fixture.record", [amount, currency], {});
+  await state.load(7);
+  const form = document.createElement("form"); document.body.append(form);
+  const surface = new RecordForm({ form, state, view: view([amount]), rpc, context: {}, numericLocale: { decimal_point: ",", thousands_sep: ".", grouping: [3, 0] },
+    run: job => { void job(); }, report: error => { throw error; }, openRecord: async () => {},
+    change: (name, value) => { state.change(name, value); void state.onchange(name); }, button: () => {} });
+  surface.render(); await new Promise(done => setTimeout(done, 0));
+  const input = form.querySelector<HTMLInputElement>('[name="amount"]')!;
+  const type = (value: string) => { input.value = value; input.dispatchEvent(new Event("input")); input.dispatchEvent(new Event("change")); };
+  type("1500000-250000");
+  expect(form.querySelector("output")?.textContent).toContain("1.250.000");
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  expect(input.value).toBe("");
+  type("1-1"); form.querySelector<HTMLButtonElement>(".numeric-preview button:last-child")!.click();
+  expect(input.value).toBe("");
+  for (const text of ["1/2", "1/0", "1+2+3", "invalid"]) {
+    type(text); expect(surface.valid(false)).toBe(false); expect(form.querySelector("output")).toBeNull();
+  }
+  type("250000*12");
+  expect(form.querySelector("output")?.textContent).toContain("3.000.000");
+  expect(state.values["amount"]).toBe(false);
+  expect(surface.valid(false)).toBe(false);
+  expect(calls).not.toContain("onchange");
+  form.querySelector<HTMLButtonElement>(".numeric-preview button")!.click();
+  await state.save();
+  expect(calls.filter(m => m === "onchange")).toHaveLength(1);
+  expect(stored).toBe(3000000);
+  await state.load(7); surface.render(); await new Promise(done => setTimeout(done, 0));
+  expect(form.querySelector<HTMLInputElement>('[name="amount"]')?.value).toBe("3.000.000");
+  surface.dispose();
+});

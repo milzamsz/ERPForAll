@@ -110,15 +110,16 @@ function flagWide(table: HTMLTableElement): void {
  *  same task and the content layout is never painted. A table attached later settles on an animation frame. */
 /** `selector`: the list starts with the 40 px row-selection column (the main list); `actions`: it ends with an
  *  actions column (40 px by default, or an explicit pixel width for sub-lists with multiple row actions). */
-export type ColumnFrame = { selector: boolean; actions: boolean | number };
+export type ColumnFrame = { selector: boolean | number; actions: boolean | number };
 export function resizeColumns(table: HTMLTableElement, columns: readonly ListColumn[], widths: Map<string, number>, frame: ColumnFrame = { selector: true, actions: false }): () => void {
   const row = table.tHead?.rows[0];
   if (!row) throw new Error("Resizable columns require a table header.");
   const group = el("colgroup");
-  if (frame.selector) { const selector = el("col"); selector.style.width = "40px"; group.append(selector); }
+  const selectorWidth = frame.selector === true ? 40 : frame.selector || 0;
+  if (selectorWidth) { const selector = el("col"); selector.style.width = `${selectorWidth}px`; group.append(selector); }
   const actionsWidth = frame.actions === true ? 40 : typeof frame.actions === "number" && frame.actions > 0 ? frame.actions : 0;
   // Room the data columns cannot use: the selector and actions columns.
-  const side = (frame.selector ? 40 : 0) + actionsWidth, offset = frame.selector ? 1 : 0;
+  const side = selectorWidth + actionsWidth, offset = frame.selector ? 1 : 0;
   const nameIndex = columns.findIndex(column => column.kind !== undefined && NAME_KINDS.has(column.kind) && !ruleOf(column));
   const entries = columns.map((field, index) => {
     const head = row.cells[index + offset];
@@ -126,7 +127,8 @@ export function resizeColumns(table: HTMLTableElement, columns: readonly ListCol
     const col = el("col"); group.append(col);
     const rule = ruleOf(field);
     // The narrowest this column is drawn when the list is fitted; a manual resize may go down to 80 px or this floor.
-    const controlsMin = head.matches(".sortable-column.column-choices-anchor") ? CHOOSER_HEADER_MIN : 0;
+    const controlsMin = (head.matches(".sortable-column.column-choices-anchor") ? CHOOSER_HEADER_MIN : 0)
+      + (head.classList.contains("list-filterable") ? (head.classList.contains("column-choices-anchor") ? 44 : 96) : 0);
     const floor = Math.max(controlsMin, rule?.lo ?? (index === nameIndex ? NAME_MIN : FLEX_MIN));
     const flexible = !rule || !rule.fixed && rule.hi === undefined;
     // One-line content width bound by the rule: a fixed column keeps it, a flexible one starts from it (capped).

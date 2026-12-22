@@ -110,9 +110,9 @@ pub struct AccountAccount {
     #[field(
         selection,
         selection = [
-            ("equity", "Equity"),
             ("asset", "Asset"),
             ("liability", "Liability"),
+            ("equity", "Equity"),
             ("income", "Income"),
             ("expense", "Expense"),
             ("off", "Off Balance"),

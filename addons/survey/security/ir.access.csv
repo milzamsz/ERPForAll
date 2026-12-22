@@ -1,0 +1,8 @@
+id,name,model_id/id,group_id/id,operation,domain
+manage_surveys,Manage questionnaires,survey.model_survey_survey,survey.group_survey_manager,crud,
+manage_questions,Manage questions,survey.model_survey_question,survey.group_survey_manager,crud,
+manage_options,Manage answer options,survey.model_survey_option,survey.group_survey_manager,crud,
+read_invites,Read invitations,survey.model_survey_invite,survey.group_survey_manager,r,
+read_inputs,Read responses,survey.model_survey_input,survey.group_survey_manager,r,
+read_answers,Read answers,survey.model_survey_input_line,survey.group_survey_manager,r,
+copy_link,Copy a new survey link,survey.model_survey_link,survey.group_survey_manager,cr,

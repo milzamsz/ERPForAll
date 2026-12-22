@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 erp-sdk.workspace = true
 erp-addon-approvals.workspace = true
+erp-addon-base.workspace = true
 erp-addon-sale.workspace = true
 
 [lints]

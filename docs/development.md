@@ -1217,3 +1217,24 @@ For a skill, place a short instruction in `skills/<purpose>/SKILL.md` in the add
 To offer a read tool, mark a model method with `#[rpc(effect = read, assistant = offer)]` and give it a clear description and bounded arguments. In the implementation, apply model and field access and read through the caller's ORM environment. The assistant searches the installed action catalog with `find_actions`, then invokes the qualified method with `run_action`. Test discovery and execution for both an authorized role and a role that lacks access. Operations that change records use the write-action intent and approval flow.
 
 Ship the addon with the server build and upgrade or install it on the target database. Start a new chat under the intended company and verify the answer against a native report or list.
+
+#### Compose an interactive assistant answer
+
+The assistant uses A2UI 1.0 with the ERPForAll catalog `urn:erpforall:assistant:1`. The dock and workspace get the supported catalog from the server's history policy (`ui_catalog`). A compatible client echoes the catalog and its installed extension keys (`ui_components`) on a saved conversation turn with a `request_id`. The server offers `compose_ui` only for a matching catalog when the company enables both `compose_ui` and `render_canvas`. A missing or different catalog leaves the existing text and Canvas paths available. This negotiation applies to the native assistant endpoint.
+
+The model supplies a title, a flat component array encoded as `components_json`, and a `revise` flag. Use one tree rooted at `root`, up to 64 nodes and eight levels deep. Reference successful `aggregate_records` reads in the current turn by zero-based index. For example, after counting orders grouped by `state`, both views can use the same authorized result.
+
+```json
+[
+  {"id":"root","component":"Column","children":["filter","trend","details"]},
+  {"id":"filter","component":"Filter","kind":"choice","label":"Status","field":"state","panels":[0]},
+  {"id":"trend","component":"Chart","panel":0,"variant":"bar"},
+  {"id":"details","component":"Table","panel":0}
+]
+```
+
+Use an ungrouped query for a `Metric`. A choice filter must match a grouping field on every linked panel. A date filter needs a readable stored date or datetime field. The server validates the [catalog](../addons/ai_base/src/ui.rs), binds panel data and returns a single `ui.createSurface` in the turn response. The [browser catalog](../addons/ai_base/static/src/surface/catalog.ts) maps the layout to native components. A trusted client addon can register a read-only renderer with `registerSurfaceComponent` using a unique qualified key. An `Addon` node can select an advertised key and an optional panel. Keep executable code, HTML and RPC arguments out of the layout.
+
+The dock, Canvas and Saved Insights share the renderer. Filter changes call `ai.insight.erp_surface_queries` to validate the updated definition before the browser runs the grouped reads in the current company. Opening a saved surface uses `ai.insight.erp_analysis_queries` under the reader's rights. The definition stores up to eight live panel queries and the layout within 32 KiB. A workflow can have zero panels. A reference to a turn's Canvas artifact cannot be saved. Keep the existing `panels` and `report_id` formats readable when changing the catalog.
+
+An `ActionForm` names an offered operation. The browser requests its schema from `/erp/ai/assistant/ui`. Preparing a read can return its result immediately. For a write, preparation checks the submitted values against the user's request with the configured provider. Confirmation identifies the server's proposal. The normal RPC access, idempotency and approval checks still apply. Saved workflows require a fresh user request. Test with a restricted reader, a company change, a disabled tool and a stale proposal. See the [interactive report walkthrough](workspace.md#use-an-interactive-report).

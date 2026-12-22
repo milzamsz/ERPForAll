@@ -152,16 +152,18 @@ impl AccountMoveLine {
             }
         }
         let domain = ledger_domain(&supplied, company)?;
-        let groups = this
-            .as_records()
-            ._read_group(
-                tx,
-                ReadGroup::new(domain.clone())
-                    .groupby(["dimension_set_id"])
-                    .aggregates(["debit:sum", "credit:sum", "__count"])
-                    .limit(MAX_SETS + 1),
-            )
-            .await?;
+        let groups = erp_addon_base::report_storage::read(env, tx, async |tx| {
+            this.as_records()
+                ._read_group(
+                    tx,
+                    ReadGroup::new(domain.clone())
+                        .groupby(["dimension_set_id"])
+                        .aggregates(["debit:sum", "credit:sum", "__count"])
+                        .limit(MAX_SETS + 1),
+                )
+                .await
+        })
+        .await?;
         if groups.len() > MAX_SETS as usize {
             return Err(Error::user(
                 "Narrow the Journal Items period or filters before grouping this many combinations.",

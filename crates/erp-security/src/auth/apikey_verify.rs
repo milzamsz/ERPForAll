@@ -225,7 +225,7 @@ SELECT {},
         OR k.last_used_at < (now() AT TIME ZONE 'utc') - make_interval(secs => {secs})),
        CASE WHEN octet_length(k.models::text)<=16384 THEN k.models END,
        CASE WHEN octet_length(k.methods::text)<=16384 THEN k.methods END, k.read_only,
-       CASE WHEN octet_length(k.intake_policy::text)>32768 THEN 'false'::jsonb ELSE k.intake_policy END
+       CASE WHEN octet_length(k.intake_policy::text)>32768 THEN 'false'::jsonb ELSE k.intake_policy END, k.mcp_companies
   FROM (SELECT * FROM res_users_apikeys
          WHERE EXISTS(SELECT FROM eligible)
            AND scope=$3::text
@@ -236,12 +236,12 @@ SELECT {},
          LIMIT 2) k
   JOIN res_users u ON u.id=k.user_id
 UNION ALL
-SELECT cookie.*, NULL::int8, NULL::text, NULL::text, NULL::boolean, 1::int4, NULL::int4, NULL::float8, NULL::boolean, NULL::jsonb, NULL::jsonb, NULL::boolean, NULL::jsonb FROM cookie
+SELECT cookie.*, NULL::int8, NULL::text, NULL::text, NULL::boolean, 1::int4, NULL::int4, NULL::float8, NULL::boolean, NULL::jsonb, NULL::jsonb, NULL::boolean, NULL::jsonb, NULL::int8[] FROM cookie
 UNION ALL
 SELECT NULL::int8, NULL::boolean, NULL::int8, NULL::int8[], NULL::int8[],
        NULL::text, NULL::int8, NULL::text, NULL::bytea, NULL::int2,
        NULL::float8, NULL::float8, NULL::float8, NULL::float8, NULL::text, NULL::text{pad},
-       NULL::int8, NULL::text, NULL::text, NULL::boolean, 2::int4, failures, elapsed, NULL::boolean, NULL::jsonb, NULL::jsonb, NULL::boolean, NULL::jsonb
+       NULL::int8, NULL::text, NULL::text, NULL::boolean, 2::int4, failures, elapsed, NULL::boolean, NULL::jsonb, NULL::jsonb, NULL::boolean, NULL::jsonb, NULL::int8[]
   FROM address_throttle"#,
         resolver.subject_columns()
     )
@@ -460,6 +460,19 @@ impl CredentialCheck for KeyCheck<'_> {
         )
         .map_err(|_| stored_authority())?
         .into_authority()?;
+        // A context can select any company in the resolution. Never admit a broader
+        // resolution than the one the owner consented to. Older keys retain their
+        // documented dynamic company scope until the owner replaces them.
+        if let Some(approved) = col::<Option<Vec<i64>>>(row, first + 12)?
+            && (!agent_key
+                || principal
+                    .resolution()
+                    .all_companies()
+                    .iter()
+                    .any(|id| approved.binary_search(&id.get()).is_err()))
+        {
+            return denied(invalid_key(), false);
+        }
         let mut scope = Scope::builder(id, name)
             .models(models)
             .methods(methods)

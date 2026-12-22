@@ -57,6 +57,27 @@ impl DocumentChanges {
         Ok(())
     }
 
+    // Cancel and reset write the state by SQL, bypassing write, so they invalidate here.
+    #[method(override)]
+    async fn button_cancel(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        sup.call(tx, this.as_records(), ()).await?;
+        invalidate(tx).await
+    }
+
+    #[method(override)]
+    async fn button_draft(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        sup.call(tx, this.as_records(), ()).await?;
+        invalidate(tx).await
+    }
+
     #[method(override)]
     async fn unlink(this: &RecordSet<AccountMove>, tx: &mut Transaction, sup: Super) -> Result<()> {
         let () = sup.call(tx, this.as_records(), ()).await?;

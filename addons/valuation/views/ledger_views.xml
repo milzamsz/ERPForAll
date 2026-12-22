@@ -197,11 +197,11 @@
   <record id="menu_bill_clearing" model="ir.ui.menu"><field name="web_icon">lucide:receipt</field></record>
   <record id="publication_list" model="ir.ui.view">
     <field name="name">Inventory journal queue</field><field name="model">stock.cost.publication</field>
-    <field name="arch" type="xml"><list create="false" edit="false" delete="false"><field name="recognition_date"/><field name="label"/><field name="distribution_id"/><field name="journal_id"/><field name="state"/><field name="worker_status"/><field name="account_move_id"/></list></field>
+    <field name="arch" type="xml"><list create="false" edit="false" delete="false"><field name="company_id"/><field name="recognition_date"/><field name="label"/><field name="source_product_id"/><field name="journal_id"/><field name="state"/><field name="worker_status"/><field name="account_move_id"/></list></field>
   </record>
   <record id="publication_form" model="ir.ui.view">
     <field name="name">Inventory journal publication</field><field name="model">stock.cost.publication</field>
-    <field name="arch" type="xml"><form create="false" edit="false" delete="false"><header><button type="object" name="action_retry" string="Retry publication" invisible="state != 'pending'" groups="account.group_account_manager"/></header><sheet><group><field name="label"/><field name="company_id"/><field name="recognition_date"/><field name="submitted_by"/><field name="state"/><field name="worker_status"/><field name="distribution_id"/><field name="journal_id"/><field name="account_move_id"/></group></sheet></form></field>
+    <field name="arch" type="xml"><form create="false" edit="false" delete="false"><header><button type="object" name="action_retry" string="Retry publication" invisible="state != 'pending'" groups="account.group_account_manager"/></header><sheet><group><field name="label"/><field name="company_id"/><field name="recognition_date"/><field name="submitted_by"/><field name="state"/><field name="worker_status"/><field name="failed_at"/><field name="failure_detail"/><field name="source_product_id"/><field name="visible_distribution_id"/><field name="journal_id"/><field name="account_move_id"/></group></sheet></form></field>
   </record>
   <record id="action_publication" model="ir.actions.act_window"><field name="name">Inventory Journal Queue</field><field name="res_model">stock.cost.publication</field><field name="view_mode">list,form</field></record>
   <menuitem id="menu_publication" name="Inventory Journal Queue" parent="menu_stock_ledger" action="action_publication" groups="account.group_account_readonly" sequence="50"/>

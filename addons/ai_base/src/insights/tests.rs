@@ -7,6 +7,50 @@ fn valid_panel() -> Json {
 }
 
 #[test]
+fn surface_metrics_need_a_whole_query_total() {
+    let mut def = json!({"surface":{"version":ui::VERSION,"catalogId":ui::CATALOG_ID,
+        "components":[{"id":"root","component":"Metric","panel":0}],"panels":[valid_panel()]}});
+    assert!(parse(&def.to_string()).is_err());
+    def["surface"]["panels"][0]["groupby"] = json!([]);
+    assert!(parse(&def.to_string()).is_ok());
+}
+
+#[test]
+fn surface_templates_only_keep_layout_and_queries() {
+    let mut def = json!({"surface":{"version":ui::VERSION,"catalogId":ui::CATALOG_ID,
+        "components":[{"id":"root","component":"Table","panel":0}],"panels":[valid_panel()]}});
+    assert!(parse(&def.to_string()).is_ok());
+    for (key, value) in [
+        ("version", json!("0.9")),
+        ("catalogId", json!("foreign")),
+        ("panels", json!(vec![valid_panel(); 9])),
+        ("panels", json!([])),
+        ("data", json!([])),
+        ("context", json!({})),
+    ] {
+        let mut invalid = def.clone();
+        invalid["surface"][key] = value;
+        assert!(parse(&invalid.to_string()).is_err(), "{key}");
+    }
+    def["surface"]["panels"][0]["rows"] = json!([]);
+    assert!(parse(&def.to_string()).is_err());
+    def["surface"]["panels"] = json!([]);
+    def["surface"]["components"] =
+        json!([{"id":"root","component":"ActionForm","name":"sale.order.action_confirm"}]);
+    assert!(parse(&def.to_string()).is_ok());
+    for key in ["target", "arguments", "inputs", "receipt", "html"] {
+        let mut invalid = def.clone();
+        invalid["surface"]["components"][0][key] = json!("test");
+        assert!(parse(&invalid.to_string()).is_err(), "{key}");
+    }
+    assert!(parse(&(def.to_string() + &" ".repeat(MAX_DEFINITION_BYTES))).is_err());
+    def["surface"]["components"] = json!([{"id":"root","component":"Text","text":"Report note"}]);
+    assert!(parse(&def.to_string()).is_err());
+    def["surface"]["components"] = json!([{"id":"root","component":"Artifact","index":0}]);
+    assert!(parse(&def.to_string()).is_err());
+}
+
+#[test]
 fn stored_definitions_reject_embedded_numbers_and_override_contexts() {
     let panel = valid_panel();
     assert!(parse(&json!({"panels":[panel]}).to_string()).is_ok());

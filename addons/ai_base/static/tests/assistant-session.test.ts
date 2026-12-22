@@ -1,9 +1,171 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { afterEach, expect, test, vi } from "vitest";
+import type { ClientActionEnvironment } from "@erpforall/client";
 import { assistantSession } from "../src/assistant-session.js";
+import { workspace } from "../src/workspace.js";
+import { isSurface } from "../src/surface-wire.js";
+import { catalogId } from "../src/surface/catalog.js";
 import { clearProtectedTabState } from "../../../web/static/src/client/session-boundary.js";
 
 afterEach(() => clearProtectedTabState());
+
+const orderPlan = {model:"sale.order", method:"web_read_group", title:"Record count by state",
+  labels:{state:"Status","id:count":"Count"}, limit:8,
+  args:{groupby:["state"], aggregates:["id:count"], domain:[], limit:8, context:{allowed_company_ids:[7],json_exact_numbers:true}}};
+const groups = (count:number) => ({groups:[{state:"sale","id:count":count,__extra_domain:[]}],length:1});
+const history = {turns:4,bytes:32768,message_bytes:2048,ui_catalog:catalogId,saved_sessions:true};
+const options = {userId:51,history:{turns:4,bytes:32768,messageBytes:2048,uiCatalog:catalogId,savedSessions:true}};
+
+test("a fresh read restores the original report captions and structure in chat and Canvas", async () => {
+  const title = "Pesanan • Rapat mingguan";
+  const components = [
+    {id:"root",component:"Column",children:["scope","period","views"]},
+    {id:"scope",component:"Card",children:["badge","intro","notice"]},
+    {id:"badge",component:"Badge",text:"Penjualan"},
+    {id:"intro",component:"Text",text:"Jumlah pesanan per status"},
+    {id:"notice",component:"Alert",text:"Nilai transaksi tidak ditampilkan."},
+    {id:"period",component:"Filter",kind:"date",field:"date_order",panels:[0],label:"Periode pengamatan"},
+    {id:"views",component:"Tabs",children:["plot","list"],labels:["Perbandingan","Rincian"]},
+    {id:"plot",component:"Chart",panel:0,variant:"line",title:"Profil pesanan"},
+    {id:"list",component:"Table",panel:0,title:"Daftar status"},
+  ];
+  const {model, args, limit, labels} = orderPlan;
+  const {groupby, aggregates, domain} = args;
+  const data = [{source_model:model, source_domain:domain, labels, records:groups(3).groups, series:[{label:"sale",value:3}]}];
+  const panels = [{model,groupby,aggregates,domain,limit,order:"",title:orderPlan.title}];
+  const request = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+    const {request_id} = JSON.parse(String(init!.body));
+    return Response.json({session_id:35,text:"Ready",ui_revise:false,ui:{version:"1.0",createSurface:{
+      catalogId, surfaceId:request_id, sendDataModel:false, components,
+      dataModel:{title,lang:"id_ID",panels,data,prefill:{},artifacts:[]},
+    }}});
+  });
+  const rpc = {call:vi.fn()};
+  const chat = assistantSession(rpc, 7, "token", {...options,request});
+  const host = document.createElement("main");
+  const view = await workspace({host,rpc,currentCompanyId:7,userId:51,csrfToken:"token",run:vi.fn(),
+    action:{params:{company_id:7,history}}} as unknown as ClientActionEnvironment);
+  try {
+    await chat.send("Rangkum pesanan");
+    const first = chat.messages[1]?.canvas;
+    if (!isSurface(first)) throw new Error("Missing original report");
+    const captions = () => [".ai-workspace-thread", ".canvas-studio"].map(selector => {
+      const surface = host.querySelector(selector + " .ai-surface")!;
+      return [...surface.querySelectorAll("h3,.ai-surface-card > *,legend,[role=tab],h4")].map(n=>n.textContent);
+    });
+    const before = captions();
+    expect(before[0]).toEqual([title,"Penjualan","Jumlah pesanan per status","Nilai transaksi tidak ditampilkan.",
+      "Periode pengamatan","Perbandingan","Rincian","Profil pesanan","Daftar status"]);
+    expect(before[1]).toEqual(before[0]);
+    const dashboard = {surfaceId:first.surfaceId,lang:first.lang,title,components,panels:[orderPlan],revise:false};
+    rpc.call.mockResolvedValueOnce({id:35,messages:[
+      {role:"user",text:"Rangkum pesanan"},{role:"assistant",text:"Ready",dashboard},
+    ]}).mockResolvedValueOnce(groups(7));
+    await chat.resume(35);
+    const fresh = chat.messages[1]?.canvas;
+    if (!isSurface(fresh)) throw new Error("Missing restored report");
+    expect(JSON.parse(fresh.definition).surface.components).toEqual(components);
+    expect(captions()).toEqual(before);
+    expect(fresh.data[0]?.["records"]).toEqual(groups(7).groups);
+    expect(request).toHaveBeenCalledOnce();
+    expect(window.sessionStorage.getItem("erp.session.ai.51.7.messages")).toBe("[]");
+  } finally { view.dispose(); }
+});
+
+test.each([true,false])("history shares the revised view only for its exact predecessor (match %s)", async match => {
+  const initial = {surfaceId:crypto.randomUUID(),title:"Pesanan",lang:"id_ID",panels:[orderPlan],
+    components:[{id:"root",component:"Table",panel:0}]};
+  const revised = {...initial,surfaceId:crypto.randomUUID(),title:"Pesanan per status",revise:true,
+    replaces:match ? initial.surfaceId : crypto.randomUUID(),
+    components:[
+      {id:"root",component:"Column",children:["views"]},
+      {id:"views",component:"Row",children:["plot","list"]},
+      {id:"plot",component:"Chart",panel:0,variant:"line"},
+      {id:"list",component:"Table",panel:0},
+    ],view:{together:false,selected:[["views","list"]],charts:[["plot","bar"]]}};
+  const rpc = {call:vi.fn().mockResolvedValueOnce({id:35,messages:[
+    {role:"user",text:"Pesanan"},{role:"assistant",text:"Ready",dashboard:initial},
+    {role:"user",text:"Tambahkan grafik"},{role:"assistant",text:"Ready",dashboard:revised},
+  ]}).mockResolvedValue(groups(9))};
+  const chat = assistantSession(rpc,7,"token",options);
+  await chat.resume(35);
+  expect(chat.messages[3]?.canvas).toMatchObject({title:revised.title,surfaceId:revised.surfaceId});
+  expect(chat.messages[1]?.canvas === chat.messages[3]?.canvas).toBe(match);
+  expect(rpc.call).toHaveBeenCalledTimes(match ? 2 : 3);
+  const host = document.createElement("main");
+  const view = await workspace({host,rpc,currentCompanyId:7,userId:51,csrfToken:"token",run:vi.fn(),
+    action:{params:{company_id:7,history}}} as unknown as ClientActionEnvironment);
+  try {
+    for (const selector of [".ai-workspace-thread", ".canvas-studio"]) {
+      const reports = host.querySelectorAll(selector + " .ai-surface");
+      expect(reports).toHaveLength(match ? 1 : 2);
+      const latest = reports[reports.length - 1]!;
+      expect(latest.querySelector('[role=tab][aria-selected=true]')?.textContent).toBe("Tabel");
+      expect(latest.querySelector(".ai-surface-bars")).not.toBeNull();
+    }
+  } finally { view.dispose(); }
+});
+
+test("history reloads a dashboard from current company groups without calling the provider or caching results", async () => {
+  const dashboard = {
+    lang:"id_ID", surfaceId:"1288604c-b112-4461-9556-c276f1a71bb6", panels:[orderPlan],
+    components:[
+      {id:"root",component:"Tabs",children:["plot","records"],labels:["Chart","Table"]},
+      {id:"plot",component:"Chart",panel:0,variant:"line"},
+      {id:"records",component:"Table",panel:0},
+    ],
+  };
+  const transcript = {id:35,messages:[{role:"user",text:"Count orders"},{role:"assistant",text:"Refresh",dashboard}]};
+  const request = vi.fn<typeof fetch>();
+  const call = vi.fn().mockResolvedValueOnce(transcript).mockResolvedValueOnce(groups(6))
+    .mockResolvedValueOnce(transcript).mockResolvedValueOnce(groups(9))
+    .mockResolvedValueOnce(transcript).mockRejectedValueOnce(new Error("Access denied"));
+  const options = {userId:51,request,history:{uiCatalog:catalogId,savedSessions:true,turns:4,bytes:16384,messageBytes:2048}};
+  const first = assistantSession({call}, 7, "token", options);
+  await first.resume(35);
+  const answer = first.messages[1]?.canvas;
+  if (!isSurface(answer)) throw new Error("Expected live dashboard");
+  expect(answer.data[0]?.["records"]).toEqual(groups(6).groups);
+  expect(JSON.parse(answer.definition).surface.components[0].labels).toEqual(["Grafik","Tabel"]);
+  expect(window.sessionStorage.getItem("erp.session.ai.51.7.messages")).toBe("[]");
+  const rpc = {call};
+  const next = assistantSession(rpc, 7, "token", options);
+  await vi.waitFor(() => expect(next.messages[1]?.canvas).toMatchObject({data:[{records:groups(9).groups}]}));
+  const host = document.createElement("main");
+  const view = await workspace({host, rpc, currentCompanyId:7, userId:51, csrfToken:"token", run:vi.fn(),
+    action:{params:{company_id:7,history:{turns:4,bytes:16384,message_bytes:2048,ui_catalog:catalogId}}}
+  } as unknown as ClientActionEnvironment);
+  try {
+    expect(host.querySelector(".ai-workspace-thread .ai-surface")).not.toBeNull();
+    expect(host.querySelector(".canvas-studio .ai-surface")).not.toBeNull();
+    await next.resume(35);
+    expect(next.messages[1]?.canvas).toBeUndefined();
+    expect(next.messages[1]?.state).toBe("error");
+    expect(host.querySelector(".ai-surface")).toBeNull();
+  } finally { view.dispose(); }
+  expect(call.mock.calls[1]?.slice(0,3)).toEqual(["sale.order","web_read_group",orderPlan.args]);
+  expect(request).not.toHaveBeenCalled();
+});
+
+test("restoring a chat never mints a form or executes a plan outside the current company", async () => {
+  const plan = {model:"sale.order",method:"web_read_group",title:"Orders",limit:4,
+    args:{groupby:["state"],aggregates:["id:count"],domain:[],limit:4,context:{allowed_company_ids:[6]}}};
+  const message = (component:unknown) => ({role:"assistant",text:"Refresh",dashboard:{
+    surfaceId:"1288604c-b112-4461-9556-c276f1a71bb6",lang:"en_US",panels:[plan],components:[component],
+  }});
+  const question = {role:"user",text:"Orders"};
+  const call = vi.fn().mockResolvedValue({id:35,messages:[
+    question,message({id:"root",component:"ActionForm",name:"sale.order.action_confirm"}),
+    question,message({id:"root",component:"Table",panel:0}),
+  ]});
+  const chat = assistantSession({call}, 7, "token", {userId:51,history:{
+    uiCatalog:catalogId,savedSessions:true,turns:4,bytes:16384,messageBytes:2048,
+  }});
+  await chat.resume(35);
+  expect(chat.messages.map(m => m.state)).toEqual(["ready","error","ready","error"]);
+  expect(chat.messages.every(m => m.canvas === undefined)).toBe(true);
+  expect(call).toHaveBeenCalledOnce();
+});
 test("a fresh shell restores replies and dock state in the same user/company scope only", async () => {
   const request = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ text: "Received 6" }));
   const options = { userId: 51, request, history: { turns: 4, bytes: 4096, messageBytes: 4096 } };

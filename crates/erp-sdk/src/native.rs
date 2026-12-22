@@ -98,6 +98,31 @@ pub use erp_fields::{
 /// Image fields: the database's image limits ([`image::ImagePolicy`]), the system parameter names
 /// and the admission function an `Image` field applies (B6).
 pub use erp_orm::image;
+pub use erp_orm::{MONTHLY_TABLES, MonthlyTable, monthly_migration_sql};
+
+/// Declare a native document model eligible for an explicit, offline monthly migration.
+/// The key must be a stored date or datetime. Registration alone never changes storage.
+/// See `docs/monthly-transactions.md` for global constraints and migration checks.
+#[macro_export]
+macro_rules! monthly_table {
+    ($model:literal, $key:literal $(,)?) => {
+        $crate::monthly_table!($model, $key, columns = [], globals = []);
+    };
+    ($model:literal, $key:literal, columns = [$($column:literal),* $(,)?],
+        globals = [$($global:literal),* $(,)?] $(,)?) => {
+        const _: () = {
+            #[$crate::__private::linkme::distributed_slice($crate::MONTHLY_TABLES)]
+            #[linkme(crate = $crate::__private::linkme)]
+            static TABLE: $crate::MonthlyTable = $crate::MonthlyTable {
+                model: $model,
+                key: $key,
+                columns: &[$($column),*],
+                globals: &[$($global),*],
+            };
+        };
+    };
+}
+
 /// The kind of a principal (user, agent, service, public, link, system).
 pub use erp_orm::{PrincipalKind, lock_access_protection, require_account_authority};
 /// Serialization traits used by the typed SDK wire schemas.

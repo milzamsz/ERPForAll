@@ -48,8 +48,11 @@ pub(super) async fn tax_map(position: &Records, tx: &mut Transaction) -> Result<
     Ok(Json::Object(map))
 }
 pub(super) async fn tax_summary(position: &Records, tx: &mut Transaction) -> Result<String> {
-    let Cell::Json(map) = position.cell(tx, "tax_map").await? else {
-        return Err(Error::internal("Missing fiscal tax map."));
+    let map = match position.cell(tx, "tax_map").await? {
+        // JSON fields normalize an empty object to NULL, even on saved positions.
+        Cell::Null => return Ok(String::new()),
+        Cell::Json(map) => map,
+        _ => return Err(Error::internal("Invalid tax map.")),
     };
     let taxes = position.env().records("account.tax")?;
     let mut lines = Vec::new();

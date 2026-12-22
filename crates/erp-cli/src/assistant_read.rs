@@ -160,6 +160,19 @@ pub async fn aggregate_records(
     company: CompanyId,
     call: &ToolCall,
 ) -> Result<ToolResult> {
+    grouped_read(service, auth, secret, company, call, None).await
+}
+
+/// Retain exact drill-down domains for the native browser only. The provider
+/// still sees the original bounded projection, with no extra record references.
+pub(crate) async fn grouped_read(
+    service: &RpcService,
+    auth: Arc<Auth>,
+    secret: Arc<SessionSecret>,
+    company: CompanyId,
+    call: &ToolCall,
+    domains: Option<&mut Vec<serde_json::Value>>,
+) -> Result<ToolResult> {
     let ctx = Context::from_pairs([(
         "allowed_company_ids",
         Value::list([Value::Int(company.get())]),
@@ -209,5 +222,24 @@ pub async fn aggregate_records(
     }
     let value = serde_json::from_slice(reply.body())
         .map_err(|_| Error::internal("Invalid audited aggregation response."))?;
-    plan.project(call, &value)
+    let result = plan.project(call, &value)?;
+    if let Some(domains) = domains {
+        let missing = || Error::internal("Missing source domain on a grouped read.");
+        let rows = value
+            .as_array()
+            .or_else(|| value["groups"].as_array())
+            .ok_or_else(missing)?;
+        let count = result.data().value()["groups"]
+            .as_array()
+            .ok_or_else(missing)?
+            .len();
+        for row in rows.iter().take(count) {
+            let domain = row
+                .get("__extra_domain")
+                .filter(|d| d.is_array())
+                .ok_or_else(missing)?;
+            domains.push(domain.clone());
+        }
+    }
+    Ok(result)
 }

@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Detect consecutive, identical rejected reads within one assistant turn.
+//! Guard against repeated reads and provider tool syntax leaking into replies.
 use erp_sdk::ai::ToolCall;
 use serde_json::Value;
+
+/// Some compatible providers emit DSML tool tags as ordinary assistant text.
+/// Never interpret their payload as an ERP request. Only typed ToolCall parts can run.
+pub(super) fn tool_markup(text: &str) -> bool {
+    text.split('<').skip(1).any(|fragment| {
+        let tag = fragment.split('>').next().unwrap_or_default();
+        let marker = tag.trim_start_matches(['/', ' ', '｜', '|']);
+        marker
+            .strip_prefix("DSML")
+            .is_some_and(|suffix| suffix.trim_start().starts_with(['｜', '|']))
+    })
+}
 
 /// Only single-call rounds participate. A successful read, a different call or a batch
 /// breaks the sequence. Provider-issued call IDs change on every round and are irrelevant.
@@ -35,6 +47,16 @@ mod tests {
     use super::*;
     use erp_sdk::ai::ToolCallId;
     use serde_json::json;
+
+    #[test]
+    fn provider_tags_are_neither_prose_nor_authorized_actions() {
+        assert!(tool_markup("Plan\n<｜DSML｜tool_calls>"));
+        assert!(tool_markup("Result <|DSML|invoke name=\"run_action\">"));
+        assert!(tool_markup("< | | DSML | | calls>"));
+        assert!(tool_markup("</｜DSML｜parameter>"));
+        assert!(!tool_markup("DSML sales < 5, costs > 10"));
+        assert!(!tool_markup("<strong>DSML</strong>"));
+    }
 
     #[test]
     fn repeating_rejected_arguments_ignores_call_id_but_allows_a_corrected_query() {

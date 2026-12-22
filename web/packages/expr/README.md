@@ -1,5 +1,7 @@
 # Bounded expression AST admission
 
+[ERPForAll](https://erfora.org/) · [Web client development](../../../docs/development.md#the-web-client)
+
 `@erpforall/expr` currently provides transport admission. Evaluation belongs to
 a later release and is not implemented by this package yet. Wire types are
 re-exported through `@erpforall/expr/wire` from the Rust-generated declarations

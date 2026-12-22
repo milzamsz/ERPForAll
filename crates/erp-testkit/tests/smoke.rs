@@ -122,6 +122,21 @@ async fn pool_hands_out_concurrent_connections() {
     db.cleanup().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn pool_reuses_the_most_recent_session_after_a_burst() {
+    let db = pinned().pool_size(2).create().await.unwrap();
+    let clients = [db.client().await.unwrap(), db.client().await.unwrap()];
+    let pids = futures_pids(&clients).await;
+    let [first, last] = clients;
+    drop(first);
+    drop(last);
+
+    let reused = [db.client().await.unwrap(), db.client().await.unwrap()];
+    assert_eq!(futures_pids(&reused).await, [pids[1], pids[0]]);
+    drop(reused);
+    db.cleanup().await.unwrap();
+}
+
 async fn futures_pids(clients: &[erp_testkit::deadpool_postgres::Object]) -> Vec<i32> {
     let mut pids = Vec::new();
     for client in clients {

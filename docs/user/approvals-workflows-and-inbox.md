@@ -107,7 +107,7 @@ Switching off an optional fixed route changes new submissions only. A pending na
 
 The activity clock counts stages you can decide. A stage drops off when another reviewer signs, the request is withdrawn or your access changes. The clock shows recent assignments and decisions. It notifies you of changes while the application is open. Click an entry to open its receipt.
 
-In Purchase, Sales and Accounting, use **To Approve** for your current assignments and **Waiting Approval** for pending submissions you can see. Clear other status filters first if they exclude drafts.
+On purchase orders, **To Review** shows your current assignments. **To Approve** shows orders in the native approval state and feeds the **Awaiting Approval** count on Purchase Overview. On purchase requests, sales orders and accounting entries, use **To Approve** for your current assignments. **Waiting Approval** shows pending submissions you can see. Clear other status filters first if they exclude drafts.
 
 Inventory adjustments require an Accounting Manager other than the preparer. A landed cost completes after every associated adjustment posts. A declined adjustment stays blocked until the preparer withdraws and resubmits it. Replanning cancels outstanding reviews of replaced supply proposals.
 

@@ -20,6 +20,16 @@ export type ParseResult = { ok: true; value: EditorValue } | { ok: false; error:
 export interface DateParseOptions { previous?: EditorValue; showSeconds?: boolean }
 export interface TimeParseOptions extends DateParseOptions { rounding?: number }
 
+export function localToday(locale: Pick<EditorLocale, "tz">): DateParts {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: locale.tz, year: "numeric", month: "2-digit", day: "2-digit", numberingSystem: "latn" }).formatToParts(new Date());
+  const number = (kind: "year" | "month" | "day"): number => {
+    const value = parts.find(part => part.type === kind)?.value;
+    if (value === undefined || !/^\d+$/.test(value)) throw new ClientError("server", "The current date could not be formatted in the configured timezone.");
+    return Number(value);
+  };
+  return { year: number("year"), month: number("month"), day: number("day"), hour: 0, minute: 0, second: 0 };
+}
+
 /** Admission bounds, not performance measurements; parsing and suggestion work is finite. */
 export const DATETIME_INPUT_LIMIT = 256;
 export const DATETIME_FORMAT_LIMIT = 128;

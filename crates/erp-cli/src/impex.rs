@@ -13,6 +13,8 @@ use erp_server::web::{
 use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod batch;
+
 const RECORD_LIMIT: usize = 10_000;
 const PREVIEW_ROWS: usize = 10;
 const CONTACTS_GUIDE: &[u8] = include_bytes!("../../../addons/contacts/data/import_guide.csv");
@@ -84,7 +86,11 @@ impl WebDataExchange for DataExchange {
         options: ExchangeUpload,
         bytes: Bytes,
     ) -> BoxFuture<'a, Result<Json>> {
-        Box::pin(upload(tx, mode, options, bytes))
+        if options.batch.is_some() {
+            Box::pin(batch::enqueue(tx, mode, options, bytes))
+        } else {
+            Box::pin(upload(tx, mode, options, bytes, None))
+        }
     }
 
     fn download<'a>(
@@ -151,6 +157,7 @@ async fn upload(
     mode: ImportMode,
     options: ExchangeUpload,
     bytes: Bytes,
+    expected_header: Option<&[String]>,
 ) -> Result<Json> {
     let kind = ImportFileType::parse(&options.format)?;
     let env = tx.env().with_context([("import_file", Value::Bool(true))]);
@@ -213,6 +220,11 @@ async fn upload(
     if file.rows.is_empty() {
         return Err(Error::validation(
             "The file has no data rows below its column names.",
+        ));
+    }
+    if expected_header.is_some_and(|header| file.header != header) {
+        return Err(Error::validation(
+            "File columns do not match the saved profile.",
         ));
     }
     let mapping = options

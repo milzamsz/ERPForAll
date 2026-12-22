@@ -6,8 +6,8 @@
     <field name="model">account.account</field>
     <field name="arch" type="xml">
       <list>
-        <field name="code"/>
-        <field name="name"/>
+        <field name="code" width="[110px,180px]"/>
+        <field name="name" width="[220px]"/>
         <field name="account_type"/>
         <field name="reconcile"/>
         <field name="currency_id"/>
@@ -61,11 +61,13 @@
     <field name="arch" type="xml">
       <search string="Accounts">
         <field name="name"/>
+        <field name="code"/>
         <field name="tag_ids"/>
         <filter name="inactive" string="Archived" domain="[('active', '=', False)]"/>
         <group>
-          <filter name="groupby_type" string="Type" context="{'group_by': 'account_type'}"/>
-          <filter name="groupby_group" string="Internal Group" context="{'group_by': 'internal_group'}"/>
+          <filter name="groupby_group" string="Account Group" context="{'group_by': 'internal_group'}"/>
+          <filter name="groupby_type" string="Account Type" context="{'group_by': 'account_type'}"/>
+          <filter name="groupby_parent" string="Parent Account" context="{'group_by': 'parent_id'}"/>
         </group>
       </search>
     </field>
@@ -77,17 +79,7 @@
     <field name="view_mode">list,form</field>
     <field name="view_id" ref="view_account_list"/>
     <field name="search_view_id" ref="view_account_search"/>
-  </record>
-
-  <record id="view_account_code_mapping_list" model="ir.ui.view">
-    <field name="name">account.code.mapping.list</field>
-    <field name="model">account.code.mapping</field>
-    <field name="arch" type="xml">
-      <list editable="bottom">
-        <field name="company_id"/>
-        <field name="code"/>
-      </list>
-    </field>
+    <field name="context">{'search_default_groupby_group': 1, 'search_default_groupby_type': 1}</field>
   </record>
 
   <record id="view_account_tag_list" model="ir.ui.view">

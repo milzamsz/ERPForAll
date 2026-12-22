@@ -26,14 +26,19 @@ The addon link opens the reviewed implementation or manifest. **Test** links ide
 [295]: https://github.com/IndoERP/ERPForAll/issues/295
 [296]: https://github.com/IndoERP/ERPForAll/issues/296
 [299]: https://github.com/IndoERP/ERPForAll/issues/299
+[305]: https://github.com/IndoERP/ERPForAll/issues/305
+[331]: https://github.com/IndoERP/ERPForAll/issues/331
+[337]: https://github.com/IndoERP/ERPForAll/issues/337
 
 ## Shared services and administration
 
 | Addon | Business action or scope | Original mechanism | Current route | Status | Issue | Evidence |
 |---|---|---|---|---|---|---|
+| [base](../addons/base/src/mcp_connections.rs) | Preview agent policy before a grant | Connect AI | Show a verdict to the owner without authorizing a call or opening a request | Linked | [#331][331] | [Test](../crates/erp-test-models/tests/api_key_login_http.rs) |
 | [base](../addons/base/src/ir_approval_policy.rs) | Operation admission | RPC policy and revision | Use the strictest matching policy across active companies and reject overlapping approval routes | Shared | [#300][300] | [Test](../crates/erp-cli/tests/approval_policy.rs) |
 | [base](../addons/base/src/approval_request.rs) | Review, deny, cancel and resume | Operation receipt | Keep identity, stage signatures, exclusions and history | Shared | [#296][296] | [Test](../crates/erp-test-models/tests/approval_document_upgrade.rs) |
 | [base](../addons/base/src/approval_request/surface.rs) | Read and decide from the request form | Scoped requests and queues | Limit actions to the eligible viewer and current step | Shared | [#296][296] | [Test](../crates/erp-cli/tests/approval_http.rs) |
+| [base](../addons/base/src/server_action/reviewed.rs) | Dispatch a reviewed server action | Private job hook | Pass a run reference and selected IDs to the source for fresh authorization | Shared | [#337][337] | [Test](../crates/erp-suite-sale/tests/sale_order/automation.rs) |
 | [base](../addons/base/src/approval_request/automation.rs) | Dispatch a signed document action | Final decision | Run the guarded action in a job with fresh requester authority and retain the decision on failure | Shared | [#300][300] | [Test](../crates/erp-suite-sale/tests/sale_order/purchase_approvals.rs) |
 | [approvals](../addons/approvals/src/automation.rs) | Confirm, post or cancel after the final decision | Opt-in document workflows | Recheck the active policy, requester, source and signatures before running the ordinary source method | Optional | [#300][300] | [Test](../crates/erp-suite-sale/tests/sale_order/purchase_approvals.rs) |
 | [base](../addons/base/src/approval_request/queue.rs) | Show assignments and outcomes | Activity menu | Use the visible stage and current company scope for the activity count and updates | Shared | [#300][300] | [Test](../crates/erp-cli/tests/approval_http.rs) |
@@ -45,6 +50,7 @@ The addon link opens the reviewed implementation or manifest. **Test** links ide
 | [web](../addons/web/static/src/client/activity-menu.ts) | Open My approvals | Application launcher | Notify reviewers and requesters and open the receipt from the activity menu | Shared | [#300][300] | [Test](../addons/web/static/tests/client-activity-menu.test.ts) |
 | [ai_base](../addons/ai_base/src/capabilities/workflows.rs) | Publish an assistant capability | Administrator review wizard | Require an authorized operator and the current draft version | Control | [#296][296] | Source |
 | [ai_base](../addons/ai_base/src/operation.rs) | Resume an assistant write | User-confirmed tool and RPC policy | Require the originating user's operation receipt where approval applies | Shared | [#296][296] | [Test](../crates/erp-cli/tests/approval_http.rs) |
+| [ai_base](../addons/ai_base/src/operation.rs) | Confirm an assistant form | Exact preview and existing operation or document workflow | Bind each form to the originating user, company and turn. Keep document review separate from RPC resumption | Shared | [#296][296] | [Test](../crates/erp-cli/tests/ai_config_install/tool_http.rs) |
 | [ai_base](../addons/ai_base/src/implementation/settings.rs) | Apply a suggested setting | Administrator confirmation | Send protected changes through their original operation | Control | [#296][296] | Source |
 | [mail](../addons/mail/src/activity_menu.rs) | Activity menu | Activities and reminders | The web client opens the shared inbox | Linked | [#296][296] | [Test](../web/tests/approval.test.ts) |
 | [mail](../addons/mail/src/external_preview.rs) | Send an external message | Sender previews attachments | Preserve the sender's choice and the prepared content | Control | [#296][296] | Source |
@@ -56,7 +62,7 @@ The addon link opens the reviewed implementation or manifest. **Test** links ide
 | Addon | Business action or scope | Original mechanism | Current route | Status | Issue | Evidence |
 |---|---|---|---|---|---|---|
 | [account](../addons/account/src/moves/post.rs) | Post entries, invoices and bills (`account.move.action_post`) | Accountant and period controls | Check document review before posting and numbering | Optional | [#293][293] | [Test](../crates/erp-suite-account/tests/posting_review.rs) |
-| [account](../addons/account/src/moves/reversal.rs) | Refund or reverse a posting | Reversal wizard | Apply the posting route to credit notes before reconciliation | Linked | [#293][293] | [Test](../crates/erp-suite-account/tests/posting_review.rs) |
+| [account](../addons/account/src/moves/reversal.rs) | Refund or reverse a posting | Reversal wizard | Apply the posting route and recheck remaining credit after approval, before numbering or reconciliation | Linked | [#293][293] | [Test](../crates/erp-suite-account/tests/posting_review.rs) |
 | [account](../addons/account/src/budget/mod.rs) | Confirm and validate a budget | Budget workflow | Use the optional Accounting review for new confirmations | Optional | [#296][296] | [Test](../crates/erp-suite-account/tests/posting_review.rs) |
 | [account](../addons/account/src/budget/amendment.rs) | Submit and approve an amendment | Budget manager decision | Route new amendments through the same budget setting | Optional | [#296][296] | [Test](../crates/erp-suite-account/tests/posting_review.rs) |
 | [account](../addons/account/src/budget/avc.rs) | Allow a budget overrun | Override privilege | Check budget authority at the original commitment | Control | [#296][296] | Source |
@@ -83,6 +89,7 @@ The addon link opens the reviewed implementation or manifest. **Test** links ide
 | [account_dividend](../addons/account_dividend/src/posting.rs) | Post and reverse dividends | Approved distribution | Preserve the resolution decision and accounting checks | Linked | [#296][296] | [Test](../crates/erp-suite-account/tests/dividends.rs) |
 | [account_mail](../addons/account_mail/src/send.rs) | Send invoices | Email and print preview | Keep delivery separate from posting | Control | [#296][296] | Source |
 | [account_map](../addons/account_map/manifest.toml) | Customer and supplier maps | Map views | Display locations | None | [#296][296] | Source |
+| [account_htap](../addons/account_htap/src/lib.rs) | Synchronize journal projections | Database triggers | Preserve source permissions in reports | None | [#296][296] | Source |
 | [account_reporting](../addons/account_reporting/src/budget_avc_report.rs) | Report approved amendments | Financial reporting | Read authoritative balances and decision status | Linked | [#296][296] | Source |
 | [analytic](../addons/analytic/src/allocation.rs) | Execute an allocation | Cost allocation service | Keep dimension, scope and execution checks | Control | [#296][296] | Source |
 
@@ -112,12 +119,19 @@ The addon link opens the reviewed implementation or manifest. **Test** links ide
 | [sale](../addons/sale/src/portal.rs) | Accept a quotation online (`sale.order.portal_accept_quotation`) | Customer consent on a sent offer | An eligible customer can finish an unchanged internally approved offer | Linked | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_order/portal.rs) |
 | [sale](../addons/sale/src/order_status.rs) | Close invoicing | Invoicing state and quantity | Keep the billing controls | Control | [#296][296] | Source |
 | [sale](../addons/sale/src/invoice_lineage.rs) | Post a sales invoice | Sales line integrity | Retain the Accounting posting checks | Linked | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_payment_status_orders.rs) |
+| [sale_approvals](../addons/sale_approvals/src/automation/mod.rs) | Submit and approve a follow-up revision (`sale.quotation.automation.action_submit`, `action_approve`) | Independent sales manager | Freeze the script, execution account and company for one document decision | Optional | [#337][337] | [Test](../crates/erp-suite-sale/tests/sale_order/automation.rs) |
+| [sale_approvals](../addons/sale_approvals/src/automation/run.rs) | Schedule an activity on a sent quotation | Reviewed manual or scheduled action | Recheck the authorization and the execution account before each attempt | Control | [#337][337] | [Test](../crates/erp-suite-sale/tests/sale_order/automation.rs) |
 | [sale_approvals](../addons/sale_approvals/src/lib.rs) | Review quotations and discounts (`sale.order.action_confirm`) | New bridge | Recheck seller, document version and workflow at acceptance | Optional | [#293][293] | [Test](../crates/erp-suite-sale/tests/sale_order/portal.rs) |
 | [sale_crm](../addons/sale_crm/src/order.rs) | Record a booking | Order confirmation hook | Follow the completed Sales action | Linked | [#296][296] | Source |
 | [sale_stock](../addons/sale_stock/src/delivery.rs) | Release a delivery | Order confirmation hook | Run fulfillment only after confirmation | Linked | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_order/delivery.rs) |
 | [sale_expense](../addons/sale_expense/src/lib.rs) | Release expenses to Sales | Approved expense required | Read the original expense decision before billing | Linked | [#296][296] | [Test](../crates/erp-suite-expense/tests/expenses.rs) |
 | [sale_timesheet](../addons/sale_timesheet/src/lib.rs) | Release hours | Approved weekly time required | Read the same weekly approval before invoicing | Linked | [#296][296] | [Test](../crates/erp-suite-timesheet/tests/work_to_invoice.rs) |
 | [sale_payment_status](../addons/sale_payment_status/src/status.rs) | Reflect invoice payments and credits | Computed status | Follow the posted invoices | Linked | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_payment_status_orders.rs) |
+| [erx](../addons/erx/static/src/work.ts) | Open assigned reviews | Existing approval inbox | Navigate to the original requests under current access | Linked | [#296][296] | [Test](../addons/erx/static/tests/work.test.ts) |
+| [erx](../addons/erx/src/work.rs) | Open operational priorities | Source document actions | Recheck company, access and eligibility before opening the original records | Linked | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_order/erx.rs) |
+| [erx](../addons/erx/src/lib.rs) | Schedule an internal quotation follow-up | Assigned salesperson | Recheck the quotation and prevent a second task for the same cycle | None | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_order/erx.rs) |
+| [erx](../addons/erx/src/proactive.rs) | Schedule an internal follow-up automatically | Assigned salesperson with automatic follow-ups | Verify access and the original cycle under the owner's current rights | None | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_order/erx.rs) |
+| [erx](../addons/erx/src/work.rs) | Delegate an aggregate work review | Read-only connection | Check ERX membership, company and source scope before returning counts | None | [#296][296] | [Test](../crates/erp-suite-sale/tests/sale_order/agent.rs) |
 | [sale_management](../addons/sale_management/manifest.toml) | Sales launcher | Menu wiring | Use the underlying Sales actions | None | [#296][296] | Source |
 | [sales_team](../addons/sales_team/src/team.rs) | Assign sales roles | Team membership | Keep team access and assignment rules | Control | [#296][296] | Source |
 | [trade_history_migration](../addons/trade_history_migration/src/lib.rs) | Restore an approved service purchase from an exported draft | Historical evidence | Reject ambiguous identities and prior local reviews. Preserve the original approval date and receipt without executing a new approval. | Control | [#296][296] | [Test](../crates/erp-suite-sale/tests/invoice_salesperson/trade_history.rs) |
@@ -247,6 +261,7 @@ The addon link opens the reviewed implementation or manifest. **Test** links ide
 | [documents_sale](../addons/documents_sale/manifest.toml) | Link sales files | Attachment rules | Keep reviews on Sales | None | [#296][296] | Source |
 | [documents_expense](../addons/documents_expense/src/lib.rs) | Review receipt extraction | OCR suggestions | Route the resulting claim through Expenses | Linked | [#296][296] | [Test](../crates/erp-suite-documents/tests/bridges.rs) |
 | [documents_sign](../addons/documents_sign/src/lib.rs) | Request a signature | Document version link | Use the Sign recipient process | Linked | [#296][296] | [Test](../crates/erp-suite-documents/tests/bridges.rs) |
+| [survey](../addons/survey/src/public.rs) | Complete a questionnaire | Respondent link and scoring rules | Save the response and notify extensions without approving another document | None | [#305][305] | [Test](../crates/erp-suite-survey/tests/responses.rs) |
 | [sign](../addons/sign/src/recipient.rs) | Sign or decline a document | Recipient consent | Keep signature authentication and completion evidence | Control | [#296][296] | Source |
 | [calendar](../addons/calendar/src/meetings.rs) | Respond to invitations | Attendee responses | Keep participant consent | Control | [#296][296] | Source |
 | [mass_mailing](../addons/mass_mailing/src/campaign.rs) | Schedule or send a campaign | Audience and sender controls | Preserve consent and delivery restrictions | Control | [#296][296] | Source |

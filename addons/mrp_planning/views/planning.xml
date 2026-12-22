@@ -239,7 +239,6 @@
     <field name="arch" type="xml">
       <form string="Supply Proposals" create="0" edit="0" delete="0">
         <header>
-          <field name="approval_visible" invisible="1"/>
           <button name="action_open_review" type="object" string="Review history" invisible="not approval_visible"/>
           <button type="object" name="action_approve" string="Approve Supply" class="btn-primary" invisible="state != 'proposed'"/>
           <button type="object" name="action_approve" string="Open Supply" invisible="state != 'approved'"/>
@@ -247,6 +246,7 @@
           <field name="state" widget="statusbar"/>
         </header>
         <sheet><group>
+        <field name="approval_visible" invisible="1"/>
         <field name="plan_id"/>
         <field name="product_id"/>
         <field name="sourcing"/>

@@ -87,16 +87,7 @@ fn timeout() -> Error {
     script_error(time_limit())
 }
 
-pub(super) async fn evaluate(
-    tx: &mut Transaction,
-    env: &Env,
-    records: &Records,
-    source: String,
-) -> Result<Evaluation> {
-    check_active(records)?;
-    if governed::guarded(tx) {
-        governed::model(env.registry(), records.model_name())?;
-    }
+async fn acquire(source: &str) -> Result<(tokio::sync::OwnedSemaphorePermit, Instant)> {
     if source.len() > ScriptLimits::MAX_SOURCE_BYTES {
         return Err(Error::validation(
             "Server action script source exceeds 262144 bytes",
@@ -112,12 +103,68 @@ pub(super) async fn evaluate(
             "Cannot determine script worker capacity: {message}"
         ))
     })?;
-    let cancellation = ScriptCancellation::default();
-    let _cancel = CancelOnDrop(cancellation.clone());
     let deadline = Instant::now()
         .checked_add(ScriptLimits::MAX_TIME)
         .ok_or_else(|| Error::programming("Script deadline overflow"))?;
     let permit = pool.acquire(deadline).await?;
+    Ok((permit, deadline))
+}
+
+/// Select a subset of a pre-authorized batch in a VM without host functions.
+/// The business addon owns all reads, effects and authorization checks.
+///
+/// # Errors
+/// Rejects failed scripts, invalid results, duplicates and IDs outside the batch.
+pub async fn reviewed_selection(records: &Records, source: String) -> Result<Vec<i64>> {
+    check_active(records)?;
+    let (permit, deadline) = acquire(&source).await?;
+    let cancellation = ScriptCancellation::default();
+    let _cancel = CancelOnDrop(cancellation.clone());
+    let mut context = ScriptContext::new();
+    let allowed: std::collections::BTreeSet<_> = records.ids().into_iter().collect();
+    let descriptors = allowed
+        .iter()
+        .map(|id| host::descriptor(records.model_name(), *id))
+        .collect();
+    context
+        .set_value("records", ScriptValue::List(descriptors))
+        .map_err(script_error)?;
+    context
+        .set_value("env.uid", records.env().uid())
+        .map_err(script_error)?;
+    let output = spawn_vm(permit, source, context, cancellation, deadline)
+        .await
+        .map_err(|_| Error::programming("Reviewed selection worker failed."))?
+        .map_err(|_| Error::user("Reviewed script failed. Only record selection is available."))?;
+    let invalid = || Error::validation("Return a list of distinct IDs from the supplied records.");
+    let values = match output.value {
+        ScriptValue::List(values) => values,
+        ScriptValue::Dict(entries) if entries.is_empty() => Vec::new(),
+        _ => return Err(invalid()),
+    };
+    let mut remaining = allowed;
+    values
+        .into_iter()
+        .map(|value| match value {
+            ScriptValue::Int(id) if remaining.remove(&id) => Ok(id),
+            _ => Err(invalid()),
+        })
+        .collect()
+}
+
+pub(super) async fn evaluate(
+    tx: &mut Transaction,
+    env: &Env,
+    records: &Records,
+    source: String,
+) -> Result<Evaluation> {
+    check_active(records)?;
+    if governed::guarded(tx) {
+        governed::model(env.registry(), records.model_name())?;
+    }
+    let (permit, deadline) = acquire(&source).await?;
+    let cancellation = ScriptCancellation::default();
+    let _cancel = CancelOnDrop(cancellation.clone());
     let async_deadline = tokio::time::Instant::from_std(deadline);
     let (sender, mut receiver) = mpsc::channel::<Request>(1);
     let mut context = ScriptContext::new();

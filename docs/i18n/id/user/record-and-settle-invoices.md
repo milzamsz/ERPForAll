@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "46fe6a5f55ee0cb80e254b734552e75e2b1f7193ce0144f0285a4c74129f8361"
+source_hash: "a0acaa7f4505f423134b129d4c85706fb34640196eb090259680273a43b7807e"
 models: []
 rpc: []
 spec_ids: []
@@ -58,12 +58,13 @@ Anda dapat melunasi faktur atau tagihan pemasok sekaligus maupun dalam beberapa 
 <a id="credit-notes"></a>
 ## Menerbitkan Nota Kredit dan Pengembalian (Refund)
 
-Bila pelanggan mengembalikan barang, membatalkan jasa, atau memperoleh penyesuaian harga atas faktur yang sudah diposting:
+Buka faktur pelanggan atau tagihan pemasok yang sudah diposting, lalu pilih **Credit Note**. Isi alasan dan tanggal pembalikan, lalu pilih metode sesuai jenis koreksi.
 
-1. Buka Faktur Pelanggan terkait lalu klik **Credit Note** (atau buka **Accounting → Customers → Credit Notes → New**).
-2. Pada wizard **Credit Note**, pilih **Credit Method** (draf pengembalian sebagian atau pembalikan penuh), isi **Reason** dan **Reversal Date**, lalu konfirmasi.
-3. Tinjau Nota Kredit yang terbentuk (berawalan `RINV/...`), sesuaikan kuantitas baris bila pengembalian bersifat sebagian, lalu klik **Confirm** untuk mempostingnya ke buku besar.
-4. Untuk nota retur pemasok, ikuti langkah yang sama dari Tagihan Pemasok (atau buka **Accounting → Vendors → Refunds**).
+- **Partial Refund** membuka draf dengan sisa kuantitas dan harga yang masih dapat dikreditkan. Sisakan baris untuk barang atau jasa yang dikembalikan, sesuaikan kuantitasnya, lalu konfirmasi nota kredit.
+- **Price Correction (No Returned Units)** mempertahankan jumlah unit yang sudah ditagih pada pesanan. Masukkan seluruh nilai koreksi untuk setiap baris di **Unit Price**. Biarkan **Quantity** dan **Discount** bernilai nol. Metode ini tidak berlaku untuk pajak tetap per unit.
+- **Full Refund** mengajukan pembalikan dan rekonsiliasi seluruh nilai dokumen asal. Jika nota kredit sebagian sudah diposting, gunakan **Partial Refund** untuk sisa nilainya.
+
+Setelah persetujuan, sistem memeriksa kembali sisa kuantitas dan nominal saat posting, termasuk nota kredit lain yang diposting bersamaan. Jika nota lain sudah diposting lebih dulu, sesuaikan draf dengan sisa yang tersedia. Selama ada nota kredit yang masih berupa draf atau sudah diposting, dokumen asal tidak dapat dikembalikan ke draf. Batalkan draf nota kredit yang tidak terpakai sebelum mengembalikan dokumen asal ke draf.
 
 ![Nota Kredit terposting membalik baris faktur terkait dan mempertahankan referensi langsung ke faktur asalnya.](../../../assets/user-manual/accounting/credit-note-posted.webp)
 

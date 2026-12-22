@@ -470,8 +470,27 @@ impl Effects {
             HOOKS.fetch_add(1, Ordering::SeqCst);
         });
         let created = create_named(this, tx, &name).await?;
+        // Verify that the RPC loop re-enters the body holding the learned lock.
+        const KEY: i64 = 731924;
         if attempt == 0 {
-            return Err(serialization_failure());
+            tx.query("SELECT pg_advisory_xact_lock($1)", &[&KEY])
+                .await?;
+            return Err(Transaction::retry_with_locks(
+                serialization_failure(),
+                vec![KEY],
+                5000,
+                "retry fixture lock timed out".into(),
+            ));
+        }
+        let held = tx
+            .query(
+                "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND pid = pg_backend_pid() AND classid = 0 AND objid::bigint = $1 AND objsubid = 1",
+                &[&KEY],
+            )
+            .await?;
+        if held.len() != 1 {
+            return Err(Error::programming("RPC retry lost the conflicting lock"));
         }
         Ok(created)
     }

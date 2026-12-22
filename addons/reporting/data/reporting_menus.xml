@@ -6,4 +6,13 @@
         <field name="tag">reporting.report</field>
         <field name="params" eval="{'report': ref('report_partner_country')}"/>
     </record>
+    <record id="action_report_center" model="ir.actions.client">
+        <field name="name">Report Center</field>
+        <field name="tag">reporting.center</field>
+    </record>
+    <menuitem id="menu_report_center" name="Report Center" groups="base.group_user"
+              action="action_report_center" sequence="85"/>
+    <record id="menu_report_center" model="ir.ui.menu">
+        <field name="web_icon">lucide:chart-column</field>
+    </record>
 </erp>

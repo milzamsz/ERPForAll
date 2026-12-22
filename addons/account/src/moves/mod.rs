@@ -15,6 +15,7 @@
 //! equal to the balance in the company currency) are checked by the ORM for now.
 
 pub(crate) mod bill_ledger;
+mod credit;
 mod display;
 pub(crate) use display::draft_label;
 mod line;
@@ -32,6 +33,26 @@ use erp_sdk::prelude::*;
 
 /// The context key that skips the balance check of drafts (`check_move_validity`).
 pub const CHECK_KEY: &str = "check_move_validity";
+
+/// Sales and Purchase supply an `items` CTE scoped to the requested order lines and
+/// active product items. Reserve draft refunds against their precise invoice item,
+/// after posted credits. Preserve signed posted history and independent refunds.
+/// The first item identifies the same immutable commercial allocation as its credits.
+pub const INVOICED_UNITS_SQL: &str = "
+    SELECT line_id, item_id, linked,
+           CASE WHEN sign(booked) = sign(requested)
+                THEN sign(booked) * greatest(abs(booked) - abs(requested), 0)
+                ELSE booked END AS quantity
+    FROM (
+        SELECT line_id, min(id) AS item_id, count(*) AS linked,
+               sum(CASE WHEN NOT refund THEN quantity
+                        WHEN state='posted' OR analytic_reversal_line_id IS NULL THEN -quantity
+                        ELSE 0 END) AS booked,
+               sum(CASE WHEN refund AND state='draft' AND analytic_reversal_line_id IS NOT NULL
+                        THEN quantity ELSE 0 END) AS requested
+        FROM items
+        GROUP BY line_id, CASE WHEN refund THEN coalesce(analytic_reversal_line_id,id) ELSE id END
+    ) by_source";
 
 /// The selection keys of a line's `display_type` that carry no amount and no account.
 pub(crate) const TEXT_LINE_TYPES: [&str; 3] = ["line_section", "line_subsection", "line_note"];
@@ -81,6 +102,18 @@ pub struct AccountMove {
         string = "Full reversal of"
     )]
     pub full_reversal_of_id: Option<RecId>,
+    /// A correction to the line amount that leaves the billed units unchanged.
+    #[field(
+        boolean,
+        required,
+        default = false,
+        db_default,
+        readonly = true,
+        copy = false,
+        string = "Price-only credit",
+        help = "Enter the total correction for each line in Unit Price. Keep Quantity and Discount at zero."
+    )]
+    pub price_only_credit: bool,
     /// Accounting date; today when none is given.
     #[field(date, required = true, string = "Date")]
     pub date: Option<Date>,
@@ -489,6 +522,7 @@ impl AccountMove {
                 "issued_tax_items",
                 "reversal_control_account_id",
                 "full_reversal_of_id",
+                "price_only_credit",
             ],
         )?;
         refuse_sync_owned_defaults(&env)?;
@@ -500,6 +534,7 @@ impl AccountMove {
             refuse_service_owned_links(vals)?;
             vals.insert("issued_bank_instructions".into(), Cell::Null);
             vals.insert("full_reversal_of_id".into(), Cell::Null);
+            vals.insert("price_only_credit".into(), Cell::Bool(false));
             vals.insert("issued_installments".into(), Cell::Null);
             vals.insert("issued_tax_items".into(), Cell::Null);
             // given with the record, so no default (context or stored) can stand in for Post
@@ -513,13 +548,20 @@ impl AccountMove {
             crate::invoice::fill_create_salesperson(tx, &env, vals).await?;
         }
         let records = unchecked(this.as_records());
-        let created = sup.call(tx, &records, (vals_list,)).await?;
-        crate::invoice::sync_lines(tx, &env, &created.ids()).await?;
-        refresh_entry_totals(tx, &created.ids()).await?;
-        if !skip {
-            check_balanced(tx, &created.ids()).await?;
-        }
-        Ok(created.with_env(env))
+        tx.with_monthly_point_plans(
+            &["account.move", "account.move.line"],
+            vals_list.len(),
+            async |tx| {
+                let created = sup.call(tx, &records, (vals_list,)).await?;
+                crate::invoice::sync_lines(tx, &env, &created.ids()).await?;
+                refresh_entry_totals(tx, &created.ids()).await?;
+                if !skip {
+                    check_balanced(tx, &created.ids()).await?;
+                }
+                Ok(created.with_env(env))
+            },
+        )
+        .await
     }
 
     /// A journal change of a never-posted draft clears its number; line commands
@@ -540,6 +582,24 @@ impl AccountMove {
         refuse_state(&vals, "state")?;
         refuse_payment_link(&vals)?;
         refuse_service_owned_links(&vals)?;
+        if let Some(kind) = vals.get("move_type") {
+            let moves = this.as_records();
+            let types = moves.cells(tx, "move_type").await?;
+            let controls = moves.cells(tx, "reversal_control_account_id").await?;
+            let corrections = this.mapped(tx, AccountMove::PRICE_ONLY_CREDIT).await?;
+            if types
+                .iter()
+                .zip(controls)
+                .zip(corrections)
+                .any(|((old, control), price)| {
+                    old != kind && (price || !matches!(control, Cell::Null))
+                })
+            {
+                return Err(Error::user(
+                    "A linked credit or reversal must keep its document type.",
+                ));
+            }
+        }
         let skip = skip_balance_check(this.env())?;
         if vals.contains("journal_id") && !vals.contains("name") {
             vals.insert("name".into(), Cell::Null);
@@ -660,7 +720,9 @@ impl AccountMove {
                 "An issued document with verified original tax items cannot be deleted.",
             ));
         }
-        sup.call(tx, &unchecked(this.as_records()), ()).await
+        sup.call(tx, &unchecked(this.as_records()), ()).await?;
+        tx.invalidate_model("account.move", Some(&["reset_blocked"]))
+            .await
     }
 }
 
@@ -703,6 +765,11 @@ fn refuse_sync_owned_defaults(env: &Env) -> Result<()> {
 }
 
 fn refuse_service_owned_links(vals: &RawVals) -> Result<()> {
+    if vals.contains("price_only_credit") {
+        return Err(Error::user(
+            "Only the credit note wizard can choose a price-only credit.",
+        ));
+    }
     if vals.contains("full_reversal_of_id") {
         return Err(Error::user(
             "Only the full reversal action can set the entry to reconcile.",
@@ -795,16 +862,26 @@ pub(crate) fn unchecked(records: &Records) -> Records {
 
 /// The statement setting the total of plain entries (`move_type = entry`) from their items: the
 /// sum of the debit items' amounts in the entry's currency, as the reference shows a
-/// miscellaneous entry's total (invoice totals come from the invoice line sync). `filter` narrows
-/// the entries (`e` is the entry); only entries whose total changed are written.
-fn entry_totals_sql(filter: &str) -> String {
+/// miscellaneous entry's total (invoice totals come from the invoice line sync). Bound the
+/// UPDATE target as well as the aggregate: a generic plan cannot infer the small ID list
+/// through GROUP BY and otherwise hashes or scans the whole partitioned ledger.
+fn entry_totals_sql(targeted: bool) -> String {
+    let (lines, entries, target) = if targeted {
+        (
+            " AND l.move_id = ANY($1::int8[])",
+            " AND e.id = ANY($1::int8[])",
+            " AND m.id = ANY($1::int8[])",
+        )
+    } else {
+        ("", "", "")
+    };
     format!(
         "UPDATE account_move m SET amount_total = t.total \
          FROM (SELECT e.id, COALESCE(SUM(l.amount_currency) FILTER (WHERE l.balance > 0), 0) \
                AS total \
-               FROM account_move e LEFT JOIN account_move_line l ON l.move_id = e.id \
-               WHERE e.move_type = 'entry'{filter} GROUP BY e.id) t \
-         WHERE m.id = t.id AND m.amount_total IS DISTINCT FROM t.total"
+               FROM account_move e LEFT JOIN account_move_line l ON l.move_id = e.id{lines} \
+               WHERE e.move_type = 'entry'{entries} GROUP BY e.id) t \
+         WHERE m.id = t.id{target} AND m.amount_total IS DISTINCT FROM t.total"
     )
 }
 
@@ -816,11 +893,20 @@ pub(crate) async fn refresh_entry_totals(tx: &mut Transaction, move_ids: &[i64])
         return Ok(());
     }
     tx.flush().await?;
-    tx.execute(
-        &entry_totals_sql(" AND e.id = ANY($1::int8[])"),
-        &[&move_ids],
-    )
-    .await?;
+    if let [id] = move_ids {
+        // One scalar aggregate also covers a draft with no items. Avoid a second
+        // scan of the header partitions just to group the items by this same ID.
+        tx.execute(
+            "UPDATE account_move m SET amount_total = t.total \
+             FROM (SELECT COALESCE(SUM(amount_currency) FILTER (WHERE balance > 0), 0) AS total \
+                   FROM account_move_line WHERE move_id = $1) t \
+             WHERE m.id = $1 AND m.move_type = 'entry' AND m.amount_total IS DISTINCT FROM t.total",
+            &[id],
+        )
+        .await?;
+    } else {
+        tx.execute(&entry_totals_sql(true), &[&move_ids]).await?;
+    }
     let moves = tx
         .env()
         .records("account.move")?
@@ -835,7 +921,7 @@ pub async fn fill_entry_totals(
     tx: &mut Transaction,
     _from: &erp_sdk::migrations::SemverVersion,
 ) -> Result<()> {
-    tx.execute(&entry_totals_sql(""), &[]).await?;
+    tx.execute(&entry_totals_sql(false), &[]).await?;
     Ok(())
 }
 

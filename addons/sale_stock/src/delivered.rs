@@ -157,6 +157,19 @@ pub(super) async fn refresh(tx: &mut Transaction, lines: &Records) -> Result<()>
 
 #[methods(SaleOrderLine, addon = "sale_stock")]
 impl DeliveredLine {
+    #[method]
+    async fn _refresh_original_delivery(
+        this: &RecordSet<SaleOrderLine>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        if !this.env().su() {
+            return Err(Error::access(
+                "Original delivery associations require the migration service.",
+            ));
+        }
+        refresh(tx, this.as_records()).await
+    }
+
     #[method(override)]
     async fn _bundle_shipping(
         this: &RecordSet<SaleOrderLine>,
@@ -280,6 +293,32 @@ impl DeliveredLine {
             return sup.call(tx, lines, (vals,)).await;
         }
         tx.savepoint(async |tx| {
+            // Check before the quantity hook can resize demand for the original item.
+            // The same product and unit can be sent back with a normal quantity edit.
+            lines.check_access(tx, Operation::Write).await?;
+            tx.flush().await?;
+            let open = tx.query(
+                "SELECT l.product_id, l.product_uom_id FROM sale_stock_delivery_move_link link
+                 JOIN sale_order_line l ON l.id=link.sale_line_id AND l.company_id=link.company_id
+                 JOIN sale_order o ON o.id=l.order_id AND o.company_id=l.company_id
+                 JOIN stock_move m ON (m.id=link.move_id OR m.backorder_root_move_id=link.move_id)
+                     AND m.company_id=link.company_id
+                 WHERE l.id=ANY($1) AND o.state='sale' AND link.bundle_slot IS NULL
+                   AND m.state NOT IN ('done','cancel') AND m.is_scrap IS NOT TRUE
+                   AND m.origin_returned_move_id IS NULL",
+                &[&lines.ids()],
+            ).await?;
+            for row in open {
+                for (index, field) in ["product_id", "product_uom_id"].into_iter().enumerate() {
+                    if let Some(value) = vals.get(field)
+                        && value != &Cell::Id(row.try_get(index).map_err(decode)?)
+                    {
+                        return Err(Error::user(
+                            "The product and unit cannot change while this sales order line has an open delivery.",
+                        ));
+                    }
+                }
+            }
             let () = sup.call(tx, lines, (vals,)).await?;
             refresh(tx, lines).await
         })

@@ -19,6 +19,7 @@ import {
   type ThreadViewBaseOptions,
 } from "@erpforall/mail-thread-view";
 import { bindScreenActions } from "./screen-actions.js";
+import { localToday } from "./datetime-values.js";
 import { Activities } from "./chatter-activities.js";
 import { icon } from "./icons.js";
 import { Followers } from "./chatter-followers.js";
@@ -394,12 +395,17 @@ export class Chatter {
       ...(options.translate ? { translate: options.translate } : {}),
     });
     if (options.hasActivities) {
+      const tz = options.timeZone;
       this.activities = new Activities({
         rpc: options.rpc, model: options.model, recordId: options.recordId,
         ...(options.uid !== undefined ? { uid: options.uid } : {}),
         ...(options.reloadOnActivity && options.reloadForm ? { onChange: options.reloadForm } : {}),
         ...(options.translate ? { translate: options.translate } : {}),
         ...(options.locale ? { locale: options.locale } : {}),
+        ...(tz ? { now: () => {
+          const { year, month, day } = localToday({ tz });
+          return new Date(year, month - 1, day);
+        } } : {}),
         onLogged: () => pager.loadLatest(ref),
       });
       activitiesSlot.hidden = false;

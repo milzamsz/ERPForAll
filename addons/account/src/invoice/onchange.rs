@@ -6,11 +6,11 @@ use erp_addon_base::money::{RoundingTable, convert};
 use erp_sdk::Command;
 use erp_sdk::prelude::*;
 
-use super::sync::{distribute, load_taxes};
+use super::sync::{compute_line, distribute, load_taxes};
 use super::{is_invoice, is_refund, is_sale};
 use crate::moves::{AccountMove, AccountMoveLine};
 use crate::payterm::{self, compute as terms_compute};
-use crate::tax::compute::{self, BaseLine, TaxDef};
+use crate::tax::compute::{BaseLine, TaxDef};
 
 fn amount(cell: &Cell, field: &str) -> Result<Decimal> {
     match cell {
@@ -70,6 +70,7 @@ fn add_total(a: Decimal, b: Decimal) -> Result<Decimal> {
 
 struct MoveHead {
     move_type: Option<Arc<str>>,
+    price_only_credit: bool,
     company: i64,
     company_currency: i64,
     currency: i64,
@@ -157,6 +158,8 @@ async fn move_head_for_onchange(
         None
     };
     Ok(Some(MoveHead {
+        price_only_credit: !entry.is_empty()
+            && entry.cell(tx, "price_only_credit").await? == Cell::Bool(true),
         move_type,
         company,
         company_currency,
@@ -187,8 +190,7 @@ enum TaxBucketKey {
 async fn preview_line_amounts(
     tx: &mut Transaction,
     line: &Records,
-    company: i64,
-    currency: i64,
+    head: &MoveHead,
     refund: bool,
 ) -> Result<(Decimal, Decimal)> {
     if !is_product_line_display(&line.cell(tx, "display_type").await?) {
@@ -201,12 +203,12 @@ async fn preview_line_amounts(
         .await?;
         return Ok((Decimal::ZERO, Decimal::ZERO));
     }
-    let company_env = line.env().with_company(company)?;
+    let company_env = line.env().with_company(head.company)?;
     let tax_ids = ids_of(&line.cell(tx, "tax_ids").await?);
     let tax_set: BTreeSet<i64> = tax_ids.iter().copied().collect();
     let (defs, repartitions, _) = load_taxes(tx, &company_env, &tax_set).await?;
-    let table = RoundingTable::load(&company_env, tx, &[rec(currency)?]).await?;
-    let increment = table.get(rec(currency)?)?.increment();
+    let table = RoundingTable::load(&company_env, tx, &[rec(head.currency)?]).await?;
+    let increment = table.get(rec(head.currency)?)?.increment();
     let taxes: Vec<TaxDef> = tax_ids
         .iter()
         .map(|t| {
@@ -215,13 +217,16 @@ async fn preview_line_amounts(
                 .ok_or_else(|| Error::invariant(format!("tax {t} was not loaded")))
         })
         .collect::<Result<_>>()?;
-    let result = compute::compute(&BaseLine {
-        price_unit: amount(&line.cell(tx, "price_unit").await?, "price_unit")?,
-        quantity: amount(&line.cell(tx, "quantity").await?, "quantity")?,
-        discount: amount(&line.cell(tx, "discount").await?, "discount")?,
-        taxes: &taxes,
-        increment,
-    })?;
+    let result = compute_line(
+        head.price_only_credit,
+        BaseLine {
+            price_unit: amount(&line.cell(tx, "price_unit").await?, "price_unit")?,
+            quantity: amount(&line.cell(tx, "quantity").await?, "quantity")?,
+            discount: amount(&line.cell(tx, "discount").await?, "discount")?,
+            taxes: &taxes,
+            increment,
+        },
+    )?;
     let mut effective_line_tax = Decimal::ZERO;
     for tax in &result.taxes {
         let own_reps = repartitions
@@ -267,7 +272,7 @@ impl AccountMoveLine {
         };
         let refund = is_refund(move_type);
         let Some(product) = id_of(&line.cell(tx, "product_id").await?, "product_id")? else {
-            preview_line_amounts(tx, line, head.company, head.currency, refund).await?;
+            preview_line_amounts(tx, line, &head, refund).await?;
             return Ok(OnchangeResult::none());
         };
         let company_env = this.env().with_company(head.company)?;
@@ -321,7 +326,7 @@ impl AccountMoveLine {
             assign.insert("account_id".into(), Cell::Id(account));
         }
         line.write_base(tx, assign).await?;
-        preview_line_amounts(tx, line, head.company, head.currency, refund).await?;
+        preview_line_amounts(tx, line, &head, refund).await?;
         Ok(OnchangeResult::none())
     }
 
@@ -347,7 +352,7 @@ impl AccountMoveLine {
         let Some(move_type) = head.move_type.as_deref().filter(|k| is_invoice(k)) else {
             return Ok(OnchangeResult::none());
         };
-        preview_line_amounts(tx, line, head.company, head.currency, is_refund(move_type)).await?;
+        preview_line_amounts(tx, line, &head, is_refund(move_type)).await?;
         Ok(OnchangeResult::none())
     }
 
@@ -468,13 +473,16 @@ async fn recompute_move_totals(
                     .ok_or_else(|| Error::invariant(format!("tax {t} was not loaded")))
             })
             .collect::<Result<_>>()?;
-        let result = compute::compute(&BaseLine {
-            price_unit: amount(&line.cell(tx, "price_unit").await?, "price_unit")?,
-            quantity: amount(&line.cell(tx, "quantity").await?, "quantity")?,
-            discount: amount(&line.cell(tx, "discount").await?, "discount")?,
-            taxes: &defs,
-            increment,
-        })?;
+        let result = compute_line(
+            head.price_only_credit,
+            BaseLine {
+                price_unit: amount(&line.cell(tx, "price_unit").await?, "price_unit")?,
+                quantity: amount(&line.cell(tx, "quantity").await?, "quantity")?,
+                discount: amount(&line.cell(tx, "discount").await?, "discount")?,
+                taxes: &defs,
+                increment,
+            },
+        )?;
         untaxed = add_total(untaxed, result.total_excluded)?;
         let base_account = id_of(&line.cell(tx, "account_id").await?, "account_id")?;
         let mut effective_line_tax = Decimal::ZERO;

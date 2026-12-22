@@ -5,6 +5,13 @@
 
 erp_sdk::addon!(name = "hr", depends = ["base", "web", "mail", "web_gantt"]);
 
+erp_sdk::monthly_table!(
+    "hr.attendance",
+    "check_in",
+    columns = ["employee_id", "check_out"],
+    globals = ["hr_attendance_overlap", "hr_attendance_one_open"],
+);
+
 pub mod attendance;
 pub mod attendance_correction;
 mod counts;

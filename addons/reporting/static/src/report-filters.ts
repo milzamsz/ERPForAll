@@ -46,7 +46,7 @@ export function disclosure(trigger: HTMLElement, panel: HTMLElement, role: "grou
   } };
 }
 
-const PRESETS: readonly (readonly [string, string])[] = [
+export const PRESETS: readonly (readonly [string, string])[] = [
   ["today", "Today"], ["this_month", "This month"], ["last_month", "Last month"], ["this_quarter", "This quarter"],
   ["last_quarter", "Last quarter"], ["this_year", "This year"], ["last_year", "Last year"], ["custom", "Custom"]
 ];
@@ -55,12 +55,12 @@ const COMPARISONS: readonly (readonly [string, string])[] = [
 ];
 const label = (table: readonly (readonly [string, string])[], key: string): string => table.find(([k]) => k === key)?.[1] ?? key;
 
-function field(text: string, control: HTMLElement): HTMLElement {
+export function field(text: string, control: HTMLElement): HTMLElement {
   const wrapper = document.createElement("label"); wrapper.className = "report-field";
   const caption = document.createElement("span"); caption.textContent = text;
   wrapper.append(caption, control); return wrapper;
 }
-function select(name: string, choices: readonly (readonly [string, string])[], value: string): HTMLSelectElement {
+export function select(name: string, choices: readonly (readonly [string, string])[], value: string): HTMLSelectElement {
   const node = document.createElement("select"); node.name = name;
   for (const [key, text] of choices) { const option = document.createElement("option"); option.value = key; option.textContent = text; node.append(option); }
   node.value = value; return node;

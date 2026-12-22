@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use erp_addon_account::moves::INVOICED_UNITS_SQL;
 use erp_addon_product::ProductTemplate;
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
@@ -134,6 +135,22 @@ async fn flush_bill_inputs(tx: &mut Transaction, env: &Env) -> Result<()> {
     Ok(())
 }
 
+/// The order edit guard and billing status must agree on the remaining quantity.
+pub(crate) fn billed_lines_sql() -> String {
+    format!(
+        "WITH items AS (
+             SELECT s.purchase_line_id AS line_id, i.id, i.analytic_reversal_line_id,
+                    i.quantity, m.state, m.move_type='in_refund' AS refund
+             FROM purchase_direct_bill_line s
+             JOIN account_move_line i ON i.id=s.bill_line_id AND i.move_id=s.bill_id
+             JOIN account_move m ON m.id=s.bill_id
+             WHERE s.purchase_line_id=ANY($1) AND i.display_type='product'
+               AND m.move_type IN ('in_invoice','in_refund') AND m.state IN ('draft','posted')
+         ), units AS ({INVOICED_UNITS_SQL})
+         SELECT line_id, SUM(quantity) AS net, SUM(linked) AS linked FROM units GROUP BY line_id"
+    )
+}
+
 /// The signed quantity of the draft and posted vendor bill items linked to each of `lines`:
 /// bills add, vendor credit notes subtract, cancelled documents and removed items count nothing.
 /// A linked item keeps the line's product and unit (the bill integrity checks), so the sum is in
@@ -148,19 +165,11 @@ async fn billed_quantities(
         return Ok(billed);
     }
     flush_bill_inputs(tx, env).await?;
-    let rows = tx
-        .query(
-            "SELECT s.purchase_line_id, SUM(CASE m.move_type WHEN 'in_invoice' THEN i.quantity
-                 ELSE -i.quantity END)::text
-             FROM purchase_direct_bill_line s
-             JOIN account_move_line i ON i.id = s.bill_line_id AND i.move_id = s.bill_id
-             JOIN account_move m ON m.id = s.bill_id
-             WHERE s.purchase_line_id = ANY($1) AND i.display_type = 'product'
-               AND m.move_type IN ('in_invoice', 'in_refund') AND m.state IN ('draft', 'posted')
-             GROUP BY s.purchase_line_id",
-            &[&lines],
-        )
-        .await?;
+    let sql = format!(
+        "SELECT line_id, net::text FROM ({}) billed",
+        billed_lines_sql()
+    );
+    let rows = tx.query(&sql, &[&lines]).await?;
     for row in rows {
         let line: i64 = row.try_get(0).map_err(decode)?;
         let quantity: String = row.try_get(1).map_err(decode)?;

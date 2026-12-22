@@ -218,10 +218,17 @@ async fn oracle() {
     let mut tx = orm.begin(reader).await.unwrap();
     let env = tx.env();
     let input = json!({"report":report,"companies":[company],"date":{"preset":"custom","from":"2024-02-01","to":"2024-02-29"}});
+    tx.capture_statements(true);
     let options = runtime::report_options(&env, &mut tx, report, &input)
         .await
         .unwrap()["options"]
         .clone();
+    let mut probes = tx.captured().iter().filter(|sql| {
+        sql.starts_with("SELECT COUNT(*)") && sql.contains("FROM \"account_move_line\"")
+    });
+    assert!(probes.next().is_some_and(|sql| sql.contains(" LIMIT ")));
+    assert!(probes.all(|sql| sql.contains(" LIMIT ")));
+    tx.capture_statements(false);
     let c = cols(&options);
     let top = runtime::report_lines(&env, &mut tx, &options)
         .await
@@ -231,6 +238,27 @@ async fn oracle() {
     assert_eq!(amount(total, c.debit), num("220"));
     assert_eq!(amount(total, c.credit), num("220"));
     assert_eq!(amount(total, c.balance), Decimal::ZERO);
+    // The top level is the union of opening and period accounts. Bank has
+    // both, income has only activity, and equity has only an opening.
+    assert_eq!(
+        amount(account_row(accounts, b.bank), c.balance),
+        num("1040")
+    );
+    assert_eq!(
+        amount(account_row(accounts, b.income), c.balance),
+        num("-120")
+    );
+    let equity = accounts
+        .iter()
+        .find(|row| {
+            row["name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("900000 "))
+        })
+        .unwrap();
+    assert_eq!(blank_or(equity, c.debit), Decimal::ZERO);
+    assert_eq!(blank_or(equity, c.credit), Decimal::ZERO);
+    assert_eq!(amount(equity, c.balance), num("-1000"));
     // Accounts are the top level (no wrapper line), named code + name, ordered by code, and add up
     // to the grand total.
     let mut sums = [Decimal::ZERO; 3];
