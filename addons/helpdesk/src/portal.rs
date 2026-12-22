@@ -643,6 +643,29 @@ impl Ticket {
     }
 }
 
+/// [`readable_ticket`] for a download address, which names a file and no company. Without a selected
+/// company a customer is checked in the ticket's own one, and only while the user is a member of it.
+/// A session that did select companies keeps to its selection.
+async fn downloadable_ticket(tx: &mut Transaction, env: &Env, id: i64) -> Result<Records> {
+    if env.context().allowed_company_ids()?.is_some() || tx.has_group(env, AGENT).await? {
+        return readable_ticket(tx, env, id).await;
+    }
+    let rows = tx
+        .query(
+            "SELECT company_id::bigint FROM helpdesk_ticket WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+    let company: i64 = rows
+        .first()
+        .ok_or_else(denied)?
+        .try_get(0)
+        .map_err(|_| invalid_row())?;
+    // The ticket's company alone: `Customer::identify` refuses one the user is not a member of.
+    let env = env.with_context([("allowed_company_ids", Value::list([Value::Int(company)]))]);
+    readable_ticket(tx, &env, id).await
+}
+
 async fn readable_ticket(tx: &mut Transaction, env: &Env, id: i64) -> Result<Records> {
     if tx.has_group(env, AGENT).await? {
         agent_ticket(tx, env, id, Operation::Read).await

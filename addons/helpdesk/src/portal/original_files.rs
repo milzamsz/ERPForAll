@@ -3,8 +3,9 @@
 use super::{
     Ticket, bounded,
     correspondence::{Message, RESTORING, restore_messages},
+    downloadable_ticket,
     models::PublicFile,
-    public_env, readable_ticket,
+    public_env,
 };
 use crate::history::OriginalFields;
 use erp_sdk::{attachments, prelude::*, serde_json};
@@ -181,7 +182,7 @@ impl Ticket {
         attachment_id: i64,
     ) -> Result<bool> {
         let id = this.as_records().ensure_one()?.int()?;
-        readable_ticket(tx, this.env(), id).await?;
+        downloadable_ticket(tx, this.env(), id).await?;
         Ok(!tx
             .query(
                 "SELECT 1 FROM helpdesk_public_file f JOIN helpdesk_update u ON u.id=f.update_id
