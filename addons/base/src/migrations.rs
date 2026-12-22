@@ -739,22 +739,20 @@ async fn refresh_regular_access_groups(tx: &mut Transaction, _from: &SemverVersi
         .await
 }
 
-/// The `spot` rate of a transaction is the latest one on or before its date. The type row is
-/// tenant data (`noupdate`), so the data file no longer reaches a database that has it. The other
-/// types keep the rule each company chose for them.
+/// The `spot`, `historical` and `budget` rate of a date is the latest one on or before it: a
+/// historical rate is the rate of the transaction day, and a budget rate dated the first day of a
+/// period applies on that day. The type rows are tenant data (`noupdate`), so the data file no
+/// longer reaches a database that has them. The remaining types keep their rule.
 ///
 /// # Errors
 ///
 /// Database errors.
 #[erp_sdk::migration(addon = "base", version = "1.37", stage = post)]
-pub async fn spot_rates_apply_on_their_day(
-    tx: &mut Transaction,
-    _from: &SemverVersion,
-) -> Result<()> {
+pub async fn rates_apply_on_their_day(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
     tx.execute(
         "UPDATE res_currency_rate_type SET date_rule = 'on_or_before' \
-         WHERE code = $1 AND date_rule = 'strictly_before'",
-        &[&crate::SPOT_RATE_TYPE],
+         WHERE code = ANY($1::text[]) AND date_rule = 'strictly_before'",
+        &[&[crate::SPOT_RATE_TYPE, "historical", "budget"].as_slice()],
     )
     .await?;
     tx.invalidate_model("res.currency.rate.type", None).await

@@ -9,8 +9,8 @@ pub const SEEDED: [(&str, &str, &str, bool); 6] = [
     ("spot", "Spot", "on_or_before", true),
     ("monthly_average", "Monthly Average", "on_or_before", false),
     ("closing", "Closing", "on_or_before", false),
-    ("historical", "Historical", "strictly_before", false),
-    ("budget", "Budget", "strictly_before", false),
+    ("historical", "Historical", "on_or_before", false),
+    ("budget", "Budget", "on_or_before", false),
     ("tax", "Tax", "on_or_before", false),
 ];
 
