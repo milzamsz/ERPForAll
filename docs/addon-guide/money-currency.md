@@ -105,8 +105,7 @@ companies; the rate statement itself reads the root company's rows directly, as 
 Every rate belongs to a **rate type** (`res.currency.rate.type`, ADR 0140 D2): `spot`, `monthly_average`, `closing`,
 `historical`, `budget` and `tax` are seeded, with a stable unique `code`. A rate is unique per currency, company, type
 and day; a rate created without a type is a `spot` rate, and a type that still has rates cannot be deleted. Each type
-carries its date rule (`on_or_before` for spot, tax, monthly_average and closing; `strictly_before` for historical and
-budget, which consolidation and planning read) and a `later_fallback` flag (only `spot`).
+carries its date rule (`on_or_before` for every seeded type) and a `later_fallback` flag (only `spot`).
 
 The default `spot` type cannot be deleted, assigned a different code (or cleared), or archived, even before it has rates. These operations return a `UserError` naming `spot`; a mixed-recordset operation is refused as a whole. Its label and sequence remain editable, and writing the same code or setting it active is allowed. Other types retain their ordinary lifecycle rules.
 

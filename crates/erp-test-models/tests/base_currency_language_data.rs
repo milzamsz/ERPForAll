@@ -85,8 +85,8 @@ async fn installed_rate_types_have_their_date_rules() {
         ("spot", "on_or_before", true),
         ("monthly_average", "on_or_before", false),
         ("closing", "on_or_before", false),
-        ("historical", "strictly_before", false),
-        ("budget", "strictly_before", false),
+        ("historical", "on_or_before", false),
+        ("budget", "on_or_before", false),
         ("tax", "on_or_before", false),
     ]
     .map(|(c, r, f)| (c.to_owned(), r.to_owned(), f));

@@ -25,14 +25,14 @@
   <record id="rate_type_historical" model="res.currency.rate.type">
     <field name="code">historical</field>
     <field name="name">Historical</field>
-    <field name="date_rule">strictly_before</field>
+    <field name="date_rule">on_or_before</field>
     <field name="later_fallback" eval="False"/>
     <field name="sequence">40</field>
   </record>
   <record id="rate_type_budget" model="res.currency.rate.type">
     <field name="code">budget</field>
     <field name="name">Budget</field>
-    <field name="date_rule">strictly_before</field>
+    <field name="date_rule">on_or_before</field>
     <field name="later_fallback" eval="False"/>
     <field name="sequence">50</field>
   </record>
