@@ -51,6 +51,9 @@ mod reports;
 #[path = "sale_order/portal.rs"]
 mod portal;
 
+#[path = "sale_order/portal_edges.rs"]
+mod portal_edges;
+
 #[path = "sale_order/screens.rs"]
 mod screens;
 
