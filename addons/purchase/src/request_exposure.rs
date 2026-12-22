@@ -2,7 +2,9 @@
 //! Reconcile the approved estimate with confirmed PO quantities. Draft RFQs are alternatives;
 //! only confirmation consumes demand. The request header serializes competing confirmations.
 
-use erp_addon_account::budget::avc::ReservationRequest;
+use erp_addon_account::budget::avc::{
+    PurchaseItem, ReservationRequest, Resolve, purchase_accounts,
+};
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
 use erp_addon_uom::conversion::{Unit, quantity_exact};
 use erp_addon_uom::models::load_unit;
@@ -205,6 +207,7 @@ pub(super) async fn load_demand(
     line_ids: &[i64],
     confirming: &[i64],
     cancelling: &[i64],
+    resolve: Resolve,
 ) -> Result<Vec<Demand>> {
     if line_ids.is_empty() {
         return Ok(Vec::new());
@@ -255,6 +258,26 @@ pub(super) async fn load_demand(
             .check_access(tx, Operation::Read)
             .await?;
     }
+    let mut unassigned = Vec::new();
+    for row in &rows {
+        // only an approved request holds funds; closing or rejecting one never needs an account
+        if row.try_get::<_, &str>(5).map_err(db)? == "approved"
+            && row.try_get::<_, Option<i64>>(12).map_err(db)?.is_none()
+        {
+            unassigned.push(PurchaseItem {
+                source_model: "purchase.request.line",
+                source_id: row.try_get(0).map_err(db)?,
+                source_ref: row.try_get(1).map_err(db)?,
+                company_id: row.try_get(2).map_err(db)?,
+                product_id: Some(row.try_get(6).map_err(db)?),
+                date: row.try_get(4).map_err(db)?,
+                resolve,
+                // reading a request never records an account; approval and the count do
+                counts: resolve != Resolve::Recorded,
+            });
+        }
+    }
+    let accounts = purchase_accounts(tx, env, &unassigned).await?;
     let rounding = RoundingTable::load(env, tx, &currencies).await?;
     let mut demand = Vec::with_capacity(rows.len());
     let mut units = BTreeMap::new();
@@ -321,7 +344,10 @@ pub(super) async fn load_demand(
             source_id: id,
             source_ref: row.try_get(1).map_err(db)?,
             company_id,
-            account_id: row.try_get(12).map_err(db)?,
+            account_id: row
+                .try_get::<_, Option<i64>>(12)
+                .map_err(db)?
+                .or_else(|| accounts.get(&id).copied()),
             analytic_account_id,
             analytic_distribution,
             asset_id,

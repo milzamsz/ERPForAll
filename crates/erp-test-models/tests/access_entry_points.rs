@@ -1508,6 +1508,16 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Drops defaults for offer balances, redemption and reversal. The caller's offer creation or the company/role/currency checks, rule eligibility and locked receipt/retry key bound each operation.",
     ),
     (
+        "purchase/budget_recount.rs::action_count_open_purchases",
+        1,
+        "stores the calculated effect of a purchase count for the accounting manager who asked for it; managers may only read the record, so the effect that is applied is the one the server calculated",
+    ),
+    (
+        "purchase/budget_recount.rs::count",
+        1,
+        "reads the approved request lines an accounting manager counts against a budget; the caller has write access to that budget, the manager group is checked and the lines were selected by the budget's company",
+    ),
+    (
         "purchase/migrations.rs::backfill_order_currency_rate",
         1,
         "Non-RPC module upgrade computes missing rates using persisted order company, currency and date, paged by order ID; updates only each selected order's rate.",
@@ -2403,6 +2413,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "propagates private `purchase.direct.bill.line` links from a posted vendor bill's items to its newly reversed vendor credit note inside the authorized reversal transaction and invalidates affected purchase order caches; no foreign record is returned",
     ),
     (
+        "purchase/order.rs::reconcile_procurement",
+        1,
+        "the same count for confirmed orders: only the reader of assets and request lines is elevated, and only when the count was authorized; budget checks keep the caller",
+    ),
+    (
         "purchase/settings.rs::default_bill_control",
         1,
         "reads the one global purchase setting with the bill control of new products, for the stored policy of a product being computed; whoever creates a product needs no settings group; the value is one of two declared choices, lands on the product and is not returned as a setting",
@@ -2466,6 +2481,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "account/budget/avc.rs::apply_move_avc",
         1,
         "Called from `post_moves` after the poster-group and write-access check on the entries and the lock of their headers; creates only `mail.message` notifications on those entries, with escaped, server-built budget warning text and the default context stripped.",
+    ),
+    (
+        "account/budget/avc/accounts.rs::purchase_accounts",
+        1,
+        "finds the account a purchase line's vendor bill will get for a buyer who may not read the chart of accounts; the id only selects the budget lines of the document's own company and is never returned to the caller",
     ),
     (
         "account/budget/avc/procurement.rs::sync_procurement_exposure",

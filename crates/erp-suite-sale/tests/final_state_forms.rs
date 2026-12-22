@@ -25,6 +25,8 @@ mod inventory_publication;
 mod order_units;
 #[path = "final_state_forms/product_eligibility.rs"]
 mod product_eligibility;
+#[path = "final_state_forms/purchase_account_budget.rs"]
+mod purchase_account_budget;
 #[path = "final_state_forms/purchase_budget_billing.rs"]
 mod purchase_budget_billing;
 #[path = "final_state_forms/purchase_receipt.rs"]
