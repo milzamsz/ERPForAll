@@ -1018,7 +1018,8 @@ impl AccountPaymentRegister {
                      LEFT JOIN account_open_item o ON o.line_id = l.id \
                      WHERE l.move_id = ANY($3::int8[]) AND l.account_id = $2 \
                      AND l.display_type = 'payment_term' AND l.full_reconcile_id IS NULL \
-                     AND COALESCE(o.amount_residual, l.balance) <> 0 \
+                     AND (COALESCE(o.amount_residual, l.balance) <> 0 \
+                       OR COALESCE(o.amount_residual_currency, l.amount_currency) <> 0) \
                      ORDER BY 1",
                     &[&payment, &p.account, &p.documents],
                 )

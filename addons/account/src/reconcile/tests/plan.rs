@@ -67,6 +67,22 @@ fn several_partners_are_matched_partner_by_partner() {
 }
 
 #[test]
+fn an_unpaid_partner_does_not_take_another_partners_payment() {
+    let items = || {
+        vec![
+            open(1, "100", 1, Some(1)),
+            open(2, "100", 2, Some(2)),
+            open(3, "-100", 3, Some(2)),
+        ]
+    };
+    assert_eq!(pair_by_partner(items()), vec![p(2, 3, "100")]);
+    // what a partner leaves open is still matched across partners
+    let mut more = items();
+    more.push(open(4, "-30", 4, Some(3)));
+    assert_eq!(pair_by_partner(more), vec![p(2, 3, "100"), p(1, 4, "30")]);
+}
+
+#[test]
 fn settled_items_are_left_out() {
     assert!(pair(vec![open(1, "0", 1, None), open(2, "-5", 1, None)]).is_empty());
 }

@@ -1205,13 +1205,15 @@ impl AccountBankStatementLine {
                     .query(
                         "SELECT l.id::int8, l.account_id::int8, m.partner_id::int8, \
                                 m.state::text, m.company_id::int8, l.currency_id::int8, \
-                                COALESCE(o.amount_residual, l.balance) \
+                                COALESCE(o.amount_residual, l.balance), \
+                                COALESCE(o.amount_residual_currency, l.amount_currency) \
                          FROM account_move_line l \
                          JOIN account_move m ON m.id = l.move_id \
                          LEFT JOIN account_open_item o ON o.line_id = l.id \
                          WHERE l.move_id = $1 AND l.display_type = 'payment_term' \
                            AND l.full_reconcile_id IS NULL \
-                           AND COALESCE(o.amount_residual, l.balance) <> 0 \
+                           AND (COALESCE(o.amount_residual, l.balance) <> 0 \
+                       OR COALESCE(o.amount_residual_currency, l.amount_currency) <> 0) \
                          ORDER BY l.id",
                         &[&mid],
                     )
@@ -1249,8 +1251,15 @@ impl AccountBankStatementLine {
                             "The matched invoice/bill currency does not match this bank journal currency.",
                         ));
                     }
-                    if (counterpart_bal > Decimal::ZERO && lres < Decimal::ZERO)
-                        || (counterpart_bal < Decimal::ZERO && lres > Decimal::ZERO)
+                    // in one foreign currency the sign is that of the foreign amount: a small one can
+                    // have no company value
+                    let (offset, open) = if lcur == currency_id {
+                        (counterpart_cur, mr.try_get(7).map_err(db)?)
+                    } else {
+                        (counterpart_bal, lres)
+                    };
+                    if (offset > Decimal::ZERO && open < Decimal::ZERO)
+                        || (offset < Decimal::ZERO && open > Decimal::ZERO)
                     {
                         has_opposite_sign = true;
                     }

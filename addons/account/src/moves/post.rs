@@ -18,6 +18,7 @@
 //! exists, so a posted entry never returns to draft or to cancelled: it is reversed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
@@ -29,7 +30,7 @@ use crate::fiscal::calendar::{add_months, next_day, previous_day};
 use crate::fiscal::settings::FiscalCalendar;
 use crate::journal::{AccountJournal, JournalSequence};
 use crate::locking::{
-    JournalClass, LockCheck, LockRefusal, LockVerdict, TaxImpact, check_lock_dates,
+    JournalClass, LockCheck, LockField, LockRefusal, LockVerdict, TaxImpact, check_lock_dates,
 };
 use crate::numbering::{LockWait, NumberRequest, assign_numbers};
 
@@ -71,7 +72,8 @@ pub const POSTED_LINE_WRITABLE: [&str; 2] = ["name", "date_maturity"];
 #[methods(AccountMove, addon = "account")]
 impl AccountMove {
     /// Posts the draft entries: every check is collected and refused together, an entry dated in
-    /// a soft-locked period is re-dated, then the entries and their lines become posted in one
+    /// a soft-locked period is re-dated and one on or before the hard lock date is refused, then
+    /// the entries and their lines become posted in one
     /// statement and unnamed entries take the next numbers of their journals (
     /// -044, -048, -054).
     #[method]
@@ -408,6 +410,45 @@ fn require_posting_features(
 /// database errors.
 pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     post_or_submit(tx, moves, false).await
+}
+
+/// The entries an automatic schedule (deferral, recurring entry, depreciation) is posting in this
+/// transaction. Nobody typed their dates, so a hard lock moves them to the first open date
+/// like the other lock dates; every other entry is refused.
+#[derive(Default)]
+struct ScheduledEntries(Arc<Mutex<BTreeSet<i64>>>);
+
+/// Marks `ids` as scheduled until it is dropped.
+pub(crate) struct ScheduledPosting {
+    entries: Arc<Mutex<BTreeSet<i64>>>,
+    ids: Vec<i64>,
+}
+
+impl ScheduledPosting {
+    pub(crate) fn enter(tx: &mut Transaction, moves: &Records) -> Result<Self> {
+        let entries = Arc::clone(&tx.extension::<ScheduledEntries>().0);
+        let ids = moves.ids();
+        entries
+            .lock()
+            .map_err(|_| Error::internal("The scheduled posting scope is poisoned."))?
+            .extend(&ids);
+        Ok(Self { entries, ids })
+    }
+}
+
+impl Drop for ScheduledPosting {
+    fn drop(&mut self) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in &self.ids {
+            entries.remove(id);
+        }
+    }
+}
+
+/// [`post_moves`] for the entries of an automatic schedule: a hard lock date re-dates them.
+pub(crate) async fn post_scheduled_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
+    let _scheduled = ScheduledPosting::enter(tx, moves)?;
+    post_moves(tx, moves).await
 }
 
 // Only interactive confirmation and the full-refund wizard can leave a durable draft.
@@ -1522,6 +1563,18 @@ pub(super) async fn reverse_with_method(
     authorize(tx, moves, "reverse").await?;
     let (): () = moves.call(tx, "_check_subledger_change", (true,)).await?;
     let source_id = moves.ensure_one()?.int()?;
+    if !tx
+        .query(
+            "SELECT 1 FROM account_partial_reconcile WHERE exchange_move_id = $1 LIMIT 1",
+            &[&source_id],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::user(
+            "This entry posts the exchange difference of a match. Remove the match to reverse it.",
+        ));
+    }
     let env = moves.env().clone();
     let reason_owned = reason
         .map(str::trim)
@@ -2045,7 +2098,9 @@ pub(crate) async fn preview_date(tx: &mut Transaction, env: &Env, id: i64) -> Re
         .ok_or_else(|| Error::missing("Bill no longer exists."))
 }
 
-/// The re-dated entries are checked again and a
+/// The accounting date of each entry: its own date, or the first open one when a lock date refuses
+/// it. A hard lock refuses the entry instead, unless a schedule posts it
+/// ([`ScheduledPosting`]). The re-dated entries are checked again and a
 /// refusal of the new date (a period that is not open) is final. The entries of `taxed` reach
 /// the tax report, so the tax lock date binds them too.
 ///
@@ -2087,7 +2142,14 @@ async fn accounting_dates(
     let journals: BTreeSet<_> = headers
         .iter()
         .zip(&verdicts)
-        .filter(|(_, verdict)| matches!(verdict, LockVerdict::Refused(LockRefusal::Dates { .. })))
+        .filter(|(_, verdict)| {
+            matches!(
+                verdict,
+                LockVerdict::Refused(
+                    LockRefusal::Dates { .. } | LockRefusal::Period(PeriodVerdict::HardLock { .. })
+                )
+            )
+        })
         .map(|(header, _)| header.journal)
         .collect();
     let mut numbered = BTreeSet::new();
@@ -2104,12 +2166,29 @@ async fn accounting_dates(
             numbered.insert(row.try_get::<_, i64>(0).map_err(db)?);
         }
     }
+    let scheduled = tx
+        .extension::<ScheduledEntries>()
+        .0
+        .lock()
+        .map_err(|_| Error::internal("The scheduled posting scope is poisoned."))?
+        .clone();
     let mut dates = Vec::with_capacity(headers.len());
     let mut moved = Vec::new();
     for (index, (header, verdict)) in headers.iter().zip(verdicts).enumerate() {
         match verdict {
             LockVerdict::Allowed => dates.push(header.date),
             LockVerdict::Refused(LockRefusal::Dates { violations, .. }) => {
+                if !scheduled.contains(&header.id)
+                    && let Some(hard) = violations.iter().find(|v| v.field() == LockField::Hard)
+                {
+                    return Err(Error::validation(format!(
+                        "The {} is dated {}, on or before the hard lock date {}. Choose a later \
+                         accounting date.",
+                        header.label(),
+                        header.date,
+                        hard.through()
+                    )));
+                }
                 let latest = violations
                     .iter()
                     .map(|v| v.through())
@@ -2118,6 +2197,30 @@ async fn accounting_dates(
                 let reset = SequenceReset::parse(&header.journal_reset)?;
                 dates.push(shifted_date(
                     next_day(latest),
+                    days.get(&header.company)
+                        .ok_or_else(|| {
+                            Error::missing(format!("Company {} is unavailable.", header.company))
+                        })?
+                        .date,
+                    reset,
+                    numbered.contains(&header.journal),
+                    header.is_sale_document(),
+                )?);
+                moved.push(index);
+            }
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. }))
+                if scheduled.contains(&header.id) =>
+            {
+                let through = hard_locked_through(
+                    tx,
+                    header.company,
+                    header.journal_class(),
+                    taxed.contains(&header.id),
+                )
+                .await?;
+                let reset = SequenceReset::parse(&header.journal_reset)?;
+                dates.push(shifted_date(
+                    next_day(through),
                     days.get(&header.company)
                         .ok_or_else(|| {
                             Error::missing(format!("Company {} is unavailable.", header.company))
@@ -2152,6 +2255,38 @@ async fn accounting_dates(
         verdict.into_result()?;
     }
     Ok(dates)
+}
+
+/// The last day a hard-locked period or a lock date binds an entry of `journal` in `company`.
+async fn hard_locked_through(
+    tx: &mut Transaction,
+    company: i64,
+    journal: JournalClass,
+    taxed: bool,
+) -> Result<Date> {
+    tx.query(
+        "SELECT GREATEST( \
+           (SELECT max(p.date_to) FROM account_fiscal_period p WHERE p.company_id = c.id \
+             AND p.status IN ('hard_locking', 'hard_locked')), \
+           (SELECT max(GREATEST(a.fiscalyear_lock_date, a.hard_lock_date, \
+              CASE WHEN $2 THEN a.sale_lock_date END, \
+              CASE WHEN $3 THEN a.purchase_lock_date END, \
+              CASE WHEN $4 THEN a.tax_lock_date END)) FROM res_company a \
+             WHERE starts_with(c.parent_path, a.parent_path))) \
+         FROM res_company c WHERE c.id = $1",
+        &[
+            &company,
+            &(journal == JournalClass::Sale),
+            &(journal == JournalClass::Purchase),
+            &taxed,
+        ],
+    )
+    .await?
+    .first()
+    .ok_or_else(|| Error::missing("The company of a journal entry no longer exists."))?
+    .try_get::<_, Option<Date>>(0)
+    .map_err(db)?
+    .ok_or_else(|| Error::invariant("A hard-locked period has no last day."))
 }
 
 /// Posting creates the fiscal periods it needs (a system step, R2): the first entry of
