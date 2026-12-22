@@ -76,8 +76,8 @@ rate (SPEC-ACCMOVE-014, 025, 032, 034):
 | write | `currency_id` alone | both amounts are kept |
 
 - The rate is the `spot` rate of the entry's company (its root company's rates, else shared ones) on the entry's
-  `date`, under the base rule `RateDateRule::StrictlyBefore`: the latest rate strictly before that date; with none
-  before it, the earliest later one (`erp_addon_base::money`, SPEC-BASE-061). Invoices, which convert at their invoice
+  `date`, under the base rule `RateDateRule::OnOrBefore`: the latest rate on or before that date; with none
+  up to it, the earliest later one (`erp_addon_base::money`, SPEC-BASE-061). Invoices, which convert at their invoice
   date, are not delivered yet.
 - The rate is an exact ratio: no float is involved. The quotient is rounded once, on the increment of the currency it
   is converted into, half away from zero (`CURRENCY_ROUNDING_MODE`, ADR 0046 D2/D3).

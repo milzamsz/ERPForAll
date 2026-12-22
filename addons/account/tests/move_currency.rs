@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Foreign-currency journal items in draft: the missing amount of a line in another
-//! currency than the company's is converted through the `spot` rate strictly before the entry date
+//! currency than the company's is converted through the latest `spot` rate on or before the entry date
 //! and rounded on the target currency (/D3). Posting comes with.
 //!
 //! Expected amounts come from `erp_addon_base::money::convert` (the base one-call conversion), not
@@ -814,7 +814,7 @@ async fn line_commands_convert_at_the_entry_date() {
         .unwrap();
     let june = lines_of(&june, &mut tx).await;
     assert_eq!(decimal(&june[0], &mut tx, "balance").await, num("400"));
-    // the rate dated on the entry day itself is not used yet (strictly before)
+    // the rate dated on the entry day applies that day
     let first_of_july = model
         .create(
             &mut tx,
@@ -823,7 +823,7 @@ async fn line_commands_convert_at_the_entry_date() {
                 day(2026, 7, 1),
                 vec![
                     line(b.bank, b.eur, &[("amount_currency", "1200")]),
-                    line(b.income, b.usd, &[("credit", "400")]),
+                    line(b.income, b.usd, &[("credit", "600")]),
                 ],
             )],
         )
@@ -832,7 +832,7 @@ async fn line_commands_convert_at_the_entry_date() {
     let first_of_july = lines_of(&first_of_july, &mut tx).await;
     assert_eq!(
         decimal(&first_of_july[0], &mut tx, "balance").await,
-        num("400")
+        num("600")
     );
     let august = model
         .create(

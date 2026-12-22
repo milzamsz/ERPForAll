@@ -717,7 +717,7 @@ pub async fn convert(
         to,
         company,
         date,
-        RateDateRule::StrictlyBefore,
+        RateDateRule::OnOrBefore,
         CURRENCY_ROUNDING_MODE,
     )
     .await?

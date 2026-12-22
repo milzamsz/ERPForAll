@@ -6,7 +6,7 @@ use erp_testkit::Harness;
 
 /// `(code, name, date_rule, later_fallback)` exactly as the data file seeds them.
 pub const SEEDED: [(&str, &str, &str, bool); 6] = [
-    ("spot", "Spot", "strictly_before", true),
+    ("spot", "Spot", "on_or_before", true),
     ("monthly_average", "Monthly Average", "on_or_before", false),
     ("closing", "Closing", "on_or_before", false),
     ("historical", "Historical", "strictly_before", false),
