@@ -115,6 +115,104 @@ async fn book(tx: &mut Transaction, company: i64, date: Date, method: &str) {
 }
 
 #[test]
+fn a_new_book_needs_a_variance_account_under_every_costing_method() {
+    run(|| async {
+        let (db, initial) = installed(&["valuation"], false).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xid(&mut tx, "base", "main_company").await;
+        let first = Date::from_ymd(2024, 1, 31).unwrap();
+        book(&mut tx, company, first, "fifo").await;
+        let row = tx
+            .query(
+                "SELECT id,journal_id::int8,asset_id::int8,grni_id::int8,cogs_id::int8,adjustment_id::int8,variance_id::int8
+                 FROM stock_posting_book WHERE company_id=$1 AND published",
+                &[&company],
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let (ledger, variance): (i64, i64) = (row.get(0), row.get(6));
+        // A book published before the rule has no variance account. It can still be retired.
+        tx.execute(
+            "UPDATE stock_posting_book SET variance_id=NULL WHERE id=$1",
+            &[&ledger],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_all().await.unwrap();
+        tx.env()
+            .records("stock.posting.book")
+            .unwrap()
+            .browse([ledger])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("effective_to", Cell::Date(first)),
+            )
+            .await
+            .unwrap();
+
+        let next = Date::from_ymd(2024, 2, 1).unwrap();
+        for method in [
+            "standard",
+            "average",
+            "fifo",
+            "specific",
+            "periodic_average",
+        ] {
+            let mut values = RawVals::new()
+                .set_cell("name", Cell::Str(format!("Next {method} book").into()))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("purpose", Cell::Str("simulation".into()))
+                .set_cell("effective_from", Cell::Date(next))
+                .set_cell("method", Cell::Str(method.into()));
+            for (index, field) in [
+                "journal_id",
+                "asset_id",
+                "grni_id",
+                "cogs_id",
+                "adjustment_id",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                values.insert(field.into(), Cell::Id(row.get(index + 1)));
+            }
+            let draft = create(&mut tx, "stock.posting.book", values).await;
+            let refused = tx
+                .savepoint(async |tx| draft.call::<_, ()>(tx, "action_publish", ()).await)
+                .await
+                .unwrap_err();
+            // Standard cost was already guarded by the table constraint, with its own message.
+            assert!(
+                method == "standard" || refused.to_string().contains("price variance account"),
+                "{method}: {refused}"
+            );
+            assert_eq!(
+                draft.cell(&mut tx, "published").await.unwrap(),
+                Cell::Bool(false)
+            );
+            draft
+                .write(
+                    &mut tx,
+                    RawVals::new().set_cell("variance_id", Cell::Id(variance)),
+                )
+                .await
+                .unwrap();
+            draft
+                .call::<_, ()>(&mut tx, "action_publish", ())
+                .await
+                .unwrap();
+        }
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
 fn adjustment_inbox_uses_the_real_manager_and_preserves_the_preparer() {
     run(|| async {
         let (db, initial) = installed(&["valuation", "approvals"], false).await;

@@ -227,6 +227,9 @@ async fn verify(
         super::resolve::policy_lock(tx, company, true).await?;
         let new_version = !previous.contains_key(&id);
         if book {
+            if new_version {
+                require_variance(tx, id).await?;
+            }
             verify_cutover(tx, id, company, new_version).await?;
         }
         let issue = if book {
@@ -294,6 +297,26 @@ async fn verify(
         }
     }
     Ok(())
+}
+
+/// Under every costing method a vendor return can leave stock at another cost than the purchase
+/// price it settles. Without a variance account that return is refused at the warehouse, so a new
+/// book needs one before publication. A book published earlier keeps posting: only the version
+/// that replaces it is asked.
+async fn require_variance(tx: &mut Transaction, id: i64) -> Result<()> {
+    if tx
+        .query(
+            "SELECT 1 FROM stock_posting_book WHERE id=$1 AND variance_id IS NULL",
+            &[&id],
+        )
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    Err(Error::validation(
+        "Choose a price variance account before publishing the inventory posting book. A vendor return at another price than its stock cost needs it.",
+    ))
 }
 
 /// A live switch must have one clean physical opening boundary. Prior receipts cannot be
