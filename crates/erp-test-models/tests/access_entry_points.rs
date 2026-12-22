@@ -1213,6 +1213,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Append a server-derived receipt after checking the salesperson, quotation and internal activity under the caller's permissions.",
     ),
     (
+        "erx/work/inbox.rs::scan",
+        1,
+        "stores the case history of the review inbox after the work authorization; the source documents are searched and read under the caller's permissions, and taking a case needs write access to its document",
+    ),
+    (
         "survey/invite.rs::issue",
         1,
         "Only the survey manager can issue a link for a locked, validated questionnaire. The issuer and company come from the authenticated environment.",
@@ -2451,6 +2456,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "sale/team_dashboard.rs::compute_dashboard_cards",
         1,
         "reads only `currency_id` of the companies of sales teams the caller can read, so each dashboard card formats amounts in the team company's currency without returning company records",
+    ),
+    (
+        "purchase/request_rfq.rs::open",
+        1,
+        "stores the fixed rows of the RFQ dialog, which no caller may create; the request, its lines and the remaining demand are read and locked under the caller's permissions, and the caller stays the creator",
     ),
     (
         "purchase/request.rs::create",

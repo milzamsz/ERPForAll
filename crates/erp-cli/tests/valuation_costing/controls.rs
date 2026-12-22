@@ -279,15 +279,14 @@ fn specific_receipt_never_strands_stock_that_cannot_be_issued() {
     });
 }
 
-/// R5 probe: after a price change, a vendor return on a FIFO book without a variance account.
-/// The oldest layer (100,000) leaves while the purchase accrual being settled is 120,000.
+/// After a price change, a vendor return on a FIFO book: the oldest layer (100,000) leaves while the
+/// purchase accrual being settled is 120,000. The difference needs the variance account, which a
+/// book of any costing method must have before it is published (P2-R4).
 // Tracking: P2-C8
-#[ignore = "BUG P2-C8: vendor return after a price change needs a variance account that a non-standard book may lack"]
 #[test]
-fn vendor_return_after_a_price_change_posts_on_a_book_without_a_variance_account() {
+fn vendor_return_after_a_price_change_posts_the_difference_to_the_variance_account() {
     run(|| async {
         let w = setup(Opts {
-            variance: false,
             standard: false,
             ..Opts::STANDARD
         })
@@ -297,6 +296,19 @@ fn vendor_return_after_a_price_change_posts_on_a_book_without_a_variance_account
         let (_, second) = receive(&mut tx, &w, w.p.fifo, "5", "120000").await;
         return_some(&mut tx, second, "1").await;
         assert_eq!(unbalanced_entries(&mut tx).await, 0);
+        let variance: String = tx
+            .query(
+                "SELECT COALESCE(sum(balance), 0)::text FROM account_move_line WHERE account_id = $1",
+                &[&w.var],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_eq!(
+            variance.parse::<Decimal>().unwrap(),
+            Decimal::from(-20_000),
+            "the accrual settled is worth more than the stock that left"
+        );
         tx.rollback().await.unwrap();
         drop(tx);
         w.db.cleanup().await.unwrap();
