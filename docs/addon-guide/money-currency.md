@@ -64,8 +64,8 @@ text with an exponent, whitespace, `+`, more than 64 bytes or more than 28 decim
 per unit of the company currency (`numeric`, exact, strictly positive). Rules of `RateBook`:
 
 1. Rates belong to the **root company** of the company you pass; a root company rate wins over a shared one.
-2. The candidate is the latest rate **strictly before** the date (Odoo 20; `SPEC-BASE-061`), or on or before it
-   with `RateDateRule::OnOrBefore`.
+2. The candidate is the latest rate **on or before** the date with `RateDateRule::OnOrBefore`, the rule of every
+   transaction, or strictly before it with `RateDateRule::StrictlyBefore`.
 3. With no earlier rate, the earliest later one is used and marked `RateOrigin::LaterFallback`.
 4. The company's own currency needs no row (rate one, `RateOrigin::ReferenceCurrency`).
 5. Any other currency without a rate is a `UserError` naming currency, company and date. There is no rate of one.
@@ -81,7 +81,7 @@ use erp_sdk::prelude::*;
 let eur_amount = money::convert(env, tx, Decimal::from(100), usd, eur, company, day).await?;
 
 // Many pairs: one book (two statements), then pure lookups. The snapshot names the rates used.
-let book = RateBook::load(env, tx, company, day, RateDateRule::StrictlyBefore, &[usd, eur]).await?;
+let book = RateBook::load(env, tx, company, day, RateDateRule::OnOrBefore, &[usd, eur]).await?;
 let snapshot = book.snapshot(usd, eur)?;
 let exact = snapshot.convert_exact(Decimal::from(100))?;
 
@@ -105,8 +105,7 @@ companies; the rate statement itself reads the root company's rows directly, as 
 Every rate belongs to a **rate type** (`res.currency.rate.type`, ADR 0140 D2): `spot`, `monthly_average`, `closing`,
 `historical`, `budget` and `tax` are seeded, with a stable unique `code`. A rate is unique per currency, company, type
 and day; a rate created without a type is a `spot` rate, and a type that still has rates cannot be deleted. Each type
-carries its date rule (`strictly_before` for spot, historical and budget; `on_or_before` for tax, monthly_average and
-closing) and a `later_fallback` flag (only `spot`).
+carries its date rule (`on_or_before` for every seeded type) and a `later_fallback` flag (only `spot`).
 
 The default `spot` type cannot be deleted, assigned a different code (or cleared), or archived, even before it has rates. These operations return a `UserError` naming `spot`; a mixed-recordset operation is refused as a whole. Its label and sequence remain editable, and writing the same code or setting it active is allowed. Other types retain their ordinary lifecycle rules.
 

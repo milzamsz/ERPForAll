@@ -1213,6 +1213,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Append a server-derived receipt after checking the salesperson, quotation and internal activity under the caller's permissions.",
     ),
     (
+        "erx/work/inbox.rs::scan",
+        1,
+        "stores the case history of the review inbox after the work authorization; the source documents are searched and read under the caller's permissions, and taking a case needs write access to its document",
+    ),
+    (
         "survey/invite.rs::issue",
         1,
         "Only the survey manager can issue a link for a locked, validated questionnaire. The issuer and company come from the authenticated environment.",
@@ -1506,6 +1511,16 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "promotion/service.rs::privileged",
         1,
         "Drops defaults for offer balances, redemption and reversal. The caller's offer creation or the company/role/currency checks, rule eligibility and locked receipt/retry key bound each operation.",
+    ),
+    (
+        "purchase/budget_recount.rs::action_count_open_purchases",
+        1,
+        "stores the calculated effect of a purchase count for the accounting manager who asked for it; managers may only read the record, so the effect that is applied is the one the server calculated",
+    ),
+    (
+        "purchase/budget_recount.rs::count",
+        1,
+        "reads the approved request lines an accounting manager counts against a budget; the caller has write access to that budget, the manager group is checked and the lines were selected by the budget's company",
     ),
     (
         "purchase/migrations.rs::backfill_order_currency_rate",
@@ -2403,6 +2418,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "propagates private `purchase.direct.bill.line` links from a posted vendor bill's items to its newly reversed vendor credit note inside the authorized reversal transaction and invalidates affected purchase order caches; no foreign record is returned",
     ),
     (
+        "purchase/order.rs::reconcile_procurement",
+        1,
+        "the same count for confirmed orders: only the reader of assets and request lines is elevated, and only when the count was authorized; budget checks keep the caller",
+    ),
+    (
         "purchase/settings.rs::default_bill_control",
         1,
         "reads the one global purchase setting with the bill control of new products, for the stored policy of a product being computed; whoever creates a product needs no settings group; the value is one of two declared choices, lands on the product and is not returned as a setting",
@@ -2438,6 +2458,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads only `currency_id` of the companies of sales teams the caller can read, so each dashboard card formats amounts in the team company's currency without returning company records",
     ),
     (
+        "purchase/request_rfq.rs::open",
+        1,
+        "stores the fixed rows of the RFQ dialog, which no caller may create; the request, its lines and the remaining demand are read and locked under the caller's permissions, and the caller stays the creator",
+    ),
+    (
         "purchase/request.rs::create",
         1,
         "draws the purchase request number after caller create and company access checks; only the formatted number leaves the managed sequence",
@@ -2466,6 +2491,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "account/budget/avc.rs::apply_move_avc",
         1,
         "Called from `post_moves` after the poster-group and write-access check on the entries and the lock of their headers; creates only `mail.message` notifications on those entries, with escaped, server-built budget warning text and the default context stripped.",
+    ),
+    (
+        "account/budget/avc/accounts.rs::purchase_accounts",
+        1,
+        "finds the account a purchase line's vendor bill will get for a buyer who may not read the chart of accounts; the id only selects the budget lines of the document's own company and is never returned to the caller",
     ),
     (
         "account/budget/avc/procurement.rs::sync_procurement_exposure",

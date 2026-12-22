@@ -2,6 +2,7 @@
 //! Internal purchasing demand. Only an approved request reserves a budget. Its estimates are
 //! in company currency; vendor quotations and their prices remain independent documents.
 
+use erp_addon_account::budget::avc::Resolve;
 use erp_sdk::prelude::*;
 use erp_sdk::sequence::draw_by_code;
 use erp_sdk::serde_json::json;
@@ -337,7 +338,7 @@ async fn transition(
         }
         records.write_base(tx, RawVals::new().set_cell("state", Cell::Str(target.into()))).await?;
         if matches!(target, "approved" | "closed") {
-            let amounts: Vec<_> = request_exposure::load_demand(tx, records.env(), &lines, &[], &[])
+            let amounts: Vec<_> = request_exposure::load_demand(tx, records.env(), &lines, &[], &[], if target == "approved" { Resolve::Fresh } else { Resolve::Recorded })
                 .await?.into_iter().map(|s| s.reservation).collect();
             if target == "approved" {
                 for req in &amounts {

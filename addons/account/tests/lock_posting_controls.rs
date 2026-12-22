@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Lock dates at posting, account side. A soft lock date re-dates a draft past the locked range
-//! (native behaviour); a hard-locked period refuses the posting; a hard lock date written through
-//! the lock-date setter is probed: the native posting re-dates it out of the hard range instead
-//! of refusing it.
+//! Lock dates at posting, account side. A soft lock date re-dates a draft past the locked range; a
+//! hard-locked period and a hard lock date refuse the posting. Automatic schedules are re-dated by
+//! both kinds of lock date.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -216,6 +215,38 @@ async fn draft(
         .unwrap()
 }
 
+/// Close January and hard lock the period with its two-step run, committed.
+async fn hard_lock_january(h: &Harness, company: i64) {
+    let mut tx = begin(h).await;
+    change_lock_dates(
+        &mut tx,
+        company,
+        &LockPatch::new().set(LockField::FiscalYear, Some(d(2024, 1, 31))),
+    )
+    .await
+    .unwrap();
+    let january = period_id(&mut tx, company, d(2024, 1, 1)).await;
+    let set = PeriodSet::of(&mut tx, january).await.unwrap();
+    let run = hard_lock_begin(&mut tx, &set).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = h
+        .orm()
+        .begin_opts(
+            BeginOptions::new(SUPERUSER_ID)
+                .isolation(Isolation::ReadCommitted)
+                .operation_identity(OperationIdentity::generate().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hard_lock_complete(&mut tx, &run).await.unwrap(),
+        LockOutcome::Applied
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+}
+
 /// A soft lock date re-dates the posting past the latest violated lock; it does not refuse it.
 /// Native behaviour.
 #[tokio::test]
@@ -257,34 +288,7 @@ async fn a_hard_locked_period_refuses_the_posting() {
     let (company, cash, capital, journal) = books(&h).await;
     periods(&h, company).await;
 
-    let mut tx = begin(&h).await;
-    change_lock_dates(
-        &mut tx,
-        company,
-        &LockPatch::new().set(LockField::FiscalYear, Some(d(2024, 1, 31))),
-    )
-    .await
-    .unwrap();
-    let january = period_id(&mut tx, company, d(2024, 1, 1)).await;
-    let set = PeriodSet::of(&mut tx, january).await.unwrap();
-    let run = hard_lock_begin(&mut tx, &set).await.unwrap();
-    tx.commit().await.unwrap();
-    drop(tx);
-    let mut tx = h
-        .orm()
-        .begin_opts(
-            BeginOptions::new(SUPERUSER_ID)
-                .isolation(Isolation::ReadCommitted)
-                .operation_identity(OperationIdentity::generate().unwrap()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        hard_lock_complete(&mut tx, &run).await.unwrap(),
-        LockOutcome::Applied
-    );
-    tx.commit().await.unwrap();
-    drop(tx);
+    hard_lock_january(&h, company).await;
 
     let mut tx = begin(&h).await;
     let mv = draft(&mut tx, company, journal, cash, capital, d(2024, 1, 20)).await;
@@ -302,11 +306,8 @@ async fn a_hard_locked_period_refuses_the_posting() {
     h.cleanup().await.unwrap();
 }
 
-/// A posting on or before a hard lock date set through the lock-date setter is expected to be
-/// refused. The native posting re-dates the draft out of the hard range and posts it, so this
-/// probe fails until the policy is settled; the failure is the evidence. A direct run observed
-/// state `posted` and date 2024-02-29 for a draft dated 2024-01-20.
-#[ignore = "BUG: hard lock date set through the lock setter does not refuse posting"]
+/// A posting on or before the hard lock date is refused and leaves the whole batch a draft. The day
+/// after the lock posts on its own date.
 #[tokio::test]
 async fn a_hard_lock_date_set_through_the_lock_setter_refuses_the_posting() {
     let h = harness().await;
@@ -321,21 +322,40 @@ async fn a_hard_lock_date_set_through_the_lock_setter_refuses_the_posting() {
     )
     .await
     .unwrap();
-    let mv = draft(&mut tx, company, journal, cash, capital, d(2024, 1, 20)).await;
-    let outcome = mv.call::<(), ()>(&mut tx, "action_post", ()).await;
-    if outcome.is_ok() {
-        let state = mv.cell(&mut tx, "state").await.unwrap();
-        let date = mv.cell(&mut tx, "date").await.unwrap();
-        panic!(
-            "a posting on or before the hard lock date was not refused: state {state:?}, date \
-             {date:?}"
+    let open = draft(&mut tx, company, journal, cash, capital, d(2024, 2, 1)).await;
+    for day in [20, 31] {
+        let locked = draft(&mut tx, company, journal, cash, capital, d(2024, 1, day)).await;
+        let batch = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("account.move")
+            .unwrap()
+            .browse([locked.ids()[0], open.ids()[0]])
+            .unwrap();
+        let error = tx
+            .savepoint(async |tx| batch.call::<(), ()>(tx, "action_post", ()).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Validation, "{error}");
+        assert!(
+            error.to_string().contains("hard lock date 2024-01-31"),
+            "the refusal names the hard lock: {error}"
+        );
+        for entry in [&locked, &open] {
+            assert_eq!(entry.cell(&mut tx, "state").await.unwrap(), text("draft"));
+        }
+        assert_eq!(
+            locked.cell(&mut tx, "date").await.unwrap(),
+            Cell::Date(d(2024, 1, day))
         );
     }
-    let error = outcome.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Validation, "{error}");
-    assert!(
-        error.to_string().contains("hard lock"),
-        "the refusal names the hard lock: {error}"
+    open.call::<(), ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        open.cell(&mut tx, "date").await.unwrap(),
+        Cell::Date(d(2024, 2, 1))
     );
     tx.rollback().await.unwrap();
     drop(tx);
@@ -371,6 +391,15 @@ async fn allow_fixed_assets(tx: &mut Transaction) {
 /// posted entry is re-dated out of the hard range and books the scheduled amount.
 #[tokio::test]
 async fn asset_depreciation_under_a_hard_lock_date_posts_outside_the_locked_range() {
+    depreciation_under_a_hard_lock(false).await;
+}
+
+#[tokio::test]
+async fn asset_depreciation_of_a_hard_locked_period_posts_in_the_next_open_one() {
+    depreciation_under_a_hard_lock(true).await;
+}
+
+async fn depreciation_under_a_hard_lock(period: bool) {
     let h = harness().await;
     let (company, _cash, _capital, journal) = books(&h).await;
     periods(&h, company).await;
@@ -435,20 +464,36 @@ async fn asset_depreciation_under_a_hard_lock_date_posts_outside_the_locked_rang
     assert_eq!(schedule[0].get::<_, String>(3), "draft");
     let line_id = schedule[0].get::<_, i64>(0);
 
-    change_lock_dates(
-        &mut tx,
-        company,
-        &LockPatch::new().set(LockField::Hard, Some(d(2024, 1, 31))),
-    )
-    .await
-    .unwrap();
+    if period {
+        // the whole period is hard locked by its two-step run, not only the company date
+        tx.commit().await.unwrap();
+        drop(tx);
+        hard_lock_january(&h, company).await;
+        tx = begin(&h).await;
+    } else {
+        change_lock_dates(
+            &mut tx,
+            company,
+            &LockPatch::new().set(LockField::Hard, Some(d(2024, 1, 31))),
+        )
+        .await
+        .unwrap();
+    }
+    let asset = tx
+        .env()
+        .with_company(company)
+        .unwrap()
+        .records("account.asset")
+        .unwrap()
+        .browse([asset_id])
+        .unwrap();
     asset
         .call::<(), ()>(&mut tx, "action_post_next_depreciation", ())
         .await
         .unwrap();
 
     // The schedule keeps the depreciation date it was computed for; the posted entry is re-dated
-    // to the last day of the first open month, the native shift this policy currently performs.
+    // to the last day of the first open month, like any scheduled entry.
     let posted = tx
         .query(
             "SELECT l.state::text, l.depreciation_date, m.id::int8, m.date, m.name::text, \

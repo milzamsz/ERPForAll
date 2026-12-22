@@ -10,10 +10,11 @@
 //! [`AccountOpenItem`] row, changed by the amount of each match (never recomputed from the other
 //! matches) and bounded by database CHECKs, so an over-applied match fails whatever path wrote it.
 //!
-//! Built in this cut: posted items in the company's currency on accounts that allow reconciliation,
-//! partial and full matching, the residual and matching number of an item, the amount due and
-//! payment status of an invoice, and unmatching. Refused by name until later slices: items in
-//! another currency, items of drafts, write-offs, cash-basis taxes and early-payment discounts.
+//! Built in this cut: posted items in the company's currency or in one foreign currency on accounts
+//! that allow reconciliation, partial and full matching, realised exchange differences, the
+//! residual and matching number of an item, the amount due and payment status of an invoice, and
+//! unmatching. Refused by name until later slices: items in two foreign currencies, items of
+//! drafts, write-offs, cash-basis taxes and early-payment discounts.
 //! Open-item rows are created when an item is first matched (an unmatched item reads its own
 //! amounts), not yet by the line triggers. Developer page.
 
@@ -151,6 +152,25 @@ pub struct AccountPartialReconcile {
     /// The later date of the two items.
     #[field(date, readonly = true, string = "Later Item Date")]
     pub max_date: Option<Date>,
+    /// The entry that posts the exchange difference this match realised.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        ondelete = "restrict",
+        readonly = true,
+        index = "btree_not_null",
+        string = "Exchange Difference Entry"
+    )]
+    pub exchange_move_id: Option<RecId>,
+    /// A match at two rates made before exchange differences were posted. Set once by the upgrade;
+    /// removing the match and matching the items again posts the difference.
+    #[field(
+        boolean,
+        default = false,
+        readonly = true,
+        string = "Unposted Exchange Difference"
+    )]
+    pub unposted_difference: bool,
 }
 
 /// The settlement of a component whose members are all settled: its id is their matching number.

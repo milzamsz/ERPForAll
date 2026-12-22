@@ -270,8 +270,10 @@ async fn a_leap_february_keeps_the_month_end_and_the_daily_method_weights_29_day
     h.cleanup().await.unwrap();
 }
 
+/// Nobody chose the date of a scheduled journal, so a hard lock date moves it to the first open
+/// month instead of blocking the schedule for good (P2-R2). Each period still posts once.
 #[tokio::test]
-async fn a_hard_lock_date_refuses_the_period_and_every_retry_leaves_no_trace() {
+async fn a_hard_lock_date_moves_the_period_to_the_first_open_month() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();
     let b = books(&mut tx, "hard lock").await;
@@ -283,30 +285,33 @@ async fn a_hard_lock_date_refuses_the_period_and_every_retry_leaves_no_trace() {
     )
     .await
     .unwrap();
-    for attempt in 1..=2 {
-        let refused = post_next(&mut tx, &schedule).await.unwrap_err();
-        assert!(
-            refused.message().to_lowercase().contains("lock"),
-            "attempt {attempt}: {refused}"
-        );
+    for (posted, expense) in [(1_i64, "100"), (2, "200")] {
+        post_next(&mut tx, &schedule).await.unwrap();
         let plan = periods(&mut tx, &schedule).await;
-        assert!(
-            plan.iter().all(|p| p.3 == "planned" && p.4.is_none()),
-            "attempt {attempt}: {plan:?}"
+        assert_eq!(
+            plan.iter().filter(|p| p.3 == "posted").count() as i64,
+            posted,
+            "{plan:?}"
         );
-        assert_eq!(journals(&mut tx, b.journal).await, 0);
-        assert_eq!(ledger(&mut tx, b.expense).await, Decimal::ZERO);
-        assert_eq!(ledger(&mut tx, b.prepaid).await, Decimal::ZERO);
-        let posted: i32 = tx
-            .query(
-                "SELECT posted_periods FROM account_recurring_entry WHERE id = $1",
-                &[&schedule.ids()[0]],
-            )
-            .await
-            .unwrap()[0]
-            .get(0);
-        assert_eq!(posted, 0);
+        assert_eq!(journals(&mut tx, b.journal).await, posted);
+        assert_eq!(ledger(&mut tx, b.expense).await, dec(expense));
+        assert_eq!(ledger(&mut tx, b.prepaid).await, -dec(expense));
     }
+    let dates: Vec<Date> = tx
+        .query(
+            "SELECT date FROM account_move WHERE journal_id = $1 ORDER BY id",
+            &[&b.journal],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        dates,
+        [d(2024, 3, 31); 2],
+        "January and February post in March"
+    );
     tx.rollback().await.unwrap();
     drop(tx);
     h.cleanup().await.unwrap();

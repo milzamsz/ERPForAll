@@ -153,6 +153,7 @@ async fn backfill_order_currency_rate(tx: &mut Transaction, _from: &SemverVersio
                             tx,
                             company,
                             date.date(),
+                            // the rule these orders were taken under
                             RateDateRule::StrictlyBefore,
                             &[reference, currency],
                         )

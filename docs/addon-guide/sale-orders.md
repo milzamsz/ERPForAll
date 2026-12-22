@@ -197,7 +197,7 @@ addons override with `#[compute(override)]`.
 
 On the order: `pricelist_id` (none: the products' sales prices; not changed once confirmed),
 `currency_id` (the pricelist's, else the company's), `currency_rate` (company currency to order
-currency on the order day, latest rate strictly before it), `fiscal_position_id` (computed from the
+currency on the order day, latest rate on or before it), `fiscal_position_id` (computed from the
 customer and delivery address with `account.fiscal.position._get_fiscal_position` in the order's
 company, editable), and `amount_untaxed`, `amount_tax`, `amount_total`.
 

@@ -738,3 +738,22 @@ async fn refresh_regular_access_groups(tx: &mut Transaction, _from: &SemverVersi
         .call::<(), ()>(tx, "_apply_group_regular", ())
         .await
 }
+
+/// The `spot`, `historical` and `budget` rate of a date is the latest one on or before it, so
+/// a rate dated the first day of a period applies on that day. Which date is asked is up to the
+/// caller: consolidation asks every type, `historical` included, for the end of its period. The type rows are tenant data (`noupdate`), so the data file no
+/// longer reaches a database that has them. The remaining types keep their rule.
+///
+/// # Errors
+///
+/// Database errors.
+#[erp_sdk::migration(addon = "base", version = "1.37", stage = post)]
+pub async fn rates_apply_on_their_day(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.execute(
+        "UPDATE res_currency_rate_type SET date_rule = 'on_or_before' \
+         WHERE code = ANY($1::text[]) AND date_rule = 'strictly_before'",
+        &[&[crate::SPOT_RATE_TYPE, "historical", "budget"].as_slice()],
+    )
+    .await?;
+    tx.invalidate_model("res.currency.rate.type", None).await
+}

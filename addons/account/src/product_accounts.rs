@@ -370,6 +370,28 @@ pub(crate) async fn propose(
         .await
 }
 
+/// The expense account a new vendor bill line would get from its product, the company default or
+/// the purchase journal.
+pub(crate) async fn purchase_account(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    journal: Option<i64>,
+    date: Date,
+    product: Option<i64>,
+) -> Result<Option<i64>> {
+    if let Some(product) = product {
+        return propose(tx, env, company, false, journal, Some(date), product).await;
+    }
+    let document = Document {
+        company,
+        sale: false,
+        journal,
+        date: Some(date),
+    };
+    Fallbacks::default().get(tx, env, document, false).await
+}
+
 fn needs_account(line: &RawVals, default_product_line: bool) -> bool {
     !line.contains("account_id")
         && match line.get("display_type") {

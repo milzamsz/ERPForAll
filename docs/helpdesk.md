@@ -53,6 +53,8 @@ Each listed contact can open the direct customer link and download files publish
 Select **Show in ticket directory** to include it in the contact's list. Grant reply, reopen and
 rating independently. The contact must sign in and select the ticket's company. An empty contact list
 keeps the case internal. Removing a contact takes effect on its next request, including downloads.
+A download link checks the contact's access in the ticket's own company, so a customer of two
+companies can open the files of both. Removing the user from a company ends access to its files.
 
 Agents can copy the **Customer ticket link** from the customer conversation. Named cases publish
 updates in the authenticated portal. The mail connector sends incoming threaded replies for those

@@ -97,6 +97,13 @@ pub(super) async fn exercise(orm: &Orm, company: i64, product: i64, manager: i64
         account("VAL6200", "expense"),
     )
     .await;
+    let variance = create(
+        &mut tx,
+        company,
+        "account.account",
+        account("VAL6300", "expense_direct_cost"),
+    )
+    .await;
     let journal = create(
         &mut tx,
         company,
@@ -125,6 +132,7 @@ pub(super) async fn exercise(orm: &Orm, company: i64, product: i64, manager: i64
             .set_cell("grni_id", Cell::Id(grni))
             .set_cell("cogs_id", Cell::Id(expense))
             .set_cell("adjustment_id", Cell::Id(adjustment))
+            .set_cell("variance_id", Cell::Id(variance))
             .set_cell("journal_id", Cell::Id(journal)),
     )
     .await;

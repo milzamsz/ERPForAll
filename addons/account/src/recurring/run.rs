@@ -106,14 +106,35 @@ async fn lock_drafts(tx: &mut Transaction, records: &Records, op: Operation) -> 
     Ok(())
 }
 
-/// The normal posting action can move a soft-locked journal into an open period.
-/// A close must never create that journal after the accountant's cutoff.
+/// The normal posting action can move a locked journal into an open period.
+/// A close must never create that journal after the accountant's cutoff, and it reports a period
+/// that is hard locked: the accountant decides to post it later, from the schedule itself.
 async fn post_period(
     tx: &mut Transaction,
     entry: &Records,
     period: i64,
     cutoff: Date,
 ) -> Result<()> {
+    let locked = tx
+        .query(
+            "SELECT p.date FROM account_recurring_period p \
+             JOIN account_recurring_entry e ON e.id = p.entry_id \
+             JOIN res_company c ON c.id = e.company_id \
+             WHERE p.id = $1 AND (EXISTS (SELECT 1 FROM account_fiscal_period f \
+                 WHERE f.company_id = c.id AND p.date BETWEEN f.date_from AND f.date_to \
+                 AND f.status IN ('hard_locking', 'hard_locked')) \
+               OR EXISTS (SELECT 1 FROM res_company a \
+                 WHERE starts_with(c.parent_path, a.parent_path) AND a.hard_lock_date >= p.date))",
+            &[&period],
+        )
+        .await?;
+    if let Some(row) = locked.first() {
+        let date: Date = row.try_get(0).map_err(db)?;
+        return Err(Error::user(format!(
+            "The period of {date} is hard locked. Post it from its schedule to date the journal \
+             in the first open month."
+        )));
+    }
     entry
         .call::<_, ()>(tx, "action_post_next_entry", ())
         .await?;

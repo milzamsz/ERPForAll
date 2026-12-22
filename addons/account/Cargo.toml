@@ -25,4 +25,4 @@ erp-addon-base = { workspace = true }
 erp-addon-uom = { workspace = true }
 erp-addon-product = { workspace = true }
 erp-addon-analytic = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

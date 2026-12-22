@@ -1278,7 +1278,6 @@ fn two_registrations_never_pay_one_invoice_twice() {
 /// the offsetting debit is a policy that is not decided here, so only its balanced amount is
 /// asserted; the defect is tracked separately.
 #[test]
-#[ignore = "BUG: a foreign invoice paid in full at a changed rate stays partly open and posts no exchange difference"]
 fn a_foreign_invoice_paid_at_a_changed_rate_is_settled() {
     run(async {
         let f = setup().await;
@@ -1290,6 +1289,53 @@ fn a_foreign_invoice_paid_at_a_changed_rate_is_settled() {
             .browse([foreign])
             .unwrap()
             .write(&mut tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+            .await
+            .unwrap();
+        // where the company books a realised difference
+        let mut exchange_accounts = Vec::new();
+        for (code, kind) in [("PSA710", "income_other"), ("PSA720", "expense")] {
+            exchange_accounts.push(
+                create(
+                    &mut tx,
+                    f.company,
+                    "account.account",
+                    RawVals::new()
+                        .set_cell("code", text(code))
+                        .set_cell("name", text(code))
+                        .set_cell("account_type", text(kind)),
+                )
+                .await,
+            );
+        }
+        let exchange_journal = create(
+            &mut tx,
+            f.company,
+            "account.journal",
+            RawVals::new()
+                .set_cell("name", text("Exchange differences"))
+                .set_cell("code", text("PSAX"))
+                .set_cell("type", text("general"))
+                .set_cell("company_id", Cell::Id(f.company)),
+        )
+        .await;
+        tx.env()
+            .records("res.company")
+            .unwrap()
+            .browse([f.company])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("currency_exchange_journal_id", Cell::Id(exchange_journal))
+                    .set_cell(
+                        "income_currency_exchange_account_id",
+                        Cell::Id(exchange_accounts[0]),
+                    )
+                    .set_cell(
+                        "expense_currency_exchange_account_id",
+                        Cell::Id(exchange_accounts[1]),
+                    ),
+            )
             .await
             .unwrap();
         // 15 000 rupiah per company unit on the invoice date, 16 000 on the payment date

@@ -1267,16 +1267,15 @@ fn golden_foreign_currency_invoice_paid_at_the_document_rate() {
 /// The same invoice paid after the rate moved (0.9 to 0.8 per home unit, the new rate dated the
 /// day before the payment) is paid in the foreign currency and leaves no residual at home: the
 /// difference is posted as a realised exchange gain or loss.
-// Tracking: P2-C3, blocked by the exchange-difference policy decision.
+// Tracking: P2-C3, decided in P2-R1.
 #[test]
-#[ignore = "BUG P2-C3: realised FX difference is never posted"]
 fn golden_foreign_currency_invoice_paid_at_a_changed_rate_posts_the_exchange_difference() {
     run(async {
         let mut r = rig().await;
         let (_, foreign, pricelist) = super::prices::foreign_pricelist(&mut r.tx, &r.world).await;
         let company = r.world.company;
         let later = erp_fields::Date::from_ymd(2026, 6, 30).unwrap();
-        // move lines convert at the rate strictly before their date
+        // the latest rate on or before the payment date applies
         let rate_day = erp_fields::Date::from_ymd(2026, 6, 29).unwrap();
         let home = {
             let company_rec = rec(&r, "res.company", company);
@@ -1301,6 +1300,52 @@ fn golden_foreign_currency_invoice_paid_at_a_changed_rate_posts_the_exchange_dif
                 .await
                 .unwrap();
         }
+        // where the company books a realised difference
+        let mut settings = RawVals::new();
+        for (field, model, code, kind_field, kind) in [
+            (
+                "income_currency_exchange_account_id",
+                "account.account",
+                "GFX710",
+                "account_type",
+                "income_other",
+            ),
+            (
+                "expense_currency_exchange_account_id",
+                "account.account",
+                "GFX720",
+                "account_type",
+                "expense",
+            ),
+            (
+                "currency_exchange_journal_id",
+                "account.journal",
+                "GFXJ",
+                "type",
+                "general",
+            ),
+        ] {
+            let mut vals = RawVals::new()
+                .set_cell("code", Cell::Str(code.into()))
+                .set_cell("name", Cell::Str(code.into()))
+                .set_cell(kind_field, Cell::Str(kind.into()));
+            if model == "account.journal" {
+                vals = vals.set_cell("company_id", Cell::Id(company));
+            }
+            let created = r
+                .env
+                .records(model)
+                .unwrap()
+                .create(&mut r.tx, vec![vals])
+                .await
+                .unwrap()
+                .ids()[0];
+            settings = settings.set_cell(field, Cell::Id(created));
+        }
+        rec(&r, "res.company", company)
+            .write(&mut r.tx, settings)
+            .await
+            .unwrap();
         let service = item(&mut r, "Golden consulting", "service", "order", "100").await;
         let (order, _) = quote(
             &mut r,

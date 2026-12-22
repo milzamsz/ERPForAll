@@ -4,6 +4,7 @@
 use crate::order::strip_default_context;
 use crate::request::{form_action, lock_in_states};
 use crate::request_exposure::{self, Demand};
+use erp_addon_account::budget::avc::Resolve;
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
@@ -100,7 +101,8 @@ pub(super) async fn open(tx: &mut Transaction, request: &Records) -> Result<Valu
     let company = request.related(tx, "company_id").await?.int()?;
     let env = strip_default_context(request.env()).with_company(company)?;
     let ids = request_exposure::lines_for_requests(tx, &[id]).await?;
-    let sources = request_exposure::load_demand(tx, &env, &ids, &[], &[]).await?;
+    let sources =
+        request_exposure::load_demand(tx, &env, &ids, &[], &[], Resolve::Recorded).await?;
     let fallback = request.cell(tx, "vendor_id").await?;
     let lines = env.records("purchase.request.line")?.browse(ids)?;
     let vendors: BTreeMap<_, _> = lines
@@ -253,7 +255,7 @@ impl RequestRfq {
                 // An existing quote for this vendor must still fit as a whole.
                 // Draft alternatives with other suppliers remain independent.
                 let quoted = existing.then_some(order);
-                let sources = request_exposure::load_demand(tx, &env, &ids, quoted.as_slice(), &[]).await?;
+                let sources = request_exposure::load_demand(tx, &env, &ids, quoted.as_slice(), &[], Resolve::Recorded).await?;
                 for source in sources {
                     let (unit, available, price) = source.quote_terms(tx, &env, &precision).await?;
                     let (chosen_unit, qty) = selections[&source.reservation.source_id];

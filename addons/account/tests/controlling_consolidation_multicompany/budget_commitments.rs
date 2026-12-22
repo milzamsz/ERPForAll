@@ -533,35 +533,3 @@ async fn a_request_with_the_expense_account_reaches_the_account_keyed_budget_lin
     drop(tx);
     h.cleanup().await.unwrap();
 }
-
-// Tracking: P2-C5. POLICY PROBE, not an end-to-end reproduction: the purchase module sends the
-// reservation and the order commitment of an ordinary line without a G/L account, and the
-// matching rule excludes a budget line keyed to an expense account when the account is absent.
-// This probe calls the account side directly with no account and expects a match. Which side
-// should change (the matching rule here, or the purchase module sending the expense account) is
-// a policy question that is not decided here, so a fix on the purchase side leaves this probe
-// failing for a reason that is not a defect.
-#[tokio::test]
-#[ignore = "POLICY PROBE P2-C5: matching rule for a source without a G/L account, pending a policy decision"]
-async fn policy_probe_a_request_without_an_account_reaches_the_account_keyed_budget_line() {
-    let h = harness().await;
-    let mut tx = h.begin().await.unwrap();
-    let b = fixture(&mut tx, "keyed bug", true).await;
-    let env = co_env(&tx, b.company);
-    let mut request = reservation(&b, 8401, "800");
-    request.account_id = None;
-    sync_procurement_exposure(&mut tx, &env, &[request], &[])
-        .await
-        .unwrap();
-    assert_step(
-        &mut tx,
-        &b,
-        b.line,
-        ("1000", "800", "0", "0"),
-        "account missing",
-    )
-    .await;
-    tx.rollback().await.unwrap();
-    drop(tx);
-    h.cleanup().await.unwrap();
-}

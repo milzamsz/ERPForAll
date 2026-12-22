@@ -5,6 +5,8 @@
 #[path = "portal/archived.rs"]
 mod archived;
 mod common;
+#[path = "portal/company_routes.rs"]
+mod company_routes;
 #[path = "portal/correspondence.rs"]
 mod correspondence;
 #[path = "portal/open_history.rs"]

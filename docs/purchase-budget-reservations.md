@@ -32,6 +32,14 @@ Released funds less open request reservations, open PO commitments and actuals g
 Open Budget Availability Control in Accounting Reporting and expand the budget. **Reserved (PR)** opens the request reservations behind a budget line. **Committed (PO)** opens its remaining PO commitments. **Actual** opens the journal items or analytic items used by the line's dimensions. The date selector chooses budgets and lines whose dates overlap the report window. Each line's actuals cover its own budget period. **Revisions** opens the approved amendment lines targeting that line. The original, released and available amounts open the budget line itself. Record and company permissions apply when opening these details.
 
 
+## Budgets kept by account
+
+A budget line with a financial account or account group counts a purchase as soon as the request is approved or the order confirmed. The purchase takes the account its vendor bill line will get: the CIP asset or the budget line chosen on the request, then the product's expense account, its category's, the company default and the purchase journal's. The account is recorded on approval or confirmation. Changing the product's accounts later does not move the funds. Another product on the order line does.
+
+A stocked product is billed to goods received, so it counts in no budget kept by an expense account. Control it by cost center. When no account is found, the purchase is not counted and a warning names the document.
+
+Purchases approved or confirmed before this rule stay uncounted. On an active budget, an accounting manager chooses **Count Open Purchases**, reads the effect on every budget line and the warnings, then applies it. Hard-stop budgets refuse a count that exceeds them.
+
 ## Budgets by department, project and region
 
 On a budget line, choose a **Cost Center** and use **Additional dimensions** to select accounts from other analytic plans. A parent account includes its descendants. A budget with only a financial account covers the full posted amount. An intersection matches only the portion assigned to every selected dimension on the same analytic item.

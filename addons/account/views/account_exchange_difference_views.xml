@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="view_unposted_exchange_difference_list" model="ir.ui.view">
+    <field name="name">account.partial.reconcile.exchange.list</field>
+    <field name="model">account.partial.reconcile</field>
+    <field name="arch" type="xml">
+      <list string="Unposted Exchange Differences" create="0" edit="0" delete="0">
+        <field name="max_date"/>
+        <field name="debit_move_id"/><field name="credit_move_id"/>
+        <field name="debit_amount_currency"/><field name="credit_amount_currency"/>
+        <field name="debit_currency_id"/>
+        <field name="amount"/><field name="company_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="action_unposted_exchange_difference" model="ir.actions.act_window">
+    <field name="name">Unposted Exchange Differences</field>
+    <field name="res_model">account.partial.reconcile</field>
+    <field name="view_mode">list</field>
+    <field name="view_id" ref="view_unposted_exchange_difference_list"/>
+    <field name="domain">[('unposted_difference', '=', True), ('full_reconcile_id', '=', False)]</field>
+    <field name="help" type="html"><p>No earlier match at two exchange rates is left.</p><p>Remove a listed match and match its items again to post the difference. Use an open period.</p></field>
+  </record>
+  <menuitem id="menu_unposted_exchange_difference" name="Unposted Exchange Differences" parent="menu_finance_entries" action="action_unposted_exchange_difference" groups="account.group_account_readonly" sequence="60"/>
+</erp>
