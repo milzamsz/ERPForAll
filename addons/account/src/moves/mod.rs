@@ -442,18 +442,7 @@ impl AccountMove {
                 "in_invoice" | "in_refund" | "in_receipt" => "purchase",
                 _ => "general",
             };
-            let found = env
-                .records("account.journal")?
-                .search_with(
-                    tx,
-                    &Domain::and([
-                        Domain::condition("type", Operator::Eq, jtype)?,
-                        Domain::condition("company_id", Operator::ParentOf, company)?,
-                    ]),
-                    &SearchOptions::new().limit(1),
-                )
-                .await?;
-            if let Some(jid) = found.ids().first().copied() {
+            if let Some(jid) = document_journal(tx, env, company, jtype).await? {
                 journal = Some(jid);
                 values.insert("journal_id".to_owned(), Value::Int(jid));
             }
@@ -852,6 +841,27 @@ pub(crate) fn skip_balance_check(env: &Env) -> Result<bool> {
             "The context key {CHECK_KEY} takes true or false, not {other:?}."
         ))),
     }
+}
+
+/// The journal a new document of `kind` takes when none is chosen.
+pub(crate) async fn document_journal(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    kind: &str,
+) -> Result<Option<i64>> {
+    let found = env
+        .records("account.journal")?
+        .search_with(
+            tx,
+            &Domain::and([
+                Domain::condition("type", Operator::Eq, kind)?,
+                Domain::condition("company_id", Operator::ParentOf, company)?,
+            ]),
+            &SearchOptions::new().limit(1),
+        )
+        .await?;
+    Ok(found.ids().first().copied())
 }
 
 /// The same records with the balance check skipped, so nested line commands do not check an entry

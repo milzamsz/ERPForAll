@@ -942,7 +942,7 @@ impl SaleOrder {
                 tx,
                 *company,
                 day,
-                RateDateRule::StrictlyBefore,
+                RateDateRule::OnOrBefore,
                 &[company_currency, *currency],
             )
             .await?;

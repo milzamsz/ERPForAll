@@ -78,10 +78,22 @@
       </form>
     </field>
   </record>
+  <record id="view_posting_book_search" model="ir.ui.view">
+    <field name="name">view_posting_book_search</field>
+    <field name="model">stock.posting.book</field>
+    <field name="arch" type="xml">
+      <search string="Posting Books">
+        <field name="name"/><field name="company_id"/>
+        <filter name="published" string="Published" domain="[('published', '=', True)]"/>
+        <filter name="missing_variance" string="Published Without Variance Account" domain="[('published', '=', True), ('variance_id', '=', False), ('effective_to', '=', False)]"/>
+      </search>
+    </field>
+  </record>
   <record id="action_posting_book" model="ir.actions.act_window">
     <field name="name">Posting Books</field>
     <field name="res_model">stock.posting.book</field>
     <field name="view_mode">list,form</field>
+    <field name="search_view_id" ref="view_posting_book_search"/>
   </record>
   <menuitem id="menu_posting_books" name="Posting Books" parent="menu_posting_config" sequence="10" action="action_posting_book" groups="account.group_account_readonly"/>
   <record id="menu_posting_books" model="ir.ui.menu">

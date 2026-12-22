@@ -577,7 +577,7 @@ fn real_id(id: i64) -> Result<RecId> {
         .ok_or_else(|| Error::invariant(format!("record id {id} is not a stored record id")))
 }
 
-/// Converts each amount through the `spot` rate strictly before its entry date for the entry's
+/// Converts each amount through the latest `spot` rate on or before its entry date for the entry's
 /// company, rounded half away from zero on the target currency's increment (
 /// 025, 032, 034;/D3). One rate book per (company, date) and chunk of currencies,
 /// never one per line; a currency without any rate fails with base's `UserError`.
@@ -636,7 +636,7 @@ async fn convert_amounts(
                 tx,
                 real_id(company)?,
                 date,
-                RateDateRule::StrictlyBefore,
+                RateDateRule::OnOrBefore,
                 &ids,
             )
             .await?;
