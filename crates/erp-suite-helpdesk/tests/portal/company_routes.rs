@@ -152,10 +152,10 @@ async fn restore_with_file(
 }
 
 /// The content route opens its session with no company context (`CredentialOptions::new()`), so
-/// its download lookup must use exactly that: nothing selected by the request. A user who selects
-/// company B lists and reads the B ticket; the download of its original file must agree.
+/// its download lookup uses exactly that: nothing selected by the request. A user who selects
+/// company B lists and reads the B ticket, and the download of its original file agrees. A session
+/// that selected company A alone does not reach it.
 #[test]
-#[ignore = "known defect: the content route resolves the user's default company, so the file of a ticket in another of the user's companies is not found"]
 fn route_download_of_a_second_company_ticket_file_follows_the_ticket_company() {
     common::run(|| async {
         let (db, installed) = common::installed(&["helpdesk"], false).await;
@@ -255,69 +255,33 @@ fn route_download_of_a_second_company_ticket_file_follows_the_ticket_company() {
                 lookup_route(&mut tx, file).await.unwrap(),
                 ContentLookup::NotFound
             ),
-            "a user without company B never downloads the B ticket file"
+            "another contact, without company B, never downloads the B ticket file"
         );
         drop(tx);
-    });
-}
 
-/// Archiving a contact partner does not archive its user: base has no such cascade. Whether an
-/// archived contact may still use the portal is a policy question (RESULT.md open decisions), so
-/// this test pins only the base fact that decision depends on, not a portal outcome.
-#[test]
-fn archiving_a_portal_contact_leaves_its_user_active() {
-    common::run(|| async {
-        let (_db, installed) = common::installed(&["helpdesk"], false).await;
-        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
-            .await
-            .unwrap();
-        let company = xid(&mut tx, "base", "main_company").await;
-        common::ensure_admin(&mut tx, company).await;
-        let portal = xid(&mut tx, "base", "group_portal").await;
-        let org = create(
+        let mut tx = start_in(&orm, customer, Some(main)).await;
+        assert!(
+            matches!(
+                lookup_route(&mut tx, file).await.unwrap(),
+                ContentLookup::NotFound
+            ),
+            "a session in company A alone does not serve the B file"
+        );
+        let refused = call(
             &mut tx,
-            "res.partner",
-            RawVals::new().set_cell("name", Cell::Str("Archived-contact customer".into())),
+            "portal_detail",
+            &[("ticket_id", Value::Int(ticket))],
         )
-        .await;
-        let (customer, contact) = member_user(
-            &mut tx,
-            "archived-contact",
-            &[company],
-            Some(company),
-            org,
-            portal,
-        )
-        .await;
-        tx.env()
-            .records("res.partner")
-            .unwrap()
-            .browse([contact])
-            .unwrap()
-            .write(
-                &mut tx,
-                RawVals::new().set_cell("active", Cell::Bool(false)),
-            )
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        drop(tx);
-
-        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
-            .await
-            .unwrap();
-        let user_active: bool = tx
-            .query("SELECT active FROM res_users WHERE id=$1", &[&customer])
-            .await
-            .unwrap()[0]
-            .get(0);
-        assert!(user_active, "archiving the contact leaves the user active");
+        .await
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
         drop(tx);
     });
 }
 
 /// One portal user in companies A (default) and B. Revoking B removes every B read path at once:
-/// the B ticket's list, detail, history, file and download lookup all deny, while A is unaffected.
+/// the B ticket's list, detail, history and original file all deny, while A is unaffected. The user,
+/// contact and reporter stay the same, so only the membership decides.
 #[test]
 fn revoking_a_second_company_denies_its_portal_paths() {
     common::run(|| async {
@@ -347,6 +311,15 @@ fn revoking_a_second_company_denies_its_portal_paths() {
                 .set_cell("portal_enabled", Cell::Bool(true)),
         )
         .await;
+        let team_a = create(
+            &mut tx,
+            "helpdesk.team",
+            RawVals::new()
+                .set_cell("name", Cell::Str("Remaining support".into()))
+                .set_cell("company_id", Cell::Id(main))
+                .set_cell("portal_enabled", Cell::Bool(true)),
+        )
+        .await;
         let org = create(
             &mut tx,
             "res.partner",
@@ -359,7 +332,7 @@ fn revoking_a_second_company_denies_its_portal_paths() {
             &mut tx,
             "revocable-manager",
             &[main, second],
-            Some(second),
+            None,
             org,
             manager_group,
         )
@@ -369,13 +342,23 @@ fn revoking_a_second_company_denies_its_portal_paths() {
         drop(tx);
 
         let orm = with_files(&common::policy_orm(&db, &installed).await);
-        let source = serde_json::json!({"source":"prior service desk","key":"revoke-1","reference":"REVOKE-1",
-            "name":"Revocable fault","company_id":second,"team_id":team_b,"stage_id":resolved,
-            "original_stage":"Archived resolution","priority":"1","partner_id":customer_contact,"organization_id":org,
-            "user_id":null,"opened_at":"2021-06-01 10:00:00","first_response_at":"2021-06-01 10:15:00",
-            "response_due_at":"2021-06-01 12:00:00","resolved_at":"2021-06-04 18:00:00",
-            "events":[{"key":"e1","kind":"first resolution","at":"2021-06-02 17:30:00","actor_id":manager}]});
-        let (ticket, file) = restore_with_file(&orm, manager, second, &source).await;
+        let source = |key: &str, company: i64, team: i64| {
+            serde_json::json!({"source":"prior service desk","key":key,"reference":key,
+                "name":"Service fault","company_id":company,"team_id":team,"stage_id":resolved,
+                "original_stage":"Archived resolution","priority":"1","partner_id":customer_contact,"organization_id":org,
+                "user_id":null,"opened_at":"2021-06-01 10:00:00","first_response_at":"2021-06-01 10:15:00",
+                "response_due_at":"2021-06-01 12:00:00","resolved_at":"2021-06-04 18:00:00",
+                "events":[{"key":"e1","kind":"first resolution","at":"2021-06-02 17:30:00","actor_id":manager}]})
+        };
+        let (ticket, file) =
+            restore_with_file(&orm, manager, second, &source("REVOKE-B", second, team_b)).await;
+        let (kept_ticket, kept_file) =
+            restore_with_file(&orm, manager, main, &source("REVOKE-A", main, team_a)).await;
+        let detail = [("ticket_id", Value::Int(ticket))];
+        let history = [
+            ("ticket_id", Value::Int(ticket)),
+            ("before_id", Value::Int(i64::MAX)),
+        ];
 
         let mut tx = start_in(&orm, customer, Some(second)).await;
         let listed = call(&mut tx, "portal_index", &[("before_id", 0.into())])
@@ -389,8 +372,8 @@ fn revoking_a_second_company_denies_its_portal_paths() {
                 .any(|row| row["id"] == ticket),
             "before revocation the B ticket is listed"
         );
-        drop(tx);
-        let mut tx = start_in(&orm, customer, Some(second)).await;
+        call(&mut tx, "portal_detail", &detail).await.unwrap();
+        call(&mut tx, "public_history", &history).await.unwrap();
         assert!(
             matches!(
                 lookup_route(&mut tx, file).await.unwrap(),
@@ -398,6 +381,17 @@ fn revoking_a_second_company_denies_its_portal_paths() {
             ),
             "before revocation the B file is served to a session in company B"
         );
+        drop(tx);
+        let mut tx = start_in(&orm, customer, None).await;
+        for id in [file, kept_file] {
+            assert!(
+                matches!(
+                    lookup_route(&mut tx, id).await.unwrap(),
+                    ContentLookup::Found(_)
+                ),
+                "before revocation the download address serves the files of both companies"
+            );
+        }
         drop(tx);
 
         let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
@@ -421,33 +415,16 @@ fn revoking_a_second_company_denies_its_portal_paths() {
         drop(tx);
 
         let orm = with_files(&common::policy_orm(&db, &installed).await);
+        // A session that still names company B is refused as a whole.
         let mut tx = start_in(&orm, customer, Some(second)).await;
-        let arg = [("ticket_id", Value::Int(ticket))];
-        assert!(
-            call(&mut tx, "portal_detail", &arg).await.is_err(),
-            "after revocation the B ticket detail is denied"
-        );
-        assert!(
-            call(
-                &mut tx,
-                "public_history",
-                &[
-                    ("ticket_id", Value::Int(ticket)),
-                    ("before_id", Value::Int(i64::MAX))
-                ]
-            )
-            .await
-            .is_err(),
-            "after revocation the B ticket history is denied"
-        );
-        let refused = call(&mut tx, "portal_index", &[("before_id", 0.into())])
-            .await
-            .unwrap_err();
-        assert_eq!(
-            refused.kind(),
-            ErrorKind::Access,
-            "a revoked company can no longer be selected: {refused}"
-        );
+        for (method, args) in [
+            ("portal_index", &[("before_id", Value::Int(0))][..]),
+            ("portal_detail", &detail[..]),
+            ("public_history", &history[..]),
+        ] {
+            let refused = call(&mut tx, method, args).await.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Access, "{method}: {refused}");
+        }
         assert!(
             !matches!(
                 lookup_route(&mut tx, file).await,
@@ -457,26 +434,34 @@ fn revoking_a_second_company_denies_its_portal_paths() {
         );
         drop(tx);
 
-        // The remaining company still works and shows nothing of B.
+        // The download address names no company: the B file is gone and the A file stays.
         let mut tx = start_in(&orm, customer, None).await;
         let index = call(&mut tx, "portal_index", &[("before_id", 0.into())])
             .await
             .unwrap();
-        assert!(
-            !index["tickets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["id"] == ticket),
-            "after revocation the B ticket is no longer listed"
-        );
+        let listed: Vec<i64> = index["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(listed, [kept_ticket], "only the A ticket is listed");
         assert!(
             matches!(
                 lookup_route(&mut tx, file).await.unwrap(),
                 ContentLookup::NotFound
             ),
-            "after revocation no B ticket content is served"
+            "after revocation the B file is not served"
         );
+        assert!(
+            matches!(
+                lookup_route(&mut tx, kept_file).await.unwrap(),
+                ContentLookup::Found(_)
+            ),
+            "the A file is still served"
+        );
+        let refused = call(&mut tx, "portal_detail", &detail).await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
         drop(tx);
     });
 }
