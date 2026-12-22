@@ -508,6 +508,7 @@ impl SalesInvoiceHeader {
                 .browse(rev_line_ids)?;
             tx.invalidate_records(&items, Some(&["sale_line_id", "sale_bundle_slot"]))
                 .await?;
+            invalidate_order_count(tx, &items).await?;
             let sol = this
                 .env()
                 .records("sale.order.line")?
