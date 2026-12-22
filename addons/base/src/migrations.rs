@@ -739,9 +739,9 @@ async fn refresh_regular_access_groups(tx: &mut Transaction, _from: &SemverVersi
         .await
 }
 
-/// The `spot`, `historical` and `budget` rate of a date is the latest one on or before it: a
-/// historical rate is the rate of the transaction day, and a budget rate dated the first day of a
-/// period applies on that day. The type rows are tenant data (`noupdate`), so the data file no
+/// The `spot`, `historical` and `budget` rate of a date is the latest one on or before it, so
+/// a rate dated the first day of a period applies on that day. Which date is asked is up to the
+/// caller: consolidation asks every type, `historical` included, for the end of its period. The type rows are tenant data (`noupdate`), so the data file no
 /// longer reaches a database that has them. The remaining types keep their rule.
 ///
 /// # Errors
