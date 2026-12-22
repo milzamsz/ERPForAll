@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use erp_addon_account::budget::avc::{PurchaseItem, Resolve, purchase_accounts};
 use erp_sdk::prelude::*;
 use erp_sdk::sequence::draw_by_code;
 use erp_sdk::{CompanyId, Operation, ValueMap};
@@ -751,7 +752,8 @@ impl PurchaseOrder {
         // record Purchase Commitments before approving orders.
         let order_ids = sorted_ids(orders);
         if !order_ids.is_empty() {
-            reconcile_procurement(tx, orders.env(), &order_ids, &order_ids, &[]).await?;
+            reconcile_procurement(tx, orders.env(), &order_ids, &order_ids, &[], &[], false)
+                .await?;
         }
         orders
             .write_base(
@@ -814,7 +816,7 @@ impl PurchaseOrder {
             .collect::<Result<_>>()?;
         erp_addon_account::moves::cancel_document_drafts(tx, records.env(), &drafts).await?;
         let ids = records.ids();
-        reconcile_procurement(tx, records.env(), &ids, &[], &ids).await?;
+        reconcile_procurement(tx, records.env(), &ids, &[], &ids, &[], false).await?;
         records
             .write_base(
                 tx,
@@ -1319,13 +1321,25 @@ async fn fill_defaults(tx: &mut Transaction, env: &Env, vals: &mut RawVals) -> R
 }
 
 /// Validates Cost Center commitment locks and records/updates real-time Budget AVC Purchase
-/// Commitments for all lines of `order_ids` in exact company currency.
+/// Commitments for all lines of `order_ids` in exact company currency. `added` are the lines just
+/// added to them.
 pub(crate) async fn sync_order_commitments(
     tx: &mut Transaction,
     env: &Env,
     order_ids: &[i64],
+    added: &[i64],
 ) -> Result<()> {
-    reconcile_procurement(tx, env, order_ids, &[], &[]).await
+    reconcile_procurement(tx, env, order_ids, &[], &[], added, false).await
+}
+
+/// [`sync_order_commitments`] for orders recorded without an account: resolve it now. The caller
+/// has authorized the count, so the orders are read whatever Purchase rights the reader has.
+pub(crate) async fn recount_commitments(
+    tx: &mut Transaction,
+    env: &Env,
+    order_ids: &[i64],
+) -> Result<()> {
+    reconcile_procurement(tx, env, order_ids, &[], &[], &[], true).await
 }
 
 async fn reconcile_procurement(
@@ -1334,17 +1348,21 @@ async fn reconcile_procurement(
     order_ids: &[i64],
     confirming: &[i64],
     cancelling: &[i64],
+    added: &[i64],
+    recount: bool,
 ) -> Result<()> {
     if order_ids.is_empty() {
         return Ok(());
     }
+    let reader = if recount { env.sudo(true) } else { env.clone() };
     tx.flush().await?;
     let line_rows = tx
         .query(
             "SELECT l.id::int8, o.name::text, o.company_id::int8, o.currency_id::int8, \
                     o.date_order, l.analytic_account_id::int8, l.asset_id::int8, \
                     COALESCE(l.price_subtotal, 0), COALESCE(a.account_asset_id, b.account_id)::int8, \
-                    a.company_id::int8, l.request_line_id::int8, o.id::int8, l.analytic_distribution \
+                    a.company_id::int8, l.request_line_id::int8, o.id::int8, l.analytic_distribution, \
+                    l.product_id::int8 \
              FROM purchase_order_line l \
              JOIN purchase_order o ON o.id = l.order_id \
              LEFT JOIN account_asset a ON a.id = l.asset_id \
@@ -1369,11 +1387,49 @@ async fn reconcile_procurement(
     if !referenced_assets.is_empty() {
         referenced_assets.sort_unstable();
         referenced_assets.dedup();
-        env.records("account.asset")?
+        reader
+            .records("account.asset")?
             .browse(referenced_assets)?
             .check_access(tx, Operation::Read)
             .await?;
     }
+    let mut unassigned = Vec::new();
+    for r in &line_rows {
+        let line: i64 = r.try_get(0).map_err(db)?;
+        let order: i64 = r.try_get(11).map_err(db)?;
+        if cancelling.contains(&order) {
+            continue;
+        }
+        // Record every line the order takes on, also a free one or one with an asset: a later
+        // price, or an asset taken off, must not slip past the budget.
+        let taken_on = confirming.contains(&order) || added.contains(&line);
+        let counts = r.try_get::<_, Option<i64>>(8).map_err(db)?.is_none()
+            && r.try_get::<_, Decimal>(7).map_err(db)? > Decimal::ZERO;
+        if !counts && !taken_on {
+            continue;
+        }
+        let company: i64 = r.try_get(2).map_err(db)?;
+        unassigned.push(PurchaseItem {
+            source_model: "purchase.order.line",
+            source_id: line,
+            source_ref: r.try_get(1).map_err(db)?,
+            company_id: company,
+            product_id: r.try_get(13).map_err(db)?,
+            date: match r.try_get::<_, Option<DateTime>>(4).map_err(db)? {
+                Some(at) => at.date(),
+                None => erp_addon_base::company_calendar::business_date(tx, company).await?,
+            },
+            resolve: if taken_on {
+                Resolve::Fresh
+            } else if recount {
+                Resolve::Missing
+            } else {
+                Resolve::Recorded
+            },
+            counts,
+        });
+    }
+    let accounts = purchase_accounts(tx, env, &unassigned).await?;
     for r in line_rows {
         let lid: i64 = r.try_get(0).map_err(db)?;
         let oname: String = r.try_get(1).map_err(db)?;
@@ -1385,7 +1441,12 @@ async fn reconcile_procurement(
         let subtotal: Decimal = r.try_get(7).map_err(db)?;
         let analytic_distribution: Option<erp_sdk::serde_json::Value> =
             r.try_get(12).map_err(db)?;
-        let asset_acc: Option<i64> = r.try_get(8).map_err(db)?;
+        // the asset's or chosen budget's account, or the one the vendor bill will use: the
+        // product's accounts may have changed since the request reserved its own
+        let gl_account: Option<i64> = r
+            .try_get::<_, Option<i64>>(8)
+            .map_err(db)?
+            .or_else(|| accounts.get(&lid).copied());
         let asset_company: Option<i64> = r.try_get(9).map_err(db)?;
 
         if asset_id.is_some() && asset_company != Some(cid) {
@@ -1419,7 +1480,7 @@ async fn reconcile_procurement(
             || (cc_id.is_none()
                 && analytic_distribution.is_none()
                 && asset_id.is_none()
-                && asset_acc.is_none())
+                && gl_account.is_none())
             || subtotal <= Decimal::ZERO
         {
             Decimal::ZERO
@@ -1443,7 +1504,7 @@ async fn reconcile_procurement(
             source_id: lid,
             source_ref: oname,
             company_id: cid,
-            account_id: asset_acc,
+            account_id: gl_account,
             analytic_account_id: cc_id,
             analytic_distribution,
             asset_id,
@@ -1453,10 +1514,15 @@ async fn reconcile_procurement(
     }
     let reservations = crate::request_exposure::load_demand(
         tx,
-        env,
+        &reader,
         &request_lines.into_iter().collect::<Vec<_>>(),
         confirming,
         cancelling,
+        if recount {
+            Resolve::Missing
+        } else {
+            Resolve::Recorded
+        },
     )
     .await?
     .into_iter()

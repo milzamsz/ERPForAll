@@ -551,7 +551,7 @@ impl PurchaseOrderLine {
             .map(|(id, _)| *id)
             .collect();
         if !confirmed_orders.is_empty() {
-            crate::order::sync_order_commitments(tx, &env, &confirmed_orders).await?;
+            crate::order::sync_order_commitments(tx, &env, &confirmed_orders, &lines.ids()).await?;
         }
         Ok(lines)
     }
@@ -902,7 +902,7 @@ async fn write_lines(
             .map(|(id, _)| *id)
             .collect();
         if !confirmed_orders.is_empty() {
-            crate::order::sync_order_commitments(tx, &env, &confirmed_orders).await?;
+            crate::order::sync_order_commitments(tx, &env, &confirmed_orders, &[]).await?;
         }
     }
     if reprice
