@@ -155,6 +155,33 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
             .unwrap();
 
         let next = Date::from_ymd(2024, 2, 1).unwrap();
+        // The rule comes before the checks of a primary book's opening balance.
+        let mut live = RawVals::new()
+            .set_cell("name", Cell::Str("Next live book".into()))
+            .set_cell("company_id", Cell::Id(company))
+            .set_cell("effective_from", Cell::Date(next))
+            .set_cell("method", Cell::Str("fifo".into()));
+        for (index, field) in [
+            "journal_id",
+            "asset_id",
+            "grni_id",
+            "cogs_id",
+            "adjustment_id",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.insert(field.into(), Cell::Id(row.get(index + 1)));
+        }
+        let live = create(&mut tx, "stock.posting.book", live).await;
+        let refused = tx
+            .savepoint(async |tx| live.call::<_, ()>(tx, "action_publish", ()).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("price variance account"),
+            "{refused}"
+        );
         for method in [
             "standard",
             "average",
