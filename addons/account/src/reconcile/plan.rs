@@ -8,7 +8,7 @@
 //! several partners take part; debits and credits are walked side by side and each step matches the
 //! smaller of the two open amounts. Our own implementation, in exact decimals.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use erp_sdk::prelude::*;
 
@@ -79,6 +79,31 @@ pub(crate) fn pair(mut items: Vec<Open>) -> Vec<Pair> {
             }
         }
     }
+    pairs
+}
+
+/// [`pair`] inside each partner first; only what a partner leaves open is matched across partners.
+/// A match in a foreign currency can realise an exchange difference, which belongs to the partner
+/// whose items settle each other.
+pub(crate) fn pair_by_partner(items: Vec<Open>) -> Vec<Pair> {
+    let mut groups: BTreeMap<Option<i64>, Vec<Open>> = BTreeMap::new();
+    for item in &items {
+        groups.entry(item.partner).or_default().push(item.clone());
+    }
+    let mut pairs: Vec<Pair> = groups.into_values().flat_map(pair).collect();
+    let mut matched: BTreeMap<i64, Decimal> = BTreeMap::new();
+    for p in &pairs {
+        *matched.entry(p.debit).or_default() += p.amount;
+        *matched.entry(p.credit).or_default() -= p.amount;
+    }
+    let rest = items
+        .into_iter()
+        .map(|mut item| {
+            item.residual -= matched.get(&item.id).copied().unwrap_or_default();
+            item
+        })
+        .collect();
+    pairs.extend(pair(rest));
     pairs
 }
 

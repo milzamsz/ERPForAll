@@ -4,6 +4,7 @@
 //! matches and settlements by id), set-based statements, and the invoice status written in the same
 //! unit by one function ([`refresh_moves`], "Payment and invoice state").
 
+mod exchange;
 pub(super) mod issued_full;
 pub(super) mod original;
 
@@ -302,6 +303,9 @@ async fn hold(tx: &mut Transaction, graph: &Graph) -> Result<()> {
     Ok(())
 }
 
+/// Items that share one foreign currency are matched on their amounts in it, and a difference
+/// between their exchange rates is posted ([`exchange`]).
+///
 /// Matches the debit and credit items of `lines` with each other as far as they offset
 /// (`reconcile`): matches are created, residuals
 /// lowered by their amounts, components relabelled, settled components get their settlement, and the
@@ -311,8 +315,8 @@ async fn hold(tx: &mut Transaction, graph: &Graph) -> Result<()> {
 ///
 /// `Access` without [`RECONCILER_GROUP`] or write access to the items; `UserError` naming what
 /// cannot be matched (a settled item and the entry that settles it, a draft or cancelled entry,
-/// different accounts or root companies, an account without reconciliation, another currency than
-/// the company's); `Conflict` or a serialization failure when a concurrent unit changed the items.
+/// different accounts or root companies, an account without reconciliation, two foreign currencies,
+/// an exchange difference without the journal or account to post it); `Conflict` or a serialization failure when a concurrent unit changed the items.
 pub async fn reconcile_lines(tx: &mut Transaction, lines: &Records) -> Result<()> {
     if lines.is_empty() {
         return Ok(());
@@ -327,23 +331,50 @@ pub async fn reconcile_lines(tx: &mut Transaction, lines: &Records) -> Result<()
         let all: Vec<i64> = graph.lines.iter().copied().collect();
         let items = read_items(tx, &all).await?;
         let chosen = admit(tx, &env, &ids, &items, &graph).await?;
-        let pairs = plan::pair(
-            chosen
-                .iter()
-                .map(|item| Open {
-                    id: item.id,
-                    residual: item.residual(),
-                    due: item.due.unwrap_or(item.date),
-                    amount_currency: item.amount_currency,
-                    balance: item.balance,
-                    partner: item.partner,
-                })
-                .collect(),
-        );
+        if let Some(part) = exchange::foreign_part(&chosen) {
+            Box::pin(reconcile_lines(tx, &lines.browse(part)?)).await?;
+            let rest: Vec<i64> = read_items(tx, &chosen.iter().map(|i| i.id).collect::<Vec<_>>())
+                .await?
+                .into_values()
+                .filter(|item| !item.settled())
+                .map(|item| item.id)
+                .collect();
+            return Box::pin(reconcile_lines(tx, &lines.browse(rest)?)).await;
+        }
+        let in_currency = exchange::shares_currency(&chosen);
+        let open: Vec<Open> = chosen
+            .iter()
+            .map(|item| Open {
+                id: item.id,
+                residual: if in_currency {
+                    item.residual_currency()
+                } else {
+                    item.residual()
+                },
+                due: item.due.unwrap_or(item.date),
+                amount_currency: item.amount_currency,
+                balance: item.balance,
+                partner: item.partner,
+            })
+            .collect();
+        let pairs = if in_currency {
+            plan::pair_by_partner(open)
+        } else {
+            plan::pair(open)
+        };
         if pairs.is_empty() {
             return Ok(());
         }
-        let endpoints = insert_matches(tx, &pairs, &items).await?;
+        let endpoints = match chosen.first() {
+            Some(first) if in_currency => {
+                let increment = exchange::company_increment(tx, first).await?;
+                let matches = exchange::value(&pairs, &items, &increment)?;
+                let mut endpoints = exchange::insert(tx, &matches).await?;
+                endpoints.extend(exchange::post(tx, &env, &matches, &items).await?);
+                sorted(endpoints)
+            }
+            _ => insert_matches(tx, &pairs, &items).await?,
+        };
         let graph = closure(tx, &endpoints).await?;
         settle(tx, &graph, true).await?;
         let moves: Vec<i64> = sorted(
@@ -620,9 +651,10 @@ async fn insert_exact_matches(
     tx.execute(
         "INSERT INTO account_partial_reconcile (debit_move_id, credit_move_id, company_id, \
          debit_currency_id, credit_currency_id, amount, debit_amount_currency, \
-         credit_amount_currency, max_date, create_uid, create_date, write_uid, write_date) \
+         credit_amount_currency, max_date, unposted_difference, create_uid, create_date, \
+         write_uid, write_date) \
          SELECT v.d, v.c, dl.company_id, dl.currency_id, cl.currency_id, v.a, v.da, v.ca, \
-                GREATEST(dl.date, cl.date), $6, now() AT TIME ZONE 'UTC', $6, now() AT TIME ZONE 'UTC' \
+                GREATEST(dl.date, cl.date), false, $6, now() AT TIME ZONE 'UTC', $6, now() AT TIME ZONE 'UTC' \
          FROM unnest($1::int8[], $2::int8[], $3::numeric[], $4::numeric[], $5::numeric[]) \
               WITH ORDINALITY AS v(d, c, a, da, ca, n) \
          JOIN account_move_line dl ON dl.id = v.d JOIN account_move_line cl ON cl.id = v.c \
@@ -773,6 +805,7 @@ async fn settle(tx: &mut Transaction, graph: &Graph, close: bool) -> Result<()> 
 /// Removes the matches `partials` (`unlink`, `remove_move_reconcile`): the
 /// settlements of their components go, residuals are rebuilt from the matches that remain, the
 /// remaining components are relabelled and the invoices among the entries get their status back.
+/// The exchange entry of a removed match is reversed.
 ///
 /// # Errors
 ///
@@ -790,6 +823,7 @@ pub async fn unreconcile_partials(tx: &mut Transaction, partials: &Records) -> R
     let env = partials.env().clone();
     tx.savepoint(async |tx| {
         tx.flush().await?;
+        let (ids, differences) = exchange::with_differences(tx, &ids).await?;
         let rows = tx
             .query(
                 "SELECT p.debit_move_id::int8, p.credit_move_id::int8, dl.company_id::int8, cl.company_id::int8 \
@@ -856,7 +890,8 @@ pub async fn unreconcile_partials(tx: &mut Transaction, partials: &Records) -> R
         settle(tx, &graph, false).await?;
         crate::bank::adoption::reopen_suspense(tx, &lines).await?;
         refresh_moves_of(tx, &lines).await?;
-        invalidate(tx).await
+        invalidate(tx).await?;
+        exchange::reverse(tx, &env, &differences).await
     })
     .await
 }

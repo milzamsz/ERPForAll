@@ -1563,6 +1563,18 @@ pub(super) async fn reverse_with_method(
     authorize(tx, moves, "reverse").await?;
     let (): () = moves.call(tx, "_check_subledger_change", (true,)).await?;
     let source_id = moves.ensure_one()?.int()?;
+    if !tx
+        .query(
+            "SELECT 1 FROM account_partial_reconcile WHERE exchange_move_id = $1 LIMIT 1",
+            &[&source_id],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::user(
+            "This entry posts the exchange difference of a match. Remove the match to reverse it.",
+        ));
+    }
     let env = moves.env().clone();
     let reason_owned = reason
         .map(str::trim)
