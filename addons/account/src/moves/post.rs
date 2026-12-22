@@ -413,7 +413,7 @@ pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
 }
 
 /// The entries an automatic schedule (deferral, recurring entry, depreciation) is posting in this
-/// transaction. Nobody typed their dates, so a hard lock date moves them to the first open date
+/// transaction. Nobody typed their dates, so a hard lock moves them to the first open date
 /// like the other lock dates; every other entry is refused.
 #[derive(Default)]
 struct ScheduledEntries(Arc<Mutex<BTreeSet<i64>>>);
@@ -2087,7 +2087,7 @@ pub(crate) async fn preview_date(tx: &mut Transaction, env: &Env, id: i64) -> Re
 }
 
 /// The accounting date of each entry: its own date, or the first open one when a lock date refuses
-/// it. A hard lock date refuses the entry instead, unless a schedule posts it
+/// it. A hard lock refuses the entry instead, unless a schedule posts it
 /// ([`ScheduledPosting`]). The re-dated entries are checked again and a
 /// refusal of the new date (a period that is not open) is final. The entries of `taxed` reach
 /// the tax report, so the tax lock date binds them too.
@@ -2130,7 +2130,14 @@ async fn accounting_dates(
     let journals: BTreeSet<_> = headers
         .iter()
         .zip(&verdicts)
-        .filter(|(_, verdict)| matches!(verdict, LockVerdict::Refused(LockRefusal::Dates { .. })))
+        .filter(|(_, verdict)| {
+            matches!(
+                verdict,
+                LockVerdict::Refused(
+                    LockRefusal::Dates { .. } | LockRefusal::Period(PeriodVerdict::HardLock { .. })
+                )
+            )
+        })
         .map(|(header, _)| header.journal)
         .collect();
     let mut numbered = BTreeSet::new();
@@ -2189,6 +2196,30 @@ async fn accounting_dates(
                 )?);
                 moved.push(index);
             }
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. }))
+                if scheduled.contains(&header.id) =>
+            {
+                let through = hard_locked_through(
+                    tx,
+                    header.company,
+                    header.journal_class(),
+                    taxed.contains(&header.id),
+                )
+                .await?;
+                let reset = SequenceReset::parse(&header.journal_reset)?;
+                dates.push(shifted_date(
+                    next_day(through),
+                    days.get(&header.company)
+                        .ok_or_else(|| {
+                            Error::missing(format!("Company {} is unavailable.", header.company))
+                        })?
+                        .date,
+                    reset,
+                    numbered.contains(&header.journal),
+                    header.is_sale_document(),
+                )?);
+                moved.push(index);
+            }
             refused => {
                 refused.into_result()?;
                 return Err(Error::invariant(
@@ -2212,6 +2243,38 @@ async fn accounting_dates(
         verdict.into_result()?;
     }
     Ok(dates)
+}
+
+/// The last day a hard-locked period or a lock date binds an entry of `journal` in `company`.
+async fn hard_locked_through(
+    tx: &mut Transaction,
+    company: i64,
+    journal: JournalClass,
+    taxed: bool,
+) -> Result<Date> {
+    tx.query(
+        "SELECT GREATEST( \
+           (SELECT max(p.date_to) FROM account_fiscal_period p WHERE p.company_id = c.id \
+             AND p.status IN ('hard_locking', 'hard_locked')), \
+           (SELECT max(GREATEST(a.fiscalyear_lock_date, a.hard_lock_date, \
+              CASE WHEN $2 THEN a.sale_lock_date END, \
+              CASE WHEN $3 THEN a.purchase_lock_date END, \
+              CASE WHEN $4 THEN a.tax_lock_date END)) FROM res_company a \
+             WHERE starts_with(c.parent_path, a.parent_path))) \
+         FROM res_company c WHERE c.id = $1",
+        &[
+            &company,
+            &(journal == JournalClass::Sale),
+            &(journal == JournalClass::Purchase),
+            &taxed,
+        ],
+    )
+    .await?
+    .first()
+    .ok_or_else(|| Error::missing("The company of a journal entry no longer exists."))?
+    .try_get::<_, Option<Date>>(0)
+    .map_err(db)?
+    .ok_or_else(|| Error::invariant("A hard-locked period has no last day."))
 }
 
 /// Posting creates the fiscal periods it needs (a system step, R2): the first entry of

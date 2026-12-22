@@ -215,6 +215,38 @@ async fn draft(
         .unwrap()
 }
 
+/// Close January and hard lock the period with its two-step run, committed.
+async fn hard_lock_january(h: &Harness, company: i64) {
+    let mut tx = begin(h).await;
+    change_lock_dates(
+        &mut tx,
+        company,
+        &LockPatch::new().set(LockField::FiscalYear, Some(d(2024, 1, 31))),
+    )
+    .await
+    .unwrap();
+    let january = period_id(&mut tx, company, d(2024, 1, 1)).await;
+    let set = PeriodSet::of(&mut tx, january).await.unwrap();
+    let run = hard_lock_begin(&mut tx, &set).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = h
+        .orm()
+        .begin_opts(
+            BeginOptions::new(SUPERUSER_ID)
+                .isolation(Isolation::ReadCommitted)
+                .operation_identity(OperationIdentity::generate().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hard_lock_complete(&mut tx, &run).await.unwrap(),
+        LockOutcome::Applied
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+}
+
 /// A soft lock date re-dates the posting past the latest violated lock; it does not refuse it.
 /// Native behaviour.
 #[tokio::test]
@@ -256,34 +288,7 @@ async fn a_hard_locked_period_refuses_the_posting() {
     let (company, cash, capital, journal) = books(&h).await;
     periods(&h, company).await;
 
-    let mut tx = begin(&h).await;
-    change_lock_dates(
-        &mut tx,
-        company,
-        &LockPatch::new().set(LockField::FiscalYear, Some(d(2024, 1, 31))),
-    )
-    .await
-    .unwrap();
-    let january = period_id(&mut tx, company, d(2024, 1, 1)).await;
-    let set = PeriodSet::of(&mut tx, january).await.unwrap();
-    let run = hard_lock_begin(&mut tx, &set).await.unwrap();
-    tx.commit().await.unwrap();
-    drop(tx);
-    let mut tx = h
-        .orm()
-        .begin_opts(
-            BeginOptions::new(SUPERUSER_ID)
-                .isolation(Isolation::ReadCommitted)
-                .operation_identity(OperationIdentity::generate().unwrap()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        hard_lock_complete(&mut tx, &run).await.unwrap(),
-        LockOutcome::Applied
-    );
-    tx.commit().await.unwrap();
-    drop(tx);
+    hard_lock_january(&h, company).await;
 
     let mut tx = begin(&h).await;
     let mv = draft(&mut tx, company, journal, cash, capital, d(2024, 1, 20)).await;
@@ -386,6 +391,15 @@ async fn allow_fixed_assets(tx: &mut Transaction) {
 /// posted entry is re-dated out of the hard range and books the scheduled amount.
 #[tokio::test]
 async fn asset_depreciation_under_a_hard_lock_date_posts_outside_the_locked_range() {
+    depreciation_under_a_hard_lock(false).await;
+}
+
+#[tokio::test]
+async fn asset_depreciation_of_a_hard_locked_period_posts_in_the_next_open_one() {
+    depreciation_under_a_hard_lock(true).await;
+}
+
+async fn depreciation_under_a_hard_lock(period: bool) {
     let h = harness().await;
     let (company, _cash, _capital, journal) = books(&h).await;
     periods(&h, company).await;
@@ -450,13 +464,29 @@ async fn asset_depreciation_under_a_hard_lock_date_posts_outside_the_locked_rang
     assert_eq!(schedule[0].get::<_, String>(3), "draft");
     let line_id = schedule[0].get::<_, i64>(0);
 
-    change_lock_dates(
-        &mut tx,
-        company,
-        &LockPatch::new().set(LockField::Hard, Some(d(2024, 1, 31))),
-    )
-    .await
-    .unwrap();
+    if period {
+        // the whole period is hard locked by its two-step run, not only the company date
+        tx.commit().await.unwrap();
+        drop(tx);
+        hard_lock_january(&h, company).await;
+        tx = begin(&h).await;
+    } else {
+        change_lock_dates(
+            &mut tx,
+            company,
+            &LockPatch::new().set(LockField::Hard, Some(d(2024, 1, 31))),
+        )
+        .await
+        .unwrap();
+    }
+    let asset = tx
+        .env()
+        .with_company(company)
+        .unwrap()
+        .records("account.asset")
+        .unwrap()
+        .browse([asset_id])
+        .unwrap();
     asset
         .call::<(), ()>(&mut tx, "action_post_next_depreciation", ())
         .await
