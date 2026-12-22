@@ -414,6 +414,17 @@ fn revoking_a_second_company_denies_its_portal_paths() {
         tx.commit().await.unwrap();
         drop(tx);
 
+        // The node that served the customer before the revocation refuses the file as well.
+        let mut tx = start_in(&orm, customer, None).await;
+        assert!(
+            matches!(
+                lookup_route(&mut tx, file).await.unwrap(),
+                ContentLookup::NotFound
+            ),
+            "a running node stops serving the B file"
+        );
+        drop(tx);
+
         let orm = with_files(&common::policy_orm(&db, &installed).await);
         // A session that still names company B is refused as a whole.
         let mut tx = start_in(&orm, customer, Some(second)).await;
@@ -425,13 +436,11 @@ fn revoking_a_second_company_denies_its_portal_paths() {
             let refused = call(&mut tx, method, args).await.unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::Access, "{method}: {refused}");
         }
-        assert!(
-            !matches!(
-                lookup_route(&mut tx, file).await,
-                Ok(ContentLookup::Found(_))
-            ),
-            "after revocation the B file is no longer served to a session in company B"
-        );
+        match lookup_route(&mut tx, file).await {
+            Ok(ContentLookup::NotFound) => {}
+            Err(error) => assert_eq!(error.kind(), ErrorKind::Access, "{error}"),
+            Ok(_) => panic!("after revocation the B file is served to a session in company B"),
+        }
         drop(tx);
 
         // The download address names no company: the B file is gone and the A file stays.
