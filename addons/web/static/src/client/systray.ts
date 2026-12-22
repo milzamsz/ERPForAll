@@ -3,7 +3,7 @@ import type { ComponentClass } from "@erpforall/elang";
 import type { RpcClient } from "./transport.js";
 import type { MessageServices } from "./messages.js";
 import type { ActivityWindowAction } from "./activity-menu.js";
-import type { ActionRequest } from "./registry.js";
+import type { ActionRequest, ClientActionEnvironment } from "./registry.js";
 import type { Route } from "./route.js";
 
 export interface DiscussNotifications {
@@ -39,7 +39,8 @@ export interface SystrayEnvironment {
   messages?: MessageServices;
   /** Opens a checked activity window action as a list; `null` opens the user's own "My Activities" list. */
   openActivities?: (action: ActivityWindowAction | null) => Promise<void>;
-  /** Opens the current user's approval review queue. */
+  /** Open a related list or form with the same company guard as a client action. */
+  open?: ClientActionEnvironment["open"];
   openRecord?: (model: string, id: number) => Promise<void>;
   openApprovals?: () => void | Promise<void>;
   /** Personal Discuss notifications, available when Discuss is installed. */

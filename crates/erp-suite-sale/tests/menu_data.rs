@@ -102,7 +102,7 @@ fn purchase_request_and_budget_source_views_render_with_the_native_contract()
                 include_str!("../../../addons/purchase/views/purchase_request_views.xml"),
             ),
         ],
-        28,
+        31, // 20 budget views and 11 purchase views, including the three RFQ wizard views.
     )
 }
 

@@ -175,3 +175,83 @@ async fn ordinary_publication_excludes_exclusive_named_id_sequences() {
     drop(tx);
     h.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn reporting_projection_grants_follow_source_permissions_and_role_changes() {
+    static HTAP: AddonDescriptor = AddonDescriptor {
+        name: "account_htap",
+        depends: &["base"],
+        exact_only: false,
+    };
+    static SOURCE: ModelDecl =
+        ModelDecl::new("account_htap", "account.move").fields(&[FieldDecl::char("name")]);
+    static INSERT: SqlObjectDecl = SqlObjectDecl::table_grant(
+        "account_htap",
+        "restricted_move",
+        SqlTableGrantDecl::new("account.move", SqlBinding::Request, &[SqlTableOp::Insert]),
+    );
+    static MANIFEST: SqlObjectManifest =
+        SqlObjectManifest::new("account_htap", &["restricted_move"]);
+    let registry = RegistryBuilder::new([&base_users::ADDON, &HTAP])
+        .with_decls([&SOURCE])
+        .require_sql_objects([&MANIFEST])
+        .with_sql_objects([&INSERT])
+        .linked(false)
+        .build()
+        .unwrap();
+    let h = Harness::builder([&base_users::ADDON])
+        .build()
+        .await
+        .unwrap();
+    let mut tx = h.begin().await.unwrap();
+    let first = format!("{}_first", h.db().name());
+    let next = format!("{}_next", h.db().name());
+    let a = erp_sql::quote(&first);
+    let b = erp_sql::quote(&next);
+    tx.batch(&format!(
+        "CREATE ROLE {a} NOLOGIN; CREATE ROLE {b} NOLOGIN;
+         CREATE SCHEMA erp_htap;
+         CREATE TABLE public.account_move(id bigint, name text);
+         CREATE TABLE public.account_move_line(id bigint);
+         CREATE TABLE erp_htap.account_move(LIKE public.account_move);
+         CREATE TABLE erp_htap.account_move_line(LIKE public.account_move_line);
+         GRANT INSERT,SELECT(name) ON public.account_move TO {a};"
+    ))
+    .await
+    .unwrap();
+    let check = "SELECT has_table_privilege($1::text::name,'erp_htap.account_move','SELECT'),
+                        has_table_privilege($1::text::name,'erp_htap.account_move_line','SELECT'),
+                        has_schema_privilege($1::text::name,'erp_htap','USAGE')";
+    grant_ordinary(&mut tx, &first, &registry).await.unwrap();
+    let rows = tx.query(check, &[&first]).await.unwrap();
+    assert!(!rows[0].get::<_, bool>(0));
+    assert!(rows[0].get::<_, bool>(1));
+    assert!(rows[0].get::<_, bool>(2));
+
+    tx.batch(&format!("GRANT SELECT ON public.account_move TO {a}"))
+        .await
+        .unwrap();
+    grant_ordinary(&mut tx, &first, &registry).await.unwrap();
+    assert!(tx.query(check, &[&first]).await.unwrap()[0].get::<_, bool>(0));
+    tx.batch(&format!("REVOKE SELECT ON public.account_move FROM {a}"))
+        .await
+        .unwrap();
+    grant_ordinary(&mut tx, &first, &registry).await.unwrap();
+    assert!(!tx.query(check, &[&first]).await.unwrap()[0].get::<_, bool>(0));
+
+    grant_ordinary(&mut tx, &next, &registry).await.unwrap();
+    let rows = tx.query(check, &[&first]).await.unwrap();
+    assert!(!rows[0].get::<_, bool>(1));
+    assert!(!rows[0].get::<_, bool>(2));
+    assert!(tx.query(check, &[&next]).await.unwrap()[0].get::<_, bool>(1));
+    tx.batch("ALTER TABLE public.account_move_line ENABLE ROW LEVEL SECURITY")
+        .await
+        .unwrap();
+    grant_ordinary(&mut tx, &next, &registry).await.unwrap();
+    let rows = tx.query(check, &[&next]).await.unwrap();
+    assert!(!rows[0].get::<_, bool>(1));
+    assert!(!rows[0].get::<_, bool>(2));
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}

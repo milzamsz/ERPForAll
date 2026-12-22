@@ -56,6 +56,36 @@ async fn commit_after_a_failed_statement_is_an_error() {
     h.cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn reporting_schema_cancellation_requires_rollback_before_reuse() {
+    let h = support::orm().await;
+    let mut tx = h
+        .orm()
+        .begin_opts(erp_orm::BeginOptions::new(SUPERUSER_ID).read_only("report.fixture"))
+        .await
+        .unwrap();
+    let settings = "SELECT current_setting('search_path') || ':' || current_setting('jit')";
+    let original = one(&mut tx, settings).await.unwrap();
+    // Wait for the callback itself rather than racing a timer against the database.
+    let (entered, started) = tokio::sync::oneshot::channel();
+    tokio::select! {
+        result = tx.with_reporting_schema(async |tx| {
+            assert_eq!(one(tx, settings).await.as_deref(), Some("pg_catalog,erp_htap,public,pg_temp:off"));
+            entered.send(()).unwrap();
+            std::future::pending::<erp_fields::Result<()>>().await
+        }) => unreachable!("report finished before cancellation: {result:?}"),
+        ready = started => ready.unwrap(),
+    }
+    let error = tx.query("SELECT 1", &[]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Programming);
+    assert!(error.message().contains("cancelled"), "{error}");
+    tx.rollback().await.unwrap();
+    assert_eq!(one(&mut tx, settings).await, Some(original));
+    tx.commit().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
 /// A future dropped during BEGIN (or any statement) never returns a connection that may be inside
 /// a transaction to the pool: the connection is detached and a new one is used next.
 #[tokio::test]

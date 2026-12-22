@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp noupdate="1">
+  <record id="privilege_erx" model="res.groups.privilege">
+    <field name="name">ERX</field>
+    <field name="description">Review assigned work. Quotation follow-ups also require Sales access.</field>
+    <field name="placeholder">No access</field>
+  </record>
+  <record id="group_work" model="res.groups">
+    <field name="name">My work</field>
+    <field name="sequence">10</field>
+    <field name="privilege_id" ref="privilege_erx"/>
+    <field name="implied_ids" eval="[Command.link(ref('base.group_user'))]"/>
+  </record>
+  <record id="privilege_delegation" model="res.groups.privilege">
+    <field name="name">ERX delegation</field>
+    <field name="description">Allow a read-only agent to request counts for permitted work groups.</field>
+    <field name="placeholder">Disabled</field>
+  </record>
+  <record id="group_delegate" model="res.groups">
+    <field name="name">Delegate operational reviews</field>
+    <field name="privilege_id" ref="privilege_delegation"/>
+    <field name="implied_ids" eval="[Command.link(ref('erx.group_work'))]"/>
+  </record>
+  <record id="group_user" model="res.groups">
+    <field name="sequence">20</field>
+    <field name="name">Quotation follow-ups</field>
+    <field name="privilege_id" ref="privilege_erx"/>
+    <field name="implied_ids" eval="[Command.link(ref('erx.group_work'))]"/>
+  </record>
+  <record id="group_proactive" model="res.groups">
+    <field name="sequence">30</field>
+    <field name="name">Automatic internal quotation follow-ups</field>
+    <field name="privilege_id" ref="privilege_erx"/>
+    <field name="implied_ids" eval="[Command.link(ref('erx.group_user'))]"/>
+  </record>
+</erp>

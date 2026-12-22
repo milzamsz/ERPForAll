@@ -1,6 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { expect, test } from "vitest";
-import { formatNumeric, parseNumeric, type NumericLocale } from "../src/client/numeric-values.js";
+import { formatNumeric, parseNumeric, previewFormula, type NumericLocale } from "../src/client/numeric-values.js";
 
 const english: NumericLocale = { decimal_point: ".", thousands_sep: ",", grouping: [3, 0] };
 const european: NumericLocale = { decimal_point: ",", thousands_sep: ".", grouping: [3, 0] };
@@ -115,4 +115,21 @@ test("numeric codec rejects invalid represented values and precision options", (
     invalid(() => formatNumeric(1, "float", english, digits as number), "validation", "Numeric display precision must be an integer from 0 to 20.");
   }
   invalid(() => formatNumeric(1, "integer", english, 2), "validation", "Integer fields cannot declare fractional display precision.");
+});
+
+test("formula preview uses exact decimal arithmetic and keeps the ordinary parser strict", () => {
+  const result = (value: string, kind: "float" | "integer" = "float", digits?: number) => previewFormula(value, kind, european, digits);
+  expect(result("250000*12", "float", 0)).toBe(3000000);
+  expect(result("1.500.000-250000")).toBe(1250000);
+  expect(result("0,1 + 0,2")).toBe(0.3);
+  expect(result("-1,25 * -4", "integer")).toBe(5);
+  expect(result("-2/8")).toBe(-0.25);
+  expect(result("2-2")).toBe(0);
+  for (const plain of ["", "-2", "+10", "0"]) expect(result(plain)).toBeUndefined();
+  for (const malformed of ["2+3*4", "2+", "a+2", "1/0", "2+3+4", "1e-3", "2**3", "1.2+5", "1".repeat(256) + "*1"]) expect(() => result(malformed)).toThrow();
+  expect(() => result("3/2", "integer")).toThrow("whole");
+  expect(() => result("1/3")).toThrow("decimal places");
+  expect(() => result("1/2", "float", 0)).toThrow("decimal places");
+  expect(() => result("9007199254740991+1")).toThrow("range");
+  expect(() => parseNumeric("250000*12", "float", european)).toThrow();
 });

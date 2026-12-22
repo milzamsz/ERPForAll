@@ -1833,14 +1833,15 @@ test("Discuss keeps a focused message, draft and earlier history during wakes an
   chatter.dispose();
 });
 
-/// (partial: the record form forwards its editor language to the chatter's activities card)
-test("RecordForm hands its editor language to the activities card, not the client language", async () => {
+test.each([
+  { tz: "UTC", state: "planned", expected: "Besok" },
+  { tz: "Asia/Jakarta", state: "today", expected: "Hari ini" },
+])("RecordForm uses the editor language and $tz calendar day for activity deadlines", async ({ tz, state: activityState, expected }) => {
   const previousLanguage = clientLanguage();
-  // The global client language stays English on purpose: an Indonesian due date can then only come from the
-  // form's `editorLocale.lang` forwarded through the chatter, never from `clientLanguage()`.
   setClientLanguage("en_US");
   try {
-    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-20T18:00:00Z"));
     const fields: Field[] = [{ name: "name", kind: "char", label: "Name", readonly: false, required: false, selection: null, relation: null, relationField: null }];
     const formNodes: Node[] = [
       {
@@ -1853,7 +1854,7 @@ test("RecordForm hands its editor language to the activities card, not the clien
     ];
     const view: View = { type: "form", mode: "record", nodes: formNodes, fields };
     const activityRow = {
-      id: 9, summary: "Follow up", note: "", date_deadline: tomorrow, state: "planned", can_write: true,
+      id: 9, summary: "Follow up", note: "", date_deadline: "2026-12-21", state: activityState, can_write: true,
       user_id: { id: 2, display_name: "Alice Adams" }, activity_type_id: { id: 4, display_name: "Call", icon: "phone" },
     };
     const rpc = new RpcClient(async (path) => {
@@ -1890,7 +1891,7 @@ test("RecordForm hands its editor language to the activities card, not the clien
       rpc,
       context: {},
       chatterHost,
-      editorLocale: { lang: "id_ID", tz: "UTC", date_format: "%m/%d/%Y", time_format: "%H:%M:%S" },
+      editorLocale: { lang: "id_ID", tz, date_format: "%m/%d/%Y", time_format: "%H:%M:%S" },
       run: (fn) => fn(),
       report: () => {},
       openRecord: async () => {},
@@ -1901,9 +1902,10 @@ test("RecordForm hands its editor language to the activities card, not the clien
     await flushAsync();
 
     const due = chatterHost.querySelector(".erp-mail-activity-due")?.textContent;
-    expect(due).toBe("Besok");
+    expect(due).toBe(expected);
     recordForm.dispose();
   } finally {
+    vi.useRealTimers();
     setClientLanguage(previousLanguage);
   }
 });

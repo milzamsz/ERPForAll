@@ -40,6 +40,21 @@ impl HistoryEntry {
 /// Application composition for one explicitly submitted message. The service authenticates the
 /// session again with the selected company. A provider call must run outside a database transaction.
 pub trait WebAssistant: Send + Sync {
+    /// Process a control from a signed-in user's assistant workspace.
+    fn interact<'a>(
+        &'a self,
+        _auth: &'a Arc<Auth>,
+        _secret: &'a SessionSecret,
+        _body: &'a [u8],
+        _service: &'a erp_rpc::RpcService,
+    ) -> erp_orm::BoxFuture<'a, erp_fields::Result<Value>> {
+        Box::pin(async {
+            Err(erp_fields::Error::user(
+                "erp.ai.ui_unavailable: Assistant controls are unavailable.",
+            ))
+        })
+    }
+
     /// Discover models through a node-bound provider credential for a Settings administrator.
     fn provider_models<'a>(
         &'a self,
@@ -115,6 +130,10 @@ struct Input {
     request_id: Option<String>,
     #[serde(default)]
     screen_actions: Vec<String>,
+    #[serde(default)]
+    ui_catalog: Option<String>,
+    #[serde(default)]
+    ui_components: Vec<String>,
 }
 
 /// One explicit submission. The request identity is also used to deduplicate business actions.
@@ -126,13 +145,21 @@ pub struct ConversationTurn {
     pub request_id: erp_fields::Uuid,
     /// Ephemeral browser controls. The assistant validates the vocabulary before offering a tool.
     pub screen_actions: Vec<String>,
+    /// Optional presentation catalog supported by this browser.
+    pub ui_catalog: Option<String>,
+    /// Component names advertised by installed client extensions.
+    pub ui_components: Vec<String>,
 }
 
 impl Input {
     fn conversation(&self) -> erp_fields::Result<Option<ConversationTurn>> {
         let invalid = || erp_fields::Error::validation("Invalid saved conversation request.");
         let Some(id) = self.request_id.as_deref() else {
-            return if self.session_id.is_none() && self.screen_actions.is_empty() {
+            return if self.session_id.is_none()
+                && self.screen_actions.is_empty()
+                && self.ui_catalog.is_none()
+                && self.ui_components.is_empty()
+            {
                 Ok(None)
             } else {
                 Err(invalid())
@@ -140,6 +167,16 @@ impl Input {
         };
         let id = erp_fields::Uuid::parse(id)?;
         if id.is_nil()
+            || self
+                .ui_catalog
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 256)
+            || (self.ui_catalog.is_none() && !self.ui_components.is_empty())
+            || self.ui_components.len() > 64
+            || self
+                .ui_components
+                .iter()
+                .any(|id| id.is_empty() || id.len() > 128)
             || self.screen_actions.len() > 24
             || self
                 .screen_actions
@@ -154,6 +191,8 @@ impl Input {
             session_id: self.session_id,
             request_id: id,
             screen_actions: self.screen_actions.clone(),
+            ui_catalog: self.ui_catalog.clone(),
+            ui_components: self.ui_components.clone(),
         }))
     }
 }
@@ -336,7 +375,15 @@ impl WebApp {
             })?;
             return json_response(StatusCode::OK, &result);
         }
-        let result = if path == routes::PROVIDER_MODELS {
+        let result = if path == routes::ASSISTANT_UI {
+            let rpc = rpc.ok_or_else(|| {
+                refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The ERP action service is unavailable.",
+                )
+            })?;
+            engine.interact(auth, &secret, &bytes, rpc).await
+        } else if path == routes::PROVIDER_MODELS {
             let selection = serde_json::from_slice(&bytes)
                 .map_err(|_| refusal(StatusCode::BAD_REQUEST, "Select a valid model provider."))?;
             engine.provider_models(auth, &secret, selection).await
@@ -402,6 +449,9 @@ mod conversation_input_tests {
         for raw in [
             json!({"company_id":1,"message":"go","session_id":3}),
             json!({"company_id":1,"message":"go","screen_actions":["view_grid"]}),
+            json!({"company_id":1,"message":"go","ui_catalog":"catalog"}),
+            json!({"company_id":1,"message":"go","request_id":"10000000-0000-4000-8000-000000000001","ui_components":["card"]}),
+            json!({"company_id":1,"message":"go","request_id":"10000000-0000-4000-8000-000000000001","ui_catalog":"catalog","ui_components":vec!["card";65]}),
             json!({"company_id":1,"message":"go","request_id":"10000000-0000-4000-8000-000000000001","screen_actions":vec!["view_grid";25]}),
             json!({"company_id":1,"message":"go","request_id":"not-a-uuid"}),
             json!({"company_id":1,"message":"go","request_id":"00000000-0000-0000-0000-000000000000"}),

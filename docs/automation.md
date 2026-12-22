@@ -44,7 +44,47 @@ spread over a week or more, a scheduled action switches itself off.
 A scheduled action has no selected records: `record` is `nil` and `records` is empty. The script searches for
 what it works on.
 
-## What a script can use
+## Reviewed quotation follow-ups
+
+Install or upgrade `sale_approvals` to version 1.2.0 with the matching `base` and job worker.
+Existing server actions, schedules and ownership rules continue unchanged. Nothing runs until
+a manager submits a revision, another manager approves it and an administrator binds an action.
+
+1. In **Sales → Configuration → Quotation Follow-ups**, choose one company, an independent
+   reviewing sales manager and a third, non-administrator sales account. All three people
+   must be active internal users of the company. The reviewer sees the exact Luau source,
+   author, execution account, company, record condition and allowed effect.
+2. Save and **Submit for Review**. The reviewer decides in the usual approvals inbox.
+   **Approval History** opens that decision. A submitted revision is immutable. Duplicate
+   it and submit the new draft to change any field. **Revoke** also stops pending runs.
+3. In **Server Actions** or **Scheduled Actions**, select the Sales Order model, type
+   **Reviewed quotation follow-up** and the approved revision. Use a stand-alone action
+   without other code or elevation. The schedule owner must be a sales manager. Choosing
+   another scheduler user remains restricted. A manager can run the contextual action on
+   selected sent quotations. Only schedules can run without a selection. They consider eligible sent quotations
+   in the approved company, in batches of up to 256 per run.
+4. Open **Run history** on the revision for the initiator, action, correlation ID, outcome
+   and affected quotation IDs. Each attempt checks the action binding, review, accounts,
+   company, current record access and activity creation policy. A denied run records the
+   category of failure. Recheck the configuration and run again after correcting it.
+
+The reviewed script receives only `env.uid` and `records` (quotation IDs and model names).
+Return a list of distinct IDs from that batch. To select all eligible quotations, use
+
+```lua
+local ids = {}
+for _, quotation in ipairs(records) do
+    table.insert(ids, quotation.id)
+end
+return ids
+```
+
+The executor creates a **Follow up quotation** activity due today and assigned to itself.
+The activity and its audit entry commit together, at most once per revision and quotation.
+There are no host calls, nested actions or logging in this mode. Confirmation, posting and
+payment approvals remain on the source documents.
+
+## What an ordinary script can use
 
 | Name | Meaning |
 |---|---|

@@ -19,6 +19,12 @@ A department has a released budget of Rp120,000. Its approved request is for ten
 
 Conversion releases the estimate for the converted quantity and records the accepted order value. At confirmation only the Rp8,000 price increase consumes additional availability. Cancelling an unbilled PO reopens the converted quantity on an eligible open request. Closing the request releases its unused estimate. Existing PO commitments and posted journal entries retain their source documents. Posting or reversing a linked bill changes the PO and actual stages according to the linked bill lines. A refund on its own does not create another purchase request.
 
+## Preview budget impact
+
+With Advanced Budgeting enabled, save a draft vendor bill or credit note and choose **Preview budget impact**. Each matching budget line shows the period, company currency, current balances, signed changes, projected balances and expected AVC decision. A linked credit may reopen a purchase commitment in an earlier period. That period appears separately. The profile can exclude commitments from its decision while the availability figures include all three stages.
+
+The projection uses a temporary transaction snapshot for draft synchronization and dimension splits. It never reserves funds, submits a review or grants an override. Posting checks permissions, approvals and balances again. Switch to the document company and use an account with draft editing and budget read access. An access error means the preview is unavailable. An empty preview means no line applies. Upgrade the accounting addon and rebuild its web client to enable the action on existing installations.
+
 ## Controls and reconciliation
 
 Released funds less open request reservations, open PO commitments and actuals gives the remaining availability. The control profile's procurement tracking setting applies to the first two stages. Informational mode records the balances. Warning mode flags a threshold breach. Hard-stop mode refuses additional exposure beyond the blocking threshold unless the operator holds the configured budget override. Calculations use the budget's company currency. An edit, retry or cancellation must leave each source portion counted once.

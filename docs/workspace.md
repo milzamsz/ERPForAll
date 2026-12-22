@@ -70,4 +70,17 @@ A model can suggest an available button. You decide whether to activate it. If y
 
 **Control what you send.** On a list, **Include selection** adds up to 50 record IDs to your editable draft. Review the draft before sending. **Edit as draft** reuses an earlier question. **Canvas Studio** opens the conversation in the workspace for a larger result. Check returned figures against the underlying records. Changes to business data follow the normal authorization and approval flow.
 
+### Use an interactive report
+
+1. With Sales installed, open **AI Assistant → Assistant** and ask “Count sales orders by status. Show a bar chart and a table with a shared status filter.”
+2. If the answer includes the filter, choose a status. The linked panels read the current company's records again. Use **Reset filters** to return to the original query. **Partial results** means some groups are missing from the display.
+3. Choose **Open source records** and compare the count with the list. When a group selector is available, select a group first to inspect only its records. Use **Canvas Studio** for more room.
+4. To reuse a report, choose **Save insight** when available. Review the name and **Query definition** in the draft before saving. Reopen it from **AI Assistant → Saved Insights → Open insight**. Each reader gets fresh results under their own access rights.
+
+The saved definition keeps the layout and original queries. Current results, temporary filter choices and entered form values stay out of it. Review labels and original filter values for private information before using **Share with group**. Only ERP managers can share with an internal group. An answer that embeds another Canvas output cannot be saved as an interactive report.
+
+For an action form, check the operation, records and values before requesting a preview. The configured AI provider checks proposed changes against your request. Confirm only the changes you intend. A required approval still goes through the usual approval inbox. **Start in assistant** on a saved workflow adds a request to your draft. Edit it to identify the intended records and send it yourself.
+
+An answer can also arrive as text or a standard Canvas report. Administrators can check `compose_ui` and `render_canvas` for the company under **AI Assistant → Configuration → Tools**. See [how the assistant chooses an interactive view](development.md#compose-an-interactive-assistant-answer).
+
 [Everyday procedures](operating-procedures.md) · [Feature settings](feature-settings.md) · [Developer guide to screen controls](development.md#let-the-assistant-offer-a-screen-control)

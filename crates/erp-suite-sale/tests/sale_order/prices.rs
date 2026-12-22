@@ -1247,6 +1247,7 @@ fn a_line_in_a_unit_that_does_not_divide_the_product_unit_is_priced() {
                     .set_cell("uom_id", Cell::Id(product_unit)),
             )
             .await;
+            allow_packaging(&mut tx, item, unit).await;
             let line = add_line(
                 &mut tx,
                 &quotation,

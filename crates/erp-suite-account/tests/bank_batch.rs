@@ -3,16 +3,18 @@
 use erp_sdk::prelude::*;
 #[allow(dead_code, reason = "Only the common ledger fixture is used here.")]
 mod history_fixture;
+#[allow(dead_code, reason = "Only the large-stack runner is used here.")]
+mod installed;
 use history_fixture::{create, d, dec};
 
-#[tokio::test]
-async fn an_inbound_deposit_settles_its_original_batch_and_can_be_rematched_after_undo() {
-    match_combined_deposit(false).await;
+#[test]
+fn an_inbound_deposit_settles_its_original_batch_and_can_be_rematched_after_undo() {
+    installed::big_stack(|| match_combined_deposit(false));
 }
 
-#[tokio::test]
-async fn a_foreign_deposit_checks_both_currency_amounts_and_matches_distinct_clearing_accounts() {
-    match_combined_deposit(true).await;
+#[test]
+fn a_foreign_deposit_checks_both_currency_amounts_and_matches_distinct_clearing_accounts() {
+    installed::big_stack(|| match_combined_deposit(true));
 }
 
 async fn match_combined_deposit(foreign: bool) {

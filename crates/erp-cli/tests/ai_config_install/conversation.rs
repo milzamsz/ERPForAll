@@ -2,6 +2,94 @@
 use super::*;
 use erp_addon_ai_base::conversation::{begin, finish, previous_read, transcript};
 use erp_fields::Uuid;
+use serde_json::json;
+
+#[test]
+fn restored_dashboard_rechecks_the_reader_and_keeps_queries_out_of_model_history() {
+    big(async {
+        let db = TestDb::create().await.unwrap();
+        let retail = retail::install(&db).await;
+        let owner = retail.users[1];
+        let turn = Uuid::parse("1288604c-b112-4461-9556-c276f1a71bb6").unwrap();
+        let mut tx = retail.orm.begin(owner).await.unwrap();
+        let id = begin(&mut tx, None, turn, "Count orders by status")
+            .await
+            .unwrap();
+        let tree = json!([
+            {"id":"root","component":"Column","children":["note","status","views","badge","alert"]},
+            {"id":"note","component":"Text","text":"Private note"},
+            {"id":"status","component":"Filter","kind":"choice","field":"state","panels":[0],"label":"Private filter"},
+            {"id":"views","component":"Tabs","children":["plot","table"],"labels":["Private plot","Private rows"]},
+            {"id":"plot","component":"Chart","panel":0,"variant":"bar","title":"Private caption"},
+            {"id":"table","component":"Table","panel":0,"title":"Private detail"},
+            {"id":"badge","component":"Badge","text":"Private status"},
+            {"id":"alert","component":"Alert","text":"Private warning"}
+        ]);
+        let panel = json!({"title":"Record count by state","model":"sale.order",
+            "groupby":["state"],"aggregates":["id:count"],"domain":[],"limit":8,"order":""});
+        let surface = json!({"components":tree,"dataModel":{
+            "panels":[panel],"lang":"id_ID","title":"Private dashboard","data":[{"records":[]}]
+        }});
+        erp_addon_ai_base::ui::remember(&mut tx, id, turn, &surface, false)
+            .await
+            .unwrap();
+        assert!(
+            transcript(&mut tx, id, true).await.unwrap()[1]
+                .get("dashboard")
+                .is_none()
+        );
+        finish(&mut tx, id, turn, "Private answer", 2, 1, None)
+            .await
+            .unwrap();
+        let browser = transcript(&mut tx, id, true).await.unwrap();
+        let report = &browser[1]["dashboard"];
+        assert_eq!(report["surfaceId"], turn.to_string());
+        assert_eq!(report["lang"], "id_ID");
+        assert_eq!(report["title"], "Private dashboard");
+        assert_eq!(report["components"], tree);
+        assert_eq!(report["revise"], false);
+        assert!(report.get("replaces").is_none());
+        assert_eq!(report["panels"][0]["method"], "web_read_group");
+        assert_eq!(
+            report["panels"][0]["args"]["context"]["allowed_company_ids"],
+            json!([retail.company])
+        );
+        assert!(report.get("data").is_none());
+        assert!(report["panels"][0].get("records").is_none());
+        let provider = transcript(&mut tx, id, false).await.unwrap();
+        assert!(provider[1].get("dashboard").is_none());
+        assert!(!json!(provider).to_string().contains("Private"));
+        let hint = erp_addon_ai_base::ui::previous(&mut tx, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!hint.contains("sale.order") && !hint.contains("Private"));
+        assert!(hint.contains("views"));
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut setup = erp_testkit::begin_audited_fixture(&retail.installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        setup
+            .execute(
+                "INSERT INTO ai_capability(kind,key,version,default_enabled,draft_version)
+            VALUES ('tool','aggregate_records',1,false,0)
+            ON CONFLICT(kind,key) DO UPDATE SET default_enabled=false",
+                &[],
+            )
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+        drop(setup);
+        let mut tx = retail.orm.begin(owner).await.unwrap();
+        assert!(transcript(&mut tx, id, true).await.unwrap()[1]["dashboard"].is_null());
+        tx.rollback().await.unwrap();
+        drop(tx);
+        drop(retail);
+        db.cleanup().await.unwrap();
+    });
+}
 
 #[test]
 fn saved_transcripts_bind_owner_request_and_source_visibility() {

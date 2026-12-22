@@ -52,6 +52,60 @@ async fn mapped(tx: &mut Transaction, position: &Records, ids: Vec<i64>) -> Vec<
 }
 
 #[test]
+fn empty_tax_summary_on_new_position_onchange_and_after_save() {
+    use erp_sdk::{ValueMap, web::Spec};
+
+    big_stack(|| async {
+        let (_db, orm) = install("account").await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let main = xml_id(&mut tx, "base", "main_company").await;
+        let positions = tx
+            .env()
+            .with_company(main)
+            .unwrap()
+            .records("account.fiscal.position")
+            .unwrap();
+        let spec = Spec::new().field("name").field("tax_mapping_summary");
+        let initial = positions
+            .onchange(&mut tx, ValueMap::new(), Vec::new(), spec.clone())
+            .await
+            .unwrap();
+        let Value::Map(response) = initial else {
+            panic!("invalid onchange response")
+        };
+        let Value::Map(changes) = &response["value"] else {
+            panic!("missing onchange values")
+        };
+        assert_eq!(changes["tax_mapping_summary"], Value::str(""));
+
+        // Editing the name also reads the summary when taking the initial snapshot.
+        positions
+            .onchange(
+                &mut tx,
+                ValueMap::from([("name".into(), Value::str("Export"))]),
+                vec!["name".into()],
+                spec,
+            )
+            .await
+            .unwrap();
+
+        let saved = create(
+            &mut tx,
+            main,
+            "account.fiscal.position",
+            RawVals::new().set_cell("name", text("Export")),
+        )
+        .await;
+        assert_eq!(saved.cell(&mut tx, "tax_map").await.unwrap(), Cell::Null);
+        assert_eq!(
+            saved.cell(&mut tx, "tax_mapping_summary").await.unwrap(),
+            text("")
+        );
+        tx.rollback().await.unwrap();
+    });
+}
+
+#[test]
 fn explicit_tax_lines_handle_splits_removals_and_invalid_edits() {
     big_stack(|| async {
         let (_db, orm) = install("account").await;

@@ -52,7 +52,7 @@ describe("Canvas Visual Components", () => {
   });
 
   test("a search with no matches shows the empty result even without inferred columns", () => {
-    expect(renderRichTable({ records: [] }).textContent).toBe("Tidak ada data untuk ditampilkan.");
+    expect(renderRichTable({ records: [] }).textContent).toBe("No data to display.");
   });
 
   test("renderRichTable sorts columns and filters rows", () => {
@@ -243,7 +243,7 @@ describe("Canvas Visual Components", () => {
     expect(rows.length).toBe(2);
     expect(rows[0]?.[0]).toBe("INV/001");
     expect(rows[0]?.[1]).toBe("PT ABC");
-    expect(rows[0]?.[2]).toBe("5.000.000");
+    expect(rows[0]?.[2]).toBe("5,000,000");
   });
 
   test("renderRichTable derives columns from record keys when columns omitted", () => {

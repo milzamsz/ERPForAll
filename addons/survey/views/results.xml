@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="input_list" model="ir.ui.view">
+    <field name="name">survey.input.list</field>
+    <field name="model">survey.input</field>
+    <field name="arch" type="xml">
+      <list string="Responses" create="0" edit="0" delete="0">
+        <field name="id" string="Response"/>
+        <field name="survey_id"/>
+        <field name="invite_id"/>
+        <field name="create_date" string="Submitted"/>
+        <field name="state" widget="badge"/>
+        <field name="score"/>
+        <field name="passed"/>
+        <field name="certified"/>
+      </list>
+    </field>
+  </record>
+  <record id="input_form" model="ir.ui.view">
+    <field name="name">survey.input.form</field>
+    <field name="model">survey.input</field>
+    <field name="arch" type="xml">
+      <form string="Response" create="0" edit="0" delete="0">
+        <sheet>
+          <group>
+            <group>
+              <field name="survey_id"/>
+              <field name="invite_id"/>
+              <field name="create_date" string="Submitted"/>
+              <field name="state" widget="badge"/>
+            </group>
+            <group string="Results">
+              <field name="score"/>
+              <field name="passed"/>
+              <field name="certified"/>
+              <field name="certificate" invisible="not certified" widget="CopyClipboardChar"/>
+            </group>
+          </group>
+          <field name="line_ids" readonly="1"/>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="input_search" model="ir.ui.view">
+    <field name="name">survey.input.search</field>
+    <field name="model">survey.input</field>
+    <field name="arch" type="xml">
+      <search>
+        <field name="survey_id"/>
+        <field name="certificate"/>
+        <filter name="passed" string="Passed" domain="[('passed','=',True)]"/>
+        <filter name="certified" string="Certified" domain="[('certified','=',True)]"/>
+        <separator/>
+        <filter name="by_survey" string="Survey" context="{'group_by':'survey_id'}"/>
+      </search>
+    </field>
+  </record>
+  <record id="line_list" model="ir.ui.view">
+    <field name="name">survey.input.line.list</field>
+    <field name="model">survey.input.line</field>
+    <field name="arch" type="xml">
+      <list string="Answers" create="0" edit="0" delete="0">
+        <field name="input_id"/>
+        <field name="question_id"/>
+        <field name="text_value" string="Text or matrix"/>
+        <field name="number_value"/>
+        <field name="option_ids" widget="many2many_tags"/>
+        <field name="file_name"/>
+      </list>
+    </field>
+  </record>
+  <record id="line_form" model="ir.ui.view">
+    <field name="name">survey.input.line.form</field>
+    <field name="model">survey.input.line</field>
+    <field name="arch" type="xml">
+      <form string="Answer" create="0" edit="0" delete="0">
+        <sheet>
+          <group>
+            <field name="input_id"/>
+            <field name="question_id"/>
+            <field name="kind"/>
+            <field name="text_value" string="Answer" invisible="kind not in ['text','matrix']"/>
+            <field name="number_value" invisible="kind != 'number'"/>
+            <field name="option_ids" widget="many2many_tags" invisible="kind not in ['single','multiple']"/>
+            <field name="file_name" invisible="1"/>
+            <field name="file_data" widget="binary" filename="file_name"
+                   groups="survey.group_survey_manager" invisible="kind != 'file'"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="line_search" model="ir.ui.view">
+    <field name="name">survey.input.line.search</field>
+    <field name="model">survey.input.line</field>
+    <field name="arch" type="xml">
+      <search>
+        <field name="question_id"/>
+        <field name="text_value"/>
+        <filter name="text" string="Text" domain="[('question_id.kind','=','text')]"/>
+        <filter name="files" string="File uploads" domain="[('question_id.kind','=','file')]"/>
+        <separator/>
+        <filter name="by_question" string="Question" context="{'group_by':'question_id'}"/>
+        <filter name="by_response" string="Response" context="{'group_by':'input_id'}"/>
+      </search>
+    </field>
+  </record>
+
+  <record id="action_surveys" model="ir.actions.act_window">
+    <field name="name">Surveys</field>
+    <field name="res_model">survey.survey</field>
+    <field name="view_mode">list,form</field>
+    <field name="search_view_id" ref="survey_search"/>
+  </record>
+  <record id="action_questions" model="ir.actions.act_window">
+    <field name="name">Questions</field>
+    <field name="res_model">survey.question</field>
+    <field name="view_mode">list,form</field>
+  </record>
+  <record id="action_invitations" model="ir.actions.act_window">
+    <field name="name">Invitations</field>
+    <field name="res_model">survey.invite</field>
+    <field name="view_mode">list,form</field>
+    <field name="search_view_id" ref="invite_search"/>
+  </record>
+  <record id="action_inputs" model="ir.actions.act_window">
+    <field name="name">Responses</field>
+    <field name="res_model">survey.input</field>
+    <field name="view_mode">list,form</field>
+    <field name="search_view_id" ref="input_search"/>
+  </record>
+  <menuitem id="menu_root" name="Surveys" sequence="104" groups="survey.group_survey_manager" web_icon="base,static/description/icons/survey.svg">
+    <menuitem id="menu_surveys" name="Surveys" action="action_surveys" sequence="10"/>
+    <menuitem id="menu_questions" name="Questions" action="action_questions" sequence="20"/>
+    <menuitem id="menu_invites" name="Invitations" action="action_invitations" sequence="30"/>
+    <menuitem id="menu_inputs" name="Responses" action="action_inputs" sequence="40"/>
+  </menuitem>
+  <record id="menu_surveys" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-list</field></record>
+  <record id="menu_questions" model="ir.ui.menu"><field name="web_icon">lucide:message-square</field></record>
+  <record id="menu_invites" model="ir.ui.menu"><field name="web_icon">lucide:send</field></record>
+  <record id="menu_inputs" model="ir.ui.menu"><field name="web_icon">lucide:inbox</field></record>
+</erp>

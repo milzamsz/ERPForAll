@@ -6,6 +6,9 @@ packages:
 # pnpm runs no dependency lifecycle script except these (esbuild checks its platform binary).
 onlyBuiltDependencies:
   - esbuild
+# A2UI 0.18 still requests Zod 3. Keep its validator on the same patched version as ai_base.
+overrides:
+  "@a2ui/web_core@0.18.0>zod": 4.6.7
 # Exact versions of the workspace's dev tooling, written once;
 # packages refer to them as "catalog:".
 catalog:

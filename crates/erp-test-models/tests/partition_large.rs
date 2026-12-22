@@ -1189,9 +1189,61 @@ async fn the_attach_phase_meets_an_upkeep_with_work() {
     h.cleanup().await.unwrap();
 }
 
-/// indexes of the partition itself: an index of another table that carries the name a partition
-/// index would get is never dropped; the build then fails loudly, at the attach, because the foreign index is not an index of
-/// a partition)
+/// Monthly conversion stores the leaves outside the parent schema. A stale index there
+/// must be rebuilt and attached without touching a same-named table or index in public.
+#[tokio::test]
+async fn partition_indexes_follow_the_leaf_schema() {
+    let h = seeded().await;
+    let orm = extended(&h, &test_partition_large_index::ADDON);
+    let (code, step) = code_step(&orm, &large()).await;
+    let index = format!("future_leaf__{code}");
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    tx.batch(&format!(
+        "CREATE SCHEMA erp_month; \
+         CREATE TABLE erp_month.future_leaf PARTITION OF scale_big \
+         FOR VALUES FROM ('2099-01-01') TO ('2099-01-02'); \
+         CREATE INDEX \"{index}\" ON erp_month.future_leaf USING hash (code); \
+         CREATE TABLE public.future_leaf (id bigint); \
+         CREATE INDEX \"{index}\" ON public.future_leaf (id)"
+    ))
+    .await
+    .unwrap();
+    let decoy = format!("SELECT 'public.{index}'::regclass::oid::text");
+    let oid = one(&mut tx, &decoy).await.unwrap();
+    tx.commit().await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            orm.run_schema_step(&step, &large()).await.unwrap(),
+            SchemaStepReport::default()
+        );
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        assert_eq!(one(&mut tx, &decoy).await.as_ref(), Some(&oid));
+        assert_eq!(
+            one(
+                &mut tx,
+                &format!(
+                    "SELECT x.indisvalid::text FROM pg_index x \
+                 JOIN pg_inherits i ON i.inhrelid = x.indexrelid \
+                 WHERE x.indrelid = 'erp_month.future_leaf'::regclass \
+                   AND x.indexrelid = 'erp_month.{index}'::regclass \
+                   AND i.inhparent = '{code}'::regclass"
+                )
+            )
+            .await
+            .as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            covered(&mut tx, "scale_big", &code).await,
+            partitions(&mut tx, "scale_big").await,
+        );
+        tx.commit().await.unwrap();
+    }
+    drop(orm);
+    h.cleanup().await.unwrap();
+}
+
+/// A name collision on another table is detected before attaching or dropping its index.
 #[tokio::test]
 async fn a_same_named_index_of_another_table_is_not_dropped() {
     let h = seeded().await;
@@ -1216,14 +1268,11 @@ async fn a_same_named_index_of_another_table_is_not_dropped() {
         .unwrap();
     let error = orm.run_schema_step(&step, &large()).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Database, "{error:?}");
-    assert_eq!(error.sqlstate(), Some("55000"));
     assert_eq!(
         chain(&error),
         format!(
-            "schema step '{key}' failed: cannot attach index \"{clash}\" as a partition of \
-             index \"{code}\": db error: ERROR: cannot attach index \"{clash}\" as a partition \
-             of index \"{code}\"\nDETAIL: Index \"{clash}\" is not an index on any partition \
-             of table \"scale_big\".",
+            "schema step '{key}' failed: expected a valid unattached index public.{clash} \
+             on partition public.{first} after its concurrent build",
             key = step.key()
         )
     );

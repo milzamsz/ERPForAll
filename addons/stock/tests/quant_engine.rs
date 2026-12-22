@@ -2289,16 +2289,14 @@ async fn a_kept_key_gets_one_row_version_per_call() {
     tx.commit().await.unwrap();
     drop(tx);
     let mut tx = f.h.begin().await.unwrap();
+    // A pooled backend can still have pending counters from the seed transaction.
+    // Measure just this call on the same connection.
+    let updates =
+        "SELECT n_tup_upd FROM pg_stat_xact_user_tables WHERE relid = 'stock_quant'::regclass";
+    let before: i64 = tx.query(updates, &[]).await.unwrap()[0].get(0);
     apply(&mut tx, &[change(key, "-1", "0")]).await;
-    let updated: i64 = tx
-        .query(
-            "SELECT n_tup_upd FROM pg_stat_xact_user_tables WHERE relname = 'stock_quant'",
-            &[],
-        )
-        .await
-        .unwrap()[0]
-        .get(0);
-    assert_eq!(updated, 1);
+    let after: i64 = tx.query(updates, &[]).await.unwrap()[0].get(0);
+    assert_eq!(after - before, 1);
     assert_eq!(stored(&mut tx, key).await, Some(("4".into(), "0".into())));
     tx.rollback().await.unwrap();
     drop(tx);

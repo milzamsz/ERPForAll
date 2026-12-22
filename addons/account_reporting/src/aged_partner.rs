@@ -49,7 +49,8 @@ pub(crate) struct Aged {
 }
 
 pub(crate) static AGED_RECEIVABLE: Aged = Aged {
-    spec: ProviderSpec::new("account_reporting.aged_receivable", 2),
+    spec: ProviderSpec::new("account_reporting.aged_receivable", 2)
+        .guide(&crate::discovery::RECEIVABLE),
     account_type: "asset_receivable",
     negate: false,
 };

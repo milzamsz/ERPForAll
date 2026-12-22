@@ -15,7 +15,7 @@ use std::sync::Arc;
 use erp_sdk::domain::{Operator, Value as DomainValue};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{self, Value as Json, json};
-use erp_sdk::{Operation, RecId, SearchOptions, ValueMap};
+use erp_sdk::{FieldType, Operation, RecId, SearchOptions, ValueMap};
 
 /// Longest name of a favorite, in characters.
 const MAX_FAVORITE_NAME: usize = 256;
@@ -128,7 +128,7 @@ impl IrFilters {
     /// `get_filters` returns for the action (no embedded action), each with its domain, its
     /// `group_by` fields and its sort as JSON, whether it is shared and whether it is the
     /// caller's own. A favorite the client cannot apply (a stored text that is not a literal,
-    /// a context with keys other than `group_by`) carries `problem` with the reason instead.
+    /// a context with keys other than `group_by` or `list_columns`) carries `problem` with the reason instead.
     #[method]
     #[rpc(effect = read, model)]
     pub async fn erp_get_favorites(
@@ -178,6 +178,8 @@ impl IrFilters {
         group_by: Vec<String>,
         is_default: bool,
         shared: bool,
+        columns: Option<Vec<String>>,
+        sort: Option<String>,
     ) -> Result<Value> {
         let env = this.as_records().env();
         let uid = env.uid();
@@ -209,17 +211,63 @@ impl IrFilters {
                 )));
             }
         }
-        // The domain must name fields the caller may search: a bounded count under the caller's
-        // rights checks it the way the list will use it.
+        // A layout stores only the visible field names in display order. Existing
+        // callers that save just a search keep the old context and sort shapes.
+        let mut context = json!({});
+        if !group_by.is_empty() {
+            context["group_by"] = json!(group_by);
+        }
+        if let Some(columns) = columns {
+            let mut seen = std::collections::BTreeSet::new();
+            if columns.is_empty()
+                || columns.len() > 256
+                || columns
+                    .iter()
+                    .any(|name| !seen.insert(name) || spec.field(name).is_none())
+            {
+                return Err(Error::validation(
+                    "A list layout needs 1 to 256 distinct fields of the target model.",
+                ));
+            }
+            context["list_columns"] = json!(columns);
+        }
+        if let Some(sort) = &sort
+            && !sort.split_once(' ').is_some_and(|(name, direction)| {
+                (name == "id" || spec.field(name).is_some()) && matches!(direction, "asc" | "desc")
+            })
+        {
+            return Err(Error::validation("Invalid list layout sort."));
+        }
+        let sort_text = stored_text(&json!(sort.into_iter().collect::<Vec<_>>()))?;
+        let context_text = stored_text(&context)?;
+        let mut raw = domain.to_json().map_err(Error::from)?;
+        let domain_text = stored_text(&raw)?;
+        // Keep @me symbolic in storage. Resolve it only on a user relation for
+        // the bounded check under the caller's rights. Text searches stay literal.
+        let mut dynamic = false;
+        if let Some(tokens) = raw.as_array_mut() {
+            for token in tokens {
+                if token[1] == "="
+                    && token[2] == "@me"
+                    && let Some(field) = token[0].as_str().and_then(|name| spec.field(name))
+                    && matches!(field.ty, FieldType::Many2one { .. })
+                {
+                    if field.ty.comodel() != Some("res.users") {
+                        return Err(Error::validation("@me requires a user field."));
+                    }
+                    token[2] = json!(uid);
+                    dynamic = true;
+                }
+            }
+        }
+        let check = if dynamic {
+            Domain::from_json(&raw).map_err(Error::from)?
+        } else {
+            domain
+        };
         let target = env.records(&model)?;
         target.check_access(tx, Operation::Read).await?;
-        target.search_count(tx, &domain, Some(1)).await?;
-        let domain_text = stored_text(&domain.to_json().map_err(Error::from)?)?;
-        let context_text = stored_text(&if group_by.is_empty() {
-            json!({})
-        } else {
-            json!({ "group_by": group_by })
-        })?;
+        target.search_count(tx, &check, Some(1)).await?;
 
         // Concurrent saves of one user are serialized on the user's own row: under the
         // repeatable-read transaction a second save waits, fails to serialize and is retried
@@ -295,7 +343,7 @@ impl IrFilters {
             .set_cell("name", Cell::Str(name.into()))
             .set_cell("domain", Cell::Str(domain_text.into()))
             .set_cell("context", Cell::Str(context_text.into()))
-            .set_cell("sort", Cell::Str("[]".into()))
+            .set_cell("sort", Cell::Str(sort_text.into()))
             .set_cell("is_default", Cell::Bool(is_default));
         let replaced = if shared {
             None
@@ -532,7 +580,7 @@ fn favorite(row: &std::collections::BTreeMap<String, Value>, uid: i64) -> Result
         "shared": users.is_empty(),
         "own": users == [uid],
     });
-    let read = || -> std::result::Result<(Json, Vec<Json>, Json), String> {
+    let mut read = || -> std::result::Result<(Json, Vec<Json>, Json), String> {
         let domain = stored_literal(&text("domain"), uid)?;
         Domain::from_json(&domain).map_err(|error| format!("its domain is invalid: {error}"))?;
         let context = stored_literal(&text("context"), uid)?;
@@ -548,6 +596,11 @@ fn favorite(row: &std::collections::BTreeMap<String, Value>, uid: i64) -> Result
                 }
                 ("group_by", _) => {
                     return Err("its group_by is not a field name or a list of them".into());
+                }
+                ("list_columns", Json::Array(columns))
+                    if columns.len() <= 256 && columns.iter().all(Json::is_string) =>
+                {
+                    out["columns"] = Json::Array(columns);
                 }
                 (other, _) => {
                     return Err(format!(

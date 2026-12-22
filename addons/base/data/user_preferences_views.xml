@@ -40,7 +40,7 @@
               </group>
             </page>
             <page name="account_security" string="Account Security">
-              <field name="login" widget="web.mcp_connections" string="MCP connections" readonly="1"/>
+              <field name="login" widget="web.mcp_connections" string="Connect AI" readonly="1"/>
             </page>
           </notebook>
         </sheet>

@@ -2,18 +2,27 @@
 import { button, el } from "./dom.js";
 import { registerFieldWidget, type WidgetEnvironment, type WidgetHandle } from "./registry.js";
 
+interface Activity { at: string; tool: string; company: number | null; outcome: string; reference: string | null }
 interface Connection {
+  company_ids: number[] | null; activity: Activity[];
   id: number; name: string; read_only: boolean; models: string[] | null; methods: string[] | null;
   expires_at: string | null; last_used_at: string | null; expired: boolean;
 }
-interface Page { db: string; login: string; items: Connection[]; next: number | null }
+interface Page {
+  companies: { id: number; name: string }[]; expires_at: string;
+  db: string; login: string; items: Connection[]; next: number | null }
 
 function decode(value: unknown): Page {
   const p = value as Page;
   const names = (v: unknown) => v === null || (Array.isArray(v) && v.every(s => typeof s === "string"));
-  if (!p || typeof p.db !== "string" || typeof p.login !== "string" || !Array.isArray(p.items) || p.items.length > 50 ||
+  if (!p || !Array.isArray(p.companies) || p.companies.some(c => !c || !Number.isSafeInteger(c.id) || typeof c.name !== "string") ||
+    typeof p.expires_at !== "string" || !Number.isFinite(Date.parse(p.expires_at)) || typeof p.db !== "string" || typeof p.login !== "string" || !Array.isArray(p.items) || p.items.length > 50 ||
     !(p.next === null || Number.isSafeInteger(p.next)) || p.items.some(c => !c || !Number.isSafeInteger(c.id) || c.id < 1 ||
       typeof c.name !== "string" || typeof c.read_only !== "boolean" || typeof c.expired !== "boolean" ||
+      !(c.company_ids === null || (Array.isArray(c.company_ids) && c.company_ids.every(Number.isSafeInteger))) ||
+      !Array.isArray(c.activity) || c.activity.length > 20 || c.activity.some(a => !a || typeof a.at !== "string" ||
+        typeof a.tool !== "string" || typeof a.outcome !== "string" || !(a.company === null || Number.isSafeInteger(a.company)) ||
+        !(a.reference === null || typeof a.reference === "string")) ||
       !names(c.models) || !names(c.methods) || [c.last_used_at,c.expires_at].some(t => t !== null && typeof t !== "string"))) {
     throw new Error("Invalid MCP connection list.");
   }
@@ -51,13 +60,54 @@ export function mcpConnections(env: Pick<WidgetEnvironment, "rpc" | "context">):
   example.append(el("summary", "Client configuration"), el("p", "Use the streamable HTTP transport and supply the bearer from your client’s secret store."));
   const config = JSON.stringify({ mcpServers: { erpforall: { url: endpoint, headers: { Authorization: "Bearer <MCP_TOKEN>" } } } }, null, 2);
   example.append(el("pre", config));
+  const instructions = el("div");
+  const copyValue = (value: string) => {
+    if (!navigator.clipboard?.writeText) { status.textContent = "Clipboard unavailable. Select and copy the text manually."; return; }
+    void navigator.clipboard.writeText(value).then(() => { status.textContent = "Copied."; })
+      .catch(() => { status.textContent = "Clipboard unavailable. Select and copy the text manually."; });
+  };
+  const setup = el("div", undefined, "mcp-actions");
+  setup.append(button("Copy server URL", () => copyValue(endpoint)), button("Copy configuration", () => copyValue(config)),
+    button("Check OAuth availability", async () => {
+      try {
+        const result = await fetch("/.well-known/oauth-protected-resource/erp/mcp",
+          { credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
+        if (result.status === 404) { status.textContent = "OAuth is disabled. Choose New MCP connection to use a bearer token."; return; }
+        if (!result.ok || (await result.json() as { resource?: unknown }).resource !== endpoint) throw new Error();
+        status.textContent = "OAuth is available. Start in your registered client and review read-only access in this browser.";
+      } catch { if (active) status.textContent = "Cannot verify OAuth. Check the server URL or use a bearer token."; }
+    }));
+  instructions.append(el("strong", "Connect AI"), el("p", "Add a Streamable HTTP server in your client. Use OAuth if registered, or create a bearer token below and save it in your client’s secret store."),
+    el("code", endpoint), setup, example);
   const name = input("text", "e.g. Finance assistant"); name.maxLength = 128;
   const mode = el("select"); mode.append(new Option("Read only", "read"), new Option("Read and write", "write"));
-  const permissionNote = el("small", "Your ERP permissions and each tool’s approval policy apply.");
+  const permissionNote = el("small");
+  const review = el("div"); review.setAttribute("aria-live", "polite");
+  const summary = el("small");
+  const split = (s: string) => s.split(",").map(part => part.trim());
+  let reviewed = "";
+  function scope() {
+    return JSON.stringify([mode.value, name.value, models.value, methods.value, expiry.value, account?.companies]);
+  }
+  function describe() {
+    reviewed = ""; review.replaceChildren();
+    const write = mode.value === "write";
+    if (write) filter.open = true;
+    issue.textContent = write ? "Review access" : "Create connection";
+    permissionNote.textContent = write
+      ? "Specify both lists to review which operations need approval. The server checks your current rights and policy on every call."
+      : "Read only. No changes or approvals. The server checks your current rights on every call.";
+    summary.textContent = account ? [
+      "Companies: " + (account.companies.map(c => c.name).join(", ") || "None"),
+      "Models: " + (models.value.trim() || "All accessible MCP models"),
+      "Methods: " + (methods.value.trim() || (write ? "Specify methods" : "All permitted read methods")),
+      "Expires " + (expiry.value ? new Date(expiry.value).toLocaleString() : localDate(account.expires_at, "")),
+    ].join(" · ") : "";
+  }
   const expiry = input("datetime-local"); expiry.step = "1";
   const models = input("text", "e.g. sale.order, res.partner");
   const methods = input("text", "e.g. search_read");
-  const filter = el("details"); filter.append(el("summary", "Restrict models and methods"), el("p", "Enter exact names separated by commas. Leave a list empty to allow all names within your ERP permissions."),
+  const filter = el("details"); filter.append(el("summary", "Restrict models and methods"), el("p", "Enter exact names separated by commas. For read-only access, leave a list empty to allow all names within your ERP permissions."),
     labeled("Models", models), labeled("Methods", methods));
   const password = input("password"); password.autocomplete = "current-password";
   const issue = button("Create connection", () => void create(), "primary");
@@ -70,12 +120,14 @@ export function mcpConnections(env: Pick<WidgetEnvironment, "rpc" | "context">):
     }
   });
   editor.append(labeled("Connection name", name), labeled("Access", mode), permissionNote, labeled("Expires at (local time)", expiry),
-    el("small", "Leave blank to use your account’s maximum lifetime."), filter, labeled("Confirm your ERP password", password), controls);
+    el("small", "Leave blank to use the expiration shown below."), filter, summary, review, labeled("Confirm your ERP password", password), controls);
+  for (const control of [name, mode, expiry, models, methods]) control.addEventListener("input", describe);
   const add = button("New MCP connection", () => {
+    describe();
     clearSecret(); status.textContent = ""; editor.hidden = false; add.hidden = true; name.focus();
   });
   add.disabled = true;
-  panel.append(list, pagination, add, editor, receipt, example);
+  panel.append(instructions, add, editor, receipt, list, pagination);
   root.append(toggle, panel, status);
   let active = true, minting = false, sequence = 0, account: Page | undefined;
   let secretField: HTMLInputElement | undefined;
@@ -90,6 +142,21 @@ export function mcpConnections(env: Pick<WidgetEnvironment, "rpc" | "context">):
     if (secretField) secretField.value = "";
     secretField = undefined;
     receipt.replaceChildren(); receipt.hidden = true;
+  }
+  async function check(field: HTMLInputElement) {
+    const current = () => active && secretField === field;
+    try {
+      const result = await fetch(endpoint, { method: "POST", credentials: "omit", redirect: "error", cache: "no-store",
+        signal: controller.signal, headers: { Authorization: "Bearer " + field.value, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "ping", id: 1 }) });
+      if (!current()) return;
+      if (result.status === 429) { status.textContent = "Too many requests. Wait for the server rate limit to reset, then retry."; return; }
+      if (result.status === 401 || result.status === 403) { status.textContent = "Access denied. Check expiration, company changes and revocation."; return; }
+      if (!result.ok) throw new Error();
+      const json = await result.json() as { id?: unknown; result?: unknown };
+      if (json.id !== 1 || !json.result) throw new Error();
+      if (current()) { status.textContent = "Connection verified. No business records changed."; await load(null); }
+    } catch { if (current()) status.textContent = "Connection check failed. Check the server URL and retry."; }
   }
   function reveal(secret: string, expiration: string) {
     clearSecret();
@@ -107,7 +174,7 @@ export function mcpConnections(env: Pick<WidgetEnvironment, "rpc" | "context">):
     });
     const done = button("Done", () => { clearSecret(); add.focus(); });
     receipt.append(el("strong", "Copy your token now"), el("p", `This is its only display. Expires ${localDate(expiration, "")}.`),
-      labeled("One-time token", field), copy, done);
+      labeled("One-time token", field), copy, button("Check connection", () => void check(field)), done);
     receipt.hidden = false; copy.focus();
   }
   async function load(before: number | null) {
@@ -124,6 +191,16 @@ export function mcpConnections(env: Pick<WidgetEnvironment, "rpc" | "context">):
           [c.read_only ? "Read only" : "Read and write", c.expired ? "Expired" : `Expires ${localDate(c.expires_at, "never")}`,
             `Last used ${localDate(c.last_used_at, "—")}`].join(" · ")));
         if (c.models || c.methods) desc.append(el("small", [c.models && `Models: ${c.models.join(", ")}`, c.methods && `Methods: ${c.methods.join(", ")}`].filter(Boolean).join(" · ")));
+        const company = (id: number | null) => data.companies.find(c => c.id === id)?.name ?? "Unavailable";
+        const permitted = data.companies.filter(d => c.company_ids === null || c.company_ids.includes(d.id));
+        desc.append(el("small", permitted.length !== data.companies.length
+          ? "Company access expanded. Replace this connection after reviewing access."
+          : "Companies: " + (permitted.map(d => d.name).join(", ") || "None") + (c.company_ids === null ? " (dynamic)" : "")));
+        const history = el("details");
+        history.append(el("summary", "Recent activity (" + c.activity.length + ")"));
+        for (const entry of c.activity) history.append(el("p",
+          [localDate(entry.at, ""), entry.tool, company(entry.company), entry.outcome, entry.reference].filter(Boolean).join(" · ")));
+        desc.append(history);
         const revoke = button("Revoke", () => {
           revoke.hidden = true; confirm.hidden = false; cancel.hidden = false; confirm.focus();
         });
@@ -148,21 +225,39 @@ export function mcpConnections(env: Pick<WidgetEnvironment, "rpc" | "context">):
   async function create() {
     if (!account || minting) return;
     status.textContent = "";
+    if (mode.value === "write" && reviewed !== scope()) {
+      if (!models.value.trim() || !methods.value.trim()) { status.textContent = "Specify models and methods for write access."; return; }
+      const proposed = scope();
+      issue.disabled = true;
+      try {
+        const rows = await env.rpc.call("res.users", "erp_mcp_review",
+          { models: split(models.value), methods: split(methods.value), context: env.context }, { signal: controller.signal });
+        if (!active || editor.hidden || scope() !== proposed) return;
+        if (!Array.isArray(rows) || !rows.length || rows.some(r => !r || typeof r.model !== "string" ||
+          typeof r.method !== "string" || typeof r.policy !== "string")) throw new Error("Invalid access review.");
+        review.replaceChildren(...rows.map(r => el("p", r.model + "." + r.method + " · " + r.policy)));
+        if (rows.some(r => r.policy === "Unavailable")) {
+          status.textContent = "Remove unavailable operations before connecting."; return;
+        }
+        reviewed = proposed; issue.textContent = "Create connection"; password.focus();
+      } catch (error) { report(error); } finally { issue.disabled = false; }
+      return;
+    }
     if (!name.value.trim() || !password.value) { status.textContent = "Enter a connection name and confirm your password."; return; }
     if (!expiry.validity.valid) { status.textContent = "Enter a valid expiration time."; return; }
     minting = true; issue.disabled = true; cancelEdit.disabled = true; toggle.disabled = true;
     try {
-      const split = (s: string) => s.split(",").map(part => part.trim());
       const body = JSON.stringify({ db: account.db, login: account.login, password: password.value, device_name: name.value.trim(), audience: "mcp",
-        mcp_access: { read_only: mode.value === "read",
+        mcp_access: { read_only: mode.value === "read", company_ids: account.companies.map(c => c.id),
           ...(models.value.trim() ? { models: split(models.value) } : {}),
           ...(methods.value.trim() ? { methods: split(methods.value) } : {}),
-          ...(expiry.value ? { expires_at: new Date(expiry.value).toISOString().replace(/\.\d{3}Z$/, "Z") } : {}) } });
+          expires_at: expiry.value ? new Date(expiry.value).toISOString().replace(/\.\d{3}Z$/, "Z") : account.expires_at } });
       password.value = "";
       const response = await fetch("/erp/session/api-key", { method: "POST", credentials: "omit", redirect: "error", cache: "no-store",
         headers: { "Content-Type": "application/json", Accept: "application/json" }, body, signal: controller.signal });
       if (!active) return;
       if (!response.ok) {
+        if (response.status === 429) throw new Error("Too many attempts. Wait for the server rate limit to reset, then retry.");
         const detail = await response.json().catch(() => null) as { error?: unknown } | null;
         throw new Error(typeof detail?.error === "string" && response.status < 500 ? detail.error : "Unable to create the connection.");
       }

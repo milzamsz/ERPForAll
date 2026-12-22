@@ -3355,7 +3355,7 @@ async fn json2_action_archive_and_unarchive() {
         "ids must be a positive integer or a list of positive integers, got string",
     );
 
-    // 4. Model without active field (test_rpc.model_b)
+    // 4. Unsupported actions fail before any write and have a user-facing response.
     let no_active = call(
         &h,
         "/json/2/test_rpc.model_b/action_archive",
@@ -3365,9 +3365,9 @@ async fn json2_action_archive_and_unarchive() {
     .await;
     assert_error(
         &no_active,
-        500,
-        "erp.programming",
-        "No 'active' field on model test_rpc.model_b",
+        422,
+        "erp.exceptions.UserError",
+        "This record type does not support archiving.",
     );
 
     let no_active_un = call(
@@ -3379,9 +3379,9 @@ async fn json2_action_archive_and_unarchive() {
     .await;
     assert_error(
         &no_active_un,
-        500,
-        "erp.programming",
-        "No 'active' field on model test_rpc.model_b",
+        422,
+        "erp.exceptions.UserError",
+        "This record type does not support unarchiving.",
     );
 
     h.cleanup().await.unwrap();

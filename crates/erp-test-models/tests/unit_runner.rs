@@ -543,3 +543,159 @@ async fn retry_works_with_a_single_connection_pool() {
     drop(orm);
     h.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn cancelling_a_retry_mid_queue_releases_the_partial_session_locks() {
+    let h = support::orm().await;
+    let mut holder = h.begin().await.unwrap();
+    holder
+        .query("SELECT pg_advisory_xact_lock(802)", &[])
+        .await
+        .unwrap();
+    let conflict = erp_orm::Transaction::retry_with_locks(
+        Error::new(ErrorKind::Concurrency, "conflict").with_sqlstate(Some("40001".into())),
+        vec![802, 801, 801],
+        10000,
+        "held".into(),
+    );
+    let retry = async {
+        let mut tx = h
+            .orm()
+            .begin_opts(BeginOptions::new(SUPERUSER_ID).retry_after(&conflict))
+            .await?;
+        tx.query("SELECT 1", &[]).await
+    };
+    // Wait for the partial acquisition, then drop the pending opening flight.
+    let waiting = async {
+        loop {
+            if !holder.query(
+                "SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                 AND locktype = 'advisory' AND objid = 801 AND granted", &[]
+            ).await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        result = retry => panic!("retry should be waiting: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), waiting) => result.unwrap(),
+    }
+    holder.rollback().await.unwrap();
+    let mut probe = h.begin().await.unwrap();
+    let available = tokio::time::timeout(
+        Duration::from_secs(3),
+        probe.query(
+            "SELECT pg_advisory_xact_lock(801), pg_advisory_xact_lock(802)",
+            &[],
+        ),
+    )
+    .await;
+    available
+        .expect("cancelled retry leaked a session lock")
+        .unwrap();
+    probe.rollback().await.unwrap();
+    drop((holder, probe));
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_writers_wait_before_checkout_and_only_exclude_the_same_resource() {
+    let h = support::orm().await;
+    let pool = erp_orm::pool::create_pool(h.db().config(), 2).unwrap();
+    let orm = erp_sdk::Orm::builder(Arc::clone(h.registry()), pool.clone())
+        .policy(erp_sdk::StaticPolicy::AllowAll)
+        .build()
+        .unwrap();
+    let (ready, entered) = tokio::sync::oneshot::channel();
+    let (release, done) = tokio::sync::oneshot::channel();
+    let mut signals = Some((ready, done));
+    let first = orm.run_with_options(options(1).serialize_on("test", 1), async |tx| {
+        tx.query("SELECT 1", &[]).await?;
+        let (ready, done) = signals.take().unwrap();
+        ready.send(()).unwrap();
+        done.await.unwrap();
+        Ok(())
+    });
+    let others = async {
+        entered.await.unwrap();
+        let mut blocked = Box::pin(orm.run_with_options(
+            options(1).serialize_on("test", 1),
+            async |_| -> erp_sdk::Result<()> { panic!("cancelled writer entered") },
+        ));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        assert_eq!(pool.status().size - pool.status().available, 1);
+        for (namespace, key) in [("test", 2), ("other", 1)] {
+            orm.run_with_options(options(1).serialize_on(namespace, key), async |tx| {
+                tx.query("SELECT 1", &[]).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        drop(blocked);
+        let limits = erp_orm::Timeouts::new(
+            Duration::from_millis(5),
+            Duration::from_millis(25),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let waiting = RunOptions::new(
+            BeginOptions::new(SUPERUSER_ID).timeouts(limits),
+            RetryPolicy::new(1, Duration::from_millis(1), Duration::from_millis(1)).unwrap(),
+        );
+        let refused = orm
+            .run_with_options(waiting.serialize_on("test", 1), async |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.attempts(), 0);
+        assert_eq!(refused.error().kind(), ErrorKind::Lock);
+        assert!(!refused.exhausted());
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first, others)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    orm.run_with_options(options(1).serialize_on("test", 1), async |_| Ok(()))
+        .await
+        .unwrap();
+    drop((orm, pool));
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_and_nested_serialization_are_refused_before_checkout() {
+    let h = support::orm().await;
+    let orm = h.orm();
+    for invalid in [
+        options(1).serialize_on("", 1),
+        options(1).serialize_on("test", 0),
+        RunOptions::new(
+            BeginOptions::new(SUPERUSER_ID).read_only("test.read"),
+            RetryPolicy::new(1, Duration::from_millis(1), Duration::from_millis(1)).unwrap(),
+        )
+        .serialize_on("test", 1),
+    ] {
+        let refused = orm
+            .run_with_options(invalid, async |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.attempts(), 0);
+        assert_eq!(refused.error().kind(), ErrorKind::Programming);
+    }
+    orm.run_with_options(options(1).serialize_on("test", 1), async |_| {
+        let nested = orm
+            .run_with_options(options(1).serialize_on("test", 1), async |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(nested.attempts(), 0);
+        assert_eq!(nested.error().kind(), ErrorKind::Programming);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    h.cleanup().await.unwrap();
+}

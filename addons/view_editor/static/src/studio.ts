@@ -6,7 +6,7 @@ import { Layout, status, title, viewName, type Entry, type Kind, type Revision, 
 import { Store } from "./store.js";
 
 export class Studio implements ClientActionHandle {
-  private root = el("div", undefined, "ve-studio");
+  private root = el("div", undefined, "ve-studio client-fill-height");
   private store: Store;
   private list: Entry[] = [];
   private layout?: Layout;

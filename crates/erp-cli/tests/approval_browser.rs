@@ -11,7 +11,7 @@ mod multiuser_fixture;
 #[path = "support/native_http.rs"]
 mod native_http;
 
-use multiuser_fixture::{Subject, UserSpec, run_with_assets, success};
+use multiuser_fixture::{Subject, UserSpec, install_modules, run_with_assets, success};
 use serde_json::json;
 use std::{
     io::Write,
@@ -34,12 +34,7 @@ fn a_reviewed_change_finishes_in_the_requesters_browser() {
         .status().unwrap();
     assert!(built.success(), "approval browser assets did not build");
     run_with_assets(assets.path().to_owned(), move |f| {
-        success(&native_http::json_post(
-            f.native.port,
-            &f.native.cookies,
-            "/erp/module/install",
-            r#"{"modules":["purchase_approvals"]}"#,
-        ));
+        success(&install_modules(f.native, &["purchase_approvals"]));
         let workflows = f.xmlid("approvals", "configuration_action");
         let unauthorized = f.rpc(
             Subject::A,

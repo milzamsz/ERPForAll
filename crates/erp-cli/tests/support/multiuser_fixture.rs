@@ -186,6 +186,23 @@ fn relation_id(value: &Value) -> i64 {
     }
 }
 
+/// Installing the application and its dependencies can exceed the ordinary RPC timeout.
+/// Wait for the original lifecycle request without replaying it.
+pub fn install_modules(native: &NativeFixture, modules: &[&str]) -> Reply {
+    native_http::request_within(
+        native.port,
+        "POST",
+        "/erp/module/install",
+        &[
+            ("cookie", &native.cookies),
+            ("content-type", "application/json"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        &json!({"modules": modules}).to_string(),
+        std::time::Duration::from_secs(600),
+    )
+}
+
 impl<'a> MultiuserFixture<'a> {
     async fn prepare(native: &'a NativeFixture) -> Self {
         let before = native_http::catalogue(native.port, &native.cookies);
@@ -199,12 +216,7 @@ impl<'a> MultiuserFixture<'a> {
             }
         }
         if !missing.is_empty() {
-            let reply = native_http::json_post(
-                native.port,
-                &native.cookies,
-                "/erp/module/install",
-                &json!({"modules":missing}).to_string(),
-            );
+            let reply = install_modules(native, &missing);
             if reply.status != 200 {
                 // This request contains only module names. Expose the install diagnostic, never
                 // the submitted credentials, cookies or a successful bootstrap response.

@@ -155,7 +155,7 @@ This release rejects encryption and non-off scanner modes at startup.
 
 ### Assistant connections
 
-Open **My Preferences → Account Security → Manage MCP connections** to name a
+Open **My Preferences → Account Security → Connect AI → Manage MCP connections** to name a
 connection and copy its bearer token once. The default is read only. A connection
 may have exact model and method allowlists and an earlier expiry. An omitted expiry
 uses the maximum lifetime configured for the user's groups. Issuance uses the password
@@ -176,6 +176,49 @@ To narrow a connection, include an `mcp_access` object, for example
 An optional `expires_at` inside this object takes a UTC timestamp such as
 `2027-01-15T08:00:00Z`. The server validates the date against issuance policy.
 Omitting the access object retains the existing delegated tool and approval behavior.
+
+Use **Copy server URL** and **Copy configuration** separately. The configuration
+contains only a placeholder. After creating a bearer, use **Check connection** before
+closing the one-time display. This sends an authenticated `ping`. On HTTP 429, wait
+for the configured rate limit to reset. Each owner can see their last 20 checks,
+tool calls and resource reads per connection, with the authenticated company and a
+request reference. These entries contain no arguments or results and disappear with
+the key. They supplement the ordinary audit trail.
+
+For write access in the browser, specify exact model and method lists. **Review access**
+checks the requested pairs against current permissions and approval policies without
+opening a request. Record rules and business checks still run on every call. A client
+cannot approve its own changes. A native client can send the sorted `company_ids`
+it reviewed in `mcp_access`. A mismatch refuses issuance.
+
+#### Optional OAuth for an MCP client
+
+Upgrade `base`, sync the schema, and deploy matching web assets. Existing bearers
+retain their dynamic company scope. New owner connections are capped at the
+companies available when granted. Losing access immediately removes it from the
+next request. Adding a new company requires a replacement connection.
+
+OAuth is off by default. Keep bearer setup available for clients without
+[pre-registered OAuth support](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
+To enable one public client, use HTTPS and configure its exact callback in the
+server configuration on every node. Use a callback without a query or fragment.
+
+```toml
+[mcp_oauth]
+client_id = "example-assistant"
+redirect_uri = "https://assistant.example.id/callback"
+```
+
+Route `/.well-known/oauth-protected-resource/erp/mcp`,
+`/.well-known/oauth-authorization-server` and `/erp/mcp/` through the same tenant
+proxy. Keep access logs free of credentials, query strings and response headers.
+In the client, enter the server URL and registered client ID, start authorization,
+sign in to ERPForAll and review the company list. OAuth supports `mcp.read` only,
+with an authorization code, S256 PKCE, `state` and the exact MCP URL as `resource`
+at both endpoints. Cancel returns no grant. Each consent replaces any unredeemed
+code for that browser session. Exchange it within 90 seconds. Tokens expire at
+the earlier of one hour and the account policy deadline. No refresh token is
+issued. Reconnect through consent after expiry or revocation.
 
 ### Using the native MCP from Codex
 

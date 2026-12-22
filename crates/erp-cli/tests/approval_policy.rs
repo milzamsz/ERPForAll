@@ -541,6 +541,44 @@ async fn agent_approval_checks_defaults_discovery_and_the_exact_key_body() {
     let subject = f.user("agent-owner", &[f.main], &[f.group_user]).await;
     let reviewer = f.user("agent-reviewer", &[f.main], &[f.group_user]).await;
     f.refresh().await;
+    let preview = async || {
+        let mut tx = f.begin(subject).await;
+        let result: Value = tx
+            .env()
+            .records("res.users")
+            .unwrap()
+            .call(
+                &mut tx,
+                "erp_mcp_review",
+                (
+                    vec!["res.company".to_owned()],
+                    vec!["action_all_company_branches".to_owned()],
+                ),
+            )
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let Value::Json(rows) = result else {
+            panic!("Missing policy preview")
+        };
+        rows[0]["policy"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(preview().await, "Read only");
+    let blocked = f
+        .create(
+            admin,
+            select(
+                policy("Hidden branches", "read", "deny"),
+                None,
+                Some("res.company"),
+                Some("action_all_company_branches"),
+            )
+            .set_cell("principal_kind", Cell::Str("agent".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview().await, "Unavailable");
+    f.archive(admin, blocked).await;
     let call = |method, effect| Call {
         model: "res.partner",
         method,

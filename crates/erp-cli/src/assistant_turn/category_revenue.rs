@@ -261,7 +261,7 @@ pub(crate) fn compact_result(report: &mut Json, max_bytes: usize) -> Result<()> 
     Ok(())
 }
 
-fn markdown_cell(label: &str) -> String {
+pub(super) fn markdown_cell(label: &str) -> String {
     let mut out = String::new();
     for c in label.chars() {
         match c {
@@ -283,7 +283,7 @@ fn amount(raw: &str) -> Result<Decimal> {
         .map_err(|_| Error::invariant("Invalid revenue amount."))
 }
 
-fn formatted(value: Decimal, id: bool) -> String {
+pub(super) fn formatted(value: Decimal, id: bool) -> String {
     let number = value.normalize().to_string();
     let (whole, fraction) = number
         .trim_start_matches('-')

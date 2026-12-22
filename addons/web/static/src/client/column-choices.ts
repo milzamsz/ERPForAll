@@ -12,7 +12,16 @@ export function columnChoices(fields: readonly Field[], scope: string | undefine
   const optional = allowed.filter(field => field.name !== anchor?.name);
   const key = scope && `erpforall.columns.${scope}`;
   const choicesByName = new Map<string, boolean>();
-  const visible = (field: Field) => field.name === anchor?.name || (choicesByName.get(field.name) ?? !field.defaultHidden);
+  let layout: Map<string, boolean> | undefined;
+  let order: string[] = [], dragging: string | undefined;
+  const visible = (field: Field) => field.name === anchor?.name || ((layout ?? choicesByName).get(field.name) ?? !field.defaultHidden);
+  const selected = (): Field[] => {
+    const fields = allowed.filter(visible);
+    if (!order.length) return fields;
+    const ranks = new Map(order.map((name, i) => [name, i]));
+    const rank = (field: Field) => field === anchor ? -1 : ranks.get(field.name) ?? order.length;
+    return fields.sort((a, b) => rank(a) - rank(b));
+  };
   if (key) {
     try {
       const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
@@ -33,8 +42,8 @@ export function columnChoices(fields: readonly Field[], scope: string | undefine
       const label = el("label"), input = el("input");
       input.type = "checkbox"; input.checked = visible(field);
       input.addEventListener("change", () => {
-        choicesByName.set(field.name, input.checked);
-        if (key) try {
+        (layout ?? choicesByName).set(field.name, input.checked);
+        if (!layout && key) try {
           localStorage.setItem(key, JSON.stringify(Object.fromEntries(choicesByName)));
         } catch (error) { report(error); }
         changed();
@@ -50,7 +59,47 @@ export function columnChoices(fields: readonly Field[], scope: string | undefine
   trigger.title = "Choose columns"; trigger.setAttribute("aria-label", trigger.title);
   trigger.setAttribute("aria-haspopup", "dialog"); trigger.setAttribute("aria-expanded", "false");
   return {
-    visible: () => allowed.filter(visible),
+    visible: selected,
+    applyLayout(names?: string[]) {
+      layout = names ? new Map(optional.map(field => [field.name, names.includes(field.name)])) : undefined;
+      order = names ? [...names] : [];
+    },
+    moveButtons(field: Field, title: HTMLButtonElement, announce: HTMLElement) {
+      title.dataset["column"] = field.name;
+      if (field === anchor) return;
+      title.draggable = true;
+      title.title += " · Drag or press Ctrl+Shift+Left/Right to move";
+      title.setAttribute("aria-keyshortcuts", "Control+Shift+ArrowLeft Control+Shift+ArrowRight");
+      const move = (name: string, target: number): void => {
+        const names = selected().map(item => item.name), source = names.indexOf(name);
+        const owner = title.closest(".list-results");
+        if (source < 0 || target < 0 || source === target || target >= names.length || names[target] === anchor?.name) return;
+        names.splice(source, 1); names.splice(target, 0, name);
+        order = names;
+        changed();
+        const controls = owner?.querySelectorAll<HTMLButtonElement>("button[data-column]");
+        const control = controls && [...controls].find(button => button.dataset["column"] === name);
+        control?.focus();
+        announce.textContent = `${allowed.find(item => item.name === name)!.label} moved to column ${target + 1} of ${names.length}.`;
+      };
+      const position = () => selected().indexOf(field);
+      title.addEventListener("keydown", event => {
+        if (!event.ctrlKey || !event.shiftKey || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+        event.preventDefault();
+        move(field.name, position() + (event.key === "ArrowRight" ? 1 : -1));
+      });
+      title.addEventListener("dragstart", event => {
+        dragging = field.name;
+        event.dataTransfer?.setData("text/plain", field.label);
+      });
+      title.addEventListener("dragover", event => { if (dragging !== undefined) event.preventDefault(); });
+      title.addEventListener("dragend", () => { dragging = undefined; });
+      title.addEventListener("drop", event => {
+        if (dragging === undefined) return;
+        event.preventDefault();
+        move(dragging, position()); dragging = undefined;
+      });
+    },
     attach(cell?: HTMLTableCellElement) {
       if (!cell || !optional.length || !popovers) return;
       cell.classList.add("column-choices-anchor"); cell.append(trigger);

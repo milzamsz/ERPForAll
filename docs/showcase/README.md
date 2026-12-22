@@ -1,5 +1,7 @@
 # ERPForAll screenshot gallery
 
+[Take the product tour](https://erfora.org/#tour) or browse the original screenshots below. To follow along in a local installation, use the [workspace guide](../workspace.md).
+
 ## First installation
 
 [Guided setup](current/guided-setup.png) shows the Simple preset for professional services. The panel previews the apps before installation. [Open the wizard from `main`](../install.md#guided-setup-and-database-manager) to try a different industry or choose individual apps.

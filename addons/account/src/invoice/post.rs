@@ -89,9 +89,6 @@ async fn validate_invoices(
     }
     let records = env.records("account.move")?.browse(moves.iter().copied())?;
     let types = records.cells(tx, "move_type").await?;
-    let partners = records.cells(tx, "partner_id").await?;
-    let totals = records.cells(tx, "amount_total").await?;
-    let dates = records.cells(tx, "invoice_date").await?;
     let ids = records.ids();
     // the move type of each entry that is an invoice, by position
     let mut kinds: Vec<Option<Arc<str>>> = Vec::with_capacity(ids.len());
@@ -107,6 +104,9 @@ async fn validate_invoices(
     if invoices.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let partners = records.cells(tx, "partner_id").await?;
+    let totals = records.cells(tx, "amount_total").await?;
+    let dates = records.cells(tx, "invoice_date").await?;
     let banks = records.cells(tx, "partner_bank_id").await?;
     let with_lines: BTreeSet<i64> = {
         let lines = env

@@ -194,7 +194,9 @@ erp_sdk::system_parameters!(parameters);
 /// Browser transcript policy shared by the dock and the dedicated workspace.
 pub async fn tab_history(tx: &mut Transaction) -> Result<serde_json::Value> {
     let (turns, bytes, message) = history_bounds(tx).await?;
-    Ok(serde_json::json!({ "turns": turns, "bytes": bytes, "message_bytes": message }))
+    Ok(
+        serde_json::json!({ "turns": turns, "bytes": bytes, "message_bytes": message, "ui_catalog":crate::ui::CATALOG_ID }),
+    )
 }
 
 /// The typed transcript bounds a turn re-validates submitted history against:

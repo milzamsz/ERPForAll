@@ -82,6 +82,7 @@ pub(crate) struct JsonWriter {
     /// The next value completes a `key:` pair.
     after_key: bool,
     decimal_strings: bool,
+    large_integer_strings: bool,
 }
 
 impl JsonWriter {
@@ -93,6 +94,7 @@ impl JsonWriter {
             stack: Vec::new(),
             after_key: false,
             decimal_strings: false,
+            large_integer_strings: false,
         }
     }
 
@@ -172,6 +174,10 @@ impl JsonWriter {
     }
 
     pub(crate) fn int(&mut self, i: i64) {
+        if self.large_integer_strings && i.unsigned_abs() >= 1 << 53 {
+            self.string(itoa::Buffer::new().format(i));
+            return;
+        }
         self.separate();
         self.out
             .extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
@@ -625,11 +631,18 @@ pub(crate) fn serialize_html(
     value: &Value,
     reports: Option<&[erp_orm::html::HtmlFieldReport]>,
     limit: usize,
+    exact_numbers: bool,
 ) -> Result<Vec<u8>, WriteError> {
-    let Some(reports) = reports else {
+    if reports.is_none() && !exact_numbers {
         return serialize(value, limit);
-    };
+    }
     let mut w = JsonWriter::bounded(limit);
+    w.decimal_strings = exact_numbers;
+    w.large_integer_strings = exact_numbers;
+    let Some(reports) = reports else {
+        w.value(value)?;
+        return Ok(w.into_bytes());
+    };
     w.begin_object();
     w.key("result");
     w.value(value)?;
@@ -665,6 +678,26 @@ mod tests {
     use erp_fields::{Value, ValueMap};
 
     use super::*;
+
+    #[test]
+    fn exact_reads_protect_money_and_large_integers_only_when_requested() {
+        let values = Value::list([
+            Value::Decimal("9007199254740993.125".parse().unwrap()),
+            Value::Int(i64::MIN),
+            Value::Int(9007199254740991),
+            Value::Float(1.25),
+        ]);
+        let body = serialize_html(&values, None, 200, true).unwrap();
+        assert_eq!(
+            body,
+            br#"["9007199254740993.125","-9223372036854775808",9007199254740991,1.25]"#
+        );
+        assert!(serialize_html(&values, None, body.len() - 1, true).is_err());
+        assert_eq!(
+            serialize_html(&values, None, 200, false).unwrap(),
+            br#"[9007199254740993.125,-9223372036854775808,9007199254740991,1.25]"#
+        );
+    }
 
     #[test]
     fn values_are_written_as_reference_reads_them() {

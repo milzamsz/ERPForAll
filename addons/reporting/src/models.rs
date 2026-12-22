@@ -339,6 +339,20 @@ impl ReportingReport {
         Ok(())
     }
 
+    /// Find permitted reports by title, question or metric in the current company. Pass an empty query or area to omit that filter. A null guide or refresh time means unknown. Use the report itself for figures.
+    #[method]
+    #[rpc(effect = read, model, assistant = offer)]
+    async fn discover_reports(
+        this: &RecordSet<ReportingReport>,
+        tx: &mut Transaction,
+        query: String,
+        area: String,
+    ) -> Result<Value> {
+        Ok(out(
+            crate::discovery::search(this.env(), tx, &query, &area).await?
+        ))
+    }
+
     /// Open the saved definition in the report viewer as the current user.
     #[method]
     #[rpc(effect = read)]

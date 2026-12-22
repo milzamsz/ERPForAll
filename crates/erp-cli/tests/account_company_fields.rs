@@ -71,6 +71,8 @@ async fn install() -> (TestDb, Orm, ModuleSystem) {
             &erp_addon_product::ADDON,
             &erp_addon_analytic::ADDON,
             &erp_addon_account::ADDON,
+            &erp_addon_approvals::ADDON,
+            &erp_addon_account_approvals::ADDON,
         ])
         .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
         .require_sql_uninstall_guards([&erp_addon_account::reconcile::history_guard::UNINSTALL])
@@ -1218,7 +1220,9 @@ fn settings_links_to_selected_company_without_granting_company_writes() {
     big_stack(settings_body);
 }
 async fn settings_body() {
-    let (db, orm, _system) = install().await;
+    let (db, orm, system) = install().await;
+    // Resolve optional modules through the same install catalogue as the served Settings page.
+    erp_cli::module::bind_settings_catalogue(std::sync::Arc::new(system)).unwrap();
     let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
         .await
         .unwrap();
@@ -1292,9 +1296,14 @@ async fn settings_body() {
     }
     let result = describe(&env, &mut tx, scope(second)).await.unwrap();
     let value = erp_sdk::serde_json::to_value(result).unwrap();
-    let item = value["items"]
-        .as_array()
-        .unwrap()
+    let items = value["items"].as_array().unwrap();
+    let approvals = items
+        .iter()
+        .find(|v| v["key"] == "account.module_account_approvals")
+        .expect("posting approvals are optional");
+    assert_eq!(approvals["addon"], "account_approvals");
+    assert_eq!(approvals["state"], "not_installed");
+    let item = items
         .iter()
         .find(|v| v["key"] == "account.company_configuration")
         .expect("company Accounting Settings link is installed");

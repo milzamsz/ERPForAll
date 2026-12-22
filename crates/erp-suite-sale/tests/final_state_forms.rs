@@ -19,6 +19,8 @@ use erp_orm::{Command, Context, Env, Orm, RawVals, Records, SUPERUSER_ID, Transa
 use erp_sdk::expr::ExprValue;
 use erp_testkit::{TemplateDb, TestDb};
 
+#[path = "final_state_forms/inventory_publication.rs"]
+mod inventory_publication;
 #[path = "final_state_forms/order_units.rs"]
 mod order_units;
 #[path = "final_state_forms/product_eligibility.rs"]
@@ -27,6 +29,8 @@ mod product_eligibility;
 mod purchase_budget_billing;
 #[path = "final_state_forms/purchase_receipt.rs"]
 mod purchase_receipt;
+#[path = "final_state_forms/purchase_receipt_reduction.rs"]
+mod purchase_receipt_reduction;
 #[path = "final_state_forms/purchase_request.rs"]
 mod purchase_request;
 

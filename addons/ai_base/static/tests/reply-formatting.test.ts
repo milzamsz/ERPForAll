@@ -33,7 +33,7 @@ test.each([["md", markdown], ["markdown", markdown], ["html", html]])("only a st
   const reply = show(fence(lang!, source!));
   expect(reply.querySelectorAll("table")).toHaveLength(1);
   expect(reply.querySelector("details")?.open).toBe(false);
-  expect(reply.querySelector("summary")?.textContent).toBe("Lihat sumber");
+  expect(reply.querySelector("summary")?.textContent).toBe("View source");
   expect(reply.querySelector("details code")?.textContent).toBe(source);
   const mixed = show(fence(lang!, source + "\n\n<p>Example</p>"));
   expect(mixed.querySelector("table")).toBeNull();
@@ -74,7 +74,7 @@ test("inline tables filter all rows and expand without changing the original num
   field.value = "cabang 9"; field.dispatchEvent(new Event("input"));
   expect(visible().map(row=>[...row.cells].map(cell=>cell.textContent))).toEqual([["Cabang 9", "9000"]]); expect(more.hidden).toBe(true);
   field.value = "missing"; field.dispatchEvent(new Event("input"));
-  expect(reply.querySelector("[role=status]")?.textContent).toBe("0 dari 9 baris");
+  expect(reply.querySelector("[role=status]")?.textContent).toBe("0 of 9 rows");
   field.value = ""; field.dispatchEvent(new Event("input")); expect(visible()).toHaveLength(6);
 });
 

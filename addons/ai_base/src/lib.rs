@@ -10,6 +10,7 @@ pub mod compact;
 pub mod config;
 pub mod context_cache;
 pub mod conversation;
+mod dashboard_view;
 pub mod encoding;
 pub mod implementation;
 mod insights;
@@ -25,6 +26,7 @@ pub mod session_rpc;
 mod settings;
 pub mod skills;
 pub mod transport;
+pub mod ui;
 mod workspace;
 
 // Transport and catalog lookup run only with an ordinary, unimpersonated user.

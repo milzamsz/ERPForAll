@@ -59,6 +59,20 @@ fn operation_slots_bind_retries_to_the_original_payload() {
 }
 
 #[test]
+fn each_form_has_a_stable_key_distinct_from_its_siblings_and_legacy_steps() {
+    let turn = Uuid::from_bytes([4; 16]);
+    let name = "sale.order.action_confirm";
+    let first = Slots::form(turn, name).unwrap();
+    assert_eq!(first, Slots::form(turn, name).unwrap());
+    assert_ne!(
+        first,
+        Slots::form(turn, "sale.order.action_draft_quotation").unwrap()
+    );
+    assert_ne!(first, Slots::form(Uuid::from_bytes([5; 16]), name).unwrap());
+    assert_ne!(first, Slots::default().key(turn, name, b"{}").unwrap());
+}
+
+#[test]
 fn action_arguments_admit_only_discovered_typed_business_inputs() {
     assert!(arguments(r#"{"ids":[1],"context":{"allowed_company_ids":[2]}}"#).is_err());
     assert!(arguments(r#"{"ids":[1],"ids":[2]}"#).is_err());

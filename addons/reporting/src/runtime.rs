@@ -33,13 +33,49 @@ pub(crate) async fn require_viewer(env: &Env, tx: &mut Transaction, id: i64) -> 
     report.call(tx, "_check_report_viewer", ()).await
 }
 
-pub(crate) async fn prepare(
+// The storage addon declares (qualified external id, provider) pairs. Resolve the
+// identity in this database after viewer admission; neither a client key nor a
+// translated title may select the analytical schema. Keep unmeasured shapes local.
+async fn projected(env: &Env, tx: &mut Transaction, p: &Prepared) -> Result<bool> {
+    if p.options.companies.len() != 1
+        || p.options.column_groups.len() != 1
+        || !p.options.provider.is_empty()
+    {
+        return Ok(false);
+    }
+    let mut ids = Vec::new();
+    for (owner, reports) in
+        erp_sdk::extensions::items::<&[(&str, &str)]>("reporting.projected_reports")?
+    {
+        if env.registry().addons().iter().any(|a| a.name == owner) {
+            for &(id, provider) in *reports {
+                if provider == p.def.provider {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let matches = tx
+        .query(
+            "SELECT 1 FROM ir_model_data WHERE model='reporting.report' AND res_id=$1
+         AND module || '.' || name = ANY($2::text[]) LIMIT 1",
+            &[&p.def.id, &ids],
+        )
+        .await?;
+    Ok(!matches.is_empty())
+}
+
+async fn read<T>(
     env: &Env,
     tx: &mut Transaction,
     report: i64,
     input: &Json,
     strict: bool,
-) -> Result<Prepared> {
+    operation: impl AsyncFnOnce(&mut Transaction, Prepared) -> Result<T>,
+) -> Result<T> {
     require_viewer(env, tx, report).await?;
     let bounds = settings::read(env, tx).await?;
     let def = definition::load(env, tx, report, true, &bounds).await?;
@@ -49,12 +85,17 @@ pub(crate) async fn prepare(
     provider
         .init_options(&mut cx, &def, &mut options, strict)
         .await?;
-    Ok(Prepared {
+    let p = Prepared {
         def,
         options,
         bounds,
         provider,
-    })
+    };
+    if projected(env, tx, &p).await? {
+        crate::storage::read(env, tx, async move |tx| operation(tx, p).await).await
+    } else {
+        operation(tx, p).await
+    }
 }
 
 fn report_of(input: &Json) -> Result<i64> {
@@ -74,13 +115,15 @@ pub async fn report_options(
     report: i64,
     previous: &Json,
 ) -> Result<Json> {
-    let p = prepare(env, tx, report, previous, false).await?;
-    let mut filters = p.def.filters();
-    filters["indexed_cells"] = Json::Bool(true);
-    if p.searches_on_server() {
-        filters["server_search"] = Json::Bool(true);
-    }
-    Ok(json!({"name": p.def.name, "options": p.options.to_json(&p.def), "filters": filters}))
+    read(env, tx, report, previous, false, async |_, p| {
+        let mut filters = p.def.filters();
+        filters["indexed_cells"] = Json::Bool(true);
+        if p.searches_on_server() {
+            filters["server_search"] = Json::Bool(true);
+        }
+        Ok(json!({"name": p.def.name, "options": p.options.to_json(&p.def), "filters": filters}))
+    })
+    .await
 }
 
 /// Share the screen among the parents of this level. Leave room for opening
@@ -262,13 +305,15 @@ pub(crate) async fn export_lines(
     tx: &mut Transaction,
     input: &Json,
 ) -> Result<(Prepared, Vec<Line>, Vec<String>)> {
-    let p = prepare(env, tx, report_of(input)?, input, true).await?;
-    let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
-    let top = p.provider.lines(&mut cx, &p.def, &p.options).await?;
-    let bound = (p.bounds.export_max_rows, settings::EXPORT_MAX_ROWS);
-    let hidden = top.hidden;
-    let lines = unfold(&mut cx, &p, top.lines, bound).await?;
-    Ok((p, lines, hidden))
+    read(env, tx, report_of(input)?, input, true, async |tx, p| {
+        let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
+        let top = p.provider.lines(&mut cx, &p.def, &p.options).await?;
+        let bound = (p.bounds.export_max_rows, settings::EXPORT_MAX_ROWS);
+        let hidden = top.hidden;
+        let lines = unfold(&mut cx, &p, top.lines, bound).await?;
+        Ok((p, lines, hidden))
+    })
+    .await
 }
 
 fn answer(input: &Json, lines: &[Line]) -> Json {
@@ -287,14 +332,16 @@ fn answer(input: &Json, lines: &[Line]) -> Json {
 /// As [`options::resolve`] (strict); the provider's errors; `Validation` naming
 /// `reporting.max_screen_lines` when the answer would hold more lines (never a cut tree).
 pub async fn report_lines(env: &Env, tx: &mut Transaction, input: &Json) -> Result<Json> {
-    let p = prepare(env, tx, report_of(input)?, input, true).await?;
-    let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
-    let top = p.provider.lines(&mut cx, &p.def, &p.options).await?;
-    let lines = unfold(&mut cx, &p, top.lines, screen(&p)).await?;
-    let mut result = answer(input, &lines);
-    result["options"] = p.options.to_json(&p.def);
-    result["hidden_lines"] = json!(top.hidden);
-    Ok(result)
+    read(env, tx, report_of(input)?, input, true, async |tx, p| {
+        let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
+        let top = p.provider.lines(&mut cx, &p.def, &p.options).await?;
+        let lines = unfold(&mut cx, &p, top.lines, screen(&p)).await?;
+        let mut result = answer(input, &lines);
+        result["options"] = p.options.to_json(&p.def);
+        result["hidden_lines"] = json!(top.hidden);
+        Ok(result)
+    })
+    .await
 }
 
 /// `erp_report_expand`: the children of `line` from `offset`, one page of the report's
@@ -312,19 +359,21 @@ pub async fn report_expand(
     let line = LineId::parse(line)?;
     let offset =
         u64::try_from(offset).map_err(|_| Error::validation("The page offset is negative."))?;
-    let p = prepare(env, tx, report_of(input)?, input, true).await?;
-    let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
-    let page = ExpandPage {
-        offset,
-        limit: p.def.load_more_limit,
-    };
-    let children = p
-        .provider
-        .expand(&mut cx, &p.def, &p.options, &line, page)
-        .await?
-        .lines;
-    let lines = unfold(&mut cx, &p, children, screen(&p)).await?;
-    Ok(answer(input, &lines))
+    read(env, tx, report_of(input)?, input, true, async |tx, p| {
+        let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
+        let page = ExpandPage {
+            offset,
+            limit: p.def.load_more_limit,
+        };
+        let children = p
+            .provider
+            .expand(&mut cx, &p.def, &p.options, &line, page)
+            .await?
+            .lines;
+        let lines = unfold(&mut cx, &p, children, screen(&p)).await?;
+        Ok(answer(input, &lines))
+    })
+    .await
 }
 
 /// `erp_report_drill`: the action behind a caret item (`{"item": "open"}`) or a cell
@@ -341,11 +390,36 @@ pub async fn report_drill(
 ) -> Result<Json> {
     let line = LineId::parse(line)?;
     let target = DrillTarget::parse(target)?;
-    let p = prepare(env, tx, report_of(input)?, input, true).await?;
-    let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
-    p.provider
-        .drill(&mut cx, &p.def, &p.options, &line, &target)
-        .await
+    read(env, tx, report_of(input)?, input, true, async |tx, p| {
+        let guide = p.provider.spec().guide;
+        if let Some(guide) = guide
+            && !guide.readable(env, tx).await?
+        {
+            return Err(Error::access("The report sources are no longer readable."));
+        }
+        let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
+        let action = p
+            .provider
+            .drill(&mut cx, &p.def, &p.options, &line, &target)
+            .await?;
+        if guide.is_some()
+            && let Some(model) = action["res_model"].as_str()
+        {
+            if env
+                .principal()
+                .scope()
+                .is_some_and(|scope| !scope.models().allows(model))
+            {
+                return Err(Error::access(
+                    "The drill-down target is outside this connection's scope.",
+                ));
+            }
+            let target = env.records(model)?.browse(action["res_id"].as_i64())?;
+            target.check_access(tx, erp_sdk::Operation::Read).await?;
+        }
+        Ok(action)
+    })
+    .await
 }
 
 struct PendingReport;
@@ -390,6 +464,7 @@ pub(crate) async fn check_saved(env: &Env, tx: &mut Transaction, reports: &[i64]
 }
 
 pub(crate) async fn check_pending(env: &Env, tx: &mut Transaction) -> Result<()> {
+    crate::discovery::validate(env)?;
     let pending = tx.scoped_ids::<PendingReport>();
     if pending.is_empty() {
         return Ok(());

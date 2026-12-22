@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="action_work" model="ir.actions.client">
+    <field name="name">My work</field>
+    <field name="tag">erx.work</field>
+  </record>
+  <record id="action_queue" model="ir.actions.client">
+    <field name="name">Quotation follow-ups</field>
+    <field name="tag">erx.queue</field>
+  </record>
+  <record id="view_execution_list" model="ir.ui.view">
+    <field name="name">erx.execution.list</field>
+    <field name="model">erx.execution</field>
+    <field name="arch" type="xml">
+      <list string="Activities scheduled" create="0" edit="0" delete="0">
+        <field name="order_id" string="Quotation"/>
+        <field name="create_date" string="Scheduled on"/>
+        <field name="priority" string="Priority at scheduling" widget="badge"/>
+        <field name="validity_date" string="Quotation expiry"/>
+        <field name="date_deadline" string="Activity due"/>
+        <field name="activity_ref" string="Activity reference"/>
+        <field name="company_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_execution_form" model="ir.ui.view">
+    <field name="name">erx.execution.form</field>
+    <field name="model">erx.execution</field>
+    <field name="arch" type="xml">
+      <form string="Follow-up receipt" create="0" edit="0" delete="0">
+        <sheet>
+          <div class="oe_title"><h1><field name="name"/></h1></div>
+          <group>
+            <group string="Quotation at scheduling">
+              <field name="order_id" string="Quotation"/>
+              <field name="validity_date" string="Expiry date"/>
+              <field name="priority" widget="badge"/>
+              <field name="company_id"/>
+            </group>
+            <group string="Internal activity">
+              <field name="user_id" string="Assigned to"/>
+              <field name="create_date" string="Scheduled on"/>
+              <field name="date_deadline" string="Due date"/>
+              <field name="activity_ref" string="Activity reference"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="view_execution_search" model="ir.ui.view">
+    <field name="name">erx.execution.search</field>
+    <field name="model">erx.execution</field>
+    <field name="arch" type="xml">
+      <search string="Follow-up log">
+        <field name="order_id"/>
+        <field name="activity_ref"/>
+        <filter name="same_day" string="Scheduled on expiry day" domain="[('priority', '=', 'today')]"/>
+        <filter name="in_advance" string="Scheduled before expiry" domain="[('priority', '=', 'upcoming')]"/>
+        <group>
+          <filter name="by_priority" string="Priority at scheduling" context="{'group_by': 'priority'}"/>
+          <filter name="by_company" string="Company" context="{'group_by': 'company_id'}"/>
+        </group>
+      </search>
+    </field>
+  </record>
+  <record id="view_execution_pivot" model="ir.ui.view">
+    <field name="name">erx.execution.pivot</field>
+    <field name="model">erx.execution</field>
+    <field name="arch" type="xml">
+      <pivot string="Activities scheduled by priority" display_quantity="1">
+        <field name="priority" type="row"/>
+        <field name="create_date" type="col" interval="month"/>
+      </pivot>
+    </field>
+  </record>
+  <record id="view_execution_graph" model="ir.ui.view">
+    <field name="name">erx.execution.graph</field>
+    <field name="model">erx.execution</field>
+    <field name="arch" type="xml">
+      <graph string="Activities scheduled by week" type="bar">
+        <field name="create_date" interval="week"/>
+        <field name="priority"/>
+      </graph>
+    </field>
+  </record>
+  <record id="action_executions" model="ir.actions.act_window">
+    <field name="name">Follow-up log</field>
+    <field name="res_model">erx.execution</field>
+    <field name="view_mode">list,form,pivot,graph</field>
+    <field name="view_id" ref="view_execution_list"/>
+    <field name="search_view_id" ref="view_execution_search"/>
+    <field name="group_ids" eval="[Command.link(ref('erx.group_user'))]"/>
+  </record>
+  <menuitem id="menu_root" name="ERX" groups="erx.group_work" sequence="36" web_icon="base,static/description/icons/erx.svg">
+    <menuitem id="menu_work" name="My work" action="action_work" groups="erx.group_work" sequence="5"/>
+    <menuitem id="menu_queue" action="action_queue" groups="erx.group_user" sequence="10"/>
+    <menuitem id="menu_executions" action="action_executions" groups="erx.group_user" sequence="20"/>
+  </menuitem>
+  <menuitem id="menu_sales_queue" name="Quotation follow-ups" action="action_queue"
+            parent="sale.sale_order_menu" groups="erx.group_user" sequence="15"/>
+  <record id="menu_work" model="ir.ui.menu"><field name="web_icon">lucide:list-todo</field></record>
+  <record id="menu_queue" model="ir.ui.menu"><field name="web_icon">lucide:alarm-clock</field></record>
+  <record id="menu_sales_queue" model="ir.ui.menu"><field name="web_icon">lucide:alarm-clock</field></record>
+  <record id="menu_executions" model="ir.ui.menu"><field name="web_icon">lucide:notebook-text</field></record>
+</erp>

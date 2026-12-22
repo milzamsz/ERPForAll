@@ -18,7 +18,8 @@ use erp_sdk::{BoxFuture, Load};
 use std::collections::BTreeMap;
 
 pub(crate) struct BudgetAvcReport;
-const SPEC: ProviderSpec = ProviderSpec::new("account_reporting.budget_avc", 1);
+const SPEC: ProviderSpec =
+    ProviderSpec::new("account_reporting.budget_avc", 1).guide(&crate::discovery::BUDGET);
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::validation(msg.into())

@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "./conversation-i18n.js";
 import { icon, type Command, type IconName, type SystrayEnvironment } from "@erpforall/client";
 
 import { companySales, isCompanySales, orderDrill } from "./company-sales.js";
@@ -7,6 +8,10 @@ import { screenControls } from "./screen-controls.js";
 import { suggestions } from "./suggestions.js";
 import { renderChatReply } from "./presentation.js";
 import { assistantSession, messageCanvases, readHistoryPolicy, type AssistantSession, type AssistantMessage } from "./assistant-session.js";
+import { disposeSurfaceTree } from "./surface.js";
+import { assistantViews } from "./surface-host.js";
+import { isSurface } from "./surface-wire.js";
+import { translator } from "./surface-i18n.js";
 import { renderOperations } from "./operations.js";
 import { sessionPanel, type SessionPanelHandle } from "./session-panel.js";
 
@@ -27,7 +32,7 @@ function object(value: unknown): value is Record<string, unknown> {
 /** The command palette and toolbar open the same active company window. */
 export function assistantCommands({ searchValue }: { searchValue: string }): Command[] {
   const button = document.querySelector<HTMLButtonElement>(".ai-chat-trigger:not([hidden]), .ai-chat-trigger[data-workspace-active=true]");
-  const name = "Open AI Assistant";
+  const name = t("Open AI Assistant");
   if (!button || !name.toLowerCase().includes(searchValue.trim().toLowerCase())) return [];
   return [{ id: "ai_base.open_assistant", name, action() {
     if (!button.isConnected) return;
@@ -46,7 +51,7 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   const companies = env.context?.["allowed_company_ids"];
   const company: unknown = Array.isArray(companies) ? companies[0] : undefined;
   const token = env.csrfToken;
-  const trigger = control("AI Assistant", "message-square", "icon-button ai-chat-trigger");
+  const trigger = control(t("AI Assistant"), "message-square", "icon-button ai-chat-trigger");
   trigger.hidden = true;
   trigger.setAttribute("aria-expanded", "false");
   const lifetime = new AbortController();
@@ -60,23 +65,23 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   dock.id = "ai-assistant-dock";
   trigger.setAttribute("aria-controls", dock.id);
   dock.setAttribute("role", "region");
-  dock.setAttribute("aria-label", "AI Assistant");
+  dock.setAttribute("aria-label", t("AI Assistant"));
   dock.hidden = true;
   const header = document.createElement("header");
   const title = document.createElement("h2");
-  title.textContent = "AI Assistant";
-  const sessionsButton = control("Sessions", "book-open", "icon-button ai-chat-sessions-trigger");
+  title.textContent = t("AI Assistant");
+  const sessionsButton = control(t("Sessions"), "book-open", "icon-button ai-chat-sessions-trigger");
   sessionsButton.hidden = true;
   sessionsButton.setAttribute("aria-expanded", "false");
   sessionsButton.setAttribute("aria-controls", "ai-session-panel");
-  const fold = control("Minimize chat", "chevron-down", "icon-button");
-  const close = control("Close chat", "x", "icon-button");
-  const studio = control("Open Canvas Studio", "panels-top-left", "icon-button");
+  const fold = control(t("Minimize chat"), "chevron-down", "icon-button");
+  const close = control(t("Close chat"), "x", "icon-button");
+  const studio = control(t("Open Canvas Studio"), "panels-top-left", "icon-button");
   studio.hidden = true;
   studio.onclick = () => {
     if (workspaceId && env.navigate && env.run) env.run(() => env.navigate!({action:String(workspaceId)}));
   };
-  const fresh = control("New chat", "plus", "icon-button ai-new-chat");
+  const fresh = control(t("New chat"), "plus", "icon-button ai-new-chat");
   fresh.onclick = () => {
     if (!session || session.busy) return;
     const draft = input.value;
@@ -90,28 +95,28 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   const thread = document.createElement("div");
   thread.className = "ai-chat-thread";
   thread.setAttribute("role", "log");
-  thread.setAttribute("aria-label", "Messages");
+  thread.setAttribute("aria-label", t("Messages"));
   thread.setAttribute("aria-live", "polite");
   const form = document.createElement("form");
   const input = document.createElement("textarea");
   input.rows = 2;
-  input.placeholder = "Ask a question…";
-  input.setAttribute("aria-label", "Message to AI Assistant");
+  input.placeholder = t("Ask a question…");
+  input.setAttribute("aria-label", t("Message to AI Assistant"));
   const hint = document.createElement("p");
   hint.className = "ai-chat-hint";
-  hint.textContent = "Conversations are scoped to your account and active company.";
-  const send = control("Send message", "send", "erp-button erp-button-primary");
+  hint.textContent = t("Conversations are scoped to your account and active company.");
+  const send = control(t("Send message"), "send", "erp-button erp-button-primary");
   send.type = "submit";
   send.disabled = true;
   const compose = document.createElement("div");
   compose.className = "ai-chat-compose";
   const actions = screenControls(env, input, () => minimize(false));
-  if (!actions.trigger.hidden) input.placeholder = "Ask or type / for actions";
+  if (!actions.trigger.hidden) input.placeholder = t("Ask or type / for actions");
   compose.append(actions.trigger, input, send);
   const include = document.createElement("button");
   include.type = "button";
   include.className = "erp-button erp-button-secondary";
-  include.setAttribute("aria-label", "Include current record");
+  include.setAttribute("aria-label", t("Include current record"));
   function currentRecord(selected = env.screenSelection?.()): string | undefined {
     const model = env.assistantContext?.["active_model"];
     const id = env.assistantContext?.["active_id"];
@@ -129,8 +134,9 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     const count = selected?.length ?? 0;
     include.hidden = !reference && !count;
     include.disabled = count > 50 || !reference;
-    include.textContent = count > 50 ? "Select up to 50 records" : count ? "Include selection (" + count + ")" : reference ? "Include " + reference : "";
-    include.setAttribute("aria-label", count ? include.textContent : "Include current record");
+    include.textContent = count > 50 ? t("Select up to 50 records") : count ? t("Include selection ({count})", {count})
+      : reference ? t("Include {reference}", {reference}) : "";
+    include.setAttribute("aria-label", count ? include.textContent : t("Include current record"));
   }
   include.onclick = () => {
     const reference = currentRecord();
@@ -141,8 +147,8 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   form.addEventListener("focusin", updateRecord);
   document.addEventListener("erp:selection-changed", () => { if (!dock.hidden) updateRecord(); }, { signal: lifetime.signal });
   form.append(include, actions.panel, compose, hint);
-  const latest = control("Jump to latest answer", "chevron-down", "ai-jump-latest");
-  latest.append("Latest answer");
+  const latest = control(t("Jump to latest answer"), "chevron-down", "ai-jump-latest");
+  latest.append(t("Latest answer"));
   latest.hidden = true;
   latest.onclick = () => { thread.scrollTop = thread.scrollHeight; latest.hidden = true; input.focus(); };
   dock.append(header, thread, latest, form);
@@ -152,33 +158,39 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   let panelOpen = false;
   let minimized = false;
   const renderViews = () => {
+    fold.title = minimized ? t("Expand chat") : t("Minimize chat");
+    fold.setAttribute("aria-label", fold.title);
+    fold.setAttribute("aria-expanded", String(!minimized));
+    fold.dataset["minimized"] = String(minimized);
     thread.hidden = form.hidden = panelOpen || minimized;
     if (form.hidden) { actions.close(); latest.hidden = true; }
     if (panel) panel.node.hidden = !panelOpen || minimized;
     sessionsButton.setAttribute("aria-expanded", String(panelOpen && !minimized));
   };
 
+  let views: ReturnType<typeof assistantViews> | undefined;
   const ready = async () => {
     if (typeof company !== "number" || !Number.isSafeInteger(company) || company <= 0 || !token) return;
     const response = await request("/erp/ai/assistant/status", {
       credentials: "same-origin", redirect: "error", cache: "no-store", signal: lifetime.signal,
     });
     if ([401, 403, 404].includes(response.status)) return;
-    if (!response.ok) throw new Error("Unable to check whether AI Assistant is available.");
+    if (!response.ok) throw new Error(t("Unable to check whether AI Assistant is available."));
     if (!response.headers.get("content-type")?.includes("application/json")) return;
     const data: unknown = await response.json();
-    if (!object(data) || typeof data["available"] !== "boolean") throw new Error("Invalid assistant availability response.");
+    if (!object(data) || typeof data["available"] !== "boolean") throw new Error(t("Invalid assistant availability response."));
     if (lifetime.signal.aborted || !data["available"]) return;
     screenEnabled = object(data["history"]) && data["history"]["screen_actions"] === true;
     const action = object(data["history"]) ? data["history"]["workspace_action_id"] : undefined;
     if (typeof action === "number" && Number.isSafeInteger(action) && action > 0) workspaceId = action;
     session = assistantSession(env.rpc ?? request, company, token, { ...(env.userId !== undefined && { userId: env.userId }), request, history: readHistoryPolicy(data["history"]) });
+    views = assistantViews(env, session, company, token);
     trigger.hidden = false;
     sessionsButton.hidden = !env.rpc;
     studio.hidden = !(workspaceId && env.run && env.navigate);
     unsubscribeDraft = session.subscribeDraft(text => {
       if (input.value !== text) input.value = text;
-      hint.textContent = session?.persistenceWarning || "Conversations are scoped to your account and active company.";
+      hint.textContent = session?.persistenceWarning || t("Conversations are scoped to your account and active company.");
       update();
     });
     unsubscribe = session.subscribe(renderMessages);
@@ -203,9 +215,6 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     if (!dock.isConnected) document.body.append(dock);
     dock.hidden = false;
     minimized = false;
-    fold.setAttribute("aria-label", "Minimize chat");
-    fold.title = "Minimize chat";
-    fold.setAttribute("aria-expanded", "true");
     trigger.setAttribute("aria-expanded", "true");
     renderViews();
     if (focus) {
@@ -216,9 +225,6 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   };
   const minimize = (focus = true) => {
     minimized = true;
-    fold.setAttribute("aria-label", "Expand chat");
-    fold.title = "Expand chat";
-    fold.setAttribute("aria-expanded", "false");
     trigger.setAttribute("aria-expanded", "false");
     renderViews();
     if (focus) fold.focus();
@@ -244,9 +250,6 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     panelOpen = true;
     minimized = false;
     renderViews();
-    fold.setAttribute("aria-label", "Minimize chat");
-    fold.title = "Minimize chat";
-    fold.setAttribute("aria-expanded", "true");
     trigger.setAttribute("aria-expanded", "true");
     panel.node.querySelector<HTMLInputElement>(".ai-session-search")?.focus();
     session.updateDock({ mode: "expanded" });
@@ -302,7 +305,7 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
   const emptyPromptContainer = document.createElement("div");
   emptyPromptContainer.className = "ai-chat-empty-intro";
   const introP = document.createElement("p");
-  introP.textContent = "Apa yang ingin Anda telusuri?";
+  introP.textContent = t("What would you like to explore?");
   const chipList = document.createElement("div");
   chipList.className = "ai-chat-chip-list";
   const topics = document.createElement("details");
@@ -342,7 +345,7 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     const visible = new Set(session.messages);
     const awaitingReply = [...rendered.keys()].some(message => message.state === "pending");
     for (const [item, part] of rendered) {
-      if (!visible.has(item)) { part.remove(); rendered.delete(item); }
+      if (!visible.has(item)) { disposeSurfaceTree(part); part.remove(); rendered.delete(item); }
     }
     if (visible.size === 0) {
       if (!emptyPromptContainer.isConnected) {
@@ -363,9 +366,10 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     for (const item of visible) {
       const existing = rendered.get(item);
       if (existing) { previous = existing; continue; }
+      const t = translator(isSurface(item.canvas) ? item.canvas.lang : undefined);
       const part = document.createElement("div");
       const author = document.createElement("strong");
-      author.textContent = item.role === "user" ? "You" : "AI Assistant";
+      author.textContent = item.role === "user" ? t("You") : t("AI Assistant");
       part.className = "ai-chat-message " + (item.role === "user" ? "ai-chat-question" : "ai-chat-answer");
       const content = document.createElement("div");
       content.className = "ai-chat-content";
@@ -385,24 +389,30 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
           badge.className = "ai-chat-canvas-badge";
           const iconEl = icon("panels-top-left");
           const titleSpan = document.createElement("strong");
-          titleSpan.textContent = String(c["title"] || "Visualisasi Canvas");
+          titleSpan.textContent = String(c["title"] || t("Canvas view"));
           badge.append(iconEl, titleSpan);
 
           const descP = document.createElement("p");
           descP.className = "ai-chat-canvas-desc";
-          descP.textContent = String(c["description"] || `Tipe: ${c["canvas_type"] || "chart"}`);
+          descP.textContent = String(c["description"] || t("Type: {type}", {type: String(c["canvas_type"] || "chart")}));
 
           const viewBtn = document.createElement("button");
           viewBtn.type = "button";
           viewBtn.className = "erp-button erp-button-secondary ai-chat-canvas-view-btn";
-          viewBtn.textContent = "Lihat di Canvas Studio";
+          viewBtn.textContent = t("View in Canvas Studio");
           viewBtn.addEventListener("click", () => {
             session?.showCanvas(c);
             if (!document.querySelector(".ai-workspace-canvas-stage") && workspaceId && env.navigate && env.run) {
               env.run(() => env.navigate!({action:String(workspaceId)}));
             }
           });
-          if (isCompanySales(c)) canvasCard.append(companySales(c.data, orderDrill(env)));
+          if (isSurface(c)) {
+            try { canvasCard.append(views!.inChat(c)); }
+            catch {
+              descP.textContent = t("Could not display this view. Ask for a fresh report.");
+              canvasCard.append(descP);
+            }
+          } else if (isCompanySales(c)) canvasCard.append(companySales(c.data, orderDrill(env)));
           else canvasCard.append(badge, descP);
           if (workspaceId && env.navigate) canvasCard.append(viewBtn);
           content.append(canvasCard);
@@ -411,12 +421,12 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
         content.textContent = item.text;
       }
       part.append(author, content);
-      messageTools(part, item, input);
+      messageTools(part, item, input, t);
       thread.insertBefore(part, previous ? previous.nextSibling : thread.firstChild);
       previous = part;
       rendered.set(item, part);
     }
-    hint.textContent = session.persistenceWarning || "Conversations are scoped to your account and active company.";
+    hint.textContent = session.persistenceWarning || t("Conversations are scoped to your account and active company.");
     if (atBottom) { thread.scrollTop = thread.scrollHeight; latest.hidden = true; }
     else if (awaitingReply && !session.busy) latest.hidden = false;
     if (!visible.size || thread.hidden || thread.scrollHeight <= thread.clientHeight) latest.hidden = true;
@@ -431,5 +441,5 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     void session.send(prompt, undefined, screenEnabled ? actions.choices() : undefined);
     thread.scrollTop = thread.scrollHeight;
   });
-  return { node: trigger, dispose() { lifetime.abort(); document.removeEventListener("erp:systray-open", onOtherSystrayOpen); panel?.dispose(); unsubscribe?.(); unsubscribeDraft?.(); dock.remove(); trigger.remove(); } };
+  return { node: trigger, dispose() { lifetime.abort(); document.removeEventListener("erp:systray-open", onOtherSystrayOpen); panel?.dispose(); unsubscribe?.(); unsubscribeDraft?.(); disposeSurfaceTree(dock); dock.remove(); trigger.remove(); } };
 }

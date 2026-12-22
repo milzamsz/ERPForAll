@@ -1,15 +1,27 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "../conversation-i18n.js";
+import { disposeSurfaceTree } from "../surface.js";
 import { icon } from "@erpforall/client";
 
 type Glyph = Parameters<typeof icon>[0];
-const formats: Record<string,[string,Glyph]> = {
-  company_sales:["Chart","chart-column"], chart:["Chart","chart-column"], table:["Table","list"], pivot:["Pivot","layout-grid"],
-  dashboard:["Dashboard","layout-grid"], flow:["Workflow","route"], simulation:["Scenario","sliders-horizontal"],
-  document:["Document","file-text"], brief:["Brief","book-open"], slides:["Presentation","presentation"],
-  checklist:["Checklist","clipboard-list"], timeline:["Timeline","calendar-days"],
+const formats: Record<string,() => [string,Glyph]> = {
+  surface: () => [t("Interactive"), "panels-top-left"],
+  company_sales: () => [t("Chart"), "chart-column"],
+  chart: () => [t("Chart"), "chart-column"],
+  table: () => [t("Table"), "list"],
+  pivot: () => ["Pivot", "layout-grid"],
+  dashboard: () => [t("Dashboard"), "layout-grid"],
+  flow: () => [t("Workflow"), "route"],
+  simulation: () => [t("Scenario"), "sliders-horizontal"],
+  document: () => [t("Document"), "file-text"],
+  brief: () => [t("Brief"), "book-open"],
+  slides: () => [t("Presentation"), "presentation"],
+  checklist: () => [t("Checklist"), "clipboard-list"],
+  timeline: () => [t("Timeline"), "calendar-days"],
 };
+export function hasArtifactFormat(kind: string): boolean { return Object.hasOwn(formats, kind); }
 export function artifactFormat(kind: string): [string,Glyph] {
-  return Object.hasOwn(formats,kind) ? formats[kind]! : ["Artifact","file-text"];
+  return hasArtifactFormat(kind) ? formats[kind]!() : [t("Artifact"),"file-text"];
 }
 let nextStage = 0;
 
@@ -19,18 +31,18 @@ export function artifactIndex(panels: HTMLElement, empty: HTMLElement, changed: 
   let serial = 0, selected = "", dragging = "";
   const entries = new Map<string,{panel:HTMLElement; tab:HTMLButtonElement; option:HTMLOptionElement}>();
   const rail = document.createElement("aside"); rail.className = "studio-index";
-  const heading = document.createElement("h3"); heading.textContent = "Artifacts";
+  const heading = document.createElement("h3"); heading.textContent = t("Artifacts");
   const tabs = document.createElement("div"); tabs.className = "studio-tabs";
-  tabs.setAttribute("role","tablist"); tabs.setAttribute("aria-label","Artifacts"); tabs.setAttribute("aria-orientation","vertical");
+  tabs.setAttribute("role","tablist"); tabs.setAttribute("aria-label",t("Artifacts")); tabs.setAttribute("aria-orientation","vertical");
   rail.append(heading,tabs);
   const picker = document.createElement("select"); picker.className = "studio-picker";
-  picker.setAttribute("aria-label","Choose artifact");
+  picker.setAttribute("aria-label",t("Choose artifact"));
   picker.onchange = () => select(picker.value);
   const arrange = document.createElement("details"); arrange.className = "studio-arrange";
-  const summary = document.createElement("summary"); summary.textContent = "Reorder";
+  const summary = document.createElement("summary"); summary.textContent = t("Reorder");
   const earlier = document.createElement("button"), later = document.createElement("button");
   const moveBar = document.createElement("div");
-  earlier.type = later.type = "button"; earlier.textContent = "Move earlier"; later.textContent = "Move later";
+  earlier.type = later.type = "button"; earlier.textContent = t("Move earlier"); later.textContent = t("Move later");
   earlier.onclick = () => shift(-1); later.onclick = () => shift(1);
   moveBar.append(earlier,later); arrange.append(summary,moveBar);
   const ordered = () => Array.from(tabs.children, el => (el as HTMLButtonElement).value);
@@ -93,6 +105,13 @@ export function artifactIndex(panels: HTMLElement, empty: HTMLElement, changed: 
     panel.id = id; panel.hidden = true; panel.dataset["artifactType"] = kind;
     panel.setAttribute("role","tabpanel"); panel.setAttribute("aria-labelledby",tab.id); panel.tabIndex = 0;
     option.value = id; option.textContent = `${title} · ${label}`;
+    if (kind === "surface") panel.addEventListener("erp:surface-revised", () => {
+      const revised = panel.querySelector(".ai-surface")?.getAttribute("aria-label");
+      if (revised) {
+        name.textContent = revised;
+        option.textContent = `${revised} · ${label}`;
+      }
+    });
     entries.set(id,{panel,tab,option}); tabs.append(tab); picker.append(option);
     empty.remove(); panels.append(panel);
     if (!selected || activate) select(id);
@@ -104,6 +123,7 @@ export function artifactIndex(panels: HTMLElement, empty: HTMLElement, changed: 
     if (!entry) return;
     const order = ordered(), index = order.indexOf(id);
     entry.panel.dispatchEvent(new Event("canvas-deactivate"));
+    disposeSurfaceTree(entry.panel);
     entry.panel.remove(); entry.tab.remove(); entry.option.remove(); entries.delete(id);
     if (selected === id) {
       selected = "";
@@ -117,7 +137,10 @@ export function artifactIndex(panels: HTMLElement, empty: HTMLElement, changed: 
     updateCount();
   }
   function clear() {
-    for (const entry of entries.values()) entry.panel.dispatchEvent(new Event("canvas-deactivate"));
+    for (const entry of entries.values()) {
+      entry.panel.dispatchEvent(new Event("canvas-deactivate"));
+      disposeSurfaceTree(entry.panel);
+    }
     entries.clear(); tabs.replaceChildren(); picker.replaceChildren(); selected = dragging = "";
     panels.replaceChildren(empty); updateCount();
   }

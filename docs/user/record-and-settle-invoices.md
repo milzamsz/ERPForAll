@@ -57,12 +57,13 @@ You can settle an invoice or vendor bill in one payment or across multiple insta
 <a id="credit-notes"></a>
 ## Issuing Credit Notes and Refunds
 
-When a customer returns goods, cancels a service, or receives a price adjustment on a posted invoice:
+Open the posted customer invoice or vendor bill and choose **Credit Note**. Enter the reason and reversal date, then choose the method that matches the correction.
 
-1. Open the posted Customer Invoice and click **Credit Note** (or open **Accounting → Customers → Credit Notes → New**).
-2. In the **Credit Note** wizard, select the **Credit Method** (partial refund draft or full reversal), enter a clear **Reason** and **Reversal Date**, and confirm.
-3. Review the generated Credit Note (numbered `RINV/...`), adjust line quantities if issuing a partial refund, and click **Confirm** to post the reversal to the ledger.
-4. For vendor refunds, follow the same steps from a posted Vendor Bill (or open **Accounting → Vendors → Refunds**).
+- **Partial Refund** opens a draft with the remaining units and price. Keep the lines being returned, adjust their quantities, and confirm the credit.
+- **Price Correction (No Returned Units)** leaves the billed units on the order unchanged. Enter the entire adjustment for each line in **Unit Price**. Keep **Quantity** and **Discount** at zero. A fixed tax per unit is incompatible with this method.
+- **Full Refund** requests posting and reconciliation of the entire original. After a partial credit has posted, use **Partial Refund** for the balance.
+
+Posting checks the remaining quantities and amounts again after approval, including other credits in the same batch. If another credit posted first, review the draft against the remaining balance. A draft or posted credit prevents resetting the original to draft. Cancel unused drafts before resetting the original.
 
 ![A posted Credit Note reverses the targeted invoice lines and maintains a direct reference to the original invoice.](../assets/user-manual/accounting/credit-note-posted.webp)
 

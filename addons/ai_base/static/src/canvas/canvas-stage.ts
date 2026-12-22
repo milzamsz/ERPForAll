@@ -1,5 +1,8 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 
+import { t } from "../conversation-i18n.js";
+import { isSurface, type SurfaceAnswer } from "../surface-wire.js";
+import { chartDetails, dashboardMetrics } from "./dashboard-metrics.js";
 import { icon } from "@erpforall/client";
 import {
   renderBarChart,
@@ -12,7 +15,7 @@ import { renderRichTable, type TableSpec } from "./canvas-table.js";
 import { renderWorkflowFlow } from "./canvas-flow.js";
 import { renderSimulation } from "./canvas-simulation.js";
 import { renderPivotTable, type PivotSpec } from "./canvas-pivot.js";
-import { artifactFormat, artifactIndex } from "./artifact-index.js";
+import { artifactFormat, artifactIndex, hasArtifactFormat } from "./artifact-index.js";
 import { renderStudioDocument } from "./canvas-document.js";
 import { companySales, type orderDrill } from "../company-sales.js";
 import { slides } from "../presentation.js";
@@ -37,37 +40,13 @@ type ViewMode = "bar" | "line" | "donut" | "pivot" | "table";
 
 let nextVisualization = 0;
 
-function dashboardMetrics(data: Record<string, unknown>): HTMLElement | null {
-  const { dimensions, records, measures } = data;
-  if (!Array.isArray(dimensions) || dimensions.length || !Array.isArray(records) || records.length !== 1
-    || !Array.isArray(measures) || !measures.length) return null;
-  const row: unknown = records[0];
-  if (!row || typeof row !== "object") throw new Error("A dashboard needs one aggregate result.");
-  const metrics = document.createElement("dl");
-  metrics.className = "studio-metrics";
-  for (const measure of measures) {
-    if (!measure || typeof measure.key !== "string" || !Object.hasOwn(row, measure.key)) {
-      throw new Error("The ERP result is missing a dashboard measure.");
-    }
-    const value = (row as Record<string, unknown>)[measure.key];
-    if (value !== null && typeof value !== "number" && typeof value !== "string" && value !== false) {
-      throw new Error("The ERP result contains an invalid dashboard value.");
-    }
-    const name = document.createElement("dt"), amount = document.createElement("dd");
-    name.textContent = typeof measure.label === "string" && measure.label !== measure.key ? measure.label
-      : measure.key.split(":").map((part: string) => part === "id" ? "ID" : part.replaceAll("_"," ").replace(/^./,c=>c.toUpperCase())).join(" · ");
-    amount.textContent = value === null || value === false ? "—" : String(value);
-    const metric = document.createElement("div");
-    metric.append(name,amount); metrics.append(metric);
-  }
-  return metrics;
-}
 
 export function createCanvasStage(
   onPromptSelect?: (prompt: string) => void,
   onSave?: (name: string, definition: string) => void,
   onOpenSource?: (title: string, model: string, domain: unknown[]) => void,
   drill?: ReturnType<typeof orderDrill>,
+  interactive?: (answer: SurfaceAnswer, close: HTMLButtonElement) => HTMLElement,
 ): CanvasStageHandle {
   const container = document.createElement("section");
   container.className = "ai-workspace-canvas-stage canvas-studio";
@@ -82,7 +61,7 @@ export function createCanvasStage(
   expand.type = "button"; expand.className = "studio-expand erp-button";
   function expandLabel(open: boolean) {
     expand.replaceChildren(icon(open ? "x" : "maximize"));
-    expand.title = open ? "Exit focus mode" : "Enter focus mode";
+    expand.title = open ? t("Exit focus mode") : t("Enter focus mode");
     expand.setAttribute("aria-label",expand.title); expand.setAttribute("aria-pressed",String(open));
   }
   expandLabel(false);
@@ -103,16 +82,16 @@ export function createCanvasStage(
   const blankState = document.createElement("div");
   blankState.className = "canvas-blank-state"; blankState.tabIndex = -1;
   const blankTitle = document.createElement("h3");
-  blankTitle.textContent = "Choose a format";
-  const intro = document.createElement("p"); intro.textContent = "Start with a template and refine the request in chat.";
+  blankTitle.textContent = t("Choose a format");
+  const intro = document.createElement("p"); intro.textContent = t("Start with a template and refine the request in chat.");
   const suggestionList = document.createElement("div"); suggestionList.className = "canvas-suggestion-list";
   const suggestions = [
-    {kind:"chart",label:"Analyze a trend",detail:"Plot revenue over time",prompt:"Chart monthly sales from the ERP by currency and include the records behind the trend."},
-    {kind:"document",label:"Draft a brief",detail:"Summarize a decision",prompt:"Draft a decision brief with background, options, and next steps. Ask me for the decision first."},
-    {kind:"checklist",label:"Plan a rollout",detail:"Map tasks and milestones",prompt:"Prepare an ERP implementation checklist and timeline. Ask me about modules, owners and target dates first."},
-    {kind:"pivot",label:"Build a pivot",detail:"Compare groups and measures",prompt:"Build a sales pivot by status and currency using the live ERP records."},
-    {kind:"slides",label:"Prepare slides",detail:"Outline a presentation",prompt:"Prepare a presentation for a stakeholder review. Ask which decisions, audience and sources to include."},
-    {kind:"flow",label:"Map a workflow",detail:"Explain a business process",prompt:"Map the steps from quotation to paid invoice and show where approvals are required."},
+    {kind:"chart",label:t("Analyze a trend"),detail:t("Plot revenue over time"),prompt:t("Chart monthly sales from the ERP by currency and include the records behind the trend.")},
+    {kind:"document",label:t("Draft a brief"),detail:t("Summarize a decision"),prompt:t("Draft a decision brief with background, options, and next steps. Ask me for the decision first.")},
+    {kind:"checklist",label:t("Plan a rollout"),detail:t("Map tasks and milestones"),prompt:t("Prepare an ERP implementation checklist and timeline. Ask me about modules, owners and target dates first.")},
+    {kind:"pivot",label:t("Build a pivot"),detail:t("Compare groups and measures"),prompt:t("Build a sales pivot by status and currency using the live ERP records.")},
+    {kind:"slides",label:t("Prepare slides"),detail:t("Outline a presentation"),prompt:t("Prepare a presentation for a stakeholder review. Ask which decisions, audience and sources to include.")},
+    {kind:"flow",label:t("Map a workflow"),detail:t("Explain a business process"),prompt:t("Map the steps from quotation to paid invoice and show where approvals are required.")},
   ];
   if (onPromptSelect) for (const item of suggestions) {
     const chip = document.createElement("button"), label = document.createElement("span"), detail = document.createElement("small");
@@ -131,20 +110,100 @@ export function createCanvasStage(
     };
     suggestionList.append(chip);
   }
-  if (!onPromptSelect) intro.textContent = "Ask the assistant to create a report, document or plan.";
+  if (!onPromptSelect) intro.textContent = t("Ask the assistant to create a report, document or plan.");
   blankState.append(blankTitle,intro,suggestionList);
   const viewport = document.createElement("div"); viewport.className = "canvas-stage-viewport";
   const cardsGrid = document.createElement("div"); cardsGrid.className = "canvas-cards-grid";
   cardsGrid.tabIndex = 0;
   cardsGrid.setAttribute("role", "region");
-  cardsGrid.setAttribute("aria-label", "Canvas content");
+  cardsGrid.setAttribute("aria-label", t("Canvas content"));
   const index = artifactIndex(cardsGrid, blankState, size => {
-    count.textContent = size ? `${size} artifact${size === 1 ? "" : "s"}` : "";
+    count.textContent = !size ? "" : size === 1 ? t("{count} artifact", {count: size}) : t("{count} artifacts", {count: size});
     viewport.dataset["empty"] = String(!size);
   });
   header.append(stageTitle,count,index.arrange,expand); viewport.append(index.rail,cardsGrid);
   container.append(header,index.picker,viewport);
   function clear() { index.clear(); }
+
+  function errorCard(message: string): HTMLElement {
+    const card = document.createElement("article"); card.className = "canvas-render-error canvas-rendered-card";
+    const detail = document.createElement("p"); detail.setAttribute("role","alert"); detail.textContent = message;
+    const dismiss = document.createElement("button"); dismiss.type = "button"; dismiss.className = "erp-button";
+    dismiss.textContent = t("Close artifact"); dismiss.onclick = () => index.remove(card.id);
+    card.append(detail,dismiss); return card;
+  }
+  function renderArtifact(raw: unknown, options?: {activate?: boolean}): string {
+    const obj = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw as Record<string,unknown> : {};
+    const kind = String(obj["canvas_type"] ?? obj["type"] ?? "");
+    const title = typeof obj["title"] === "string" && obj["title"].trim() ? obj["title"] : artifactFormat(kind)[0];
+    let card: HTMLElement;
+    try {
+      if (isSurface(raw) && interactive) {
+        card = document.createElement("article");
+        card.className = "canvas-card-item canvas-rendered-card";
+        const close = document.createElement("button");
+        close.type = "button"; close.className = "canvas-card-btn-close";
+        close.setAttribute("aria-label",t("Close artifact")); close.append(icon("x"));
+        close.onclick = () => index.remove(card.id);
+        card.append(interactive(raw, close));
+      } else {
+        card = renderCanvasCard(raw, {drill, onSave, onOpenSource, onPromptSelect, close:index.remove});
+      }
+    } catch (error) {
+      card = errorCard(error instanceof Error ? error.message : t("This artifact could not be displayed."));
+    }
+    const reading = cardsGrid.contains(document.activeElement) && !blankState.contains(document.activeElement);
+    return index.add(card,kind,title,options?.activate ?? !reading);
+  }
+  function detectAndRender(text: string): boolean {
+    if (text.length > 65536) return false;
+    const match = text.match(/```(?:erp-view|json)\s*\n([\s\S]*?)\n```/);
+    if (!match?.[1]) return false;
+    try {
+      const raw: unknown = JSON.parse(match[1]);
+      // Free-form assistant text cannot supply actions or attest that its numbers came from ERP.
+      if (typeof raw === "object" && raw !== null) {
+        const artifact = raw as Record<string,unknown>;
+        if (["company_sales", "surface"].includes(String(artifact["canvas_type"] ?? artifact["type"]))) return false;
+        const data = artifact["data"] ?? raw;
+        if (data && typeof data === "object" && ("source_model" in data || "analysis_definition" in data)) return false;
+      }
+      renderArtifact(raw); return true;
+    } catch {
+      index.add(errorCard(t("Unable to read the artifact JSON.")),"error",t("Invalid artifact"));
+      return false;
+    }
+  }
+  return {
+    node: container,
+    renderArtifact,
+    selectArtifact: index.select,
+    detectAndRender,
+    clear,
+    dispose() {
+      if (dialog.open) dialog.close();
+      restore(false); index.clear(); container.remove();
+    },
+  };
+}
+
+/** One renderer for standalone cards and artifacts embedded in a surface. */
+export function renderCanvasCard(raw: unknown, {drill, onSave, onOpenSource, onPromptSelect, close}: {
+  drill?: ReturnType<typeof orderDrill>;
+  onSave?: (name: string, definition: string) => void;
+  onOpenSource?: (name: string, model: string, domain: unknown[]) => void;
+  onPromptSelect?: (prompt: string) => void;
+  close?: (id: string) => void;
+}): HTMLElement {
+  const obj = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw as Record<string,unknown> : {};
+  const kind = String(obj["canvas_type"] ?? obj["type"] ?? "");
+  const title = typeof obj["title"] === "string" && obj["title"].trim() ? obj["title"] : artifactFormat(kind)[0];
+  const description = typeof obj["description"] === "string" ? obj["description"] : "";
+  const data = obj["data"] ?? obj;
+  if (kind === "surface" || !hasArtifactFormat(kind) || !data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(t("Unsupported artifact format."));
+  }
+  return buildCard(kind, title, description, data as Record<string, unknown>);
 
   function renderViewModeContent(
     mode: ViewMode,
@@ -167,9 +226,9 @@ export function createCanvasStage(
         }
         return renderPivotTable({
           title,
-          dimensions: ["Kategori"],
-          measures: [{ key: "value", label: unit ? `Nilai (${unit})` : "Nilai", agg: "sum" }],
-          records: series.map(s => ({ Kategori: s.label, value: s.value })),
+          dimensions: [t("Category")],
+          measures: [{ key: "value", label: unit ? t("Value ({unit})", {unit}) : t("Value"), agg: "sum" }],
+          records: series.map(s => ({ [t("Category")]: s.label, value: s.value })),
         });
       case "table":
         if (tableSpec) {
@@ -177,7 +236,7 @@ export function createCanvasStage(
         }
         return renderRichTable({
           title,
-          columns: ["Kategori", unit ? `Nilai (${unit})` : "Nilai"],
+          columns: [t("Category"), unit ? t("Value ({unit})", {unit}) : t("Value")],
           rows: series.map(s => [s.label, s.value]),
         });
     }
@@ -213,6 +272,7 @@ export function createCanvasStage(
       series = normalizeSeries(data);
     }
 
+    if (grounded && series.length) series = chartDetails(series, data);
     if (grounded && (initialMode === "pivot" || !series.length)) initialMode = "table";
     const metrics = canvasType === "dashboard" && grounded ? dashboardMetrics(data) : null;
 
@@ -221,6 +281,7 @@ export function createCanvasStage(
       tableSpec = {
         title,
         allowExport: !grounded,
+        formats: grounded ? data["formats"] : undefined,
         columns: Array.isArray(data["columns"]) ? (data["columns"] as any[]) : undefined,
         rows: Array.isArray(data["rows"]) ? (data["rows"] as any[]) : undefined,
         records: Array.isArray(data["records"]) ? (data["records"] as any[]) : undefined,
@@ -274,14 +335,14 @@ export function createCanvasStage(
     const switcher = document.createElement("nav");
     switcher.className = "canvas-view-switcher";
     switcher.setAttribute("role", "tablist");
-    switcher.setAttribute("aria-label", "Visualization");
+    switcher.setAttribute("aria-label", t("Visualization"));
 
     const modes: { id: ViewMode; label: string; iconName: "chart-column" | "chart-line" | "chart-pie" | "layout-grid" | "list" }[] = [
-      { id: "bar", label: "Bar", iconName: "chart-column" },
-      { id: "line", label: "Line", iconName: "chart-line" },
-      { id: "donut", label: "Donut", iconName: "chart-pie" },
+      { id: "bar", label: t("Bar"), iconName: "chart-column" },
+      { id: "line", label: t("Line"), iconName: "chart-line" },
+      { id: "donut", label: t("Donut"), iconName: "chart-pie" },
       { id: "pivot", label: "Pivot", iconName: "layout-grid" },
-      { id: "table", label: "Table", iconName: "list" },
+      { id: "table", label: t("Table"), iconName: "list" },
     ];
 
     let currentMode = initialMode;
@@ -344,20 +405,20 @@ export function createCanvasStage(
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "canvas-card-btn-close";
-    closeBtn.title = "Close artifact";
-    closeBtn.setAttribute("aria-label", `Close ${title}`);
+    closeBtn.title = t("Close artifact");
+    closeBtn.setAttribute("aria-label", t("Close {title}", {title}));
     closeBtn.append(icon("x"));
-    closeBtn.addEventListener("click", () => index.remove(card.id));
+    closeBtn.addEventListener("click", () => close?.(card.id));
 
     if (onSave && data["source_model"] && data["analysis_definition"]) {
       const save = document.createElement("button");
       save.type = "button";
       save.className = "erp-button";
-      save.textContent = "Save insight";
+      save.textContent = t("Save insight");
       save.addEventListener("click", () => onSave(title, JSON.stringify(data["analysis_definition"])));
       cardActions.append(save);
     }
-    cardActions.append(closeBtn);
+    if (close) cardActions.append(closeBtn);
     cardHeader.append(titleArea, cardActions);
 
     // Initial Body Render
@@ -365,14 +426,14 @@ export function createCanvasStage(
       body.append(companySales(data, drill));
       switcher.hidden = true;
     } else if (grounded && Array.isArray(data["records"]) && !data["records"].length) {
-      body.textContent = "No matching records.";
+      body.textContent = t("No matching records.");
       switcher.hidden = true;
     } else if (metrics) {
       body.append(metrics);
       switcher.hidden = true;
     } else if (canvasType === "slides") {
       const slideEl = slides({...data,title});
-      if (!slideEl) throw new Error("A presentation needs slides with a heading and bullet points.");
+      if (!slideEl) throw new Error(t("A presentation needs slides with a heading and bullet points."));
       body.append(slideEl);
       switcher.hidden = true;
     } else if (["document","brief","checklist","timeline"].includes(canvasType)) {
@@ -411,12 +472,12 @@ export function createCanvasStage(
       const source = document.createElement("p");
       source.className = "canvas-card-provenance";
       source.textContent = grounded
-        ? `ERP · ${String(data["source_model"])}${data["truncated"] === true ? " · Partial results" : ""}`
-        : canvasType === "simulation" ? "Hypothetical scenario" : "Proposed workflow";
+        ? `ERP · ${String(data["source_model"])}${data["truncated"] === true ? " · " + t("Partial results") : ""}`
+        : canvasType === "simulation" ? t("Hypothetical scenario") : t("Proposed workflow");
       if (onOpenSource && typeof data["source_model"] === "string" && Array.isArray(data["source_domain"])) {
         const model = data["source_model"], domain = data["source_domain"];
         const open = document.createElement("button");
-        open.type = "button"; open.className = "ai-workspace-reference"; open.textContent = "Open source records";
+        open.type = "button"; open.className = "ai-workspace-reference"; open.textContent = t("Open source records");
         open.onclick = () => onOpenSource(title, model, domain);
         source.append(document.createTextNode(" · "), open);
       }
@@ -424,31 +485,33 @@ export function createCanvasStage(
     }
     card.append(body);
 
+    if (!onPromptSelect) return card;
+
     // Contextual follow-up questions
     const lowerTitle = title.toLowerCase();
     let followups = [
-      "Tampilkan rincian tabel lengkap",
-      "Bandingkan dengan performa periode lalu",
-      "Ekspor laporan ini ke format CSV",
+      t("Show the full table"),
+      t("Compare with the previous period"),
+      t("Export this report to CSV"),
     ];
 
     if (lowerTitle.includes("customer") || lowerTitle.includes("loyal")) {
       followups = [
-        "Bandingkan 5 customer ini dengan tahun lalu",
-        "Apa 5 produk terlaris dari pelanggan teratas?",
-        "Tampilkan faktur yang belum lunas dari customer ini",
+        t("Compare these 5 customers with last year"),
+        t("What are the top 5 products among the leading customers?"),
+        t("Show unpaid invoices for these customers"),
       ];
     } else if (lowerTitle.includes("piutang") || lowerTitle.includes("faktur")) {
       followups = [
-        "Siapa customer dengan piutang tertua?",
-        "Tampilkan faktur jatuh tempo dalam 7 hari ke depan",
-        "Kirim pesan follow-up penagihan ke pelanggan",
+        t("Which customer has the oldest outstanding balance?"),
+        t("Show invoices due in the next 7 days"),
+        t("Send a payment reminder to the customer"),
       ];
     } else if (lowerTitle.includes("omzet") || lowerTitle.includes("tren")) {
       followups = [
-        "Breakdown omzet per kategori produk",
-        "Bandingkan performa Q1 vs Q2",
-        "Tampilkan rasio pertumbuhan bulanan (MoM)",
+        t("Break down sales by product category"),
+        t("Compare the first and second quarters"),
+        t("Show the monthly growth rate"),
       ];
     }
 
@@ -457,13 +520,13 @@ export function createCanvasStage(
 
     const followupsTitle = document.createElement("summary");
     followupsTitle.className = "canvas-followups-label";
-    followupsTitle.textContent = "Continue in chat";
+    followupsTitle.textContent = t("Continue in chat");
 
     const followupsChips = document.createElement("div");
     followupsChips.className = "canvas-followups-chips";
 
     if (["document","brief","slides","flow","checklist","timeline"].includes(canvasType)) {
-      followups = ["Review the assumptions", "Outline the next steps"];
+      followups = [t("Review the assumptions"), t("Outline the next steps")];
     }
     followups.forEach(promptText => {
       const chip = document.createElement("button");
@@ -477,61 +540,7 @@ export function createCanvasStage(
     });
 
     followupsSection.append(followupsTitle, followupsChips);
-    if (onPromptSelect) card.append(followupsSection);
+    card.append(followupsSection);
     return card;
   }
-
-  function errorCard(message: string): HTMLElement {
-    const card = document.createElement("article"); card.className = "canvas-render-error canvas-rendered-card";
-    const detail = document.createElement("p"); detail.setAttribute("role","alert"); detail.textContent = message;
-    const dismiss = document.createElement("button"); dismiss.type = "button"; dismiss.className = "erp-button";
-    dismiss.textContent = "Close artifact"; dismiss.onclick = () => index.remove(card.id);
-    card.append(detail,dismiss); return card;
-  }
-  function renderArtifact(raw: unknown, options?: {activate?: boolean}): string {
-    const obj = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw as Record<string,unknown> : {};
-    const kind = String(obj["canvas_type"] ?? obj["type"] ?? "");
-    const title = typeof obj["title"] === "string" && obj["title"].trim() ? obj["title"] : artifactFormat(kind)[0];
-    const description = typeof obj["description"] === "string" ? obj["description"] : "";
-    const data = obj["data"] ?? obj;
-    let card: HTMLElement;
-    try {
-      if (artifactFormat(kind)[0] === "Artifact" || !data || typeof data !== "object" || Array.isArray(data)) throw new Error("Unsupported artifact format.");
-      card = buildCard(kind,title,description,data as Record<string,unknown>);
-    } catch (error) {
-      card = errorCard(error instanceof Error ? error.message : "This artifact could not be displayed.");
-    }
-    const reading = cardsGrid.contains(document.activeElement) && !blankState.contains(document.activeElement);
-    return index.add(card,kind,title,options?.activate ?? !reading);
-  }
-  function detectAndRender(text: string): boolean {
-    if (text.length > 65536) return false;
-    const match = text.match(/```(?:erp-view|json)\s*\n([\s\S]*?)\n```/);
-    if (!match?.[1]) return false;
-    try {
-      const raw: unknown = JSON.parse(match[1]);
-      // Free-form assistant text cannot supply actions or attest that its numbers came from ERP.
-      if (typeof raw === "object" && raw !== null) {
-        const artifact = raw as Record<string,unknown>;
-        if ((artifact["canvas_type"] ?? artifact["type"]) === "company_sales") return false;
-        const data = artifact["data"] ?? raw;
-        if (data && typeof data === "object" && ("source_model" in data || "analysis_definition" in data)) return false;
-      }
-      renderArtifact(raw); return true;
-    } catch {
-      index.add(errorCard("Unable to read the artifact JSON."),"error","Invalid artifact");
-      return false;
-    }
-  }
-  return {
-    node: container,
-    renderArtifact,
-    selectArtifact: index.select,
-    detectAndRender,
-    clear,
-    dispose() {
-      if (dialog.open) dialog.close();
-      restore(false); index.clear(); container.remove();
-    },
-  };
 }

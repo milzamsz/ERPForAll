@@ -193,6 +193,7 @@ pub fn analytical_output(kind: &str, title: &str, source: &LabelledData) -> Resu
                     let category = row.get(*field).ok_or_else(unavailable)?;
                     labels.push(match category {
                         Json::String(s) => s.clone(),
+                        Json::Array(pair) if pair.len() == 2 && pair[1] == false => "—".to_owned(),
                         Json::Array(pair) if pair.len() == 2 => {
                             pair[1].as_str().ok_or_else(unavailable)?.to_owned()
                         }
@@ -217,7 +218,10 @@ pub fn analytical_output(kind: &str, title: &str, source: &LabelledData) -> Resu
                     series.push(json!({"label":label,"value":n}));
                 }
             }
-            if !rows.is_empty() && series.is_empty() && matches!(kind, "chart" | "dashboard") {
+            if !rows.is_empty()
+                && series.is_empty()
+                && (kind == "chart" || (kind == "dashboard" && !dimensions.is_empty()))
+            {
                 return Err(Error::validation(
                     "This measure has no numeric values to chart. Choose a table.",
                 ));
@@ -246,6 +250,9 @@ pub fn analytical_output(kind: &str, title: &str, source: &LabelledData) -> Resu
             }),
         );
         card["analysis_definition"] = json!({"panels":[query]});
+    }
+    if let Some(formats) = result.get("formats") {
+        card["formats"] = formats.clone();
     }
     card["source_model"] = json!(model);
     payload["description"] = json!(format!("ERP · {model}"));
@@ -332,5 +339,63 @@ mod grounding_tests {
         );
         assert_eq!(result["data"]["records"][0]["id:count"], 3);
         assert!(!result.to_string().contains("999"));
+    }
+
+    #[test]
+    fn a_missing_metric_is_not_a_zero_and_unavailable_labels_do_not_reveal_ids() {
+        let source = DataSource::new(
+            ToolName::new("aggregate_records").unwrap(),
+            Some("sale.order".into()),
+            vec![],
+        )
+        .unwrap();
+        let data = LabelledData::new(
+            source.clone(),
+            json!({
+                "groupby":[],"aggregates":["amount:avg"],"groups":[{"amount:avg":false}]
+            }),
+        );
+        let result = analytical_output("dashboard", "Sales", &data).unwrap();
+        assert_eq!(result["data"]["records"][0]["amount:avg"], false);
+        assert!(analytical_output("chart", "Sales", &data).is_err());
+        let data = LabelledData::new(
+            source,
+            json!({
+                "groupby":["currency_id"],"aggregates":["id:count"],"groups":[{"currency_id":[1,false],"id:count":1}]
+            }),
+        );
+        let result = analytical_output("chart", "Sales", &data).unwrap();
+        assert_eq!(result["data"]["series"][0]["label"], "—");
+    }
+
+    #[test]
+    fn aggregate_and_detail_tables_preserve_erp_formats_and_exact_values() {
+        let amount = "9007199254740993.1250";
+        for (tool, key, mut data) in [
+            (
+                "aggregate_records",
+                "amount:sum",
+                json!({
+                    "groupby":[], "aggregates":["amount:sum"], "groups":[{"amount:sum":amount}]
+                }),
+            ),
+            (
+                "search_records",
+                "amount",
+                json!({"records":[{"id":1,"amount":amount}]}),
+            ),
+        ] {
+            let source = DataSource::new(
+                ToolName::new(tool).unwrap(),
+                Some("sale.order".into()),
+                vec![],
+            )
+            .unwrap();
+            data["formats"][key] = json!({"kind":"monetary"});
+            let result =
+                analytical_output("table", "Sales", &LabelledData::new(source, data)).unwrap();
+            assert_eq!(result["data"]["formats"][key]["kind"], "monetary");
+            assert_eq!(result["data"]["records"][0][key], amount);
+        }
     }
 }

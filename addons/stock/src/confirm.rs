@@ -48,10 +48,11 @@ const CONFIRM: &str = "UPDATE stock_move m SET \
      WHERE s.id = m.id AND m.id = ANY($1) AND m.state = 'draft' \
      RETURNING m.id";
 
-/// The confirmed moves of `$1` that reserve at confirmation: returns,
-/// moves that bypass reservation, moves whose type reserves at confirmation and moves whose
-/// reservation date `$2` has come.
-const ASSIGN_AT_CONFIRM: &str = "SELECT m.id FROM stock_move m \
+/// The confirmed moves of `$1` that reserve at confirmation: a move in a reserving state whose
+/// reservation policy reserves now (returns, bypass moves, `at_confirm` types and due dates; the
+/// same predicate as [`RESERVES_NOW`], which an open move whose demand grows uses).
+const ASSIGN_AT_CONFIRM: &str = concat!(
+    "SELECT m.id FROM stock_move m \
      JOIN stock_location l ON l.id = m.location_id \
      JOIN product_product pp ON pp.id = m.product_id \
      JOIN product_template pt ON pt.id = pp.product_tmpl_id \
@@ -59,11 +60,30 @@ const ASSIGN_AT_CONFIRM: &str = "SELECT m.id FROM stock_move m \
      LEFT JOIN stock_picking_type t ON t.id = COALESCE(m.picking_type_id, p.picking_type_id) \
      WHERE m.id = ANY($1) \
        AND (m.state IN ('confirmed', 'partially_available') OR m.origin_returned_move_id IS NOT NULL) \
-       AND (m.origin_returned_move_id IS NOT NULL \
+       AND ",
+    "(m.origin_returned_move_id IS NOT NULL \
          OR l.usage IN ('supplier', 'customer', 'inventory', 'production') OR NOT pt.is_storable \
          OR t.reservation_method = 'at_confirm' \
          OR m.reservation_date <= $2::text::date) \
-     ORDER BY m.id";
+     ORDER BY m.id"
+);
+
+/// The open moves of `$1` whose policy reserves now at the company day `$2`, whatever their state.
+/// The caller has locked them and keeps only the open ones.
+const RESERVES_NOW: &str = concat!(
+    "SELECT m.id FROM stock_move m \
+     JOIN stock_location l ON l.id = m.location_id \
+     JOIN product_product pp ON pp.id = m.product_id \
+     JOIN product_template pt ON pt.id = pp.product_tmpl_id \
+     LEFT JOIN stock_picking p ON p.id = m.picking_id \
+     LEFT JOIN stock_picking_type t ON t.id = COALESCE(m.picking_type_id, p.picking_type_id) \
+     WHERE m.id = ANY($1) AND ",
+    "(m.origin_returned_move_id IS NOT NULL \
+         OR l.usage IN ('supplier', 'customer', 'inventory', 'production') OR NOT pt.is_storable \
+         OR t.reservation_method = 'at_confirm' \
+         OR m.reservation_date <= $2::text::date) \
+     ORDER BY m.id"
+);
 
 fn decode(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("A stock move or transfer could not be read for confirmation.").with_source(e)
@@ -239,6 +259,43 @@ async fn confirm_moves_inner(
     }
     eligible.sort_unstable();
     assign_moves(records, tx, &eligible).await
+}
+
+/// The moves of `moves` that reserve now under their reservation policy, at their company's day.
+/// Used when an open move's demand grows: a manual or by-date type takes no stock before its date,
+/// while an at-confirmation type, a bypass move or a return does. The caller has locked the moves.
+///
+/// # Errors
+///
+/// The company calendar's and the read's errors.
+pub(crate) async fn reserving_now(
+    records: &Records,
+    tx: &mut Transaction,
+    moves: &[i64],
+) -> Result<Vec<i64>> {
+    let Some(row) = tx
+        .query(
+            "SELECT company_id FROM stock_move WHERE id = ANY($1) LIMIT 1",
+            &[&moves],
+        )
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(Vec::new());
+    };
+    let company: i64 = row.try_get(0).map_err(decode)?;
+    let days = business_days(tx, records.env(), &[company]).await?;
+    let today = days
+        .get(&company)
+        .ok_or_else(|| Error::internal("A stock move's company calendar was not read."))?
+        .date
+        .to_string();
+    let mut out = Vec::new();
+    for row in tx.query(RESERVES_NOW, &[&moves, &today]).await? {
+        out.push(row.try_get::<_, i64>(0).map_err(decode)?);
+    }
+    Ok(out)
 }
 
 /// The draft moves of the transfers `pickings`, ascending.

@@ -23,6 +23,15 @@ use erp_sdk::{Condition, FieldType};
 
 mod settings_migration;
 
+/// Schedule a native posting unit whose destination journal is known before
+/// opening the transaction. Pass the result to `Orm::run_with_options` and call
+/// `action_post` normally. Keep batches spanning several journals on the regular
+/// path. This hint never determines the journal, period, number or permissions.
+#[must_use]
+pub fn for_journal(options: erp_sdk::RunOptions, journal_id: i64) -> erp_sdk::RunOptions {
+    options.serialize_on("account.journal", journal_id)
+}
+
 /// The chain model.
 pub const CHAIN_MODEL: &str = "account.sequence.chain";
 
@@ -401,38 +410,78 @@ async fn lock_chains(
     let journals: Vec<i64> = keys.iter().map(|(k, _)| k.journal_id).collect();
     let kinds: Vec<&str> = keys.iter().map(|(k, _)| k.kind.as_str()).collect();
     let periods: Vec<&str> = keys.iter().map(|(k, _)| k.period_key.as_str()).collect();
+    // A first attempt joins the queue only at allocation. If its snapshot is stale,
+    // the same advisory keys admit the retry *before* it takes another snapshot.
+    // Hash collisions only serialize unrelated chains. The row locks and the unique
+    // constraint remain authoritative. Acquire in numeric order on both paths.
+    let names: Vec<_> = keys
+        .iter()
+        .map(|(k, _)| {
+            format!(
+                "erpforall:{CHAIN_MODEL}:{}:{}:{}",
+                k.journal_id, k.kind, k.period_key
+            )
+        })
+        .collect();
     let rows = tx
         .query(
-            "SELECT current_setting('lock_timeout'), set_config('lock_timeout', $1, true)",
-            &[&wait.millis.to_string()],
+            "WITH settings AS MATERIALIZED (SELECT current_setting('lock_timeout') AS previous, \
+                set_config('lock_timeout', $1, true)) \
+             SELECT settings.previous, q.k, pg_catalog.pg_advisory_xact_lock(q.k) \
+             FROM settings CROSS JOIN (SELECT DISTINCT pg_catalog.hashtextextended(name, 0) AS k \
+                 FROM unnest($2::text[]) AS names(name)) q ORDER BY q.k",
+            &[&wait.millis.to_string(), &names],
         )
-        .await?;
+        .await
+        .map_err(|e| lock_error(e, wait, keys))?;
     let previous_wait: String = rows
         .first()
         .ok_or_else(|| Error::internal("current_setting returned no row"))?
         .try_get(0)
         .map_err(|e| Error::db(e.to_string()))?;
-    let failed = |e: Error| lock_error(e, wait, keys);
-    tx.execute(
-        "INSERT INTO account_sequence_chain (company_id, journal_id, kind, period_key, next_number) \
-         SELECT v.c, v.j, v.k, v.p, 1 FROM unnest($1::int8[], $2::int8[], $3::text[], $4::text[]) \
-         AS v(c, j, k, p) ORDER BY v.j, v.k COLLATE \"C\", v.p COLLATE \"C\" \
-         ON CONFLICT (journal_id, kind, period_key) DO NOTHING",
-        &[&companies, &journals, &kinds, &periods],
-    )
-    .await
-    .map_err(failed)?;
-    let found = tx
-        .query(
-            "SELECT c.id::int8, c.company_id::int8, c.next_number, c.journal_id::int8, c.kind, \
+    let failed = |e: Error| {
+        if e.sqlstate() == Some("40001") {
+            let ids = rows
+                .iter()
+                .map(|row| row.try_get(1))
+                .collect::<std::result::Result<Vec<i64>, _>>();
+            let ids = match ids {
+                Ok(ids) => ids,
+                Err(error) => return Error::db(error.to_string()),
+            };
+            return Transaction::retry_with_locks(e, ids, wait.millis, lock_message(wait, keys));
+        }
+        lock_error(e, wait, keys)
+    };
+    // Almost every allocation advances an existing counter. Lock it directly,
+    // without consuming an identity value or probing a unique index on INSERT.
+    // All advisory keys are already held, including those for missing rows.
+    const LOCK_ROWS: &str = "SELECT c.id::int8, c.company_id::int8, c.next_number, c.journal_id::int8, c.kind, \
              c.period_key FROM account_sequence_chain c \
              WHERE (c.journal_id, c.kind, c.period_key) IN \
              (SELECT * FROM unnest($1::int8[], $2::text[], $3::text[])) \
-             ORDER BY c.journal_id, c.kind COLLATE \"C\", c.period_key COLLATE \"C\" FOR UPDATE OF c",
-            &[&journals, &kinds, &periods],
+             ORDER BY c.journal_id, c.kind COLLATE \"C\", c.period_key COLLATE \"C\" FOR UPDATE OF c";
+    let mut found = tx
+        .query(LOCK_ROWS, &[&journals, &kinds, &periods])
+        .await
+        .map_err(failed)?;
+    if found.len() != keys.len() {
+        tx.execute(
+            "INSERT INTO account_sequence_chain (company_id, journal_id, kind, period_key, next_number) \
+             SELECT v.c, v.j, v.k, v.p, 1 FROM unnest($1::int8[], $2::int8[], $3::text[], $4::text[]) \
+             AS v(c, j, k, p) WHERE NOT EXISTS (SELECT FROM account_sequence_chain c \
+                 WHERE (c.journal_id, c.kind, c.period_key) = (v.j, v.k, v.p)) \
+             ORDER BY v.j, v.k COLLATE \"C\", v.p COLLATE \"C\" \
+             ON CONFLICT (journal_id, kind, period_key) DO NOTHING",
+            &[&companies, &journals, &kinds, &periods],
         )
         .await
         .map_err(failed)?;
+        found = tx
+            .query(LOCK_ROWS, &[&journals, &kinds, &periods])
+            .await
+            .map_err(failed)?;
+    }
     // an internal error here must not leave the numbering wait in force either
     let parsed = (|| -> Result<Vec<LockedRow>> {
         if found.len() != keys.len() {
@@ -487,6 +536,12 @@ fn lock_error(error: Error, wait: LockWait, keys: &[(&ChainKey, i64)]) -> Error 
     if error.condition() != Some(Condition::LockTimeout) {
         return error;
     }
+    let (kind, sqlstate) = (error.kind(), error.sqlstate().map(str::to_owned));
+    Error::database(kind, sqlstate, lock_message(wait, keys), error)
+        .with_condition(Condition::LockTimeout)
+}
+
+fn lock_message(wait: LockWait, keys: &[(&ChainKey, i64)]) -> String {
     let shown: Vec<String> = keys.iter().take(3).map(|(k, _)| k.to_string()).collect();
     let more = keys.len().saturating_sub(shown.len());
     let more = if more > 0 {
@@ -494,14 +549,12 @@ fn lock_error(error: Error, wait: LockWait, keys: &[(&ChainKey, i64)]) -> Error 
     } else {
         String::new()
     };
-    let (kind, sqlstate) = (error.kind(), error.sqlstate().map(str::to_owned));
-    let message = format!(
+    format!(
         "another posting holds the number chain {}{more}; it was not free within {} ms \
          (setting {LOCK_WAIT_SETTING}). Post again once that posting has finished.",
         shown.join(", "),
         wait.millis
-    );
-    Error::database(kind, sqlstate, message, error).with_condition(Condition::LockTimeout)
+    )
 }
 
 #[cfg(test)]

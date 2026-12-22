@@ -1193,7 +1193,7 @@ pub async fn resolve(
     tx: &mut Transaction,
     call: &ApprovalCall,
 ) -> Result<PolicyOutcome> {
-    match decide(env, tx, call).await {
+    match decide(env, tx, call, env.principal().kind()).await {
         Ok(outcome) => Ok(outcome),
         Err(Refusal::Other(error)) => Err(error),
         Err(Refusal::Config { revisions, detail }) => {
@@ -1218,12 +1218,28 @@ pub async fn resolve(
     }
 }
 
+/// Preview only the verdict for a proposed agent. Never expose policy or approver
+/// identities to a connection owner, or admit a request through this path.
+pub(crate) async fn agent_verdict(
+    tx: &mut Transaction,
+    call: &ApprovalCall,
+) -> Result<&'static str> {
+    let read = current_effect(&tx.env(), tx, call)? == Effect::Read;
+    match decide(&tx.env(), tx, call, PrincipalKind::Agent).await {
+        Ok(PolicyOutcome::Unmanaged | PolicyOutcome::Allow { .. }) if read => Ok("Read only"),
+        Ok(PolicyOutcome::Allow { .. }) => Ok("Allowed by policy"),
+        Ok(PolicyOutcome::Approve { .. }) if !read => Ok("Approval required"),
+        Err(Refusal::Other(e)) => Err(e),
+        _ => Ok("Unavailable"),
+    }
+}
+
 async fn decide(
     env: &Env,
     tx: &mut Transaction,
     call: &ApprovalCall,
+    kind: PrincipalKind,
 ) -> std::result::Result<PolicyOutcome, Refusal> {
-    let kind = env.principal().kind();
     admit(kind)?;
     let excluded = requesters(env)?;
     let effect = current_effect(env, tx, call)?;

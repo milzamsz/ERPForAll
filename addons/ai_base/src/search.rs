@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Plan a bounded assistant read for the normal audited `web_search_read` dispatch.
 use erp_sdk::{
-    FieldType,
+    Digits, FieldType,
     access::Operation,
     ai::{DataSource, LabelledData, ToolCall, ToolName, ToolResult, ToolSpec},
     prelude::*,
@@ -68,6 +68,50 @@ pub(crate) fn unsupported_field(tool: &str, field: &str) -> Error {
         "{tool} cannot use {field} directly. Use describe_model for its type and read_relation to follow a stored link."
     ))
 }
+
+// Display metadata comes from admitted columns, never from a sample value or an AI label.
+// A currency relation is usable only when it is also an authorized column on the result.
+pub(crate) fn number_format(
+    ty: &FieldType,
+    operation: Option<&str>,
+    digits: Option<&Value>,
+    groupby: &[String],
+) -> Result<Option<Json>> {
+    let format = match (ty, operation) {
+        (_, Some("count")) => json!({"kind":"integer"}),
+        (FieldType::Integer | FieldType::BigInt, Some("avg")) => json!({"kind":"decimal"}),
+        (FieldType::Integer | FieldType::BigInt, _) => json!({"kind":"integer"}),
+        (FieldType::Float { digits: None }, _) => json!({"kind":"float"}),
+        (
+            FieldType::Float {
+                digits: Some(Digits::Unrounded),
+            },
+            _,
+        ) => json!({"kind":"decimal"}),
+        (FieldType::Float { .. }, _) => {
+            // fields_get resolves both fixed and named precisions in this transaction.
+            let Some(Value::Int(scale)) = digits.and_then(|value| match value {
+                Value::List(parts) => parts.get(1),
+                _ => None,
+            }) else {
+                return Err(Error::invariant("Missing decimal field precision."));
+            };
+            json!({"kind":"decimal","scale":scale})
+        }
+        (FieldType::Monetary { currency_field }, _) => {
+            let mut format = json!({"kind":"monetary"});
+            if let Some(field) = currency_field
+                && groupby.contains(field)
+            {
+                format["currency_field"] = json!(field);
+            }
+            format
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(format))
+}
+
 fn name() -> Result<ToolName> {
     ToolName::new(TOOL).map_err(|e| Error::programming(e.to_string()))
 }
@@ -112,6 +156,7 @@ pub fn search_records_spec() -> Result<ToolSpec> {
 pub struct SearchPlan {
     model: String,
     fields: BTreeSet<String>,
+    formats: Map<String, Json>,
     domain: Json,
     order: String,
     limit: usize,
@@ -135,7 +180,7 @@ impl SearchPlan {
     pub fn rpc_arguments(&self) -> Json {
         let fields: Map<_, _> = self.fields.iter().map(|f| (f.clone(), json!({}))).collect();
         json!({"domain":self.domain,"specification":fields,"order":self.order,"limit":self.limit,
-          "count_limit":self.limit+1,"context":{"allowed_company_ids":[self.company]}})
+          "count_limit":self.limit+1,"context":{"allowed_company_ids":[self.company],"json_exact_numbers":true}})
     }
     /// Reduce an audited successful response to the admitted scalar projection and return its provenance.
     ///
@@ -157,14 +202,20 @@ impl SearchPlan {
         let labelled = |ids, rows, shortened| -> Result<LabelledData> {
             let source = DataSource::new(name()?, Some(self.model.clone()), ids)
                 .map_err(|e| Error::programming(e.to_string()))?;
-            Ok(LabelledData::new(
-                source,
-                json!({"records":rows,"truncated":shortened}),
-            ))
+            let mut data = json!({"records":rows,"truncated":shortened});
+            if !self.formats.is_empty() {
+                data["formats"] = json!(self.formats);
+            }
+            Ok(LabelledData::new(source, data))
         };
         let mut bytes = serde_json::to_vec(&labelled(Vec::new(), Vec::<Json>::new(), false)?)
             .map_err(|_| malformed())?
             .len();
+        if bytes > self.byte_limit {
+            return Err(Error::validation(
+                "Assistant search result exceeds byte budget.",
+            ));
+        }
         for record in records {
             let id = record["id"]
                 .as_i64()
@@ -176,6 +227,8 @@ impl SearchPlan {
                 let value = record.get(field).ok_or_else(malformed)?;
                 let cell = match value {
                     Json::Bool(_) | Json::Null | Json::Number(_) => value.clone(),
+                    // Exact numeric fields travel as strings. Clipping one could change its value.
+                    Json::String(_) if self.formats.contains_key(field) => value.clone(),
                     Json::String(value) => {
                         let mut chars = value.chars();
                         let clipped: String = chars.by_ref().take(self.text_limit).collect();
@@ -318,7 +371,8 @@ pub async fn prepare(tx: &mut Transaction, call: &ToolCall) -> Result<SearchPlan
         return Err(invalid());
     }
     let all: Vec<_> = predicates.union(&projection).copied().collect();
-    let readable = recs.fields_get(tx, Some(&all), Some(&["readonly"])).await?;
+    let readable = recs.fields_get(tx, Some(&all), Some(&["digits"])).await?;
+    let mut formats = Map::new();
     for name in all {
         let field = available_field(recs.spec().field(name), readable.contains_key(name))?;
         if !field.store
@@ -345,6 +399,11 @@ pub async fn prepare(tx: &mut Transaction, call: &ToolCall) -> Result<SearchPlan
         {
             return Err(unsupported_field(TOOL, name));
         }
+        if projection.contains(name)
+            && let Some(format) = number_format(&field.ty, None, readable[name].get("digits"), &[])?
+        {
+            formats.insert(name.to_owned(), format);
+        }
     }
     let fields = projection.into_iter().map(str::to_owned).collect();
     let domain = Json::Array(domain.clone());
@@ -352,6 +411,7 @@ pub async fn prepare(tx: &mut Transaction, call: &ToolCall) -> Result<SearchPlan
     Ok(SearchPlan {
         model: model.to_owned(),
         fields,
+        formats,
         domain,
         order: format!("{sort_field} {direction}"),
         limit,
@@ -365,6 +425,47 @@ pub async fn prepare(tx: &mut Transaction, call: &ToolCall) -> Result<SearchPlan
 mod tests {
     use super::*;
     use erp_sdk::ai::ToolCallId;
+
+    #[test]
+    fn numeric_metadata_follows_the_measure_and_only_names_visible_currencies() {
+        let kind = |ty, op| number_format(&ty, op, None, &[]).unwrap();
+        let money = FieldType::Monetary {
+            currency_field: Some("currency_id".into()),
+        };
+        assert_eq!(
+            number_format(&money, Some("sum"), None, &["currency_id".into()]).unwrap(),
+            Some(json!({"kind":"monetary","currency_field":"currency_id"}))
+        );
+        assert_eq!(kind(money.clone(), None), Some(json!({"kind":"monetary"})));
+        assert_eq!(kind(money, Some("count")), Some(json!({"kind":"integer"})));
+        assert_eq!(
+            kind(FieldType::BigInt, Some("avg")),
+            Some(json!({"kind":"decimal"}))
+        );
+        assert_eq!(
+            kind(FieldType::Integer, Some("avg")),
+            Some(json!({"kind":"decimal"}))
+        );
+        assert_eq!(
+            kind(FieldType::Integer, Some("sum")),
+            Some(json!({"kind":"integer"}))
+        );
+        assert_eq!(
+            kind(FieldType::Float { digits: None }, None),
+            Some(json!({"kind":"float"}))
+        );
+        assert_eq!(kind(FieldType::Id, None), None);
+        assert_eq!(kind(FieldType::Char { size: None }, None), None);
+        let quantity = FieldType::Float {
+            digits: Some(Digits::Named("Product Unit")),
+        };
+        let digits = Value::list([Value::Int(16), Value::Int(4)]);
+        assert_eq!(
+            number_format(&quantity, None, Some(&digits), &[]).unwrap(),
+            Some(json!({"kind":"decimal","scale":4}))
+        );
+        assert!(number_format(&quantity, None, None, &[]).is_err());
+    }
 
     #[test]
     fn unknown_masked_and_secret_fields_share_one_non_disclosing_result() {
@@ -404,6 +505,7 @@ mod tests {
         let plan = SearchPlan {
             model: "purchase.order".into(),
             fields: BTreeSet::from(["name".into()]),
+            formats: Map::new(),
             domain: json!([["id", ">", 0]]),
             order: "id asc".into(),
             limit: 3,
@@ -443,5 +545,24 @@ mod tests {
             invalid.message(),
             "Unexpected web_search_read result for assistant search."
         );
+        let numeric = SearchPlan {
+            fields: BTreeSet::from(["amount".into()]),
+            formats: Map::from_iter([("amount".into(), json!({"kind":"monetary"}))]),
+            text_limit: 2,
+            ..plan
+        };
+        let amount = "9007199254740993.1250";
+        let result = numeric
+            .project(
+                &call,
+                &json!({"length":1,"records":[{"id":17,"amount":amount}]}),
+            )
+            .unwrap();
+        assert_eq!(result.data().value()["records"][0]["amount"], amount);
+        assert_eq!(
+            result.data().value()["formats"]["amount"]["kind"],
+            "monetary"
+        );
+        assert_eq!(result.data().value()["truncated"], false);
     }
 }

@@ -11,7 +11,20 @@ use erp_sdk::serde_json::{Map, Value as Json, json};
 pub const TAG: &str = "reporting.report";
 
 fn tags() -> Result<Vec<ClientActionDecl>> {
-    Ok(vec![ClientActionDecl::new(TAG, "Dynamic report", check)?])
+    Ok(vec![
+        ClientActionDecl::new(TAG, "Dynamic report", check)?,
+        ClientActionDecl::new("reporting.center", "Report Center", |env, tx, params| {
+            Box::pin(async move {
+                if !params.is_empty() {
+                    return Err(Error::validation("Report Center takes no parameters."));
+                }
+                env.records("reporting.report")?
+                    .check_access(tx, erp_sdk::Operation::Read)
+                    .await?;
+                Ok(Map::new())
+            })
+        })?,
+    ])
 }
 erp_sdk::client_action_declarations!(tags);
 

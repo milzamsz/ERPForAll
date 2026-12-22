@@ -983,6 +983,29 @@ struct IndexSwapConstraint {
     comment: Option<String>,
 }
 
+/// A partition can be outside the parent's schema. Keep its OID across both upkeep lock
+/// checks so a replacement with the same name cannot inherit a build in progress.
+#[derive(PartialEq, Eq)]
+struct IndexPartition {
+    oid: u32,
+    schema: String,
+    name: String,
+}
+
+impl IndexPartition {
+    fn from_row(row: &tokio_postgres::Row) -> std::result::Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            oid: row.try_get(0)?,
+            schema: row.try_get(1)?,
+            name: row.try_get(2)?,
+        })
+    }
+
+    fn index_name(&self, parent: &str) -> String {
+        erp_registry::ident::shorten_identifier(&format!("{}__{parent}", self.name))
+    }
+}
+
 /// A connection taken out of the pool for one step: closed when dropped, so the session settings
 /// of the step stay with it.
 struct StepConnection {
@@ -1403,7 +1426,7 @@ impl Orm {
         table: &str,
         name: &str,
         statement: &str,
-        partition: &str,
+        partition: &IndexPartition,
         timeouts: StepTimeouts,
     ) -> Result<()> {
         let db = |e| self.map_db_error(e);
@@ -1467,23 +1490,42 @@ impl Orm {
         if !unlocked.map_err(db)? {
             return Err(not_held());
         }
-        let index = erp_registry::ident::shorten_identifier(&format!("{partition}__{name}"));
-        if conn.index_valid(&index).await.map_err(db)? == Some(false) {
-            conn.batch(&format!(
-                "DROP INDEX CONCURRENTLY IF EXISTS {}",
-                erp_sql::quote(&index)
+        let index = partition.index_name(name);
+        if conn
+            .partition_index_valid(partition, &index)
+            .await
+            .map_err(db)?
+            == Some(false)
+        {
+            conn.batch(&ddl::drop_partition_index_concurrently(
+                &partition.schema,
+                &index,
             ))
             .await
             .map_err(db)?;
         }
-        let build =
-            ddl::create_partition_index_concurrently(statement, name, table, partition, &index)
-                .ok_or_else(no_form)?;
+        let build = ddl::create_partition_index_concurrently(
+            statement,
+            name,
+            table,
+            &partition.schema,
+            &partition.name,
+            &index,
+        )
+        .ok_or_else(no_form)?;
         conn.batch(&build).await.map_err(db)?;
-        if conn.index_valid(&index).await.map_err(db)? != Some(true) {
+        if conn
+            .partition_index_valid(partition, &index)
+            .await
+            .map_err(db)?
+            != Some(true)
+        {
             return Err(Error::new(
                 ErrorKind::Database,
-                format!("index {index} is missing or invalid after its concurrent build"),
+                format!(
+                    "expected a valid unattached index {}.{index} on partition {}.{} after its concurrent build",
+                    partition.schema, partition.schema, partition.name
+                ),
             ));
         }
         if !conn
@@ -1511,14 +1553,13 @@ impl Orm {
         conn: &StepConnection,
         table: &str,
         name: &str,
-        partition: &str,
+        partition: &IndexPartition,
     ) -> Result<bool> {
         Ok(conn
             .partitions_without_index(table, name)
             .await
             .map_err(|e| self.map_db_error(e))?
-            .iter()
-            .any(|p| p == partition))
+            .contains(partition))
     }
 
     /// Attach the built `index` of `partition` to the parent index `name`, under the partition
@@ -1529,7 +1570,7 @@ impl Orm {
         conn: &StepConnection,
         table: &str,
         name: &str,
-        partition: &str,
+        partition: &IndexPartition,
         index: &str,
         timeouts: StepTimeouts,
     ) -> Result<()> {
@@ -1540,7 +1581,8 @@ impl Orm {
                 format!(
                     "index {name}: partition {partition} of table '{table}' changed while its \
                      index {index} was built (it was detached, dropped or indexed by another \
-                     run); the step resumes at the next synchronization"
+                     run); the step resumes at the next synchronization",
+                    partition = partition.name
                 ),
             ));
         }
@@ -1548,7 +1590,10 @@ impl Orm {
         conn.set_lock_timeout(&timeouts.short_setting())
             .await
             .map_err(db)?;
-        if let Err(e) = conn.batch(&ddl::attach_partition_index(name, index)).await {
+        if let Err(e) = conn
+            .batch(&ddl::attach_partition_index(name, &partition.schema, index))
+            .await
+        {
             return Err(
                 if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
                     let error = self.map_db_error(e);
@@ -1557,7 +1602,8 @@ impl Orm {
                         format!(
                             "index {name}: attaching {index} to it was cut by the short lock \
                              timeout (a query holds {partition}); the index stays built and the \
-                             step resumes at the next synchronization"
+                             step resumes at the next synchronization",
+                            partition = partition.name
                         ),
                     )
                     .with_sqlstate(error.sqlstate().map(str::to_owned))
@@ -1582,21 +1628,14 @@ impl Orm {
     ) -> Result<()> {
         let db = |e| self.map_db_error(e);
         let partitions = conn.partitions_of(table).await.map_err(db)?;
-        let candidates: Vec<String> = partitions
-            .iter()
-            .map(|p| erp_registry::ident::shorten_identifier(&format!("{p}__{name}")))
-            .collect();
-        for index in conn
-            .unattached_indexes(&partitions, &candidates)
+        for (schema, index) in conn
+            .unattached_indexes(&partitions, name)
             .await
             .map_err(db)?
         {
-            conn.batch(&format!(
-                "DROP INDEX CONCURRENTLY IF EXISTS {}",
-                erp_sql::quote(&index)
-            ))
-            .await
-            .map_err(db)?;
+            conn.batch(&ddl::drop_partition_index_concurrently(&schema, &index))
+                .await
+                .map_err(db)?;
         }
         Ok(())
     }
@@ -2688,35 +2727,58 @@ impl StepConnection {
         &self,
         table: &str,
         index: &str,
-    ) -> std::result::Result<Vec<String>, tokio_postgres::Error> {
+    ) -> std::result::Result<Vec<IndexPartition>, tokio_postgres::Error> {
         let rows = self
             .client
             .query(ddl::PARTITIONS_WITHOUT_INDEX_QUERY, &[&table, &index])
             .await?;
-        rows.iter().map(|r| r.try_get(0)).collect()
+        rows.iter().map(IndexPartition::from_row).collect()
     }
 
     /// Every partition of `table` (current schema), pending detaches included, by name.
     async fn partitions_of(
         &self,
         table: &str,
-    ) -> std::result::Result<Vec<String>, tokio_postgres::Error> {
+    ) -> std::result::Result<Vec<IndexPartition>, tokio_postgres::Error> {
         let rows = self.client.query(ddl::PARTITIONS_QUERY, &[&table]).await?;
-        rows.iter().map(|r| r.try_get(0)).collect()
+        rows.iter().map(IndexPartition::from_row).collect()
     }
 
-    /// Those of the indexes `names` (current schema; `names[i]` an index of `partitions[i]`) that
-    /// exist on that partition and are not attached to a parent index.
+    /// Only the build's candidates that belong to the expected leaf and are not attached.
     async fn unattached_indexes(
         &self,
-        partitions: &[String],
-        names: &[String],
-    ) -> std::result::Result<Vec<String>, tokio_postgres::Error> {
+        partitions: &[IndexPartition],
+        parent: &str,
+    ) -> std::result::Result<Vec<(String, String)>, tokio_postgres::Error> {
+        let oids: Vec<_> = partitions.iter().map(|p| p.oid).collect();
+        let names: Vec<_> = partitions.iter().map(|p| p.index_name(parent)).collect();
         let rows = self
             .client
-            .query(ddl::UNATTACHED_INDEXES_QUERY, &[&partitions, &names])
+            .query(ddl::UNATTACHED_INDEXES_QUERY, &[&oids, &names])
             .await?;
-        rows.iter().map(|r| r.try_get(0)).collect()
+        rows.iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
+    }
+
+    /// Never drop or reuse a same-named index of another table, even on a resumed build.
+    async fn partition_index_valid(
+        &self,
+        partition: &IndexPartition,
+        index: &str,
+    ) -> std::result::Result<Option<bool>, tokio_postgres::Error> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT x.indisvalid FROM pg_index x \
+                   JOIN pg_class c ON c.oid = x.indexrelid \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                  WHERE n.nspname = $1 AND c.relname = $2 AND x.indrelid = $3 \
+                    AND NOT EXISTS (SELECT FROM pg_inherits i WHERE i.inhrelid = c.oid)",
+                &[&partition.schema, &index, &partition.oid],
+            )
+            .await?;
+        row.map(|r| r.try_get(0)).transpose()
     }
 
     /// Whether index `name` (current schema) is valid; `None` when it does not exist.

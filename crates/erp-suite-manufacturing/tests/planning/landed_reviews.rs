@@ -218,7 +218,7 @@ fn method_change_keeps_the_opening_balance_and_requires_a_fresh_decision_after_d
     });
 }
 
-async fn receive(tx: &mut Transaction, company: i64, item: i64) -> i64 {
+async fn purchase_receipt(tx: &mut Transaction, company: i64, item: i64) -> Records {
     let vendor = create(
         tx,
         "res.partner",
@@ -243,12 +243,149 @@ async fn receive(tx: &mut Transaction, company: i64, item: i64) -> i64 {
     )
     .await;
     order.call::<_, ()>(tx, "button_confirm", ()).await.unwrap();
-    let transfer = order.related(tx, "direct_receipt_id").await.unwrap();
-    transfer
-        .call::<_, ()>(tx, "button_validate", ())
+    order.related(tx, "direct_receipt_id").await.unwrap()
+}
+
+#[test]
+fn specific_cost_requires_an_identifier_and_follows_the_received_lot_on_delivery() {
+    run(|| async {
+        let (db, initial) = installed(&["valuation", "purchase_stock"], false).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xid(&mut tx, "base", "main_company").await;
+        ensure_admin(&mut tx, company).await;
+        let system = xid(&mut tx, "base", "group_system").await;
+        let receiver = staff(&mut tx, company, system, "lot-receiver").await;
+        let lots = xid(&mut tx, "stock", "group_production_lot").await;
+        let internal = xid(&mut tx, "base", "group_user").await;
+        tx.env()
+            .records("res.groups")
+            .unwrap()
+            .browse([internal])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_commands(
+                    "implied_ids",
+                    [Command::link(RecId::from_real(lots).unwrap())],
+                ),
+            )
+            .await
+            .unwrap();
+        let today = erp_addon_base::company_calendar::business_date(&mut tx, company)
+            .await
+            .unwrap();
+        book(&mut tx, company, today, "specific").await;
+        let item = product(&mut tx, "Untracked component", true).await;
+        let tracked = product(&mut tx, "Tracked component", true).await;
+        tx.env()
+            .records("product.product")
+            .unwrap()
+            .browse([tracked])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("tracking", Cell::Str("lot".into())),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let orm = policy_orm(&db, &initial).await;
+        let mut tx = orm
+            .begin_with(
+                UserId::new(receiver).unwrap(),
+                Context::new().with_company_id(company),
+            )
+            .await
+            .unwrap();
+        let receipt = purchase_receipt(&mut tx, company, item).await;
+        let error = receipt
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("lot or serial"), "{error}");
+        assert_ne!(
+            receipt.cell(&mut tx, "state").await.unwrap(),
+            Cell::Str("done".into())
+        );
+        let posted = tx
+            .query(
+                "SELECT EXISTS (SELECT FROM stock_quant WHERE product_id=$1 AND quantity<>0)
+                    OR EXISTS (SELECT FROM stock_cost_distribution WHERE product_id=$1)
+                    OR EXISTS (SELECT FROM stock_cost_open_layer WHERE product_id=$1)",
+                &[&item],
+            )
+            .await
+            .unwrap();
+        assert!(!posted[0].get::<_, bool>(0));
+
+        let incoming = purchase_receipt(&mut tx, company, tracked).await;
+        let line = incoming.related(&mut tx, "move_line_ids").await.unwrap();
+        line.write(
+            &mut tx,
+            RawVals::new().set_cell("lot_name", Cell::Str("COMP-001".into())),
+        )
         .await
         .unwrap();
-    transfer.int().unwrap()
+        incoming
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let lot = line
+            .related(&mut tx, "lot_id")
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+
+        let source = incoming.related(&mut tx, "location_dest_id").await.unwrap();
+        let delivery_type = source
+            .related(&mut tx, "warehouse_id")
+            .await
+            .unwrap()
+            .cell(&mut tx, "out_type_id")
+            .await
+            .unwrap();
+        let customer = xid(&mut tx, "stock", "stock_location_customers").await;
+        let delivery = create(
+            &mut tx,
+            "stock.picking",
+            RawVals::new()
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("picking_type_id", delivery_type)
+                .set_cell("location_id", Cell::Id(source.int().unwrap()))
+                .set_cell("location_dest_id", Cell::Id(customer))
+                .set_commands(
+                    "move_ids",
+                    [Command::Create(
+                        RawVals::new()
+                            .set_cell("product_id", Cell::Id(tracked))
+                            .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE)),
+                    )],
+                ),
+        )
+        .await;
+        delivery
+            .call::<_, ()>(&mut tx, "action_assign", ())
+            .await
+            .unwrap();
+        delivery
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let remaining = tx
+            .query(
+                "SELECT quantity,value FROM stock_cost_open_layer WHERE product_id=$1 AND lot_id=$2",
+                &[&tracked, &lot],
+            )
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].get::<_, Decimal>(0), Decimal::from(3));
+        assert_eq!(remaining[0].get::<_, Decimal>(1), Decimal::from(75));
+    });
 }
 
 #[test]
@@ -403,7 +540,12 @@ fn landed_charges_close_only_after_shared_approval_and_withdrawal_retires_the_ol
             )
             .await
             .unwrap();
-        let receipt = receive(&mut tx, company, item).await;
+        let transfer = purchase_receipt(&mut tx, company, item).await;
+        transfer
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let receipt = transfer.int().unwrap();
         tx.commit().await.unwrap();
         drop(tx);
         let mut tx = orm.begin(UserId::new(preparer).unwrap()).await.unwrap();

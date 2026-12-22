@@ -12,6 +12,7 @@
 //! re-plans the statements that depend on the parent itself (design §7.9).
 
 mod catalog;
+pub(crate) mod monthly;
 pub(crate) mod sync;
 mod upkeep;
 

@@ -13,8 +13,24 @@ const uploadToken = "a".repeat(64);
 const downloadToken = "b".repeat(64);
 const sign = "/erp/sign";
 const share = "/erp/shared-file";
+const survey = "/erp/survey";
+const surveyToken = "s".repeat(43);
+const publicToken = "p".repeat(43);
+const options = [{ id: 21, label: "Online" }, { id: 22, label: "In person" }];
+const questions = [
+  { id: 1, kind: "text", title: "Comments", required: true },
+  { id: 2, kind: "number", title: "Travel hours", required: true },
+  { id: 3, kind: "single", title: "Preferred format", options, required: true },
+  { id: 4, kind: "multiple", title: "Available formats", options, required: true },
+  { id: 5, kind: "matrix", title: "Format per session", options, required: true,
+    rows: [{ id: 31, label: "Workshop" }, { id: 32, label: "Discussion" }] },
+  { id: 6, kind: "file", title: "Proposal", required: true },
+  { id: 7, kind: "file", title: "Supporting file", required: false },
+  { id: 8, kind: "text", title: "Other feedback", required: false },
+];
+let surveySubmissions = 0;
 const assets = new Map();
-for (const [route, addon] of [[sign, "sign"], [share, "documents"]]) {
+for (const [route, addon] of [[sign, "sign"], [share, "documents"], [survey, "survey"]]) {
   for (const [suffix, file] of [["", "index.html"], ["/client.js", "client.js"]]) {
     assets.set(route + suffix, await readFile(new URL(`../../addons/${addon}/static/public/${file}`, import.meta.url)));
   }
@@ -75,6 +91,35 @@ const server = createServer(async (request, response) => {
     assert.equal(request.headers["content-type"], "application/json");
     const value = JSON.parse(body);
     actions.push(value.action);
+    if (url === survey + "/action") {
+      if (authorization === "Bearer " + publicToken) {
+        if (value.action === "preview") {
+          return json({ title: "Follow-up", scored: false, certification: false,
+            questions: [{ ...questions[4], required: false }, questions[7]] });
+        }
+        assert.deepEqual(value, { action: "submit", answers: [
+          { question_id: 5, value: [{ row_id: 31, option_id: 21 }] },
+        ] });
+        return json({ state: "done", scored: false, passed: null, score: null, certified: false, certificate: null });
+      }
+      assert.equal(authorization, "Bearer " + surveyToken);
+      if (surveySubmissions === 2) return notFound();
+      if (value.action === "preview") {
+        assert.deepEqual(value, { action: "preview" });
+        return json({ title: "Course <b>evaluation</b>", questions, scored: true, pass_mark: 75, certification: true });
+      }
+      assert.deepEqual(value, { action: "submit", answers: [
+        { question_id: 1, value: "More workshops" },
+        { question_id: 2, value: 0 },
+        { question_id: 3, value: 21 },
+        { question_id: 4, value: [21, 22] },
+        { question_id: 5, value: [{ row_id: 31, option_id: 22 }, { row_id: 32, option_id: 21 }] },
+        { question_id: 6, value: { name: "Proposal.PDF", data: pdf.toString("base64") } },
+      ] });
+      surveySubmissions++;
+      if (surveySubmissions === 1) return send(422, "text/plain", "Validation failed");
+      return json({ state: "done", scored: true, score: 75, passed: true, certified: true, certificate: "TEST-75" });
+    }
     if (url === share + "/action") {
       if (value.action === "preview" && authorization === "Bearer " + uploadToken) return json({ purpose: "upload" });
       if (value.action === "preview" && authorization === "Bearer " + downloadToken) return json({ purpose: "download" });
@@ -179,6 +224,7 @@ try {
   await signer.locator("#language").selectOption("en");
   await signer.locator("#field-0").fill("Test Recipient");
   await signer.locator("#field-1-mode").selectOption("draw");
+  await signer.locator("canvas:visible").scrollIntoViewIfNeeded();
   const pad = await signer.locator("canvas:visible").boundingBox();
   assert.ok(pad);
   await signer.mouse.move(pad.x + 14, pad.y + 24);
@@ -237,8 +283,55 @@ try {
   await address(shared, sign);
   await shared.getByRole("alert").getByText(/link is unavailable/).waitFor();
   assert.ok(actions.includes("source") && actions.includes("submit") && actions.includes("decline"));
+
+  const respondent = await newPage(360, 800);
+  await address(respondent, survey, surveyToken);
+  await respondent.getByRole("heading", { name: "Course <b>evaluation</b>" }).waitFor();
+  await assess(respondent, "survey-mobile");
+  await respondent.getByLabel(/Comments/).fill("More workshops");
+  await respondent.getByLabel(/Travel hours/).fill("0");
+  await respondent.getByRole("radio", { name: "Online" }).check();
+  await respondent.getByLabel("Workshop").selectOption("22");
+  await respondent.getByLabel("Discussion").selectOption("21");
+  await respondent.getByLabel(/Proposal/).setInputFiles({ name: "Proposal.PDF", mimeType: "application/pdf", buffer: pdf });
+  await button(respondent, "Submit answers").click();
+  assert.equal(await respondent.evaluate(() => document.activeElement.type), "checkbox");
+  await respondent.getByRole("checkbox", { name: "Online" }).check();
+  await respondent.getByRole("checkbox", { name: "In person" }).check();
+  const supporting = respondent.getByLabel(/Supporting file/);
+  await supporting.setInputFiles({ name: "TooLarge.png", mimeType: "image/png", buffer: Buffer.alloc(512 * 1024) });
+  await button(respondent, "Submit answers").click();
+  await respondent.getByRole("alert").getByText(/combined limit/).waitFor();
+  assert.equal(surveySubmissions, 0);
+  await supporting.setInputFiles([]);
+  await button(respondent, "Submit answers").click();
+  await respondent.getByRole("alert").getByText(/Check your answers/).waitFor();
+  await respondent.locator("#language").selectOption("id");
+  await button(respondent, "Kirim jawaban").click();
+  await respondent.getByText("Lulus", { exact: true }).waitFor();
+  await respondent.getByText("TEST-75").waitFor();
+  assert.equal(surveySubmissions, 2);
+  assert.equal(await respondent.locator("form input").count(), 0);
+  await assess(respondent, "survey-completed");
+  await address(respondent, survey, surveyToken);
+  await respondent.getByRole("alert").getByText(/link is unavailable/).waitFor();
+  assert.ok(await respondent.locator("form").isHidden());
+  await respondent.context().close();
+
+  const anonymous = await newPage(1280, 900);
+  await address(anonymous, survey);
+  await anonymous.getByRole("alert").getByText(/link is unavailable/).waitFor();
+  await address(anonymous, survey, publicToken);
+  await button(anonymous, "Submit answers").click();
+  await anonymous.getByRole("alert").getByText(/at least one question/).waitFor();
+  await anonymous.getByLabel("Workshop").selectOption("21");
+  await button(anonymous, "Submit answers").click();
+  await anonymous.getByRole("heading", { name: "Thank you for your response." }).waitFor();
+  assert.ok(await anonymous.locator("#outcome").isHidden());
+  assert.ok(await anonymous.locator("#certificate").isHidden());
+  await anonymous.context().close();
   assert.deepEqual(errors, []);
-  console.log("PASS public Sign and shared-file portals, capability transport, signing, decline, upload, download, mobile reflow and axe");
+  console.log("PASS public Sign, shared-file and survey portals, capability transport, signing, decline, upload, download, survey answers, mobile reflow and axe");
 } finally {
   await browser.close();
   server.close();

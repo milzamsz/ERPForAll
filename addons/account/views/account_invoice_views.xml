@@ -102,6 +102,8 @@
       <form>
         <header>
           <button name="action_post" type="object" string="Confirm" data-hotkey="q" class="btn-primary" invisible="state != 'draft'"/>
+          <button name="action_preview_budget_impact" type="object" string="Preview budget impact"
+                  feature_group="account.group_budget_avc" invisible="state != 'draft' or move_type not in ('in_invoice', 'in_refund')"/>
           <button name="action_preview_bill_dimensions" type="object" string="Preview Journal"
                   invisible="not native_bill_dimensions or state != 'draft' or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
           <button name="action_register_payment" type="object" string="Register Payment" class="btn-primary"
@@ -128,6 +130,7 @@
           <widget name="web_ribbon" title="Partial" bg_color="bg-warning" invisible="state != 'posted' or payment_state != 'partial'"/>
           <widget name="web_ribbon" title="Reversed" bg_color="bg-info" invisible="state != 'posted' or payment_state != 'reversed'"/>
           <widget name="web_ribbon" title="Cancelled" bg_color="bg-danger" invisible="state != 'cancel'"/>
+          <widget name="web_ribbon" title="Price-only credit" bg_color="bg-info" invisible="state != 'draft' or not price_only_credit"/>
           <field name="native_bill_dimensions" invisible="1"/>
           <field name="reset_blocked" invisible="1"/>
           <div class="oe_title">
@@ -138,6 +141,7 @@
             <group>
               <field name="partner_id" string="Customer" readonly="state != 'draft'" invisible="move_type not in ('out_invoice', 'out_refund', 'out_receipt')"/>
               <field name="partner_id" string="Vendor" readonly="state != 'draft'" invisible="move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
+              <field name="price_only_credit" readonly="1" invisible="not price_only_credit"/>
               <field name="ref"/>
               <field name="bank_partner_id" invisible="1"/>
               <field name="partner_bank_id" readonly="state != 'draft'" domain="[('partner_id.commercial_partner_id', '=', bank_partner_id)]"/>

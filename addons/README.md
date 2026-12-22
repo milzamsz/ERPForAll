@@ -1,6 +1,8 @@
 # ERPForAll addon catalog
 
-Use the [setup wizard](../docs/install.md#guided-setup-and-database-manager) to select applications, or pass technical IDs to the [Docker installer](../docs/docker-image.md#choose-the-initial-apps). Select an ID below to inspect its manifest. The catalog covers the 106 addons in this checkout. An installed database usually contains a subset.
+[Browse applications on the ERPForAll website](https://erfora.org/en/applications/) or use this catalog to plan an installation. Each technical ID links to its manifest. An installed database usually contains a subset of the addons in this checkout.
+
+Choose applications in the [setup wizard](../docs/install.md#guided-setup-and-database-manager) or pass technical IDs to the [Docker installer](../docs/docker-image.md#choose-the-initial-apps).
 
 - **Setup** lists the labels available in Advanced mode. Contacts is always included. A dash means there is no individual checkbox.
 - **Auto** in the last column marks a manifest with `auto_install = true`. The module loader can add it when the dependencies are present. Other addons can also arrive as dependencies of selected apps.
@@ -18,11 +20,14 @@ For example, choose **CRM** and **Period Grid** to compare sales quotas. With bo
 | Sales | [`sale`](sale/manifest.toml) | — | `web`, `reporting`, `sales_team`, `product`, `mail`, `account` | — |
 | Sales | [`sale_management`](sale_management/manifest.toml) | Sales | `sale` | — |
 | CRM and Sales | [`sale_crm`](sale_crm/manifest.toml) | — | `crm`, `mail`, `reporting`, `sale`, `sales_team`, `web` | Yes |
+| Sales Approvals | [`sale_approvals`](sale_approvals/manifest.toml) | — | `sale`, `approvals` | — |
 | Sale Stock | [`sale_stock`](sale_stock/manifest.toml) | — | `sale`, `stock`, `stock_account` | Yes |
 | Sales Payment Status | [`sale_payment_status`](sale_payment_status/manifest.toml) | — | `web`, `sale`, `account` | — |
+| [ERX](../docs/enterprise-resource-execution.md) | [`erx`](erx/manifest.toml) | — | `web`, `mail`, `sale` | — |
 | Expense Rebilling | [`sale_expense`](sale_expense/manifest.toml) | — | `hr_expense`, `sale` | Yes |
 | Billable Timesheets | [`sale_timesheet`](sale_timesheet/manifest.toml) | — | `hr_timesheet`, `sale` | Yes |
 | Email Marketing | [`mass_mailing`](mass_mailing/manifest.toml) | Email Marketing | `mail`, `link_tracker`, `sales_team`, `utm` | — |
+| [Surveys](survey/README.md) | [`survey`](survey/manifest.toml) | — | `web`, `mail` | — |
 | Daily Campaign Performance Grid | [`mass_mailing_grid`](mass_mailing_grid/manifest.toml) | — | `mass_mailing`, `web_grid` | Yes |
 | Link Tracker | [`link_tracker`](link_tracker/manifest.toml) | — | `utm`, `web` | — |
 | Campaign Attribution | [`utm`](utm/manifest.toml) | — | — | — |
@@ -47,6 +52,8 @@ For example, choose **CRM** and **Period Grid** to compare sales quotas. With bo
 | Addon | Technical ID | Setup | Direct dependencies except `base` | Auto |
 | --- | --- | --- | --- | --- |
 | Purchase | [`purchase`](purchase/manifest.toml) | Purchase | `web`, `reporting`, `account` | — |
+| Purchase Approvals | [`purchase_approvals`](purchase_approvals/manifest.toml) | — | `purchase`, `approvals` | — |
+| Purchase Request Departments | [`purchase_hr`](purchase_hr/manifest.toml) | — | `purchase`, `hr` | Yes |
 | Purchase Stock | [`purchase_stock`](purchase_stock/manifest.toml) | — | `stock`, `stock_account`, `purchase` | — |
 | Purchase Bill Matching | [`purchase_three_way_match`](purchase_three_way_match/manifest.toml) | — | `purchase` | — |
 | Purchase Payment Status | [`purchase_payment_status`](purchase_payment_status/manifest.toml) | — | `web`, `purchase`, `account` | — |
@@ -86,6 +93,7 @@ For example, choose **CRM** and **Period Grid** to compare sales quotas. With bo
 | Addon | Technical ID | Setup | Direct dependencies except `base` | Auto |
 | --- | --- | --- | --- | --- |
 | Accounting | [`account`](account/manifest.toml) | — | `web`, `product`, `analytic` | — |
+| Accounting Approvals | [`account_approvals`](account_approvals/manifest.toml) | — | `account`, `approvals` | — |
 | Accounting Reports | [`account_reporting`](account_reporting/manifest.toml) | Accounting & Reports | `account`, `analytic`, `reporting` | — |
 | [Shareholders & Dividends](account_dividend/README.md) | [`account_dividend`](account_dividend/manifest.toml) | — | `account`, `reporting`, `web` | — |
 | Deferral Scheduler | [`account_deferral_scheduler`](account_deferral_scheduler/manifest.toml) | — | `account` | — |

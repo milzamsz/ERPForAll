@@ -17,6 +17,8 @@ test.each([
   ["view_editor", "designer"],
   ["mass_mailing", "mailing"],
   ["link_tracker", "links"],
+  ["survey", "results"],
+  ["erx", "execution"],
 ])("%s has its own app tile in the base asset bundle", (addon, file) => {
   const view = xml(`${addon}/views/${file}.xml`);
   const value = view.querySelector("menuitem:not([parent])")!.getAttribute("web_icon");

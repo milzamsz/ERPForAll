@@ -191,6 +191,10 @@ impl Transaction {
         // set before awaiting: if this future is dropped, Drop sees an unknown state
         self.state = State::Beginning;
         self.watch.began();
+        let handoff = match self.retry_locks.take() {
+            Some(locks) if !self.intent.is_read() => self.admit_retry(&locks).await?,
+            _ => String::new(),
+        };
         // loaded before the read is sent: a lower generation in a read that started after the
         // last apply is a regression, not a race (Shared::apply_signal)
         let read_epoch = signal.as_ref().map(|s| s.apply_epoch());
@@ -211,7 +215,7 @@ impl Transaction {
         let import = "";
         let initial_locks = self.initial_locks.take().unwrap_or_default();
         let begin_sql = format!(
-            "{}{import}; {initial_locks}{}",
+            "{}{import}; {initial_locks}{}; {handoff}",
             self.intent.begin_sql(self.isolation),
             self.timeouts.set_local_sql()
         );

@@ -1,10 +1,15 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { t } from "./conversation-i18n.js";
 import { icon, type ClientActionEnvironment, type ClientActionHandle } from "@erpforall/client";
 import { insertDraft, messageTools, signal, starter } from "./conversation-ui.js";
 import { assistantSession, messageCanvases, readHistoryPolicy, type AssistantMessage } from "./assistant-session.js";
 import { createCanvasStage } from "./canvas/canvas-stage.js";
-import { companySales, isCompanySales, orderDrill } from "./company-sales.js";
+import { companySales, isCompanySales } from "./company-sales.js";
 import { renderChatReply } from "./presentation.js";
+import { disposeSurfaceTree } from "./surface.js";
+import { assistantViews } from "./surface-host.js";
+import { isSurface } from "./surface-wire.js";
+import { translator } from "./surface-i18n.js";
 import { renderOperations } from "./operations.js";
 import { recordProposal } from "./workspace-records.js";
 import { sessionPanel, type SessionPanelHandle } from "./session-panel.js";
@@ -12,7 +17,7 @@ import { sessionPanel, type SessionPanelHandle } from "./session-panel.js";
 export async function workspace(env: ClientActionEnvironment): Promise<ClientActionHandle> {
   const { currentCompanyId: company, csrfToken: token, userId } = env;
   if (!company || company !== env.action.params["company_id"] || !token || !userId) {
-    throw new Error("Reopen AI Assistant in your current company.");
+    throw new Error(t("Reopen AI Assistant in your current company."));
   }
   const chat = assistantSession(env.rpc, company, token, {
     userId, history: { ...readHistoryPolicy(env.action.params["history"]), savedSessions: true },
@@ -23,7 +28,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   conversation.className = "ai-workspace-conversation";
   const toolbar = document.createElement("header");
   const heading = document.createElement("h2");
-  heading.textContent = "Conversation";
+  heading.textContent = t("Conversation");
   toolbar.append(signal(), heading);
   function button(label: string, action: () => void) {
     const el = document.createElement("button");
@@ -40,7 +45,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     thread.hidden = form.hidden = false;
     input.focus();
   }
-  const history = button("History", () => {
+  const history = button(t("History"), () => {
     if (panel) { closeHistory(); return; }
     panel = sessionPanel({ rpc: env.rpc, onClose: closeHistory, onResume: async (_summary, resume) => {
       await chat.resume(resume.id);
@@ -52,7 +57,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     conversation.append(panel.node);
     panel.node.querySelector<HTMLInputElement>("input")?.focus();
   });
-  const newChat = button("New chat", () => {
+  const newChat = button(t("New chat"), () => {
     const draft = input.value;
     chat.startNew();
     chat.updateDock({ draft });
@@ -66,9 +71,9 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   thread.tabIndex = 0;
   thread.setAttribute("role", "log");
   thread.setAttribute("aria-live", "polite");
-  thread.setAttribute("aria-label", "Assistant conversation history");
+  thread.setAttribute("aria-label", t("Assistant conversation history"));
   const nearLatest = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 8;
-  const jump = button("Ke pesan terbaru", () => {
+  const jump = button(t("Jump to latest message"), () => {
     thread.scrollTop = thread.scrollHeight;
     thread.focus({ preventScroll: true });
     jump.hidden = true;
@@ -79,10 +84,10 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   const form = document.createElement("form");
   const input = document.createElement("textarea");
   input.rows = 2;
-  input.setAttribute("aria-label", "Message to AI Assistant");
-  input.placeholder = "Ask a question or describe a task…";
+  input.setAttribute("aria-label", t("Message to AI Assistant"));
+  input.placeholder = t("Ask a question or describe a task…");
   const send = document.createElement("button");
-  send.append(icon("send"), "Send");
+  send.append(icon("send"), t("Send"));
   send.type = "submit";
   send.className = "erp-button erp-button-primary";
   const update = () => {
@@ -107,28 +112,24 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   };
   form.append(input, send);
   conversation.append(toolbar, thread, jump, form);
-  const drill = orderDrill(env);
+  const {drill, save, openSource, mount, inChat} = assistantViews(env,chat,company,token);
   const welcome = document.createElement("div");
   welcome.className = "ai-workspace-welcome";
   const start = document.createElement("h3");
-  start.textContent = "Where should we start?";
+  start.textContent = t("Where should we start?");
   const detail = document.createElement("p");
-  detail.textContent = "Choose a question to edit, or describe your own task.";
+  detail.textContent = t("Choose a question to edit, or describe your own task.");
   welcome.append(start, detail,
-    starter("clock", "Plan my day", () => insertDraft(input, "Which of my activities are due today? Group them by urgency and link to the records.")),
-    starter("chart-column", "Check open orders", () => insertDraft(input, "Group open sales orders by billing status and currency. Show the records behind each total.")),
-    starter("clipboard-list", "Review overdue invoices", () => insertDraft(input, "Summarize overdue receivables by aging bucket and currency. Explain the cutoff date and link the sources.")));
+    starter("clock", t("Plan my day"), () => insertDraft(input, t("Which of my activities are due today? Group them by urgency and link to the records."))),
+    starter("chart-column", t("Check open orders"), () => insertDraft(input, t("Group open sales orders by billing status and currency. Show the records behind each total."))),
+    starter("clipboard-list", t("Review overdue invoices"), () => insertDraft(input, t("Summarize overdue receivables by aging bucket and currency. Explain the cutoff date and link the sources."))));
   const canvas = createCanvasStage(prompt => { showPane("chat"); closeHistory(); insertDraft(input, prompt); },
-    env.openDraft ? (name, definition) => env.run(() => env.openDraft!("ai_base.insight_action", {name,definition})) : undefined,
-    (name, model, domain) => env.run(() => env.open({
-      type:"ir.actions.act_window", name, res_model:model, domain,
-      views:[[false,"list"],[false,"form"]], target:"current",
-    }, { sourceCompanyId: company })), drill);
+    save, openSource, drill, mount);
   const panels = document.createElement("div");
   panels.className = "ai-workspace-switch";
   panels.setAttribute("role", "group");
-  panels.setAttribute("aria-label","Workspace view");
-  const chatTab = button("Chat", () => showPane("chat"));
+  panels.setAttribute("aria-label",t("Workspace view"));
+  const chatTab = button(t("Chat"), () => showPane("chat"));
   const canvasTab = button("Canvas", () => showPane("canvas"));
   panels.append(chatTab, canvasTab);
   function showPane(pane: "chat" | "canvas") {
@@ -139,7 +140,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   showPane("chat");
   const artifactIds = new WeakMap<object,string>();
   function display(artifact: unknown, select: boolean, background = false) {
-    if (!artifact || typeof artifact !== "object") throw new Error("Invalid Canvas output.");
+    if (!artifact || typeof artifact !== "object") throw new Error(t("Invalid Canvas output."));
     const known = artifactIds.get(artifact);
     if (!known || (select && !canvas.selectArtifact(known))) {
       const handle = canvas.renderArtifact(artifact, background ? {activate: false} : undefined);
@@ -155,7 +156,10 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   const rendered = new Map<AssistantMessage, HTMLElement>();
   let previousConversation = chat.conversationId;
   function render() {
-    if (previousConversation !== chat.conversationId) { canvas.clear(); previousConversation = chat.conversationId; }
+    if (previousConversation !== chat.conversationId || (rendered.size && !chat.messages.length)) {
+      canvas.clear();
+      previousConversation = chat.conversationId;
+    }
     const atBottom = nearLatest();
     let newReply = false;
     const messages = new Set(chat.messages);
@@ -163,17 +167,18 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     else thread.append(welcome);
     const awaitingReply = [...rendered.keys()].some(message => message.state === "pending");
     for (const [item, node] of rendered) {
-      if (!messages.has(item)) { node.remove(); rendered.delete(item); }
+      if (!messages.has(item)) { disposeSurfaceTree(node); node.remove(); rendered.delete(item); }
     }
     let previous: HTMLElement | undefined;
     for (const item of messages) {
       const existing = rendered.get(item);
       if (existing) { previous = existing; continue; }
+      const t = translator(isSurface(item.canvas) ? item.canvas.lang : undefined);
       const part = document.createElement("article");
       part.className = "ai-workspace-message";
       part.dataset["role"] = item.role;
       const author = document.createElement("strong");
-      author.textContent = item.role === "user" ? "You" : "AI Assistant";
+      author.textContent = item.role === "user" ? t("You") : t("AI Assistant");
       const body = document.createElement("div");
       body.className = item.state === "error" ? "ai-workspace-error" : "ai-workspace-text";
       part.append(author, body);
@@ -187,23 +192,24 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
         const hasChart = artifacts.some(artifact => kindOf(artifact) === "chart");
         for (const artifact of artifacts) {
           try {
-            if (isCompanySales(artifact)) part.append(companySales(artifact.data, drill));
+            if (isSurface(artifact)) part.append(inChat(artifact));
+            else if (isCompanySales(artifact)) part.append(companySales(artifact.data, drill));
             display(artifact, false, hasChart && kindOf(artifact) === "table");
             const title = artifact && typeof artifact === "object" && "title" in artifact && typeof artifact.title === "string"
               ? artifact.title : "Canvas";
-            const link = button("Open " + title, () => display(artifact, true));
+            const link = button(t("Open {title}", {title}), () => display(artifact, true));
             link.classList.add("ai-artifact-link");
             part.append(link);
           } catch (error) {
             const notice = document.createElement("p");
             notice.setAttribute("role","status");
-            notice.textContent = error instanceof Error ? error.message : "This Canvas output could not be displayed.";
+            notice.textContent = error instanceof Error ? error.message : t("This Canvas output could not be displayed.");
             part.append(notice);
           }
         }
         renderOperations(part, item.operations, chat, id => env.run(() => env.open(id)));
       } else { body.textContent = item.text; }
-      messageTools(part, item, input);
+      messageTools(part, item, input, t);
       thread.insertBefore(part, previous ? previous.nextSibling : thread.firstChild);
       previous = part;
       rendered.set(item, part);
@@ -214,12 +220,12 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   }
   const resources = document.createElement("nav");
   resources.className = "ai-workspace-links";
-  resources.setAttribute("aria-label", "Related records");
+  resources.setAttribute("aria-label", t("Related records"));
   if (env.openMenuAction) {
     const addLink = (label: string, xmlId: string) => resources.append(button(label, () =>
       env.run(() => env.openMenuAction!(xmlId))));
-    addLink("Saved Insights", "ai_base.insight_action");
-    if (env.action.params["implementation_access"] === true) addLink("Implementation projects", "ai_base.implementation_projects");
+    addLink(t("Saved Insights"), "ai_base.insight_action");
+    if (env.action.params["implementation_access"] === true) addLink(t("Implementation projects"), "ai_base.implementation_projects");
     const tools = env.panel.querySelector("[data-control-tools]") ?? env.controls;
     tools.append(resources);
   }
@@ -235,5 +241,5 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     if (input.isConnected && shell.dataset["pane"] === "chat") focusChat();
     else requestAnimationFrame(() => { if (input.isConnected && shell.dataset["pane"] === "chat") focusChat(); });
   }
-  return { dispose() { unsubscribe(); unsubscribeDraft(); releaseWorkspace(); panel?.dispose(); canvas.dispose(); resources.remove(); shell.remove(); } };
+  return { dispose() { unsubscribe(); unsubscribeDraft(); releaseWorkspace(); panel?.dispose(); disposeSurfaceTree(thread); canvas.dispose(); resources.remove(); shell.remove(); } };
 }

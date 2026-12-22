@@ -67,7 +67,7 @@ pub enum Preset {
     Custom,
 }
 
-const PRESETS: [(&str, Preset); 8] = [
+pub(crate) const PRESETS: [(&str, Preset); 8] = [
     ("today", Preset::Today),
     ("this_month", Preset::ThisMonth),
     ("last_month", Preset::LastMonth),

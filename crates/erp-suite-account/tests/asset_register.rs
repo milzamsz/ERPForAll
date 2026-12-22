@@ -202,7 +202,6 @@ async fn register(fx: &Installed, to: &str) -> ([Decimal; 4], [Decimal; 4]) {
     let output = runtime::report_lines(&tx.env(), &mut tx, &options)
         .await
         .unwrap();
-    tx.rollback().await.unwrap();
     let rows = output["lines"].as_array().unwrap();
     let columns = |row: &Json| -> [Decimal; 4] {
         // columns: type, status, gross, settled, accumulated depreciation, net book value
@@ -212,10 +211,28 @@ async fn register(fx: &Installed, to: &str) -> ([Decimal; 4], [Decimal; 4]) {
     assert_eq!(total["name"], "Total Fixed Assets & CIP", "{rows:?}");
     let mut added = [Decimal::ZERO; 4];
     for class in classes {
-        for (sum, value) in added.iter_mut().zip(columns(class)) {
+        let expanded = runtime::report_expand(
+            &tx.env(),
+            &mut tx,
+            &options,
+            class["id"].as_str().unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut details = [Decimal::ZERO; 4];
+        for asset in expanded["lines"].as_array().unwrap() {
+            for (sum, value) in details.iter_mut().zip(columns(asset)) {
+                *sum += value;
+            }
+        }
+        assert_eq!(details, columns(class), "asset details at {to}");
+        for (sum, value) in added.iter_mut().zip(details) {
             *sum += value;
         }
     }
+    tx.rollback().await.unwrap();
+    assert_eq!(columns(total), added, "class totals at {to}");
     (columns(total), added)
 }
 
@@ -348,6 +365,7 @@ async fn tie_out() {
         balance_of(&mut tx, l.fixed).await,
         balance_of(&mut tx, l.accum).await,
     );
+    let press_id = press.int().unwrap();
     tx.commit().await.unwrap();
     drop(tx);
     assert_eq!(
@@ -363,12 +381,21 @@ async fn tie_out() {
     assert_eq!(settled, num("10000"));
     // net book value = unsettled CIP + depreciable cost less depreciation
     assert_eq!(book_value, cip_ledger + fixed_ledger + accum_ledger);
+
+    // A legacy asset with a NULL opening balance must unfold just like an explicit zero.
+    let mut tx = fx.orm.begin(SUPERUSER_ID).await.unwrap();
+    tx.execute(
+        "UPDATE account_asset SET opening_depreciation = NULL WHERE id = $1",
+        &[&press_id],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_eq!(register(&fx, "2024-04-30").await, (total, classes));
 }
 
 #[test]
-// Tracking: P2-C4. The register ignores the brought-forward opening depreciation of an
-// adopted asset, so it disagrees with the ledger once the opening balance is booked.
-#[ignore = "BUG P2-C4: asset register omits opening_depreciation of an adopted asset"]
 fn the_register_includes_the_opening_depreciation_of_an_adopted_asset() {
     big_stack(adopted);
 }
@@ -460,9 +487,243 @@ async fn adopted() {
     drop(tx);
     assert_eq!(accum_ledger, num("-900"));
 
+    for (date, depreciation, book) in [
+        ("2024-01-30", "200", "800"),
+        ("2024-01-31", "500", "500"),
+        ("2024-02-28", "500", "500"),
+    ] {
+        let ([_, _, accumulated, nbv], _) = register(&fx, date).await;
+        assert_eq!((accumulated, nbv), (num(depreciation), num(book)), "{date}");
+    }
     let (total, _) = register(&fx, "2024-02-29").await;
     let [gross, _settled, depreciation, book_value] = total;
     assert_eq!(gross, num("1000"));
     assert_eq!(depreciation, -accum_ledger, "register against the ledger");
     assert_eq!(book_value, num("100"));
+}
+
+#[test]
+fn a_disposed_adopted_asset_keeps_its_opening_in_accumulated_depreciation() {
+    big_stack(disposed);
+}
+
+/// A disposed asset keeps its accumulated depreciation, including the opening, but its net book
+/// value is zero: the register must not add the opening to the book value of a disposed asset.
+async fn disposed() {
+    let fx = installed().await;
+    let company = fx.company;
+    let mut tx = fx.orm.begin(SUPERUSER_ID).await.unwrap();
+    let l = ledger_accounts(&mut tx, company).await;
+    let press = tx
+        .env()
+        .with_company(company)
+        .unwrap()
+        .records("account.asset")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![asset_vals(company, &l, "Press", "1000", d(2023, 1, 1))],
+        )
+        .await
+        .unwrap();
+    entry(
+        &mut tx,
+        company,
+        l.journal,
+        d(2024, 1, 1),
+        &[(l.fixed, "1000"), (l.accum, "-200"), (l.bank, "-800")],
+        None,
+        true,
+    )
+    .await;
+    tx.execute(
+        "INSERT INTO ir_model_data(module, name, model, res_id, noupdate) \
+         VALUES ('asset_test', 'press', 'account.asset', $1, true)",
+        &[&press.int().unwrap()],
+    )
+    .await
+    .unwrap();
+    press
+        .call::<_, ()>(
+            &mut tx,
+            "action_adopt_depreciation_board_with_opening",
+            (
+                "asset_test.press".to_owned(),
+                vec!["asset_test.remaining".to_owned()],
+                vec![String::new()],
+                vec!["2024-01-31".to_owned()],
+                vec!["800".to_owned()],
+                0_i64,
+                "800".to_owned(),
+                "200".to_owned(),
+                Vec::<String>::new(),
+            ),
+        )
+        .await
+        .unwrap();
+    // the disposal itself is out of scope here: only the disposed state the register reads
+    tx.execute(
+        "UPDATE account_asset SET state = 'disposed' WHERE id = $1",
+        &[&press.int().unwrap()],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let (total, _) = register(&fx, "2024-02-29").await;
+    let [gross, _settled, depreciation, book_value] = total;
+    assert_eq!(gross, num("1000"));
+    assert_eq!(depreciation, num("200"), "the opening stays accumulated");
+    assert_eq!(
+        book_value,
+        Decimal::ZERO,
+        "a disposed asset has no book value"
+    );
+}
+
+#[test]
+fn the_register_excludes_drafts_future_assets_and_other_companies() {
+    big_stack(scope);
+}
+
+/// Only the draft is excluded by state. Both other assets have an opening balance.
+async fn scope() {
+    let fx = installed().await;
+    let company = fx.company;
+    let mut tx = fx.orm.begin(SUPERUSER_ID).await.unwrap();
+    let l = ledger_accounts(&mut tx, company).await;
+    let other = other_company(&mut tx, company).await;
+    let assets = tx.env().with_company(company).unwrap();
+    let assets = assets.records("account.asset").unwrap();
+    // a draft asset: never validated, so never counted
+    assets
+        .create(
+            &mut tx,
+            vec![asset_vals(company, &l, "Draft", "1000", d(2023, 1, 1))],
+        )
+        .await
+        .unwrap();
+    // acquired after the cut-off: outside the register at 2024-02-29
+    let later = assets
+        .create(
+            &mut tx,
+            vec![asset_vals(company, &l, "Later", "1000", d(2024, 6, 1))],
+        )
+        .await
+        .unwrap();
+    // another company: not visible to this company's register, with its own ledger accounts
+    let theirs = ledger_accounts(&mut tx, other).await;
+    let elsewhere = tx
+        .env()
+        .with_company(other)
+        .unwrap()
+        .records("account.asset")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![asset_vals(
+                other,
+                &theirs,
+                "Elsewhere",
+                "1000",
+                d(2023, 1, 1),
+            )],
+        )
+        .await
+        .unwrap();
+    tx.execute(
+        "UPDATE account_asset SET state = 'open', opening_depreciation = 200 WHERE id IN ($1, $2)",
+        &[&later.int().unwrap(), &elsewhere.int().unwrap()],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // none of the three contributes: the register is empty
+    let (total, classes) = register(&fx, "2024-02-29").await;
+    assert_eq!(
+        total,
+        [Decimal::ZERO; 4],
+        "draft, later and other-company assets"
+    );
+    assert_eq!(classes, [Decimal::ZERO; 4]);
+    let (total, _) = register(&fx, "2024-06-01").await;
+    assert_eq!(total, [num("1000"), Decimal::ZERO, num("200"), num("800")]);
+}
+
+#[test]
+fn an_adopted_asset_without_posted_depreciation_reports_its_opening_only() {
+    big_stack(opening_only);
+}
+
+/// An adopted asset whose whole retained board is still unposted: the only booked depreciation is
+/// the opening, so the register must report it without any posted depreciation line.
+async fn opening_only() {
+    let fx = installed().await;
+    let company = fx.company;
+    let mut tx = fx.orm.begin(SUPERUSER_ID).await.unwrap();
+    let l = ledger_accounts(&mut tx, company).await;
+    let press = tx
+        .env()
+        .with_company(company)
+        .unwrap()
+        .records("account.asset")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                asset_vals(company, &l, "Press", "1000", d(2023, 1, 1))
+                    .set_cell("salvage_value", Cell::Decimal(num("100"))),
+            ],
+        )
+        .await
+        .unwrap();
+    entry(
+        &mut tx,
+        company,
+        l.journal,
+        d(2024, 1, 1),
+        &[(l.fixed, "1000"), (l.accum, "-200"), (l.bank, "-800")],
+        None,
+        true,
+    )
+    .await;
+    tx.execute(
+        "INSERT INTO ir_model_data(module, name, model, res_id, noupdate) \
+         VALUES ('asset_test', 'press', 'account.asset', $1, true)",
+        &[&press.int().unwrap()],
+    )
+    .await
+    .unwrap();
+    // one unposted installment carries the whole remaining cost less salvage and opening
+    press
+        .call::<_, ()>(
+            &mut tx,
+            "action_adopt_depreciation_board_with_opening",
+            (
+                "asset_test.press".to_owned(),
+                vec!["asset_test.remaining".to_owned()],
+                vec![String::new()],
+                vec!["2024-01-31".to_owned()],
+                vec!["700".to_owned()],
+                0_i64,
+                "800".to_owned(),
+                "200".to_owned(),
+                Vec::<String>::new(),
+            ),
+        )
+        .await
+        .unwrap();
+    let accum_ledger = balance_of(&mut tx, l.accum).await;
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_eq!(accum_ledger, num("-200"));
+
+    let (total, _) = register(&fx, "2024-02-29").await;
+    let [gross, _settled, depreciation, book_value] = total;
+    assert_eq!(gross, num("1000"));
+    assert_eq!(depreciation, -accum_ledger, "register against the ledger");
+    assert_eq!(book_value, num("800"));
 }

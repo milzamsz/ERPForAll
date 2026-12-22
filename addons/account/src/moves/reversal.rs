@@ -40,6 +40,7 @@ pub struct AccountMoveReversal {
         selection,
         selection = [
             ("refund", "Partial Refund (Draft Credit Note)"),
+            ("price", "Price Correction (No Returned Units)"),
             ("cancel", "Full Refund (Post and Reconcile)"),
         ],
         required = true,
@@ -145,7 +146,7 @@ impl AccountMoveReversal {
                     return Err(Error::user("A full reversal already exists for this entry."));
                 }
             }
-            let id = post::reverse_move_with_options(tx, &source, date, journal_id, reason.as_deref()).await?;
+            let id = post::reverse_with_method(tx, &source, date, journal_id, reason.as_deref(), &method).await?;
             if full {
                 let reversal = env.records("account.move")?.browse([id])?;
                 reversal.write_base(

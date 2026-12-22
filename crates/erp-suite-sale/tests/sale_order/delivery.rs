@@ -1060,6 +1060,583 @@ fn completed_backorder_reopens_only_the_remaining_sales_quantity() {
 }
 
 #[test]
+fn reducing_a_partly_delivered_sale_updates_only_the_open_backorder() {
+    reduce_backorder(false);
+}
+
+#[test]
+fn reducing_a_replenished_backorder_releases_excess_stock() {
+    reduce_backorder(true);
+}
+
+fn reduce_backorder(replenish: bool) {
+    run(async move {
+        use erp_addon_stock::quant_engine::{QuantChange, QuantKey, apply_quant_changes};
+
+        let (db, installed) = cloned_sales_with_pool(8, true).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        admin(&mut tx).await;
+        let world = world(&mut tx).await;
+        let env = tx.env().with_company(world.company).unwrap();
+        let salesperson = user(&mut tx, "backorder-sales", "group_sale_salesman").await;
+        let goods = product(&mut tx, "Backordered goods", "consu").await;
+        env.records("product.product")
+            .unwrap()
+            .browse([goods])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("invoice_policy", Cell::Str("delivery".into())),
+            )
+            .await
+            .unwrap();
+        let (order_id, line_id, _) =
+            order_with_product(&mut tx, &world, salesperson, goods, RawVals::new()).await;
+        let quantity =
+            |n: i64| RawVals::new().set_cell("product_uom_qty", Cell::Decimal(Decimal::from(n)));
+        let line = env
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        write(&mut tx, &line, quantity(if replenish { 11 } else { 10 }))
+            .await
+            .unwrap();
+        let warehouse = tx
+            .query(
+                "SELECT lot_stock_id, out_type_id FROM stock_warehouse WHERE company_id=$1",
+                &[&world.company],
+            )
+            .await
+            .unwrap();
+        let (location, operation): (i64, i64) = (warehouse[0].get(0), warehouse[0].get(1));
+        env.records("stock.picking.type")
+            .unwrap()
+            .browse([operation])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("create_backorder", Cell::Str("always".into())),
+            )
+            .await
+            .unwrap();
+        let supply = |units: i64| {
+            QuantChange::new(
+                QuantKey::new(world.company, goods, location),
+                Decimal::from(units),
+                Decimal::ZERO,
+            )
+        };
+        apply_quant_changes(&mut tx, &[supply(4)]).await.unwrap();
+        let order = env
+            .records("sale.order")
+            .unwrap()
+            .browse([order_id])
+            .unwrap();
+        act(&mut tx, &order, "action_confirm").await.unwrap();
+        let picking = order.related(&mut tx, "direct_delivery_id").await.unwrap();
+        if replenish {
+            write(&mut tx, &line, quantity(10)).await.unwrap();
+            let movement = picking.related(&mut tx, "move_ids").await.unwrap();
+            assert_eq!(
+                movement.cell(&mut tx, "product_uom_qty").await.unwrap(),
+                Cell::Decimal(Decimal::from(10))
+            );
+        }
+        act(&mut tx, &picking, "action_assign").await.unwrap();
+        act(&mut tx, &picking, "button_validate").await.unwrap();
+        let picking_id = picking.ids()[0];
+        if replenish {
+            let child: i64 = tx
+                .query(
+                    "SELECT id FROM stock_picking WHERE backorder_id=$1",
+                    &[&picking_id],
+                )
+                .await
+                .unwrap()[0]
+                .get(0);
+            let child = env
+                .records("stock.picking")
+                .unwrap()
+                .browse([child])
+                .unwrap();
+            apply_quant_changes(&mut tx, &[supply(6)]).await.unwrap();
+            act(&mut tx, &child, "action_assign").await.unwrap();
+            let movement = child.related(&mut tx, "move_ids").await.unwrap();
+            let picked = |yes| RawVals::new().set_cell("picked", Cell::Bool(yes));
+            write(&mut tx, &movement, picked(true)).await.unwrap();
+            refused(
+                write(&mut tx, &line, quantity(8)).await,
+                ErrorKind::UserError,
+                "Unpick",
+            );
+            write(&mut tx, &movement, picked(false)).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let line = tx
+            .env()
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        let demand = "SELECT m.state, m.product_uom_qty, m.quantity FROM stock_move m
+                      JOIN stock_picking p ON p.id=m.picking_id
+                      WHERE p.id=$1 OR p.backorder_id=$1 ORDER BY p.id";
+        let before = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[1].get::<_, Decimal>(1), Decimal::from(6));
+        assert_eq!(
+            before[1].get::<_, Decimal>(2),
+            Decimal::from(if replenish { 6 } else { 0 })
+        );
+        refused(
+            write(&mut tx, &line, quantity(3)).await,
+            ErrorKind::UserError,
+            "cannot go below what was delivered or invoiced",
+        );
+        write(&mut tx, &line, quantity(8)).await.unwrap();
+        let after = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].get::<_, String>(0), "done");
+        assert_eq!(after[0].get::<_, Decimal>(1), Decimal::from(4));
+        assert_eq!(after[1].get::<_, Decimal>(1), Decimal::from(4));
+        assert_eq!(
+            after[1].get::<_, Decimal>(2),
+            Decimal::from(if replenish { 4 } else { 0 })
+        );
+        assert_eq!(
+            line.cell(&mut tx, "qty_delivered").await.unwrap(),
+            Cell::Decimal(Decimal::from(4))
+        );
+        write(&mut tx, &line, quantity(4)).await.unwrap();
+        let closed = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(closed[0].get::<_, String>(0), "done");
+        assert_eq!(closed[1].get::<_, String>(0), "cancel");
+        assert_eq!(closed[1].get::<_, Decimal>(2), Decimal::ZERO);
+        let reserved: Decimal = tx.query(
+            "SELECT COALESCE(sum(reserved_quantity), 0) FROM stock_quant WHERE product_id=$1 AND location_id=$2",
+            &[&goods, &location],
+        ).await.unwrap()[0].get(0);
+        assert_eq!(reserved, Decimal::ZERO);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn open_delivery_keeps_its_product_and_unit_before_shipping() {
+    run(async move {
+        let (db, installed) = cloned_sales(true).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        admin(&mut tx).await;
+        let world = world(&mut tx).await;
+        let salesperson = user(&mut tx, "identity-sales", "group_sale_salesman").await;
+        let goods = product(&mut tx, "Shipping cartons", "consu").await;
+        let other = product(&mut tx, "Mailing bags", "consu").await;
+        let dozen = xmlid(&mut tx, "uom", "product_uom_dozen").await;
+        allow_packaging(&mut tx, goods, dozen).await;
+        let (order_id, line_id, _) =
+            order_with_product(&mut tx, &world, salesperson, other, RawVals::new()).await;
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let order = tx
+            .env()
+            .records("sale.order")
+            .unwrap()
+            .browse([order_id])
+            .unwrap();
+        let line = tx
+            .env()
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        let unit = many2one(&mut tx, &line, "product_uom_id").await.unwrap();
+        let identity = RawVals::new()
+            .set_cell("product_id", Cell::Id(goods))
+            .set_cell("product_uom_id", Cell::Id(unit));
+        // Replacing the product on a quotation is still allowed.
+        write(&mut tx, &line, identity.clone()).await.unwrap();
+        act(&mut tx, &order, "action_confirm").await.unwrap();
+
+        let increase =
+            |vals: RawVals| vals.set_cell("product_uom_qty", Cell::Decimal(Decimal::from(5)));
+        for (field, value) in [("product_id", other), ("product_uom_id", dozen)] {
+            let change = RawVals::new().set_cell(field, Cell::Id(value));
+            for vals in [increase(change.clone()), change] {
+                refused_exact(
+                    write(&mut tx, &line, vals).await,
+                    ErrorKind::UserError,
+                    "The product and unit cannot change while this sales order line has an open delivery.",
+                );
+            }
+        }
+        let demand = "SELECT l.product_id, l.product_uom_id, l.product_uom_qty, m.product_id, m.uom_id, m.product_uom_qty
+                      FROM sale_stock_delivery_move_link link
+                      JOIN sale_order_line l ON l.id=link.sale_line_id
+                      JOIN stock_move m ON m.id=link.move_id WHERE l.id=$1";
+        for expected in [3, 5] {
+            if expected == 5 {
+                // A form can resubmit the same identity with a real increase.
+                write(&mut tx, &line, increase(identity.clone()))
+                    .await
+                    .unwrap();
+            }
+            let rows = tx.query(demand, &[&line_id]).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            for offset in [0usize, 3] {
+                assert_eq!(rows[0].get::<_, i64>(offset), goods);
+                assert_eq!(rows[0].get::<_, i64>(offset + 1), unit);
+                assert_eq!(
+                    rows[0].get::<_, Decimal>(offset + 2),
+                    Decimal::from(expected)
+                );
+            }
+        }
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn increasing_a_partly_delivered_sale_grows_the_open_backorder() {
+    run(async move {
+        use erp_addon_stock::quant_engine::{QuantChange, QuantKey, apply_quant_changes};
+
+        let (db, installed) = cloned_sales_with_pool(8, true).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        admin(&mut tx).await;
+        let world = world(&mut tx).await;
+        let env = tx.env().with_company(world.company).unwrap();
+        let salesperson = user(&mut tx, "increase-sales", "group_sale_salesman").await;
+        let goods = product(&mut tx, "Increased goods", "consu").await;
+        env.records("product.product")
+            .unwrap()
+            .browse([goods])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("invoice_policy", Cell::Str("delivery".into())),
+            )
+            .await
+            .unwrap();
+        let (order_id, line_id, _) =
+            order_with_product(&mut tx, &world, salesperson, goods, RawVals::new()).await;
+        let quantity =
+            |n: i64| RawVals::new().set_cell("product_uom_qty", Cell::Decimal(Decimal::from(n)));
+        let line = env
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        write(&mut tx, &line, quantity(10)).await.unwrap();
+        let warehouse = tx
+            .query(
+                "SELECT lot_stock_id, out_type_id FROM stock_warehouse WHERE company_id=$1",
+                &[&world.company],
+            )
+            .await
+            .unwrap();
+        let (location, operation): (i64, i64) = (warehouse[0].get(0), warehouse[0].get(1));
+        env.records("stock.picking.type")
+            .unwrap()
+            .browse([operation])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("create_backorder", Cell::Str("always".into())),
+            )
+            .await
+            .unwrap();
+        apply_quant_changes(
+            &mut tx,
+            &[QuantChange::new(
+                QuantKey::new(world.company, goods, location),
+                Decimal::from(4),
+                Decimal::ZERO,
+            )],
+        )
+        .await
+        .unwrap();
+        let order = env
+            .records("sale.order")
+            .unwrap()
+            .browse([order_id])
+            .unwrap();
+        act(&mut tx, &order, "action_confirm").await.unwrap();
+        let picking = order.related(&mut tx, "direct_delivery_id").await.unwrap();
+        act(&mut tx, &picking, "action_assign").await.unwrap();
+        act(&mut tx, &picking, "button_validate").await.unwrap();
+        let picking_id = picking.ids()[0];
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let line = tx
+            .env()
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        let demand = "SELECT m.state, m.product_uom_qty, m.quantity FROM stock_move m
+                      JOIN stock_picking p ON p.id=m.picking_id
+                      WHERE p.id=$1 OR p.backorder_id=$1 ORDER BY p.id";
+        let reserved = "SELECT COALESCE(sum(reserved_quantity), 0) FROM stock_quant
+                        WHERE product_id=$1 AND location_id=$2";
+
+        let before = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[1].get::<_, Decimal>(1), Decimal::from(6));
+
+        write(&mut tx, &line, quantity(12)).await.unwrap();
+        let grown = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(grown.len(), 2);
+        assert_eq!(grown[0].get::<_, String>(0), "done");
+        assert_eq!(grown[0].get::<_, Decimal>(1), Decimal::from(4));
+        assert_ne!(grown[1].get::<_, String>(0), "done");
+        assert_eq!(grown[1].get::<_, Decimal>(1), Decimal::from(8));
+        assert_eq!(
+            line.cell(&mut tx, "qty_delivered").await.unwrap(),
+            Cell::Decimal(Decimal::from(4))
+        );
+        let reserved_now: Decimal =
+            tx.query(reserved, &[&goods, &location]).await.unwrap()[0].get(0);
+        assert_eq!(reserved_now, Decimal::ZERO);
+
+        write(&mut tx, &line, quantity(12)).await.unwrap();
+        let retried = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(retried[1].get::<_, Decimal>(1), Decimal::from(8));
+
+        write(&mut tx, &line, quantity(4)).await.unwrap();
+        write(&mut tx, &line, quantity(12)).await.unwrap();
+        let closed = tx.query(demand, &[&picking_id]).await.unwrap();
+        assert_eq!(closed[0].get::<_, String>(0), "done");
+        assert_eq!(closed[1].get::<_, String>(0), "cancel");
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// A confirmed order of 10 whose outbound operation reserves by `method`. The warehouse holds 4
+/// units, 4 go out on validation, and the backorder keeps 6 open. Then `restock` units arrive as
+/// free stock. Returns the salesperson, the line, the product, the stock location and the
+/// delivered transfer.
+async fn delivered_with_reservation(
+    installed: &Orm,
+    method: &str,
+    restock: i64,
+) -> (i64, i64, i64, i64, i64) {
+    use erp_addon_stock::quant_engine::{QuantChange, QuantKey, apply_quant_changes};
+
+    let mut tx = erp_testkit::begin_audited_fixture(installed, SUPERUSER_ID)
+        .await
+        .unwrap();
+    admin(&mut tx).await;
+    let world = world(&mut tx).await;
+    let env = tx.env().with_company(world.company).unwrap();
+    let salesperson = user(&mut tx, "reserve-sales", "group_sale_salesman").await;
+    let goods = product(&mut tx, "Reserved goods", "consu").await;
+    env.records("product.product")
+        .unwrap()
+        .browse([goods])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("invoice_policy", Cell::Str("delivery".into())),
+        )
+        .await
+        .unwrap();
+    let (order_id, line_id, _) =
+        order_with_product(&mut tx, &world, salesperson, goods, RawVals::new()).await;
+    let line = env
+        .records("sale.order.line")
+        .unwrap()
+        .browse([line_id])
+        .unwrap();
+    write(
+        &mut tx,
+        &line,
+        RawVals::new().set_cell("product_uom_qty", Cell::Decimal(Decimal::from(10))),
+    )
+    .await
+    .unwrap();
+    let warehouse = tx
+        .query(
+            "SELECT lot_stock_id, out_type_id FROM stock_warehouse WHERE company_id=$1",
+            &[&world.company],
+        )
+        .await
+        .unwrap();
+    let (location, operation): (i64, i64) = (warehouse[0].get(0), warehouse[0].get(1));
+    env.records("stock.picking.type")
+        .unwrap()
+        .browse([operation])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("create_backorder", Cell::Str("always".into()))
+                .set_cell("reservation_method", Cell::Str(method.into())),
+        )
+        .await
+        .unwrap();
+    apply_quant_changes(
+        &mut tx,
+        &[QuantChange::new(
+            QuantKey::new(world.company, goods, location),
+            Decimal::from(4),
+            Decimal::ZERO,
+        )],
+    )
+    .await
+    .unwrap();
+    let order = env
+        .records("sale.order")
+        .unwrap()
+        .browse([order_id])
+        .unwrap();
+    act(&mut tx, &order, "action_confirm").await.unwrap();
+    let picking = order.related(&mut tx, "direct_delivery_id").await.unwrap();
+    act(&mut tx, &picking, "action_assign").await.unwrap();
+    act(&mut tx, &picking, "button_validate").await.unwrap();
+    let picking_id = picking.ids()[0];
+    apply_quant_changes(
+        &mut tx,
+        &[QuantChange::new(
+            QuantKey::new(world.company, goods, location),
+            Decimal::from(restock),
+            Decimal::ZERO,
+        )],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    (salesperson, line_id, goods, location, picking_id)
+}
+
+/// The open backorder's demand and reserved quantity, and the free stock on the location.
+async fn open_backorder_counts(
+    tx: &mut Transaction,
+    picking_id: i64,
+    goods: i64,
+    location: i64,
+) -> (Decimal, Decimal, Decimal) {
+    let rows = tx
+        .query(
+            "SELECT m.product_uom_qty, m.quantity FROM stock_move m
+             JOIN stock_picking p ON p.id=m.picking_id
+             WHERE p.id=$1 OR p.backorder_id=$1 ORDER BY p.id",
+            &[&picking_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "one delivered and one open backorder move");
+    let demand: Decimal = rows[1].get(0);
+    let reserved: Decimal = rows[1].get(1);
+    let free: Decimal = tx
+        .query(
+            "SELECT COALESCE(sum(quantity - reserved_quantity), 0) FROM stock_quant
+             WHERE product_id=$1 AND location_id=$2",
+            &[&goods, &location],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    (demand, reserved, free)
+}
+
+#[test]
+fn manual_reservation_increase_keeps_the_new_units_unreserved() {
+    run(async move {
+        let (db, installed) = cloned_sales_with_pool(8, true).await;
+        let (salesperson, line_id, goods, location, picking_id) =
+            delivered_with_reservation(&installed, "manual", 8).await;
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let (demand, reserved, free) =
+            open_backorder_counts(&mut tx, picking_id, goods, location).await;
+        assert_eq!(demand, Decimal::from(6));
+        assert_eq!(reserved, Decimal::ZERO);
+        assert_eq!(free, Decimal::from(8));
+        let line = tx
+            .env()
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        write(
+            &mut tx,
+            &line,
+            RawVals::new().set_cell("product_uom_qty", Cell::Decimal(Decimal::from(12))),
+        )
+        .await
+        .unwrap();
+        let (demand, reserved, free) =
+            open_backorder_counts(&mut tx, picking_id, goods, location).await;
+        assert_eq!(demand, Decimal::from(8));
+        assert_eq!(
+            reserved,
+            Decimal::ZERO,
+            "manual reservation must not reserve"
+        );
+        assert_eq!(free, Decimal::from(8));
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn at_confirm_reservation_increase_reserves_the_new_units_from_free_stock() {
+    run(async move {
+        let (db, installed) = cloned_sales_with_pool(8, true).await;
+        let (salesperson, line_id, goods, location, picking_id) =
+            delivered_with_reservation(&installed, "at_confirm", 8).await;
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let line = tx
+            .env()
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        write(
+            &mut tx,
+            &line,
+            RawVals::new().set_cell("product_uom_qty", Cell::Decimal(Decimal::from(12))),
+        )
+        .await
+        .unwrap();
+        let (demand, reserved, free) =
+            open_backorder_counts(&mut tx, picking_id, goods, location).await;
+        assert_eq!(demand, Decimal::from(8));
+        assert_eq!(reserved, Decimal::from(8));
+        assert_eq!(free, Decimal::ZERO);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
 fn ask_shows_the_transfer_before_keeping_its_backorder() {
     short_sales_delivery(true, true);
 }

@@ -25,13 +25,22 @@ pub struct AiSubmission {
     /// Successful read definition. Never includes result rows or assistant text.
     #[field(json)]
     pub read_query: Option<Json>,
+    /// Names explicitly offered on this turn, with their configured tool revisions.
+    #[field(json)]
+    pub ui_actions: Option<Json>,
+    /// Private, short-lived confirmation data. Never included in a transcript or export.
+    #[field(json)]
+    pub ui_proposal: Option<Json>,
+    /// Owner-only dashboard presentation and aggregate definitions, never rows or bound forms.
+    #[field(json)]
+    pub ui_layout: Option<Json>,
 }
 
 const VOLATILE_ANSWER: &str =
     "ERP data was used for this answer. Ask for the current figures to refresh it.";
 const OVERSIZED_ANSWER: &str = "This reply exceeded the saved history limit.";
 
-fn identity(tx: &Transaction) -> Result<(i64, i64)> {
+pub(crate) fn identity(tx: &Transaction) -> Result<(i64, i64)> {
     let env = tx.env();
     if !crate::ordinary_user(&env) {
         return Err(Error::access("An interactive user is required."));
@@ -200,14 +209,29 @@ pub async fn transcript(tx: &mut Transaction, id: i64, receipts: bool) -> Result
     let (turns, bytes, per_message) = crate::ledger::history_bounds(tx).await?;
     let limit =
         i64::try_from(turns).map_err(|_| Error::invariant("Invalid conversation bound."))?;
+    let env = tx.env();
     let rows = tx.query(
         "WITH questions AS (SELECT seq,turn_id,user_text FROM ai_session_event WHERE session_id=$1 AND kind='user_message' AND turn_id IS NOT NULL ORDER BY seq DESC LIMIT $2)
          SELECT q.turn_id::text,q.user_text, a.payload->>'text',
-          EXISTS(SELECT 1 FROM ai_operation o WHERE o.session_id=$1 AND o.turn_request=q.turn_id::text)
+          EXISTS(SELECT 1 FROM ai_operation o WHERE o.session_id=$1 AND o.turn_request=q.turn_id::text),
+          CASE WHEN $3 AND a.payload IS NOT NULL THEN
+            (SELECT s.ui_layout::text FROM ai_submission s
+             WHERE s.session_id=$1 AND s.request_id=q.turn_id AND s.owner_user_id=$4
+               AND s.ui_layout->'panels' IS NOT NULL)
+          END
          FROM questions q LEFT JOIN LATERAL (
            SELECT e.payload FROM ai_session_event e WHERE e.session_id=$1 AND e.turn_id=q.turn_id AND e.kind='assistant_message'
            AND EXISTS (SELECT 1 FROM ai_session_event t WHERE t.session_id=$1 AND t.turn_id=q.turn_id AND t.kind='turn_end' AND t.payload->>'outcome'='interactive_completed')
-           ORDER BY e.seq DESC LIMIT 1) a ON true ORDER BY q.seq DESC", &[&id,&limit]).await?;
+           ORDER BY e.seq DESC LIMIT 1) a ON true ORDER BY q.seq DESC",
+         &[&id,&limit,&receipts,&env.user_id().get()]).await?;
+    let can_restore = rows.iter().any(|r| r.get::<_, Option<&str>>(4).is_some())
+        && tx.has_group(&env, "base.group_user").await?
+        && crate::capabilities::disabled_actions(
+            tx,
+            &["aggregate_records", "render_canvas", "compose_ui"],
+        )
+        .await?
+        .is_empty();
     let mut pairs = Vec::new();
     let mut size = 2;
     for row in rows {
@@ -239,10 +263,36 @@ pub async fn transcript(tx: &mut Transaction, id: i64, receipts: bool) -> Result
                     }
                 }
             }
+        } else if let Some(raw) = row.get::<_, Option<&str>>(4) {
+            pair[1]["dashboard"] = if can_restore {
+                match crate::ui::dashboard(tx, raw, row.get(0)).await {
+                    Ok(view) => view,
+                    // Revoking a source must not prevent the owner reading the chat itself.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            erp_sdk::ErrorKind::Access | erp_sdk::ErrorKind::Validation
+                        ) =>
+                    {
+                        Json::Null
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                Json::Null
+            };
         }
-        let length = serde_json::to_vec(&pair)
-            .map_err(|_| Error::invariant("Invalid transcript"))?
-            .len();
+        let encoded = |messages: &[Json; 2]| {
+            serde_json::to_vec(messages)
+                .map(|bytes| bytes.len())
+                .map_err(|_| Error::invariant("Invalid transcript"))
+        };
+        let mut length = encoded(&pair)?;
+        if size + length > bytes && !pair[1]["dashboard"].is_null() {
+            // A large query plan must not make the conversation itself disappear.
+            pair[1]["dashboard"] = Json::Null;
+            length = encoded(&pair)?;
+        }
         if size + length > bytes {
             break;
         }

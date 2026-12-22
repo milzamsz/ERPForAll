@@ -150,6 +150,9 @@ export interface ClientActionEnvironment extends Partial<ShellNavigation> {
   restored: unknown;
   /** Run an action result (an existing record form, a related list or another client action) through the normal navigation; the screen stays in the breadcrumb. */
   open(result: unknown, options?: { sourceCompanyId: number }): Promise<void>;
+  /** Open the signed-in user's activity list, or the approval inbox when its menu is visible. */
+  openActivities?(): Promise<void>;
+  openApprovals?(): Promise<void>;
   /** Open an authorized modal action by XML id; resolves true on a completed action and false on dismissal. */
   openWizard?(xmlId: string): Promise<boolean>;
   /** Open an unsaved form through its installed window action, after shell navigation guards. */

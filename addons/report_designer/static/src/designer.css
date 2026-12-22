@@ -22,8 +22,6 @@
 .rd-studio {
   display: flex;
   flex-direction: column;
-  block-size: calc(100dvh - 8rem);
-  min-height: 390px;
   border: 1px solid var(--rd-edge);
   border-radius: 12px;
   overflow: hidden;

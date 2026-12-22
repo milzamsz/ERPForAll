@@ -2,6 +2,8 @@
 //! Review quotations before confirmation, including customer acceptance of a sent offer.
 //! No portal user gets access to internal requests or reviewer identities.
 
+mod automation;
+
 use erp_addon_approvals::{
     documents,
     routing::{self, Outcome, Review},

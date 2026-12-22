@@ -592,6 +592,18 @@ const ENTRY_POINTS: &[(&str, Class)] = &[
              read",
         ),
     ),
+    (
+        "Transaction::with_monthly_point_plans",
+        Unchecked(
+            "checks registered table metadata in pg_class and temporarily changes the transaction's plan_cache_mode for point writes. It reads no business records and the callback retains the caller's access checks",
+        ),
+    ),
+    (
+        "Transaction::with_reporting_schema",
+        Unchecked(
+            "sets and restores a fixed transaction-local search path and JIT mode; the callback uses the transaction's ordinary access checks and SQL guards",
+        ),
+    ),
     ("Transaction::query", Unchecked(RAW_SQL)),
     ("Transaction::query_each", Unchecked(RAW_SQL)),
     ("Transaction::query_typed", Unchecked(RAW_SQL)),
@@ -710,6 +722,12 @@ const ENTRY_POINTS: &[(&str, Class)] = &[
         ),
     ),
     ("Transaction::flush", Unchecked(TX_CONTROL)),
+    (
+        "Transaction::historical_scan_slot",
+        Unchecked(
+            "Waits for a process-local scan permit when writers contend on the primary. It reads no records and grants no access to them.",
+        ),
+    ),
     (
         "Transaction::raw_statements_only",
         Unchecked(
@@ -1190,6 +1208,26 @@ fn stored_value_open_sites_are_listed() {
 /// leave the engine. replaces them with scoped elevation blocks where it can.
 const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
+        "erx/lib.rs::append_receipt",
+        1,
+        "Append a server-derived receipt after checking the salesperson, quotation and internal activity under the caller's permissions.",
+    ),
+    (
+        "survey/invite.rs::issue",
+        1,
+        "Only the survey manager can issue a link for a locked, validated questionnaire. The issuer and company come from the authenticated environment.",
+    ),
+    (
+        "survey/invite.rs::action_revoke",
+        1,
+        "Only revokes the invitation after checking manager access to the owning survey and locking both records.",
+    ),
+    (
+        "survey/public.rs::complete",
+        1,
+        "Saves validated answers for the locked survey, consumes only its verified invitation and drops elevation before invoking completion extensions.",
+    ),
+    (
         "calendar/conflicts.rs::conflict_choice",
         1,
         "After locking the attendee's calendar event by company and organizer, records only the chosen resolution of its conflict; no foreign event or attendee is writable.",
@@ -1595,9 +1633,9 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads the one declared global base.report_barcode_dpi setting for the renderer and returns the validated module grid",
     ),
     (
-        "sale_stock/delivery.rs::create",
+        "sale_stock/delivery.rs::delivery_env",
         1,
-        "creates and confirms one outgoing transfer and its exact moves from an authorized, locked quotation; caller-side checks admit its complete line set, product and unit chains, and ship-only route before creation. The private company-scoped environment drops default overrides, retains the caller identity, and returns no Stock records or new access rights to the caller",
+        "creates the admitted quotation's outgoing transfer and exact moves, or reduces only the open shipment linked to a writable, row-locked sales line in the same company, product and unit. The private company-scoped environment drops default overrides, retains the caller identity, and returns no Stock records or new access rights to the caller",
     ),
     (
         "account/fiscal/settings.rs::read",
@@ -2860,9 +2898,19 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "After the migration administrator gate and, as the caller, write access and a lock on the staged receipt resolved from its import identity in the selected company (header matched to the evidence) and write access to its moves and detail lines: the elevated recordset looks up and creates the import receipt of that transfer, and the elevated call runs stock's superuser-only `_complete_original_receipt` on that one transfer, which requires the supplied moves and details to be exactly the transfer's own. Only the receipt id is returned.",
     ),
     (
+        "trade_history_migration/fulfilled_sale.rs::adopt",
+        3,
+        "After the migration administrator gate and the caller's write checks on the selected company's order, lines, transfer, moves, invoices and items, the internal environment verifies or creates the receipt and links the matched delivery and moves. The other two calls refresh delivered quantities on those lines and attach the verified sales sources to those invoice items. Replay checks the existing links and returns only the receipt id.",
+    ),
+    (
         "trade_history_migration/invoiced_sale.rs::adopt",
         1,
         "Looks up and creates the import receipt (company, external id, digest, order id, invoice id) of the sale that `restore` write-checked and locked for a migration administrator in the selected company, after the caller's write access and locks on the original invoice, its items and the order lines were taken and the invoice, quantities and prices matched to the order. An existing receipt is only compared with the evidence and its id returned.",
+    ),
+    (
+        "trade_history_migration/multi_invoiced_sale.rs::adopt",
+        2,
+        "The migration administrator gate and caller's write checks and locks cover the order, lines, delivery, moves, invoices and invoice items. Elevation looks up and records the verified import receipt and creates the delivery and invoice associations for those matched records. Posted invoice data stays unchanged.",
     ),
     (
         "trade_history_migration/lib.rs::restore",

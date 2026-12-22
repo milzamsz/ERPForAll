@@ -40,7 +40,7 @@ function label(b: Block): string {
 }
 const maxSteps = 60;
 export class Studio implements ClientActionHandle {
-  private root = el("div", undefined, "rd-studio");
+  private root = el("div", undefined, "rd-studio client-fill-height");
   private workspace = el("div", undefined, "rd-workspace");
   private browsing = true;
   private native?: NativeSession;

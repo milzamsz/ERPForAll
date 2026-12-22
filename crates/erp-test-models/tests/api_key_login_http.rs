@@ -47,7 +47,24 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let world = support::world().await;
+    configured(false).await
+}
+
+async fn configured(oauth: bool) -> Fixture {
+    let world = if oauth {
+        support::world_with(
+            support::builder()
+                .resolver(erp_security::resolver::Resolver::id_order())
+                .build()
+                .await
+                .unwrap(),
+            erp_security::auth::AuthConfig::DEFAULT,
+            erp_security::auth::HashPoolConfig::DEFAULT,
+        )
+        .await
+    } else {
+        support::world().await
+    };
     let uid = support::user_with_password(&world.h, "device-user", PASSWORD).await;
     let dir = tempfile::tempdir().unwrap();
     for (file, text) in [
@@ -59,6 +76,12 @@ async fn fixture() -> Fixture {
         fs::set_permissions(dir.path().join(file), fs::Permissions::from_mode(0o600)).unwrap();
     }
     fs::write(dir.path().join("server.toml"), "database='test'\ndatabase_url_file='runtime'\nowner_database_url_file='owner'\nbind='127.0.0.1:0'\npublic_origin='https://erp.example.test'\nproxy_mode='authenticated'\ntrusted_proxies=['127.0.0.1']\nproxy_token_file='proxy'\naddons_path=['addons']\nassets_manifest='manifest.json'\n").unwrap();
+    if oauth {
+        let path = dir.path().join("server.toml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str("[mcp_oauth]\nclient_id='test-client'\nredirect_uri='https://assistant.example.test/return'\n");
+        fs::write(path, config).unwrap();
+    }
     let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let assets: Vec<_> = [("js", "text/javascript; charset=utf-8"), ("css", "text/css; charset=utf-8")].into_iter().map(|(ext, mime)| {
         let path = format!("client.{digest}.{ext}");
@@ -760,6 +783,7 @@ async fn mcp_connection_restrictions_and_owner_lifecycle() {
         json!({}),
         json!({"read_only":false,"models":[]}),
         json!({"read_only":true,"methods":null}),
+        json!({"read_only":true,"company_ids":[999999]}),
         json!({"read_only":true,"methods":["read","read"]}),
         json!({"read_only":true,"models":["sale.*"]}),
         json!({"read_only":true,"capabilities":"subject"}),
@@ -801,6 +825,31 @@ async fn mcp_connection_restrictions_and_owner_lifecycle() {
     session.tx.rollback().await.unwrap();
     drop(session.last_use.take());
 
+    let group = support::base_group(&f.h, "group_system").await;
+    for present in [true, false] {
+        let mut roles = f.h.begin().await.unwrap();
+        let sql = if present {
+            "INSERT INTO res_groups_users_rel(uid,gid) VALUES($1,$2)"
+        } else {
+            "DELETE FROM res_groups_users_rel WHERE uid=$1 AND gid=$2"
+        };
+        roles.execute(sql, &[&f.uid, &group]).await.unwrap();
+        roles.commit().await.unwrap();
+        let mut current = check(KeyScope::Mcp).await.unwrap();
+        assert_eq!(
+            current
+                .tx
+                .env()
+                .principal()
+                .resolution()
+                .groups()
+                .ids()
+                .iter()
+                .any(|id| id.get() == group),
+            present
+        );
+        current.tx.rollback().await.unwrap();
+    }
     let as_user = async |login: &str| {
         let actor = support::login(&f.auth, login, PASSWORD).await.unwrap();
         f.auth
@@ -838,8 +887,20 @@ async fn mcp_connection_restrictions_and_owner_lifecycle() {
     assert!(
         matches!(result, Value::Json(doc) if doc["items"][0]["name"] == "Assistant" &&
         doc["items"][0]["models"] == json!(["res.users"]) && doc["items"][0]["id"] == id &&
-        !doc.to_string().contains(token) && doc["items"][0].as_object().unwrap().len() == 8)
+        !doc.to_string().contains(token) && doc["items"][0].as_object().unwrap().len() == 10 && doc["items"][0]["activity"]==json!([]))
     );
+    let review: Value = users
+        .call(
+            &mut owner,
+            "erp_mcp_review",
+            (
+                vec!["res.users".to_owned()],
+                vec!["erp_revoke_mcp_connection".to_owned()],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(review,Value::Json(rows) if rows[0]["policy"]=="Unavailable"));
     let removed: bool = users
         .call(&mut owner, "erp_revoke_mcp_connection", (id,))
         .await
@@ -847,4 +908,219 @@ async fn mcp_connection_restrictions_and_owner_lifecycle() {
     assert!(removed);
     owner.commit().await.unwrap();
     assert!(check(KeyScope::Mcp).await.is_err());
+}
+
+#[tokio::test]
+async fn mcp_oauth_consent_pkce_scoping_history_and_revocation() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use erp_security::auth::{CredentialOptions, apikey_manage};
+    use ring::{
+        digest::{SHA256, digest},
+        rand::{SecureRandom, SystemRandom},
+    };
+    use serde_json::json;
+    let f = configured(true).await;
+    let main = support::add_company(&f.h, "Contoh").await;
+    support::set_companies(&f.h, f.uid, &[main]).await;
+    support::set_param(&f.h, "base.enable_programmatic_api_keys", "True").await;
+    let login = support::login(&f.auth, "device-user", PASSWORD)
+        .await
+        .unwrap();
+    let prefs = f.auth.browser_tokens().await.unwrap().issue().unwrap();
+    let cookie = format!(
+        "session_id=test.{}; prefs={}",
+        login.session().secret().to_cookie().as_str(),
+        prefs
+    );
+    let get = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("x-erp-proxy-token", PROXY_TOKEN)
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let form = |path: &str, data: String| {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("x-erp-proxy-token", PROXY_TOKEN)
+            .header("cookie", &cookie)
+            .header("origin", "https://erp.example.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(data))
+            .unwrap()
+    };
+    let (challenge_res, _) = f
+        .send(f.post("/erp/mcp", 4).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(challenge_res.status(), 401);
+    assert!(
+        challenge_res.headers()["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("resource_metadata")
+    );
+    let (metadata, bytes) = f
+        .send(get("/.well-known/oauth-protected-resource/erp/mcp"))
+        .await;
+    assert_eq!(metadata.status(), 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["scopes_supported"],
+        json!(["mcp.read"])
+    );
+    let mut random = [0; 32];
+    SystemRandom::new().fill(&mut random).unwrap();
+    let verifier = URL_SAFE_NO_PAD.encode(random);
+    let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()));
+    let client = "client_id=test-client&redirect_uri=https%3A%2F%2Fassistant.example.test%2Freturn&resource=https%3A%2F%2Ferp.example.test%2Ferp%2Fmcp";
+    let path = format!(
+        "/erp/mcp/authorize?{client}&response_type=code&state=example&scope=mcp.read&code_challenge_method=S256&code_challenge={challenge}"
+    );
+    for invalid in [
+        path.replace("assistant.example", "other.example"),
+        path.replace("S256", "plain"),
+        path.replace("erp.example", "tenant.example"),
+        path.replace("mcp.read", "mcp.write"),
+    ] {
+        let (res, _) = f.send(get(&invalid)).await;
+        assert_eq!(res.status(), 400);
+        assert!(!res.headers().contains_key("location"));
+    }
+    let (page, bytes) = f.send(get(&path)).await;
+    assert_eq!(page.status(), 200);
+    let html = text(&bytes);
+    assert!(html.contains("Contoh") && html.contains("test-client") && html.contains("Read only"));
+    let input = |key: &str| {
+        html.split_once(&format!("name=\"{key}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let submit = |decision: &str| {
+        form(
+            &path,
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("csrf_token", &input("csrf_token"))
+                .append_pair("account", &input("account"))
+                .append_pair("decision", decision)
+                .finish(),
+        )
+    };
+    let start = f.keys().await;
+    let (cancelled, _) = f.send(submit("cancel")).await;
+    assert_eq!(cancelled.status(), 303);
+    assert!(
+        cancelled.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("access_denied")
+    );
+    assert_eq!(
+        f.scalar("SELECT count(*) FROM erp_session WHERE mcp_grant IS NOT NULL")
+            .await,
+        0
+    );
+    let (consent, _) = f.send(submit("allow")).await;
+    assert_eq!(consent.status(), 303);
+    assert_eq!(f.keys().await, start);
+    let callback = url::Url::parse(consent.headers()["location"].to_str().unwrap()).unwrap();
+    assert!(
+        callback
+            .query_pairs()
+            .any(|(k, v)| k == "state" && v == "example")
+    );
+    let code = callback.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+    let exchange = |v: &str| {
+        form(
+            "/erp/mcp/token",
+            format!("{client}&grant_type=authorization_code&code={code}&code_verifier={v}"),
+        )
+    };
+    assert_eq!(f.send(exchange(&"b".repeat(44))).await.0.status(), 400);
+    let (response, bytes) = f.send(exchange(&verifier)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        token.get("refresh_token").is_none()
+            && token["expires_in"]
+                .as_i64()
+                .is_some_and(|v| (1..=3600).contains(&v))
+    );
+    assert_eq!(f.send(exchange(&verifier)).await.0.status(), 400);
+    assert_eq!(f.keys().await, start + 1);
+    let raw = token["access_token"].as_str().unwrap();
+    let ping = |fixture: &Fixture| {
+        fixture
+            .post("/erp/mcp", 6)
+            .header("authorization", format!("Bearer {raw}"))
+            .body(Body::from(
+                json!({"jsonrpc":"2.0","method":"ping","id":1}).to_string(),
+            ))
+            .unwrap()
+    };
+    for _ in 0..22 {
+        assert_eq!(f.send(ping(&f)).await.0.status(), 200);
+    }
+    let other = fixture().await;
+    assert_eq!(other.send(ping(&other)).await.0.status(), 401);
+    let mut tx = f
+        .auth
+        .begin_session(
+            login.session().secret(),
+            CredentialOptions::new()
+                .operation_identity(erp_orm::OperationIdentity::generate().unwrap()),
+        )
+        .await
+        .unwrap()
+        .tx;
+    let result: Value = tx
+        .env()
+        .records("res.users")
+        .unwrap()
+        .call(&mut tx, "erp_mcp_connections", (None::<i64>,))
+        .await
+        .unwrap();
+    let Value::Json(doc) = result else {
+        unreachable!()
+    };
+    let connection = &doc["items"][0];
+    assert!(connection["read_only"] == true && connection["company_ids"] == json!([main]));
+    let recent = connection["activity"].as_array().unwrap();
+    assert_eq!(recent.len(), 20);
+    assert!(
+        recent
+            .iter()
+            .all(|v| v["tool"] == "ping" && v["company"] == main && v["reference"].is_string())
+    );
+    assert!(!doc.to_string().contains(raw));
+    let id = connection["id"].as_i64().unwrap();
+    tx.rollback().await.unwrap();
+    let second = support::add_company(&f.h, "Contoh 2").await;
+    support::set_companies(&f.h, f.uid, &[main, second]).await;
+    assert_eq!(f.send(ping(&f)).await.0.status(), 401);
+    support::set_companies(&f.h, f.uid, &[main]).await;
+    assert_eq!(f.send(ping(&f)).await.0.status(), 200);
+    let mut tx = f
+        .auth
+        .begin_session(
+            login.session().secret(),
+            CredentialOptions::new()
+                .operation_identity(erp_orm::OperationIdentity::generate().unwrap()),
+        )
+        .await
+        .unwrap()
+        .tx;
+    assert!(
+        apikey_manage::revoke_mcp_connection(&mut tx, id)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(f.send(ping(&f)).await.0.status(), 401);
+    assert_eq!(f.send(exchange(&verifier)).await.0.status(), 400);
 }

@@ -1,5 +1,7 @@
 # Report Designer
 
+[ERPForAll](https://erfora.org/) · [Report development](../../docs/development.md#printed-reports-for-native-clients)
+
 Edit an installed print report, design a new browser layout for ERP records, or customise a
 customer receipt. Each company has its own revisions. Changes to installed reports take effect on
 the original **Print** entry. New layouts add a separate choice to the list and form.

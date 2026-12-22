@@ -60,7 +60,7 @@
             <page string="Journal Items" name="journal_items">
               <!-- The lines show with the line model's default list (view_move_line_lines) and open in its form.
                    The items of an invoice or bill follow its product lines: they are edited in the invoice form. -->
-              <field name="line_ids" invisible="state != 'draft'" readonly="move_type != 'entry'"/>
+              <field name="line_ids" context="{'default_currency_id': currency_id}" invisible="state != 'draft'" readonly="move_type != 'entry'"/>
               <field name="posting_line_ids" invisible="state == 'draft'" readonly="1"/>
             </page>
           </notebook>
@@ -143,8 +143,8 @@
         <field name="ledger_dimension_label" readonly="1"/>
         <field name="tax_ids" widget="many2many_tags"/>
         <field name="currency_id" invisible="1"/>
-        <field name="debit"/>
-        <field name="credit"/>
+        <field name="entry_debit"/>
+        <field name="entry_credit"/>
       </list>
     </field>
   </record>
@@ -183,12 +183,13 @@
           </group>
           <group>
             <group>
+              <field name="balance" invisible="1" readonly="1"/>
               <field name="amount_currency" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="currency_id" readonly="parent_state in ('posted', 'cancel')"/>
             </group>
             <group>
-              <field name="debit" readonly="parent_state in ('posted', 'cancel')"/>
-              <field name="credit" readonly="parent_state in ('posted', 'cancel')"/>
+              <field name="entry_debit" readonly="parent_state in ('posted', 'cancel')"/>
+              <field name="entry_credit" readonly="parent_state in ('posted', 'cancel')"/>
             </group>
           </group>
         </sheet>

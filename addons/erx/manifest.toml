@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "ERX"
+summary = "Review assigned work and approvals across apps, schedule and verify quotation follow-ups"
+version = "1.1.0"
+license = "MIT OR Apache-2.0"
+author = "ERPForAll"
+category = "Sales/Sales"
+application = true
+icon = "lucide:workflow"
+depends = ["base", "web", "mail", "sale"]
+exact_only = true
+data = [
+    "security/groups.xml",
+    "security/ir.access.csv",
+    "views/execution.xml",
+]

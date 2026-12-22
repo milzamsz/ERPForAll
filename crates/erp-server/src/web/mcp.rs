@@ -4,6 +4,7 @@ use super::*;
 use serde_json::{Value, json};
 
 mod catalog;
+mod oauth;
 mod prompts;
 
 const VERSION: &str = "2025-11-25";
@@ -140,7 +141,10 @@ impl McpRequest<'_> {
                     "serverInfo": {"name": "ERPForAll", "version": env!("CARGO_PKG_VERSION")}
                 })
             }
-            "ping" => json!({}),
+            "ping" => {
+                self.activity("ping", "ok").await;
+                json!({})
+            }
             "tools/list" => {
                 let cursor = message.params.get("cursor");
                 if cursor.is_some_and(|value| value.as_str().is_none_or(|text| text.len() > 128)) {
@@ -170,7 +174,13 @@ impl McpRequest<'_> {
                 let Some(uri) = message.params["uri"].as_str() else {
                     return rpc_error(&id, -32602, "Missing resource URI.");
                 };
-                match catalog::resource(&self, uri).await {
+                let result = catalog::resource(&self, uri).await;
+                self.activity(
+                    "resources/read",
+                    if result.is_ok() { "ok" } else { "failed" },
+                )
+                .await;
+                match result {
                     Ok(value) => value,
                     Err(e) => return reply_error(&id, &e, true),
                 }
@@ -230,6 +240,45 @@ impl McpRequest<'_> {
         Ok(result)
     }
 
+    // The business call has already settled. A diagnostics failure cannot safely
+    // change its outcome or invite a second write. The authoritative audit is separate.
+    async fn activity(&self, tool: &str, outcome: &str) {
+        if let Err(error) = self.store_activity(tool, outcome).await {
+            tracing::warn!(kind=?error.kind(),"Could not append MCP activity");
+        }
+    }
+
+    async fn store_activity(&self, tool: &str, outcome: &str) -> erp_fields::Result<()> {
+        let scope = self
+            .principal
+            .scope()
+            .ok_or_else(|| erp_fields::Error::programming("MCP scope missing."))?;
+        let key = scope.key().get();
+        let owner = self.principal.subject().get();
+        let reference = self
+            .parts
+            .extensions
+            .get::<erp_rpc::CorrelationId>()
+            .map(|id| id.as_str());
+        let company = self.principal.companies().current().map(|id| id.get());
+        let mut tx = self
+            .auth
+            .orm()
+            .begin_opts(
+                erp_orm::BeginOptions::for_principal(self.principal.clone())
+                    .isolation(erp_orm::Isolation::ReadCommitted),
+            )
+            .await?;
+        tx.execute(r#"UPDATE res_users_apikeys SET mcp_activity=(
+             jsonb_build_array(jsonb_build_object('at',to_char(clock_timestamp() AT TIME ZONE 'utc','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+             'tool',$3::text,'company',$4::bigint,'outcome',$5::text,'reference',$6::text))
+             || coalesce(mcp_activity,'[]'::jsonb)) - 20
+             WHERE id=$1 AND user_id=$2 AND scope='mcp' AND kind='agent'"#,
+             &[&key,&owner,&tool,&company,&outcome,&reference]).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn call(self, id: &Value, params: &Value) -> HttpResult<Response> {
         let Some(name) = params["name"].as_str().filter(|n| n.len() <= 128) else {
             return rpc_error(id, -32602, "Invalid tool name.");
@@ -249,7 +298,10 @@ impl McpRequest<'_> {
                 | "erp_list_reports"
                 | "erp_prepare_report"
         ) {
-            return match self.catalog(name, &arguments).await {
+            let result = self.catalog(name, &arguments).await;
+            self.activity(name, if result.is_ok() { "ok" } else { "failed" })
+                .await;
+            return match result {
                 Ok(value) => success(id, value, None),
                 Err(e) => reply_error(id, &e, false),
             };
@@ -269,7 +321,7 @@ impl McpRequest<'_> {
         let mut call = erp_rpc::RpcCall::json2(
             &invocation.path,
             invocation.body,
-            erp_rpc::Caller::Principal(self.principal),
+            erp_rpc::Caller::Principal(self.principal.clone()),
         );
         call = if invocation.business {
             call.mcp_business()
@@ -286,6 +338,16 @@ impl McpRequest<'_> {
             call = call.idempotency_key(key);
         }
         let reply = self.rpc.call(call).await;
+        // Only use a confirmed tool name. Untrusted arguments, client labels, errors,
+        // and rejected tool names may contain private data.
+        let (tool, outcome) = match (reply.status(), reply.approval_request_id()) {
+            (200, _) => (name, "ok"),
+            (409, Some(_)) => (name, "approval pending"),
+            (401 | 403 | 404, _) => ("tools/call", "unavailable"),
+            (429, _) => ("tools/call", "throttled"),
+            _ => ("tools/call", "failed"),
+        };
+        self.activity(tool, outcome).await;
         let result = match (reply.status(), reply.approval_request_id()) {
             (401 | 403 | 404, _) => {
                 return fault(

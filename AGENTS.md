@@ -8,6 +8,14 @@ ERPForAll is an ERP framework written in Rust: a typed ORM over PostgreSQL, an a
 access rules and data that extend each other), a JSON-2 call layer, an HTTP server and a web client. The core stays
 small; business domains are addons. It is in early development and not ready to run a business yet.
 
+## A note to future contributors and AI agents
+
+ERPForAll grew out of a promise to help AI agents work alongside people. Preserve the same business rules,
+access checks and approval history across the UI and agent calls. Keep calculations in the ERP and make
+results traceable to source records. When a tool, model or protocol changes, test the affected workflow with
+sample data, document compatibility and give existing installations a tested upgrade path. Include a retry
+or interrupted request when testing an operation that changes business records.
+
 ## Repository map
 
 - `crates/`: the framework, one crate per concern. Lower layers never depend on higher ones

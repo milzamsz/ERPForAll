@@ -1769,9 +1769,63 @@ impl FetchStatements {
         ids: &[RealId],
         cacher: &RowCacher,
     ) -> Result<FxHashSet<RecId>> {
+        let spec = tx.registry().model_by_id(cacher.model);
+        let Some((key, value)) = crate::partition::monthly::fetch_key(tx, spec, ids) else {
+            return self.run_query(tx, ids, cacher, &self.sql, None).await;
+        };
+        let sql = format!(
+            "{} AND {}.{} = ${}",
+            self.sql,
+            spec.quoted_table(),
+            erp_sql::quote(key),
+            self.literals.len() + 2,
+        );
+        let hint = match &value {
+            Cell::Date(date) => (date as &(dyn ToSql + Sync), Type::DATE),
+            Cell::DateTime(time) => (time as &(dyn ToSql + Sync), Type::TIMESTAMP),
+            _ => return Err(Error::programming("Invalid monthly time key")),
+        };
+        let mut found = self.run_query(tx, ids, cacher, &sql, Some(hint)).await?;
+        if found.len() < ids.len() {
+            // Never decide visibility or existence from a possibly stale hint.
+            // Keep the exact same record rules on the second pass.
+            let missing: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| !found.contains(&RecId::real(*id)))
+                .collect();
+            found.extend(
+                self.run_query(tx, &missing, cacher, &self.sql, None)
+                    .await?,
+            );
+        }
+        Ok(found)
+    }
+
+    async fn run_query(
+        &self,
+        tx: &mut Transaction,
+        ids: &[RealId],
+        cacher: &RowCacher,
+        sql: &str,
+        hint: Option<(&(dyn ToSql + Sync), Type)>,
+    ) -> Result<FxHashSet<RecId>> {
         let mut fetched = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
         let literals = bind(&self.literals)?;
         let literal_types: Vec<Type> = self.literals.iter().map(param_type).collect();
+        // A single ID plus a time key is a point lookup even when a rule
+        // restricts it to company IDs. Reuse only the plan, binding all IDs
+        // and the current rule values on every execution. Misses still run
+        // the unrestricted-by-date query with its original plan policy.
+        let policy = if hint.is_some()
+            && ids.len() == 1
+            && !tx.intent().is_read()
+            && literal_types.iter().all(|ty| *ty == Type::INT8_ARRAY)
+        {
+            PlanPolicy::Cached
+        } else {
+            self.policy
+        };
         let mut chunk_ids: Vec<i64> = Vec::with_capacity(ids.len().min(self.chunk));
         // the row count of every chunk together is known: the cache grows once
         let mut rows = cacher.sink(ids.len());
@@ -1783,23 +1837,30 @@ impl FetchStatements {
                 .map(|p| p.as_ref() as &(dyn ToSql + Sync))
                 .collect();
             refs.push(&chunk_ids);
+            if let Some((value, _)) = &hint {
+                refs.push(*value);
+            }
             let sink = |cache: &mut Cache, row: &RawRow<'_>| -> Result<()> {
                 fetched.insert(rows.cache_row(cache, row)?);
                 Ok(())
             };
-            match self.policy {
+            match policy {
                 PlanPolicy::Cached => {
-                    tx.query_each_args(&self.sql, Args::Prepared(&refs), sink)
-                        .await?;
+                    tx.query_each_args(sql, Args::Prepared(&refs), sink).await?;
                 }
                 PlanPolicy::PerCall => {
                     let typed: Vec<(&(dyn ToSql + Sync), Type)> = refs
                         .iter()
                         .copied()
-                        .zip(literal_types.iter().cloned().chain([Type::INT8_ARRAY]))
+                        .zip(
+                            literal_types
+                                .iter()
+                                .cloned()
+                                .chain([Type::INT8_ARRAY])
+                                .chain(hint.iter().map(|(_, ty)| ty.clone())),
+                        )
                         .collect();
-                    tx.query_each_args(&self.sql, Args::Typed(&typed), sink)
-                        .await?;
+                    tx.query_each_args(sql, Args::Typed(&typed), sink).await?;
                 }
             }
         }

@@ -5,7 +5,7 @@ import { saveFile } from "./file-save.js";
 import { decodeImpexFields, decodeImportTemplates, impexFormat, type ImpexField, type ImpexFormat } from "./impex-formats.js";
 import { ClientError, type RpcClient } from "./transport.js";
 
-const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+import { importBatch, MAX_IMPORT_BYTES } from "./import-batch.js";
 const UNMAPPED = "!";
 const PREVIEW_COLUMNS = 12;
 const PREVIEW_TEXT_LIMIT = 240;
@@ -404,7 +404,13 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
     }, testing ? "read" : "write");
   }
 
-  handle = options.dialogs.open({ title: "Import records", body, footer, size: "lg", dismiss: () => pending !== "write", onClose: () => { dead = true; } });
+  const batch = importBatch(options, () => {
+    if (!documentPreview || !mapping.some(Boolean) || mapping.includes(undefined)) return undefined;
+    return { header: documentPreview.header, fields: mapping.map(field => field ?? null),
+      separator: separator.value, sheet: format === "xlsx" ? documentPreview.sheet ?? null : null };
+  }, active => { pending = active ? "write" : undefined; sync(); });
+  controls.append(batch.area);
+  handle = options.dialogs.open({ title: "Import records", body, footer, size: "lg", dismiss: () => pending !== "write", onClose: () => { dead = true; batch.dispose(); } });
   handle.dialog.classList.add("impex-import-dialog");
   sync(); void loadFields(); void loadTemplates();
   return handle;

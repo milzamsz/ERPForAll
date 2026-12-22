@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS erp_session (
     context             jsonb       NOT NULL DEFAULT '{}',
     data                jsonb       NOT NULL DEFAULT '{}'
 );
+ALTER TABLE erp_session ADD COLUMN IF NOT EXISTS mcp_grant bytea,
+    ADD COLUMN IF NOT EXISTS mcp_deadline timestamptz,
+    ADD COLUMN IF NOT EXISTS mcp_companies bigint[];
+CREATE UNIQUE INDEX IF NOT EXISTS erp_session_mcp_grant ON erp_session (mcp_grant) WHERE mcp_grant IS NOT NULL;
 CREATE INDEX IF NOT EXISTS erp_session_user ON erp_session (user_id);
 CREATE INDEX IF NOT EXISTS erp_session_expires ON erp_session (expires_at);
 DO $$
@@ -493,7 +497,7 @@ END $$;
 "#) };
 }
 const API_KEY_AFTER_MODELS_DDL: &str = api_key_validation_ddl!(
-    "ALTER TABLE res_users_apikeys ADD COLUMN IF NOT EXISTS digest bytea, ADD COLUMN IF NOT EXISTS intake_policy jsonb, ADD COLUMN IF NOT EXISTS intake_minute timestamptz, ADD COLUMN IF NOT EXISTS intake_count integer;",
+    "ALTER TABLE res_users_apikeys ADD COLUMN IF NOT EXISTS digest bytea, ADD COLUMN IF NOT EXISTS intake_policy jsonb, ADD COLUMN IF NOT EXISTS intake_minute timestamptz, ADD COLUMN IF NOT EXISTS intake_count integer, ADD COLUMN IF NOT EXISTS mcp_companies bigint[], ADD COLUMN IF NOT EXISTS mcp_activity jsonb;",
     "EXECUTE format('ALTER TABLE res_users_apikeys ADD CONSTRAINT %I %s', c.name, c.definition);",
     "EXECUTE format('ALTER TABLE res_users_apikeys DROP CONSTRAINT %I, ADD CONSTRAINT %I %s', c.name, c.name, c.definition);"
 );

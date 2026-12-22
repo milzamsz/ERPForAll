@@ -28,6 +28,8 @@ mod consolidated_sales;
 mod conversation;
 #[path = "ai_config_install/correction_turn.rs"]
 mod correction_turn;
+#[path = "ai_config_install/dashboard_view.rs"]
+mod dashboard_view;
 #[path = "ai_config_install/find_models.rs"]
 mod find_models;
 #[path = "ai_config_install/history_turn.rs"]
@@ -50,6 +52,8 @@ mod quotation_tool;
 mod retail;
 #[path = "ai_config_install/search_records.rs"]
 mod search_records;
+#[path = "ai_config_install/surface.rs"]
+mod surface;
 #[path = "ai_config_install/text_turn.rs"]
 mod text_turn;
 #[path = "ai_config_install/tool_http.rs"]

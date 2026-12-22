@@ -6,7 +6,8 @@ import { wrapPassword } from "./password-editor.js";
 import { fieldShell } from "./field-shell.js";
 import { icon } from "./icons.js";
 import { ClientError } from "./transport.js";
-import { parseNumeric, formatNumeric, percentFromFraction, fractionFromPercent } from "./numeric-values.js";
+import { t } from "./translate.js";
+import { previewFormula, parseNumeric, formatNumeric, percentFromFraction, fractionFromPercent } from "./numeric-values.js";
 import type { FieldControl, FieldControlOptions } from "./fields.js";
 
 /**
@@ -24,7 +25,7 @@ export function safeLink(widget: string, value: string): string | null {
   return ["http:", "https:", "ftp:"].includes(url.protocol) ? href : null;
 }
 /** Scalar adapters never save independently; invalid drafts retain their represented value. */
-export function scalarControl(options: FieldControlOptions): FieldControl {
+export function scalarControl(options: FieldControlOptions, validateAmount?: (amount: number) => void): FieldControl {
   const { field, value, change } = options, config = field.options ?? {}, widget = field.widget ?? field.kind;
   const wrap = (control: HTMLElement) => fieldShell(field, control, options.viewContext);
   const compactRead = options.viewContext === "list" && field.readonly;
@@ -168,7 +169,20 @@ export function scalarControl(options: FieldControlOptions): FieldControl {
   const shell = wrap(input); let represented = input.value;
   const managedPassword = secret && input instanceof HTMLInputElement && options.model !== undefined && passwordModels.has(options.model);
   shell.node.classList.toggle("field-empty", empty);
+  // A formula is a local draft, including on blur. Keep the buttons mounted
+  // between change and click so a tap on Apply cannot be lost.
+  let preview: HTMLElement | undefined, result: string | undefined;
+  const cancel = (): void => {
+    input.value = represented; shell.clear(); shell.node.classList.remove("field-dirty");
+    result = undefined; preview?.remove(); input.focus();
+  };
+  const apply = (): void => {
+    if (result === undefined || input.disabled) return;
+    input.value = result; result = undefined; preview?.remove();
+    validate(true);
+  };
   const validate = (commit: boolean): void => {
+    result = undefined;
     shell.clear(); shell.node.classList.toggle("field-dirty", input.value !== represented);
     try {
       if (!input.checkValidity()) {
@@ -178,7 +192,30 @@ export function scalarControl(options: FieldControlOptions): FieldControl {
         if (managedPassword) input.setCustomValidity("");
         return;
       }
-      if (numeric && input.value === represented) return;
+      if (numeric && input.value === represented) { preview?.remove(); return; }
+      if (numeric && numericLocale && !secret && input.type === "text" && !field.readonly) {
+        const kind = percentage ? "float" : numericKind;
+        const calculated = previewFormula(input.value, kind, numericLocale, config.digits?.[1]);
+        if (calculated !== undefined) {
+          if (percentage) {
+            const fraction = fractionFromPercent(calculated);
+            if (numericKind === "integer" && !Number.isSafeInteger(fraction)) throw new ClientError("validation", "Enter a multiple of 100 for an integer percentage.");
+            if (percentFromFraction(fraction) !== calculated) throw new ClientError("validation", "The percentage would lose precision.");
+          }
+          validateAmount?.(calculated);
+          const shown = formatNumeric(calculated, kind, numericLocale);
+          result = shown;
+          if (!preview) {
+            preview = el("span", undefined, "numeric-preview");
+            preview.append(el("output"), button(t("Apply"), apply, "primary"), button(t("Cancel"), cancel));
+          }
+          preview.querySelector("output")!.textContent = "= " + shown + (percentage && !config.no_symbol ? "%" : "") + " ";
+          if (!preview.parentNode) shell.node.append(preview);
+          input.setCustomValidity(t("Apply or cancel the calculation first."));
+          return;
+        }
+      }
+      preview?.remove();
       if (percentage) {
         // The percent symbol is optional on input; the draft is a float percent, the stored value its fraction.
         const parsed = input.value.replace(/\s*%\s*$/, "");
@@ -193,12 +230,15 @@ export function scalarControl(options: FieldControlOptions): FieldControl {
       const next = numeric ? numericLocale ? parseNumeric(input.value, numericKind, numericLocale) : input.value === "" ? false : Number(input.value) : input.value === "" ? false : input.value;
       if (numeric && next !== false && (typeof next !== "number" || !Number.isFinite(next) || numericKind === "integer" && !Number.isSafeInteger(next))) throw new ClientError("validation", "Enter a valid number.");
       if (commit && !field.readonly) { change(next); represented = input.value; }
-    } catch (error) { if (!(error instanceof ClientError)) throw error; shell.invalid(error.message); }
+    } catch (error) { preview?.remove(); if (!(error instanceof ClientError)) throw error; shell.invalid(error.message); }
   };
   input.addEventListener("input", () => validate(false)); input.addEventListener("change", () => validate(true));
   input.addEventListener("keydown", event => {
     if (!(event instanceof KeyboardEvent)) return;
-    if (event.key === "Escape") { input.value = represented; shell.clear(); shell.node.classList.remove("field-dirty"); }
+    if (result !== undefined && (event.key === "Enter" || event.key === "Escape")) {
+      event.preventDefault(); event.stopPropagation();
+      if (event.key === "Enter") apply(); else cancel();
+    } else if (event.key === "Escape") cancel();
     else if (numeric && (event.key === "Enter" || event.key === "Tab")) { if (event.key === "Enter") event.preventDefault(); validate(true); }
   });
   let reset = (): void => {};

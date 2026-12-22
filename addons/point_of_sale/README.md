@@ -1,5 +1,7 @@
 # Point of Sale
 
+[ERPForAll](https://erfora.org/) · [Retail addons](../README.md#retail-and-customer-service)
+
 Choose **Retail** in [Guided setup](../../docs/install.md#choose-your-starting-applications) or install `point_of_sale` for register operations, Promotion Manager and Membership. Choose **Food & beverage** or add `pos_restaurant` for table service. Configure the register, payment methods and shifts before taking payments.
 
 **Point of Sale → Dashboard** shows active registers in the selected company. Each card shows the shift and cashier visible to the current user, sales and refunds for the business day by currency, and the last closing variance. Select a figure to see its receipts or closing shift. An idle register shows its next scheduled shift or its last closed shift when available.

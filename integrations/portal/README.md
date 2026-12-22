@@ -1,5 +1,7 @@
 # Connect a custom customer portal
 
+[ERPForAll](https://erfora.org/) · [Preview the customer portal](../../docs/showcase/current/customer-portal.jpg)
+
 The [ERPForAll Portal](https://github.com/IndoERP/erpforall-portal) is a separate frontend. Select **Helpdesk** and, for careers, **Recruitment** in [Advanced setup](../../docs/install.md#guided-setup-and-database-manager) to explore the backend. A shared site also needs an [HTTPS deployment](../../docs/deployment.md#https-behind-a-reverse-proxy) and the corresponding portal gateway.
 
 This directory covers the Helpdesk API. Use the [portal integration guide](https://github.com/IndoERP/erpforall-portal/blob/main/docs/integrasi.md) for the frontend and careers gateway. Configure [customer communication](../../docs/helpdesk.md#customer-communication) and [vacancy publication](../../docs/workforce.md#recruitment-and-onboarding) in ERPForAll.

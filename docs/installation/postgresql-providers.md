@@ -66,8 +66,10 @@ When placing PgBouncer in front of PostgreSQL:
 - **Prepared Statement Limit**: `max_prepared_statements` must be **explicitly configured** to at least `1024`
   (to match the ORM connection statement cache limit). The default of `200` introduced in PgBouncer 1.24 is too small
   for active ERP workloads.
-- **Transaction Pooling**: Transaction-level pooling (`pool_mode = transaction`) is fully supported for standard
-  ORM operations, batch updates, and transaction-scoped advisory locks.
+- Use **session pooling** (`pool_mode = session`) for application connections.
+  During a [journal numbering retry](../addon-guide/accounting-numbering.md#concurrency)
+  the same backend must hold the queue position across two transactions. Transaction pooling can leave
+  a session lock on a different backend.
 
 <a id="32-bypassing-transaction-mode-pgbouncer-for-listen"></a>
 ### 3.2 Bypassing Transaction-Mode PgBouncer for `LISTEN`
@@ -83,8 +85,7 @@ When placing PgBouncer in front of PostgreSQL:
   bumps, and realtime bus notifications) must connect:
   1. **Directly** to the PostgreSQL primary instance; or
   2. Through a dedicated **session-mode pool** (`pool_mode = session`).
-- **All other traffic** (regular request transactions, CRUD, background job execution) continues through the standard
-  transaction-mode pool.
+- Requests and background jobs that post documents need the same session affinity.
 
 ---
 

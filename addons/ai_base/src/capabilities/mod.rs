@@ -30,6 +30,10 @@ const BUILTINS: &[(&str, &str)] = &[
     ("find_models", "Find installed readable ERP models."),
     ("search_records", "Search records in the active company."),
     ("aggregate_records", "Group and total readable records."),
+    (
+        "compose_ui",
+        "Compose an interactive dashboard or workflow.",
+    ),
     ("render_canvas", "Render a report or chart."),
     (
         "suggest_screen_action",

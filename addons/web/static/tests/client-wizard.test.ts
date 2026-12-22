@@ -147,6 +147,8 @@ test("client action wizard returns the submit outcome, keeps its page, and resto
     return undefined;
   });
   await session.started;
+  expect(screen.openActivities).toBeTypeOf("function");
+  expect(screen.openApprovals).toBeUndefined();
   const origin = entryUrl().href;
   opener.focus();
   for (const [label, completed] of [["Cancel wizard", false], ["Confirm loan", true]] as const) {

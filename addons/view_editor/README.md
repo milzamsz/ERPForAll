@@ -1,5 +1,7 @@
 # View Editor
 
+[ERPForAll](https://erfora.org/) · [Platform and views](../README.md#platform-and-views)
+
 Customise existing ERPForAll forms, lists and wizards from the app drawer. A publication applies to
 one installed view in one company. The source XML, business records and other companies stay intact.
 

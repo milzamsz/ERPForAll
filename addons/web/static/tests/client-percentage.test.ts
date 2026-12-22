@@ -106,3 +106,17 @@ test("a lone percent symbol is refused with a message", () => {
   type(handle, "%"); expect(handle.change).not.toHaveBeenCalled();
   expect(handle.node.textContent).toContain("Enter a percentage before the % symbol.");
 });
+
+test("formula operates on displayed percentages and Enter applies only once", () => {
+  const editor = control(field("float"), 0.1, german);
+  const input = type(editor, "12,5+2,5");
+  expect(editor.node.querySelector("output")?.textContent).toContain("15%");
+  expect(editor.change).not.toHaveBeenCalled();
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  input.dispatchEvent(new Event("change"));
+  expect(editor.change).toHaveBeenCalledExactlyOnceWith(0.15);
+  const integer = control(field("integer"), 1);
+  expect(type(integer, "100/2").validity.valid).toBe(false);
+  expect(integer.change).not.toHaveBeenCalled();
+  expect(control(field("float", true), 0).node.querySelector("input,button")).toBeNull();
+});

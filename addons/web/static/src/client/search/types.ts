@@ -91,14 +91,15 @@ export interface FavoriteItem {
   isActive: boolean;
   /** The caller's own favorite: the caller may delete it. */
   isOwn: boolean;
-  /** The list order the favorite was saved with; the search panel does not apply it yet. */
+  /** Visible columns in the order the layout was saved. Older favorites contain only search criteria. */
+  columns?: string[];
   sort: string[];
   /** Why the favorite cannot be applied, when it cannot. */
   problem?: string;
 }
 
 /** What to save: the current search under a name. */
-export interface FavoriteDraft { name: string; domain: unknown[]; groupBy: string[]; isDefault: boolean; isShared: boolean }
+export interface FavoriteDraft { columns?: string[]; sort?: string; name: string; domain: unknown[]; groupBy: string[]; isDefault: boolean; isShared: boolean }
 
 /** Where an owner keeps the favorites of its list (`ir.filters` for the action). */
 export interface FavoriteStore {
@@ -108,6 +109,7 @@ export interface FavoriteStore {
 }
 
 export interface SearchModelOptions {
+  layout?: () => { columns: string[]; sort: string };
   /** Additional server-admitted filters, supplied before URL restoration. */
   filters?: readonly FilterItem[];
   model: string;

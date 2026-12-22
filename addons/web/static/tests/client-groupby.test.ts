@@ -1017,3 +1017,49 @@ test("the current search is saved as a favorite through create_or_replace", asyn
     .toEqual(["By priority", "test.note", 20, [], ["priority"], true, false]);
   await vi.waitFor(() => expect(root.querySelector(".erp-facet-favorite .erp-facet-values")?.textContent).toBe("By priority"));
 });
+
+test("header search ignores a superseded page and passes its filter to the server for complete group counts", async () => {
+  const gate = deferred();
+  const { root, of, groupByPriority, heads } = await startNotes(async call => {
+    if (call.method === "web_search_read" && JSON.stringify(call.body["domain"]).includes("old")) {
+      await gate.promise;
+      return { length: 1, records: [everyRecord[0]] };
+    }
+    if (call.method === "web_search_read" && JSON.stringify(call.body["domain"]).includes("new")) {
+      return { length: 95, records: [{ id: 1001, name: "new", priority: "high" }] };
+    }
+    if (call.method === "web_read_group") return {
+      groups: [{ priority: "high", __count: 95, __extra_domain: [["priority", "=", "high"]] }], length: 1
+    };
+    return undefined;
+  });
+  const filter = (value: string) => {
+    root.querySelector<HTMLButtonElement>("[aria-label='Filter Name']")!.click();
+    const form = document.querySelector<HTMLFormElement>("form.list-input-panel")!;
+    form.querySelector("input")!.value = value;
+    form.requestSubmit();
+  };
+  filter("old");
+  await vi.waitFor(() => expect(of("web_search_read")).toHaveLength(2));
+  root.querySelector<HTMLButtonElement>(".chip-remove-btn")!.click();
+  await vi.waitFor(() => expect(of("web_search_read")).toHaveLength(3));
+  filter("new");
+  await vi.waitFor(() => expect(root.querySelector("tr[data-id='1001']")).not.toBeNull());
+  gate.resolve();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(root.querySelector("tr[data-id='1001']")).not.toBeNull();
+  await groupByPriority();
+  expect(of("web_read_group").at(-1)!.body).toMatchObject({ domain: [["name", "ilike", "new"]], aggregates: ["__count"], offset: 0, limit: 40 });
+  expect(heads()[0]!.getAttribute("aria-label")).toBe("High, 95 records");
+});
+
+test("a saved layout restores a permitted column order and sort, and removing it resets the list", async () => {
+  const { root, of } = await startNotes(call => call.method === "erp_get_favorites" ?
+    [favoriteRow(6, "Daily", { columns: ["missing", "name"], sort: ["name desc"], is_default: true })] : undefined);
+  const names = () => [...root.querySelectorAll(".sort-label")].map(node => node.textContent);
+  expect(names()).toEqual(["Name"]);
+  expect(of("web_search_read").at(-1)!.body["order"]).toBe("name desc");
+  root.querySelector<HTMLButtonElement>(".erp-facet-favorite .chip-remove-btn")!.click();
+  await vi.waitFor(() => expect(names()).toEqual(["Name", "Priority"]));
+  expect(of("web_search_read").at(-1)!.body["order"]).toBe("id asc");
+});

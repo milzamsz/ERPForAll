@@ -96,6 +96,12 @@ pub fn coverage(addon: &str) -> Coverage {
             "Prepare a test list with one opted-in recipient and one blocked address.",
             "Review the campaign audience and verify the blocked address is excluded before delivery.",
         ),
+        "survey" => (
+            "Survey responses",
+            "survey.survey",
+            "Create a test survey with a required question and choose one response per invitation.",
+            "Submit one response, reopen the same link and verify that the survey still has exactly one response.",
+        ),
         "crm" => (
             "CRM pipeline",
             "crm.pipeline",
@@ -107,6 +113,18 @@ pub fn coverage(addon: &str) -> Coverage {
             "sale.order",
             "Define quotation terms, pricing and the sales confirmation process.",
             "Confirm a test quotation and reconcile its customer, tax, order lines and total.",
+        ),
+        "sale_approvals" => (
+            "Quotation approvals",
+            "sale.order",
+            "Publish a quotation confirmation workflow with a discount threshold and an independent reviewer.",
+            "Confirm a quotation at the threshold and verify that the order waits for the reviewer's approval.",
+        ),
+        "erx" => (
+            "Quotation follow-ups",
+            "sale.order",
+            "Assign a sent quotation expiring today to a salesperson with access to the ERX follow-up queue.",
+            "Schedule a follow-up, refresh the queue and match the single activity to its receipt in the follow-up log.",
         ),
         "sale_management" => (
             "Sales operations",
@@ -125,6 +143,18 @@ pub fn coverage(addon: &str) -> Coverage {
             "purchase.order",
             "Set up vendors, purchase units, vendor prices and purchase approval rules.",
             "Confirm a test vendor quotation and verify the agreed prices, quantities and vendor.",
+        ),
+        "purchase_approvals" => (
+            "Purchase order approvals",
+            "purchase.order",
+            "Publish a purchase order confirmation workflow with separate purchasing and finance reviewers.",
+            "Submit a test order and verify that the inbox and order history show the same two decisions in sequence.",
+        ),
+        "purchase_hr" => (
+            "Requesting departments",
+            "purchase.request",
+            "Link a requester to one active employee and department in the purchasing company.",
+            "Submit a test request, transfer the employee and verify that the request retains its original department.",
         ),
         "stock" => (
             "Warehouses and inventory",
@@ -149,6 +179,18 @@ pub fn coverage(addon: &str) -> Coverage {
             "account.journal",
             "Review the chart of accounts, journals, taxes, payment terms and opening balances.",
             "Post a test invoice, register its payment and reconcile the receivable with the general ledger.",
+        ),
+        "account_approvals" => (
+            "Journal posting approvals",
+            "account.move",
+            "Publish a posting workflow for a test journal with an independent reviewer and manual posting.",
+            "Request posting and verify the entry stays in draft until approval. Post it and match the decision to the entry.",
+        ),
+        "account_dividend" => (
+            "Shareholder registers and dividends",
+            "account.share.register",
+            "Confirm a register with shares totalling 100% and prepare a dividend resolution for its effective date.",
+            "Calculate a test distribution and verify that direct holders' net amounts plus withholding equal the declared dividend.",
         ),
         "account_reporting" => (
             "Financial reporting",
@@ -594,6 +636,8 @@ pub fn coverage(addon: &str) -> Coverage {
             "Agree which confirmed sales and purchase orders are restored at cutover and import their invoices and receipts first.",
             "Restore a test historical order and reconcile its import receipt, confirmed state and original invoice link to the source.",
         ),
+        // Monthly reporting projections have no independent business records or setup view.
+        "account_htap" => return Coverage::Platform,
         // Shared design tools and additional view types have no independent business workflow.
         "web" | "web_gantt" | "web_grid" | "theme_office_blue" | "report_fonts" | "ai_base"
         | "account_map" | "crm_grid" | "mass_mailing_grid" | "report_designer" | "view_editor" => {

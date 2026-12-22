@@ -58,6 +58,65 @@ pub(crate) async fn maintain(orm: &Orm, owner: &Pool) -> Result<PartitionReport>
                 Error::db("invalid generic partition upkeep clock").with_source(error)
             })?
     };
+    // Create future transaction partitions outside the posting path. Keep
+    // document history indefinitely and serialize competing server nodes.
+    let tables: Vec<_> = erp_orm::MONTHLY_TABLES
+        .iter()
+        .filter_map(|decl| orm.registry().model(decl.model))
+        .map(|spec| spec.table.as_str())
+        .collect();
+    if !tables.is_empty() {
+        let mut client = owner.get().await.map_err(|error| {
+            Error::db("cannot acquire monthly partition owner connection").with_source(error)
+        })?;
+        let tx = client.transaction().await.map_err(|error| {
+            Error::db("cannot start monthly partition maintenance").with_source(error)
+        })?;
+        tx.batch_execute("SET LOCAL lock_timeout = '3s'")
+            .await
+            .map_err(|error| {
+                Error::db("cannot bound monthly partition maintenance locks").with_source(error)
+            })?;
+        let lock = tx
+            .query_one("SELECT pg_try_advisory_xact_lock(70438255,1)", &[])
+            .await
+            .map_err(|error| Error::db("monthly partition lock failed").with_source(error))?;
+        if lock.get::<_, bool>(0) {
+            // The private schema need not exist. Resolve the function only
+            // after finding a monthly parent explicitly migrated by the owner.
+            let parents = tx
+                .query(
+                    "SELECT relname::text FROM pg_class WHERE relnamespace='public'::regnamespace
+                     AND relkind='p' AND relname::text=ANY($1::text[]) ORDER BY relname",
+                    &[&tables],
+                )
+                .await
+                .map_err(|error| Error::db("monthly partition lookup failed").with_source(error))?;
+            for parent in parents {
+                let table: String = parent.get(0);
+                let row = tx
+                    .query_one(
+                        "SELECT erp_keys.prepare_months($1, current_date,
+                            (current_date + interval '12 months')::date, false)",
+                        &[&table],
+                    )
+                    .await
+                    .map_err(|error| {
+                        Error::db("monthly partition maintenance failed").with_source(error)
+                    })?;
+                for month in row.get::<_, Vec<String>>(0) {
+                    tracing::warn!(
+                        table,
+                        month,
+                        "pending transactions require offline partition promotion"
+                    );
+                }
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|error| Error::db("monthly partition commit failed").with_source(error))?;
+    }
     let report = orm.maintain_partitions(owner, now).await?;
     for entry in report.entries() {
         match entry.action() {

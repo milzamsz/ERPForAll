@@ -42,11 +42,11 @@ const sampleMenus = {
   ],
 };
 
-function setupOrderFetch(initialConfig: string | null = null, savedCalls?: any[]): void {
+function setupOrderFetch(initialConfig: string | null = null, savedCalls?: any[], menus: unknown = sampleMenus): void {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("erp_load_web_menus")) {
-      return new Response(JSON.stringify(sampleMenus), { headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify(menus), { headers: { "Content-Type": "application/json" } });
     }
     if (url.includes("get_res_users_settings")) {
       return new Response(JSON.stringify({
@@ -61,6 +61,28 @@ function setupOrderFetch(initialConfig: string | null = null, savedCalls?: any[]
     return new Response("[]", { headers: { "Content-Type": "application/json" } });
   }));
 }
+
+test("ERX and Surveys are discoverable under their application categories", async () => {
+  history.replaceState(null, "", "/erp");
+  const root = createHost();
+  setupOrderFetch(null, undefined, { ...sampleMenus, roots: [1, 2], nodes: [
+    { ...sampleMenus.nodes[0], module: "erx", label: "ERX" },
+    { ...sampleMenus.nodes[1], module: "survey", label: "Surveys" },
+  ] });
+  const app = new HumanApp(root, baseBootstrap);
+  try {
+    await app.start();
+    for (const [category, id] of [["sales", "1"], ["productivity", "2"]]) {
+      root.querySelector<HTMLButtonElement>(`.home-category-pill[data-category="${category}"]`)!.click();
+      const visible = [...root.querySelectorAll<HTMLElement>(".home-grid .app-tile")].filter(t => t.style.display !== "none");
+      expect(visible.map(t => t.dataset["menuId"])).toEqual([id]);
+    }
+  } finally {
+    app.dispose();
+    root.remove();
+    vi.unstubAllGlobals();
+  }
+});
 
 test("initial home menu ordering restores custom homemenu_config from res.users.settings", async () => {
   history.replaceState(null, "", "/erp");

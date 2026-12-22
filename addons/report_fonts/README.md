@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Report font assets
 
+[ERPForAll](https://erfora.org/) · [Report development](../../docs/development.md#printed-reports-for-native-clients)
+
 See the [addon catalog](../README.md#accounting-and-reporting) for the reporting modules and the [optional CJK font package](../../optional-assets/report_fonts_cjk/README.md) for Chinese, Japanese and Korean fonts.
 
 This data-only addon packages Noto and Amiri font files for an embedding report renderer. It declares no models or database records. Its empty data list does not install a font registry: the embedding caller loads the manifest and admitted bytes explicitly.

@@ -26,7 +26,7 @@
   </record>
   <record id="view_purchase_request_list" model="ir.ui.view">
     <field name="name">purchase.request.list</field><field name="model">purchase.request</field>
-    <field name="arch" type="xml"><list><field name="name"/><field name="date"/><field name="requested_by"/><field name="procurement_type"/><field name="vendor_id"/><field name="company_id"/><field name="state" widget="badge"/></list></field>
+    <field name="arch" type="xml"><list><field name="name"/><field name="date"/><field name="requested_by"/><field name="procurement_type"/><field name="company_id"/><field name="state" widget="badge"/></list></field>
   </record>
   <record id="view_purchase_request_form" model="ir.ui.view">
     <field name="name">purchase.request.form</field><field name="model">purchase.request</field>
@@ -46,7 +46,9 @@
       </div>
       <div class="oe_title"><h1><field name="name" readonly="1"/></h1></div>
       <group><group><field name="requested_by" readonly="1"/><field name="procurement_type" readonly="state != 'draft'"/>
-      <field name="date" readonly="state != 'draft'"/><field name="vendor_id" readonly="state not in ('draft','approved')"/></group>
+      <field name="date" readonly="state != 'draft'"/>
+      <!-- Installed purchase_approvals views anchor has_review here. Vendor selection belongs to the RFQ wizard. -->
+      <field name="vendor_id" invisible="1" readonly="1"/></group>
       <group><field name="id" invisible="1"/><field name="company_id" readonly="id"/><field name="currency_id" readonly="1"/></group></group>
       <group string="Requested Items"><field name="line_ids" nolabel="1" readonly="state != 'draft'"/></group>
       <group><field name="purpose" readonly="state != 'draft'"/></group>
@@ -69,7 +71,7 @@
   <record id="view_purchase_request_rfq_form" model="ir.ui.view">
     <field name="name">purchase.request.rfq.form</field><field name="model">purchase.request.rfq</field>
     <field name="arch" type="xml"><form string="Create RFQs">
-      <group><field name="request_id" readonly="1"/></group>
+      <group><field name="request_id" readonly="1"/><field name="vendor_id" help="Use this vendor for all selected items. Leave empty to use the vendor on each line."/></group>
       <field name="line_ids" nolabel="1"/>
       <footer>
         <button name="action_confirm" type="object" string="Create or Update RFQs" class="btn-primary" data-hotkey="q"/>
@@ -82,7 +84,7 @@
     <field name="model">purchase.request</field>
     <field name="arch" type="xml">
       <pivot string="Purchase Requests" display_quantity="1">
-        <field name="vendor_id" type="row"/>
+        <field name="procurement_type" type="row"/>
         <field name="state" type="col"/>
       </pivot>
     </field>

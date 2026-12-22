@@ -1,5 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
-import { assertEditorValue, editorLocaleFor, formatEditorValue, parseEditorValue, parseTimeValue, partsFromValue, timeSuggestions, valueFromParts, type DateKind, type DateParts, type EditorLocale, type EditorValue, type ParseResult } from "./datetime-values.js";
+import { assertEditorValue, editorLocaleFor, formatEditorValue, localToday, parseEditorValue, parseTimeValue, partsFromValue, timeSuggestions, valueFromParts, type DateKind, type DateParts, type EditorLocale, type EditorValue, type ParseResult } from "./datetime-values.js";
 import { button, el } from "./dom.js";
 import { icon } from "./icons.js";
 import { PopoverService, type PopoverHandle, type PopoverCloseReason } from "./popover.js";
@@ -32,15 +32,6 @@ function calendarDate(year: number, month: number, day: number): Date {
 function isoDate(value: Date): string { return `${String(value.getUTCFullYear()).padStart(4, "0")}-${String(value.getUTCMonth() + 1).padStart(2, "0")}-${String(value.getUTCDate()).padStart(2, "0")}`; }
 function dateFromIso(value: string): Date { return calendarDate(Number(value.slice(0, 4)), Number(value.slice(5, 7)), Number(value.slice(8, 10))); }
 function calendarParts(value: Date): Pick<DateParts, "year" | "month" | "day"> { return { year: value.getUTCFullYear(), month: value.getUTCMonth() + 1, day: value.getUTCDate() }; }
-function localToday(locale: EditorLocale): DateParts {
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: locale.tz, year: "numeric", month: "2-digit", day: "2-digit", numberingSystem: "latn" }).formatToParts(new Date());
-  const number = (kind: "year" | "month" | "day"): number => {
-    const value = parts.find(part => part.type === kind)?.value;
-    if (value === undefined || !/^\d+$/.test(value)) throw new ClientError("server", "The current date could not be formatted in the configured timezone.");
-    return Number(value);
-  };
-  return { year: number("year"), month: number("month"), day: number("day"), hour: 0, minute: 0, second: 0 };
-}
 function canonicalTime(parts: DateParts): string { return [parts.hour, parts.minute, parts.second].map(value => String(value).padStart(2, "0")).join(":"); }
 
 /** Calendar/date-time editor, scoped to the caller and shared popover service. */

@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Optional report fonts: Chinese, Japanese and Korean
 
+[ERPForAll](https://erfora.org/) · [Bundled fonts](../../addons/report_fonts/README.md) · [Native report development](../../docs/development.md#printed-reports-for-native-clients)
+
 This directory is an optional font package for the native report renderer. It holds four families:
 
 | Family | Font file | Bytes | Original upstream filename |

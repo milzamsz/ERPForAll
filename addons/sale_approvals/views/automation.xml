@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="followup_list" model="ir.ui.view">
+    <field name="name">sale.quotation.automation.list</field>
+    <field name="model">sale.quotation.automation</field>
+    <field name="arch" type="xml">
+      <list delete="0">
+        <field name="id" string="Revision"/><field name="name"/><field name="company_id"/>
+        <field name="create_uid" string="Author"/><field name="reviewer_id"/>
+        <field name="executor_id"/><field name="state"/>
+      </list>
+    </field>
+  </record>
+  <record id="followup_form" model="ir.ui.view">
+    <field name="name">sale.quotation.automation.form</field>
+    <field name="model">sale.quotation.automation</field>
+    <field name="arch" type="xml">
+      <form delete="0" record_mode="record">
+        <header>
+          <button type="object" name="action_submit" string="Submit for Review" class="btn-primary" invisible="state != 'draft'"/>
+          <button type="object" name="action_approve" string="Approve Revision" class="btn-primary" invisible="state != 'pending'"/>
+          <button type="object" name="action_approval_history" string="Approval History" invisible="state == 'draft'"/>
+          <button type="object" name="action_revoke" string="Revoke" invisible="state not in ('pending', 'approved')" confirm="Stop this revision and prevent queued runs from scheduling activities?"/>
+          <field name="state" widget="statusbar"/>
+        </header>
+        <sheet>
+          <group string="Quotation follow-up">
+            <field name="id" string="Revision" readonly="1"/>
+            <field name="name" readonly="state != 'draft'"/>
+            <field name="create_uid" string="Author" readonly="1"/>
+            <field name="reviewer_id" readonly="state != 'draft'"/>
+            <field name="executor_id" readonly="state != 'draft'"/>
+            <field name="company_id" string="Only allowed company" readonly="state != 'draft'"/>
+          </group>
+          <group string="Sent quotations (sale.order) · Schedule one activity (mail.activity) per quotation for the execution account">
+            <field name="code" widget="code" options="{'mode': 'lua'}" readonly="state != 'draft'"/>
+          </group>
+          <group string="Run history">
+            <field name="run_ids" readonly="1">
+              <list create="0" edit="0" delete="0">
+                <field name="create_date"/><field name="started_by" string="Initiator ID"/>
+                <field name="action_number" string="Action ID"/><field name="company_id"/>
+                <field name="quotation"/><field name="outcome"/><field name="correlation"/>
+              </list>
+            </field>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="followup_window" model="ir.actions.act_window">
+    <field name="name">Quotation Follow-ups</field>
+    <field name="res_model">sale.quotation.automation</field>
+    <field name="view_mode">list,form</field>
+    <field name="group_ids" eval="[(4, ref('sales_team.group_sale_manager'), 0)]"/>
+  </record>
+  <menuitem id="followup_menu" name="Quotation Follow-ups" parent="sale.menu_sale_config"
+            action="followup_window" groups="sales_team.group_sale_manager" sequence="16"/>
+  <record id="followup_action" model="ir.ui.view">
+    <field name="name">ir.actions.server.followup</field>
+    <field name="model">ir.actions.server</field>
+    <field name="inherit_id" ref="base.technical_act_server_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//field[@name='code']" position="after">
+        <field name="followup_revision_id" domain="[('state','=','approved')]" invisible="state != 'sale_followup'" required="state == 'sale_followup'"/>
+      </xpath>
+    </field>
+  </record>
+  <record id="followup_cron" model="ir.ui.view">
+    <field name="name">ir.cron.followup</field>
+    <field name="model">ir.cron</field>
+    <field name="inherit_id" ref="base.technical_cron_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//field[@name='code']" position="attributes">
+        <attribute name="invisible">state == 'sale_followup'</attribute>
+      </xpath>
+      <xpath expr="//field[@name='code']" position="after">
+        <field name="followup_revision_id" domain="[('state','=','approved')]" invisible="state != 'sale_followup'" required="state == 'sale_followup'"/>
+      </xpath>
+    </field>
+  </record>
+</erp>

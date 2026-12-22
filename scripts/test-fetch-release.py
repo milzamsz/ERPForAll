@@ -55,9 +55,9 @@ class PlatformTest(unittest.TestCase):
                 fetch.platform, "system", return_value=system
             ), patch.object(fetch.platform, "machine", return_value=machine):
                 for arch in set(targets.values()):
-                    name = f"erpforall-1.1.0-{arch}.tar.gz"
+                    name = f"erpforall-1.2.1-{arch}.tar.gz"
                     self.assertEqual(bool(fetch.native_asset(name)), arch == target)
-                self.assertFalse(fetch.native_asset("erpforall-1.1.0-linux-amd64.docker.tar.gz"))
+                self.assertFalse(fetch.native_asset("erpforall-1.2.1-linux-amd64.docker.tar.gz"))
         with patch.object(fetch.platform, "machine", return_value="i686"):
             with self.assertRaises(ValueError):
                 fetch.native_platform()

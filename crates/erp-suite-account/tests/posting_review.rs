@@ -387,6 +387,10 @@ async fn run() {
     let draft = moves.browse([partial]).unwrap();
     submit(&mut tx, &draft).await.unwrap();
     assert_eq!(request(&mut tx, partial).await.2, 1);
+    let second = reverse(&mut tx, source, "refund").await.unwrap();
+    submit(&mut tx, &moves.browse([second]).unwrap())
+        .await
+        .unwrap();
     let full = reverse(&mut tx, source, "cancel").await.unwrap();
     assert!(reverse(&mut tx, source, "cancel").await.is_err());
     assert_eq!(request(&mut tx, full).await.1, "pending");
@@ -401,6 +405,7 @@ async fn run() {
     );
     tx.commit().await.unwrap();
     decide(&orm, b.manager, partial, true).await;
+    decide(&orm, b.manager, second, true).await;
     decide(&orm, b.manager, full, true).await;
 
     let mut tx = begin(&orm, b.accountant).await;
@@ -431,6 +436,13 @@ async fn run() {
         text("posted")
     );
     assert!(submit(&mut tx, &full_doc).await.is_err());
+    // Approval of a competing draft cannot reserve the original balance.
+    let stale = moves.browse([second]).unwrap();
+    let before = request(&mut tx, second).await;
+    let error = submit(&mut tx, &stale).await.unwrap_err();
+    assert!(error.message().contains("credit"), "{error:?}");
+    assert_eq!(request(&mut tx, second).await, before);
+    assert_eq!(stale.cell(&mut tx, "state").await.unwrap(), text("draft"));
     let rows = tx
         .query(
             "SELECT count(*) FROM account_move_line WHERE move_id=ANY($1)

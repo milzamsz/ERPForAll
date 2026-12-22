@@ -74,14 +74,34 @@ fn original_time_in_hours_restores_days_once_without_creating_billable_work() {
             .unwrap()
             .browse([template_id])
             .unwrap();
-        template
+        // The service uses hours as its base unit but is sold in days. Enable additional units
+        // and list Days on the template before creating the historical order.
+        let internal = xid(&mut tx, "base", "group_user").await;
+        let multiple = xid(&mut tx, "uom", "group_uom").await;
+        tx.env()
+            .records("res.groups")
+            .unwrap()
+            .browse([internal])
+            .unwrap()
             .write(
                 &mut tx,
-                RawVals::new().set_cell("invoice_policy", Cell::Str("order".into())),
+                RawVals::new().set_commands(
+                    "implied_ids",
+                    [Command::link(RecId::from_real(multiple).unwrap())],
+                ),
             )
             .await
             .unwrap();
         let day = xid(&mut tx, "uom", "product_uom_day").await;
+        template
+            .write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("invoice_policy", Cell::Str("order".into()))
+                    .set_commands("uom_ids", [Command::link(RecId::from_real(day).unwrap())]),
+            )
+            .await
+            .unwrap();
         let product = tx
             .query(
                 "SELECT id FROM product_product WHERE product_tmpl_id=$1 ORDER BY id LIMIT 1",

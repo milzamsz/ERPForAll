@@ -101,7 +101,7 @@ From a checkout, run the following command. For an installation without a checko
 scripts/install.sh --binary
 ```
 
-The downloader verifies the native archive against the published SHA-256 checksum before installing it under `~/.erpforall/binary/release/`. The application, addons and web assets stay together. A subsequent run reuses the installed release. To pin the first install, pass `--tag` with a public release tag such as `v1.1.0`. For an existing installation, follow the [upgrade procedure](deployment.md#upgrades) before changing application versions.
+The downloader verifies the native archive against the published SHA-256 checksum before installing it under `~/.erpforall/binary/release/`. The application, addons and web assets stay together. A subsequent run reuses the installed release. To pin the first install, pass `--tag` with a public release tag such as `v1.2.1`. For an existing installation, follow the [upgrade procedure](deployment.md#upgrades) before changing application versions.
 
 | Common option | Example |
 | --- | --- |

@@ -73,6 +73,7 @@ pub mod report_job;
 pub mod report_paperformat;
 pub mod report_print;
 mod report_settings;
+pub mod report_storage;
 pub mod res_company;
 pub mod res_country;
 pub mod res_currency;

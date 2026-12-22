@@ -1,6 +1,8 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { csvCell } from "./csv.js";
-import { icon } from "@erpforall/client";
+import { clientLanguage, icon } from "@erpforall/client";
+import { numberFormatter, compareNumeric } from "./numeric.js";
+import { translator } from "../surface-i18n.js";
 
 export type ColumnItem =
   | string
@@ -14,7 +16,9 @@ export type ColumnItem =
     };
 
 export type TableSpec = {
+  formats?: unknown;
   allowExport?: boolean;
+  lang?: string;
   title?: string;
   columns?: ColumnItem[];
   rows?: unknown[];
@@ -27,6 +31,7 @@ interface NormalizedColumn {
 }
 
 export function renderRichTable(spec: TableSpec): HTMLElement {
+  const t = translator(spec.lang);
   const container = document.createElement("div");
   container.className = "canvas-table-container";
 
@@ -60,7 +65,7 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
             obj["header"] ??
             obj["name"] ??
             obj["key"] ??
-            `Col ${idx + 1}`
+            t("Col {index}", {index:idx + 1})
         );
         return { key, label };
       }
@@ -77,14 +82,22 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
   }
 
   if (!normalizedCols.length) {
-    container.textContent = rawInputRows.length ? "Tidak ada kolom yang didefinisikan." : "Tidak ada data untuk ditampilkan.";
+    container.textContent = rawInputRows.length ? t("No columns defined.") : t("No data to display.");
     return container;
   }
 
-  // Convert every row into a guaranteed (string | number | boolean | null)[]
+  // Use relation labels for sorting, filtering and export. Keep numeric values unformatted.
+  function scalar(cell: unknown) {
+    if (Array.isArray(cell) && cell.length === 2) {
+      if (cell[1] === false) return null;
+      if (typeof cell[1] === "string") return cell[1];
+    }
+    if (cell == null || typeof cell === "number" || typeof cell === "boolean") return cell ?? null;
+    return String(cell);
+  }
   const rawRows: (string | number | boolean | null)[][] = rawInputRows.map(row => {
     if (Array.isArray(row)) {
-      return row.map(cell => (cell === undefined ? null : (cell as any)));
+      return row.map(scalar);
     }
     if (typeof row === "object" && row !== null) {
       const rec = row as Record<string, unknown>;
@@ -100,18 +113,30 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
           rec[lLow] ??
           rec[k.replace(/ /g, "_").toLowerCase()] ??
           rec[l.replace(/ /g, "_").toLowerCase()];
-        return val === undefined ? null : (val as any);
+        return scalar(val);
       });
     }
-    return [row as any];
+    return [scalar(row)];
   });
 
+  const formats = spec.formats && typeof spec.formats === "object" ? spec.formats as Record<string, unknown> : {};
+  const format = numberFormatter(spec.lang ?? clientLanguage());
+  const columns = normalizedCols.map(({key}) => {
+    const hint = Object.hasOwn(formats, key) ? formats[key] : undefined;
+    const currency = hint && typeof hint === "object" && "currency_field" in hint ? hint.currency_field : undefined;
+    return {hint, currency: currency ? normalizedCols.findIndex(col => col.key === currency) : -1};
+  });
   const numericColumns = normalizedCols.map((_, index) => {
+    if (columns[index]?.hint) return true;
     const values = rawRows.map(row => row[index]).filter(value => value != null && value !== "");
     return values.length > 0 && values.every(value => typeof value === "number" ||
       (typeof value === "string" && /^[-+]?\d[\d.,]*$/.test(value)));
   });
 
+  // Keep the scale fixed when the reader searches or sorts the report.
+  const countColumn = normalizedCols.findIndex(col => col.key === "id:count");
+  const maximum = countColumn < 0 || rawRows.length < 2 ? 0 :
+    rawRows.reduce((peak, row) => Math.max(peak, Number(row[countColumn])), 0);
   let sortColIndex = -1;
   let sortAsc = true;
   let filterText = "";
@@ -123,18 +148,17 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
 
   const searchBox = document.createElement("input");
   searchBox.type = "search";
-  searchBox.placeholder = "Cari di tabel…";
-  searchBox.setAttribute("aria-label", "Cari di tabel");
+  searchBox.placeholder = t("Search this table…");
+  searchBox.setAttribute("aria-label", t("Search this table"));
   searchBox.className = "canvas-table-search";
 
   const exportBtn = document.createElement("button");
   exportBtn.type = "button";
   exportBtn.className = "erp-button erp-button-secondary canvas-table-export";
-  exportBtn.textContent = "Ekspor CSV";
+  exportBtn.textContent = t("Export CSV");
 
   const countBadge = document.createElement("span");
   countBadge.className = "canvas-table-count";
-  countBadge.textContent = `${displayRows.length} baris`;
 
   toolbar.append(searchBox);
   if (spec.allowExport !== false) toolbar.append(exportBtn);
@@ -187,13 +211,20 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
   });
 
   const tbody = table.createTBody();
+  function displayCell(row: unknown[], index: number) {
+    const value = row[index], col = columns[index];
+    if (value == null) return "—";
+    if (normalizedCols[index]?.key === "id") return String(value);
+    if (col?.hint || typeof value === "number") return format(value, col?.hint, row[col?.currency ?? -1]);
+    return String(value);
+  }
 
   function updateDisplayRows() {
     let rows = [...rawRows];
     if (filterText.trim()) {
       const q = filterText.toLowerCase();
       rows = rows.filter(r =>
-        Array.isArray(r) && r.some(cell => cell !== null && String(cell).toLowerCase().includes(q))
+        r.some((cell, i) => cell !== null && (String(cell).toLowerCase().includes(q) || displayCell(r, i).toLowerCase().includes(q)))
       );
     }
     if (sortColIndex >= 0) {
@@ -203,6 +234,10 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
         if (valA === valB) return 0;
         if (valA === null || valA === undefined) return 1;
         if (valB === null || valB === undefined) return -1;
+        if (columns[sortColIndex]?.hint) {
+          const order = compareNumeric(valA, valB);
+          if (order !== undefined) return sortAsc ? order : -order;
+        }
         if (typeof valA === "number" && typeof valB === "number") {
           return sortAsc ? valA - valB : valB - valA;
         }
@@ -212,7 +247,8 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
       });
     }
     displayRows = rows;
-    countBadge.textContent = `${displayRows.length} baris`;
+    const count = displayRows.length;
+    countBadge.textContent = count === 1 ? t("{count} row", {count}) : t("{count} rows", {count});
   }
 
   function renderRows() {
@@ -238,7 +274,7 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
       const emptyTd = emptyTr.insertCell();
       emptyTd.colSpan = normalizedCols.length;
       emptyTd.className = "canvas-td-empty";
-      emptyTd.textContent = "Tidak ada baris yang sesuai pencarian.";
+      emptyTd.textContent = t("No rows match your search.");
       return;
     }
 
@@ -248,14 +284,16 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
       cells.forEach((val, index) => {
         const td = tr.insertCell();
         td.classList.toggle("list-number", numericColumns[index] === true);
-        if (val === null || val === undefined) {
-          td.textContent = "—";
+        if (index === countColumn && maximum > 0 && Number.isSafeInteger(Number(val)) && val != null && Number(val) >= 0) {
+          td.classList.add("ai-count");
+          td.classList.toggle("is-peak", Number(val) === maximum);
+          td.style.setProperty("--count-width", 100 * (Number(val) / maximum) + "%");
+        }
+        td.textContent = displayCell(cells, index);
+        if (val === null || val === undefined || (val === false && columns[index]?.hint)) {
           td.classList.add("cell-null");
-        } else if (typeof val === "number") {
-          td.textContent = new Intl.NumberFormat("id-ID").format(val);
+        } else if (typeof val === "number" || columns[index]?.hint) {
           td.classList.add("cell-numeric");
-        } else {
-          td.textContent = String(val);
         }
       });
     });
@@ -267,7 +305,7 @@ export function renderRichTable(spec: TableSpec): HTMLElement {
   });
 
   exportBtn.addEventListener("click", () => {
-    const title = spec.title || "tabel-ekspor";
+    const title = spec.title || t("table-export");
     const csvLines = [
       normalizedCols.map(c => csvCell(c.label)).join(","),
       ...displayRows.map(r =>

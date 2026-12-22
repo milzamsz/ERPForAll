@@ -5,11 +5,14 @@ use erp_sdk::jobs::{
     EnqueueRequest, HandlerRef, JobKey, JobKindDecl, OnDuplicate, StepArgs, StepOutcome,
 };
 use erp_sdk::{
-    Operation,
+    ErrorKind, FieldOp, Operation,
     prelude::*,
     serde_json::{Value as Json, json},
 };
-use std::num::NonZeroU32;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
 
 const KIND: &str = "valuation.publish_inventory";
 erp_sdk::jobs::register_job_kind!(
@@ -74,9 +77,40 @@ struct Publication {
     #[field(
         char,
         compute = "_compute_worker_status",
+        compute_sudo = false,
         string = "Publication worker"
     )]
     worker_status: Option<Arc<str>>,
+    #[field(
+        datetime,
+        compute = "_compute_worker_status",
+        compute_sudo = false,
+        string = "Last failed attempt"
+    )]
+    failed_at: Option<DateTime>,
+    #[field(
+        text,
+        compute = "_compute_worker_status",
+        compute_sudo = false,
+        string = "Reason and next action"
+    )]
+    failure_detail: Option<Arc<str>>,
+    #[field(
+        many2one,
+        comodel = "product.product",
+        compute = "_compute_source",
+        compute_sudo = false,
+        string = "Product"
+    )]
+    source_product_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "stock.cost.distribution",
+        compute = "_compute_source",
+        compute_sudo = false,
+        string = "Cost distribution"
+    )]
+    visible_distribution_id: Option<RecId>,
     #[field(json, required = true)]
     balances: Option<Json>,
     #[field(selection,required=true,selection=[("pending","Awaiting journal"),("posted","Posted")])]
@@ -85,34 +119,97 @@ struct Publication {
 fn db(e: impl std::fmt::Display) -> Error {
     Error::db(format!("Reading inventory journal publication: {e}"))
 }
+// The failed journal transaction rolls back completely. Preserve only its
+// identity in the runner's durable error and leave transient retries intact.
+const ITEM_FAILURE: &str = "Inventory journal rejected for publication ";
+fn item_error(id: i64, error: Error) -> Error {
+    if matches!(
+        error.kind(),
+        ErrorKind::Access
+            | ErrorKind::Validation
+            | ErrorKind::UserError
+            | ErrorKind::Missing
+            | ErrorKind::Conflict
+    ) || error.is_invariant_violation()
+    {
+        Error::new(error.kind(), format!("{ITEM_FAILURE}{id}"))
+    } else {
+        error
+    }
+}
+
 fn worker_status(
     publication: &str,
     job: Option<&str>,
     attempts: Option<i32>,
     max: Option<i32>,
     error: Option<&str>,
-) -> Result<String> {
+    blocker: Option<bool>,
+) -> Result<(String, Option<&'static str>)> {
     if publication == "posted" {
-        return Ok("Posted".to_owned());
+        return Ok(("Posted".to_owned(), None));
     }
     let message = match job {
         Some("ready") if error.is_some() => "Waiting for retry",
         Some("ready") => "Queued",
         Some("running") => "Publishing",
         Some("held") => "Paused in Jobs",
-        Some("dead") => "Failed · review and retry",
-        None => "Worker missing · retry publication",
+        Some("dead") => "Failed",
+        None => {
+            return Ok((
+                "Worker missing".into(),
+                Some("Ask an accounting manager to retry pending journals."),
+            ));
+        }
         _ => return Err(Error::invariant("Unknown inventory publication job state.")),
     };
-    if let Some(code) = error {
-        Ok(format!(
-            "{message} · {}/{} · {code}",
+    let Some(code) = error.filter(|_| job != Some("running")) else {
+        return Ok((message.into(), None));
+    };
+    if blocker == Some(false) {
+        return Ok((
+            "Waiting behind failed journal".into(),
+            Some(
+                "Resolve the blocking journal first. A retry processes the remaining journals in order.",
+            ),
+        ));
+    }
+    let reason = match code {
+        "access" | "principal_revoked" => {
+            "Posting access is unavailable. Check the worker's company and journal permissions, then ask an accounting manager to retry."
+        }
+        "validation" => {
+            "The accounting checks rejected posting. Check the journal, active accounts, posting date, period locks and budget controls before retrying."
+        }
+        "missing" => {
+            "A required posting record is unavailable. Review the original distribution and restore the missing configuration before retrying."
+        }
+        "lease_expired"
+        | "lock_timeout"
+        | "serialization"
+        | "statement_timeout"
+        | "transaction_timeout"
+        | "database"
+        | "resource_exhausted" => {
+            "The worker was interrupted. Check worker availability and database contention. Allow the scheduled retry or ask a manager to retry a stopped job."
+        }
+        _ => {
+            "Review the publication with the accounting administrator before retrying. Keep the frozen journal amounts unchanged."
+        }
+    };
+    let scope = if blocker == Some(true) {
+        "Blocking journal"
+    } else {
+        "Batch failure"
+    };
+    Ok((
+        format!(
+            "{scope} · {message} · {}/{}",
             attempts.unwrap_or_default(),
             max.unwrap_or_default()
-        ))
-    } else {
-        Ok(message.to_owned())
-    }
+        ),
+        Some(reason),
+    ))
 }
 
 fn legs(amounts: &Json) -> Result<Vec<(i64, Decimal)>> {
@@ -197,43 +294,103 @@ pub(crate) async fn require_settled(
 
 #[methods(Publication, addon = "valuation")]
 impl Publication {
-    #[compute(depends=["state","batch_key"])]
+    #[compute(depends=["state","batch_key"], depends_context=["uid","allowed_company_ids"])]
     async fn _compute_worker_status(
         this: &RecordSet<Publication>,
         tx: &mut Transaction,
         out: &mut Assign<'_, Publication>,
     ) -> Result<()> {
+        this.as_records().check_access(tx, Operation::Read).await?;
         let ids = this.as_records().ids();
-        // Expose scheduling state and a classified error code only for the visible source
-        // publications. Raw payloads, principals and worker tracebacks stay in Jobs.
         let rows = tx
             .query(
-                "SELECT p.id,p.state,j.state,j.attempts,j.max_attempts,j.last_error_code
-            FROM stock_cost_publication p LEFT JOIN LATERAL (
-                SELECT state,attempts,max_attempts,last_error_code FROM erp_job
-                 WHERE p.state='pending' AND kind=$2 AND run_as_company=p.company_id
-                   AND dedup_key=concat('inventory-',p.company_id,'-',p.batch_key)
-                 ORDER BY id DESC LIMIT 1
-            ) j ON TRUE WHERE p.id=ANY($1)",
-                &[&ids, &KIND],
+                include_str!("publication_status.sql"),
+                &[&ids, &KIND, &ITEM_FAILURE],
             )
             .await?;
-        let mut visible = std::collections::BTreeMap::new();
+        let mut visible = BTreeMap::new();
         for row in rows {
-            let text = worker_status(
+            let (status, detail) = worker_status(
                 row.try_get(1).map_err(db)?,
                 row.try_get(2).map_err(db)?,
                 row.try_get(3).map_err(db)?,
                 row.try_get(4).map_err(db)?,
                 row.try_get(5).map_err(db)?,
+                row.try_get(7).map_err(db)?,
             )?;
-            visible.insert(row.try_get::<_, i64>(0).map_err(db)?, text);
+            let at: Option<DateTime> = row.try_get(6).map_err(db)?;
+            visible.insert(row.try_get::<_, i64>(0).map_err(db)?, (status, detail, at));
         }
         for (i, id) in ids.iter().enumerate() {
+            let (status, detail, at) = visible
+                .get(id)
+                .ok_or_else(|| Error::missing("Inventory publication no longer exists."))?;
             out.set(
                 i,
                 Publication::WORKER_STATUS,
-                visible.remove(id).map(Arc::from),
+                Some(Arc::<str>::from(status.as_str())),
+            )?;
+            out.set(i, Publication::FAILURE_DETAIL, detail.map(Arc::<str>::from))?;
+            out.set(i, Publication::FAILED_AT, *at)?;
+        }
+        Ok(())
+    }
+
+    #[compute(depends=["distribution_id"],depends_context=["uid","allowed_company_ids"])]
+    async fn _compute_source(
+        this: &RecordSet<Publication>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Publication>,
+    ) -> Result<()> {
+        let queue = this.as_records();
+        let env = this.env();
+        let links = queue.cells(tx, "distribution_id").await?;
+        let distributions = queue
+            .related(tx, "distribution_id")
+            .await?
+            .filtered_access(tx, Operation::Read)
+            .await?;
+        let mut products = BTreeMap::new();
+        if tx
+            .has_field_access(env, "stock.cost.distribution", "product_id", FieldOp::Read)
+            .await?
+        {
+            let allowed: BTreeSet<_> = distributions
+                .related(tx, "product_id")
+                .await?
+                .filtered_access(tx, Operation::Read)
+                .await?
+                .ids()
+                .into_iter()
+                .collect();
+            for (source, product) in distributions
+                .ids()
+                .into_iter()
+                .zip(distributions.cells(tx, "product_id").await?)
+            {
+                if let Cell::Id(product) = product
+                    && allowed.contains(&product)
+                {
+                    products.insert(source, product);
+                }
+            }
+        }
+        for (i, link) in links.iter().enumerate() {
+            let source = match link {
+                Cell::Id(id) if products.contains_key(id) => Some(*id),
+                _ => None,
+            };
+            out.set(
+                i,
+                Publication::VISIBLE_DISTRIBUTION_ID,
+                source.and_then(RecId::from_real),
+            )?;
+            out.set(
+                i,
+                Publication::SOURCE_PRODUCT_ID,
+                source
+                    .and_then(|id| products.get(&id).copied())
+                    .and_then(RecId::from_real),
             )?;
         }
         Ok(())
@@ -275,8 +432,9 @@ impl Publication {
             ));
         }
         if row.try_get::<_, Option<i64>>(11).map_err(db)?.is_some() {
-            return Err(Error::invariant(
-                "The pending inventory distribution already has a voucher.",
+            return Err(item_error(
+                id,
+                Error::invariant("The pending inventory distribution already has a voucher."),
             ));
         }
         let date: Date = row.try_get(3).map_err(db)?;
@@ -288,10 +446,17 @@ impl Publication {
             row.try_get(2).map_err(db)?,
             date,
             row.try_get(4).map_err(db)?,
-            &legs(&amount)?,
+            &legs(&amount).map_err(|e| item_error(id, e))?,
             row.try_get(12).map_err(db)?,
         )
-        .await?;
+        .await
+        .map_err(|e| item_error(id, e))?
+        .ok_or_else(|| {
+            item_error(
+                id,
+                Error::invariant("A frozen publication requires a journal."),
+            )
+        })?;
         let source: i64 = row.try_get(6).map_err(db)?;
         tx.execute(
             "UPDATE stock_cost_distribution SET account_move_id=$2 WHERE id=$1",
@@ -336,6 +501,11 @@ impl Publication {
         for r in tx.query("SELECT DISTINCT batch_key,company_id FROM stock_cost_publication WHERE id=ANY($1) AND state='pending' ORDER BY company_id,batch_key",&[&rows.ids()]).await? {
             schedule(this.env(),tx,r.try_get(0).map_err(db)?,r.try_get(1).map_err(db)?).await?;
         }
+        tx.invalidate_model(
+            "stock.cost.publication",
+            Some(&["worker_status", "failed_at", "failure_detail"]),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -343,37 +513,51 @@ impl Publication {
 mod tests {
     use super::*;
     #[test]
-    fn a_failed_batch_is_distinguishable_from_a_posted_voucher_or_a_scheduled_retry() {
-        assert_eq!(
-            worker_status("posted", None, None, None, None).unwrap(),
-            "Posted"
-        );
-        assert!(
-            worker_status(
-                "pending",
-                Some("ready"),
-                Some(2),
-                Some(8),
-                Some("validation")
-            )
-            .unwrap()
-            .contains("Waiting for retry")
-        );
-        assert!(
+    fn distinguish_failing_journal_waiting_items_and_batch_without_exposing_raw_text() {
+        let failed = |blocker| {
             worker_status(
                 "pending",
                 Some("dead"),
+                Some(1),
                 Some(8),
-                Some(8),
-                Some("validation")
+                Some("validation"),
+                blocker,
             )
             .unwrap()
-            .contains("8/8")
+        };
+        assert!(failed(Some(true)).0.contains("Blocking journal"));
+        assert!(failed(Some(false)).0.contains("Waiting behind"));
+        assert!(failed(None).0.contains("Batch failure"));
+        assert!(failed(Some(true)).1.unwrap().contains("period locks"));
+        assert_eq!(
+            worker_status("posted", None, None, None, None, None).unwrap(),
+            ("Posted".into(), None)
         );
         assert!(
-            worker_status("pending", None, None, None, None)
+            worker_status("pending", None, None, None, None, None)
                 .unwrap()
+                .0
                 .contains("missing")
+        );
+        let status = worker_status(
+            "pending",
+            Some("ready"),
+            Some(2),
+            Some(8),
+            Some("unknown detail"),
+            None,
+        )
+        .unwrap();
+        assert!(status.0.contains("Waiting for retry"));
+        assert!(!format!("{status:?}").contains("unknown detail"));
+        let error = item_error(17, Error::validation("detail"));
+        assert_eq!(
+            error.message(),
+            "Inventory journal rejected for publication 17"
+        );
+        assert_eq!(
+            item_error(17, Error::db("database")).kind(),
+            ErrorKind::Database
         );
     }
     #[test]

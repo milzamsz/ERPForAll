@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Report locale resources
 
+[ERPForAll](https://erfora.org/) · [Report development](../../../docs/development.md#printed-reports-for-native-clients)
+
 These derived data files are licensed under **Unicode-3.0**, not the project's
 source-code licence. The unmodified upstream notice is preserved in [LICENSE](LICENSE).
 

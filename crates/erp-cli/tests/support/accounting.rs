@@ -97,6 +97,7 @@ fn system_for_pool(
             &erp_addon_analytic::ADDON,
             &erp_addon_account::ADDON,
             &erp_addon_reporting::ADDON,
+            &erp_addon_account_htap::ADDON,
             &erp_addon_account_reporting::ADDON,
         ])
         .require_sql_objects([

@@ -1,5 +1,7 @@
 # Payroll batch benchmark
 
+[ERPForAll](https://erfora.org/) · [Payroll workflow](../../../docs/payroll.md) · [Benchmark index](../../../docs/README.md#operate-and-extend-the-system)
+
 Run against an initialized, disposable Odoo 16 or 20 Enterprise database with the official payroll addon and a local ERPForAll server with `hr_payroll` installed. Both drivers generate synthetic company payroll for 1,000 employees in January 2025. Every employee has a different monthly wage. Each structure produces 30 lines, including basic pay, 23 signed fixed components, five wage percentages using Python or Luau, and a final net summary. Leave and attendance tables have no entries in this fixture.
 
 Both timings include creating the slips, computing their lines and committing the batch. The batch header, contracts and rules are prepared outside the timer. ERPForAll includes one loopback JSON-2 round trip. Odoo 16 creates slips and calls `compute_sheet`. Odoo 20 invokes the pay run’s `action_open_payslips` on a draft run with the fixture’s employee versions. Both enter through the installed Enterprise payroll code in an Odoo shell transaction. After each sample, the drivers read persisted values, check each employee and rule against independent arithmetic, verify every net amount and emit a common SHA-256 digest. SQL counts come from the Odoo cursor and PostgreSQL `pg_stat_statements` on the isolated ERPForAll database, respectively.

@@ -1,5 +1,7 @@
 # Shareholders & Dividends
 
+[ERPForAll](https://erfora.org/) · [Accounting and reporting](../README.md#accounting-and-reporting)
+
 Install `account_dividend` and open **Accounting → Dividends**. One resolution allocates one gross cash dividend in the issuer's currency to its direct legal shareholders. A separate view traces the same money through group companies. It never creates a second liability.
 
 ## Who receives the money?

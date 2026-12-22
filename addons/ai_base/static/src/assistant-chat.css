@@ -45,7 +45,7 @@
 .ai-session-head > button svg {
   width: 16px; height: 16px; stroke-width: 1.75;
 }
-.ai-chat-dock button[aria-label="Expand chat"] svg { transform: rotate(180deg); }
+.ai-chat-dock button[data-minimized=true] svg { transform: rotate(180deg); }
 
 /* Conversation Thread & Bubbles */
 .ai-chat-thread {

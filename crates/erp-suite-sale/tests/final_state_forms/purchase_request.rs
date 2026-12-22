@@ -436,6 +436,32 @@ fn buyers_split_selected_items_merge_existing_rfqs_and_recheck_quantities() {
         assert_eq!(entries.len(), 4);
         let row = |index: usize| entries.browse([entries.ids()[index]]).unwrap();
         let qty = |q: i32| RawVals::new().set_cell("product_qty", Cell::Decimal(q.into()));
+        let forged = RawVals::new()
+            .set_cell("wizard_id", Cell::Id(wizard.int().unwrap()))
+            .set_cell("request_line_id", Cell::Id(sources.ids()[0]));
+        let denied = tx
+            .savepoint(async |tx| entries.create(tx, vec![forged]).await)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::Access);
+        let first = row(0);
+        assert!(
+            tx.savepoint(async |tx| first.unlink(tx).await)
+                .await
+                .is_err()
+        );
+        let replace = RawVals::new().set_cell("request_line_id", Cell::Id(sources.ids()[1]));
+        assert!(
+            tx.savepoint(async |tx| first.write(tx, replace).await)
+                .await
+                .is_err()
+        );
+        let clear = RawVals::new().set_commands("line_ids", [Command::clear()]);
+        assert!(
+            tx.savepoint(async |tx| wizard.write(tx, clear).await)
+                .await
+                .is_err()
+        );
         row(3)
             .write(
                 &mut tx,
@@ -504,6 +530,18 @@ fn buyers_split_selected_items_merge_existing_rfqs_and_recheck_quantities() {
             .write(&mut tx, qty(2).set_cell("selected", Cell::Bool(true)))
             .await
             .unwrap();
+        // A single header choice overrides both suggested vendors. Continue
+        // the partial line with another supplier and include the skipped item.
+        repeat_entries
+            .browse([repeat_entries.ids()[3]])
+            .unwrap()
+            .write(&mut tx, qty(1).set_cell("selected", Cell::Bool(true)))
+            .await
+            .unwrap();
+        repeat
+            .write(&mut tx, RawVals::new().set_cell("vendor_id", Cell::Id(a)))
+            .await
+            .unwrap();
         let _: Value = repeat.call(&mut tx, "action_confirm", ()).await.unwrap();
         assert_eq!(
             request.cell(&mut tx, "order_count").await.unwrap(),
@@ -511,7 +549,8 @@ fn buyers_split_selected_items_merge_existing_rfqs_and_recheck_quantities() {
         );
         assert_eq!(
             sources.cells(&mut tx, "rfq_qty").await.unwrap(),
-            [4, 4, 4, 0].map(|n: i32| Cell::Decimal(n.into()))
+            [4, 4, 4, 1].map(|n: i32| Cell::Decimal(n.into()))
         );
+        assert_eq!(sent.related(&mut tx, "order_line").await.unwrap().len(), 4);
     });
 }

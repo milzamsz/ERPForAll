@@ -10,6 +10,10 @@ pub(super) fn offered<'a>(orm: &'a Orm, route: &Route) -> Option<&'a Offered> {
 }
 
 pub(super) fn input_schema(tool: &Offered) -> Result<ToolSchema> {
+    schema_for(tool, false)
+}
+
+fn schema_for(tool: &Offered, form: bool) -> Result<ToolSchema> {
     let mut schema = params_schema(tool.model(), tool.method(), tool.params())
         .map_err(|error| Error::programming(error.to_string()))?;
     if tool.receiver() == Receiver::Records {
@@ -21,10 +25,10 @@ pub(super) fn input_schema(tool: &Offered) -> Result<ToolSchema> {
                 minimum: Some(1),
                 maximum: None,
             }),
-            min_items: None,
-            max_items: None,
+            min_items: form.then_some(1),
+            max_items: form.then_some(100),
         };
-        if !object.insert("ids", ids, Some("Record IDs"), false) {
+        if !object.insert("ids", ids, Some("Record IDs"), form) {
             return Err(Error::programming(
                 "Offered method has a reserved ids parameter.",
             ));
@@ -34,6 +38,35 @@ pub(super) fn input_schema(tool: &Offered) -> Result<ToolSchema> {
 }
 
 impl RpcService {
+    /// Obtain the live schema of a single offered action, including record access checks
+    /// when preparing a concrete operation. Execution repeats these checks inside its RPC.
+    ///
+    /// # Errors
+    /// Rejects stale registries and unavailable or unauthorized actions.
+    pub async fn assistant_action_schema(
+        &self,
+        orm: &Orm,
+        tx: &mut Transaction,
+        route: &Route,
+        ids: &[i64],
+    ) -> Result<(ToolSchema, Effect)> {
+        let unavailable = || Error::access("This assistant action is unavailable.");
+        if !Arc::ptr_eq(orm.registry(), tx.registry())
+            || !self.assistant_access(orm, tx, route, ids, None).await?
+        {
+            return Err(unavailable());
+        }
+        let tool = offered(orm, route).ok_or_else(unavailable)?;
+        if let Some(gate) = &self.attempt_gate
+            && !gate
+                .assistant_visible(tx, tool.model(), tool.method(), tool.effect())
+                .await?
+        {
+            return Err(unavailable());
+        }
+        Ok((schema_for(tool, true)?, tool.effect()))
+    }
+
     pub(super) async fn assistant_access(
         &self,
         orm: &Orm,

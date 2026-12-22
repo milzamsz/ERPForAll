@@ -8,7 +8,7 @@ kind: "task"
 module: "web"
 version: "next"
 lang: "id"
-source_hash: "0f4d03431547c2e4e9ec6f61b6b3e3b2517639cd044e797087054d5dbc2efd80"
+source_hash: "604e1672db17b97a015a996d99b6dd75ecc36762b6dc3d1ed8c7f271028c7893"
 models: []
 rpc: []
 spec_ids: []
@@ -43,6 +43,17 @@ ERPForAll menyediakan menu **Import / Export** bawaan pada tampilan daftar agar 
    * Perbaiki galat baris yang dilaporkan pada berkas atau pemetaan kolom Anda, lalu jalankan **Test** kembali hingga lolos bersih.
 5. **Simpan Data (`Import`)**:
    * Klik **Import** untuk membuat atau memperbarui data dalam satu proses tervalidasi. Setelah selesai, ERPForAll menampilkan jumlah baris terimpor dan menyegarkan daftar otomatis.
+
+<a id="batch-monitor"></a>
+## Memantau impor beberapa berkas
+
+1. Petakan dan uji satu berkas contoh di **Import records**. Buka **Batch monitor**, beri nama pemetaan lalu klik **Save current mapping**. Gunakan nama baru jika kolom, pemisah atau lembar kerja berubah.
+2. Pilih pemetaan tersimpan beserta paling banyak 200 berkas CSV atau Excel (maksimal 10 MiB per berkas). Klik **Queue files**. Setiap berkas diproses terpisah. Jika koneksi terputus, muat ulang untuk memeriksa statusnya.
+3. Buka **Attempts** untuk melihat riwayat. Perbaiki berkas yang ditolak tanpa mengubah namanya, pilih kembali lalu klik **Retry failed files only**. Sistem melewati berkas yang sudah berhasil meski terpilih lagi. Gunakan nama baru hanya untuk data bisnis baru.
+
+Monitor menampilkan 200 berkas terakhir Anda untuk model dan perusahaan aktif. Identitas berkas terdiri dari perusahaan, model, sumber, profil pemetaan, dan nama berkas. Isi berkas yang sudah berhasil tidak bisa diganti. Penggantian berkas yang gagal tetap menyimpan riwayat percobaan sebelumnya.
+
+Jika berkas tetap mengantre, minta administrator memastikan pekerja latar belakang memproses `web.import_batch`. Pekerja dapat berjalan terpisah atau di dalam aplikasi dengan `jobs_run_in_app = true`.
 
 <a id="configurable-export"></a>
 ## Mengekspor Daftar Tersaring ke CSV atau Excel

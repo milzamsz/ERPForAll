@@ -109,7 +109,7 @@ fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("The purchase receipt configuration could not be read.").with_source(error)
 }
 
-fn company_scope(env: &Env, company: i64) -> Env {
+pub(crate) fn company_scope(env: &Env, company: i64) -> Env {
     let mut context = env.context().clone();
     let keys: Vec<String> = context
         .default_field_names()

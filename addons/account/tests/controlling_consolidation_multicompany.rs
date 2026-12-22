@@ -2798,3 +2798,205 @@ mod budget_commitments;
 
 #[path = "controlling_consolidation_multicompany/analytic_facts.rs"]
 mod analytic_facts;
+
+#[tokio::test]
+async fn budget_impact_repeats_without_consumption_and_post_checks_the_latest_balance() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    seed_security_groups(&mut tx).await;
+    let idr = ensure_currency(&mut tx, "IDR", "Rp").await;
+    let co = make_company(&mut tx, "Preview", idr).await;
+    let other = make_company(&mut tx, "Other", idr).await;
+    let env = co_env(&tx, co);
+    make_account(&mut tx, co, "Payable", "2100", "liability_payable").await;
+    let expense = make_account(&mut tx, co, "Services", "6100", "expense").await;
+    let journal = make_journal(&mut tx, co, "Bills", "BIL").await;
+    tx.execute(
+        "UPDATE account_journal SET type='purchase',default_account_id=$2 WHERE id=$1",
+        &[&journal, &expense],
+    )
+    .await
+    .unwrap();
+    let text = |s: &str| Cell::Str(s.into());
+    let amount = |n: i64| Cell::Decimal(n.into());
+    let vendor = env
+        .records("res.partner")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![RawVals::new().set_cell("name", text("Contoh"))],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let moves = env.records("account.move").unwrap();
+    let draft = |kind: &str, price: i64| {
+        RawVals::new()
+            .set_cell("move_type", text(kind))
+            .set_cell("partner_id", Cell::Id(vendor))
+            .set_cell("journal_id", Cell::Id(journal))
+            .set_cell("invoice_date", Cell::Date(d(2026, 5, 12)))
+            .set_commands(
+                "invoice_line_ids",
+                [Command::create(
+                    RawVals::new()
+                        .set_cell("name", text("Services"))
+                        .set_cell("account_id", Cell::Id(expense))
+                        .set_cell("quantity", amount(1))
+                        .set_cell("price_unit", amount(price)),
+                )],
+            )
+    };
+    let first = moves
+        .create(&mut tx, vec![draft("in_invoice", 110_000_000)])
+        .await
+        .unwrap();
+    let Value::Json(empty) = first
+        .call::<_, Value>(&mut tx, "preview_budget_impact", ())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(empty["rows"].as_array().unwrap().is_empty());
+    first
+        .call::<_, ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    let profile = env
+        .records("account.budget.profile")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Strict"))
+                    .set_cell("code", text("STOP"))
+                    .set_cell("avc_mode", text("hard_stop"))
+                    .set_cell("warning_threshold_pct", amount(80))
+                    .set_cell("blocking_threshold_pct", amount(100))
+                    .set_cell("company_id", Cell::Id(co)),
+            ],
+        )
+        .await
+        .unwrap();
+    let budget = env
+        .records("account.budget")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Services"))
+                    .set_cell("profile_id", Cell::Id(profile.ids()[0]))
+                    .set_cell("company_id", Cell::Id(co))
+                    .set_cell("date_from", Cell::Date(d(2026, 1, 1)))
+                    .set_cell("date_to", Cell::Date(d(2026, 12, 31)))
+                    .set_commands(
+                        "line_ids",
+                        [Command::create(
+                            RawVals::new()
+                                .set_cell("name", text("Expense"))
+                                .set_cell("account_id", Cell::Id(expense))
+                                .set_cell("date_from", Cell::Date(d(2026, 1, 1)))
+                                .set_cell("date_to", Cell::Date(d(2026, 12, 31)))
+                                .set_cell("planned_amount", amount(100_000_000)),
+                        )],
+                    ),
+            ],
+        )
+        .await
+        .unwrap();
+    budget
+        .call::<_, ()>(&mut tx, "action_budget_validate", ())
+        .await
+        .unwrap();
+    let line = budget.related(&mut tx, "line_ids").await.unwrap();
+    let credit = moves
+        .create(&mut tx, vec![draft("in_refund", 15_000_000)])
+        .await
+        .unwrap();
+    let denied = credit
+        .with_env(co_env(&tx, other))
+        .call::<_, Value>(&mut tx, "preview_budget_impact", ())
+        .await
+        .unwrap_err();
+    assert_eq!(denied.kind(), ErrorKind::Access);
+    for _ in 0..2 {
+        let Value::Json(preview) = credit
+            .call::<_, Value>(&mut tx, "preview_budget_impact", ())
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let row = &preview["rows"][0];
+        assert_eq!(row["decision"], "pass");
+        for (field, expected) in [
+            ("actual", 110_000_000),
+            ("actual_change", -15_000_000),
+            ("projected_actual", 95_000_000),
+            ("available", 5_000_000),
+        ] {
+            assert_eq!(dec(row[field].as_str().unwrap()), Decimal::from(expected));
+        }
+        assert_eq!(
+            line.cell(&mut tx, "practical_amount").await.unwrap(),
+            amount(110_000_000)
+        );
+        assert_eq!(credit.cell(&mut tx, "state").await.unwrap(), text("draft"));
+    }
+    credit
+        .call::<_, ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        line.cell(&mut tx, "practical_amount").await.unwrap(),
+        amount(95_000_000)
+    );
+    assert_eq!(
+        line.cell(&mut tx, "available_amount").await.unwrap(),
+        amount(5_000_000)
+    );
+    let pending = moves
+        .create(&mut tx, vec![draft("in_invoice", 4_000_000)])
+        .await
+        .unwrap();
+    let Value::Json(preview) = pending
+        .call::<_, Value>(&mut tx, "preview_budget_impact", ())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(preview["rows"][0]["decision"], "warning");
+    let other_bill = moves
+        .create(&mut tx, vec![draft("in_invoice", 3_000_000)])
+        .await
+        .unwrap();
+    other_bill
+        .call::<_, ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    let Value::Json(preview) = pending
+        .call::<_, Value>(&mut tx, "preview_budget_impact", ())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(preview["rows"][0]["decision"], "blocked");
+    let blocked = tx
+        .savepoint(async |tx| pending.call::<_, ()>(tx, "action_post", ()).await)
+        .await
+        .unwrap_err();
+    assert!(
+        blocked
+            .message()
+            .contains("Budget Availability Control exceeded"),
+        "{blocked}"
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}

@@ -92,7 +92,8 @@ fn dec_field(row: &Value, field: &str) -> Result<Decimal> {
     match get(row, field)? {
         Value::Decimal(d) => Ok(d),
         Value::Int(n) => Ok(Decimal::from(n)),
-        Value::False => Ok(Decimal::ZERO),
+        // The ORM reads a NULL monetary column on legacy assets as floating-point zero.
+        Value::False | Value::Float(0.0) => Ok(Decimal::ZERO),
         other => Err(Error::internal(format!(
             "Asset Register {field} is not exact decimal: {other:?}"
         ))),
@@ -293,7 +294,7 @@ impl ReportProvider for AssetRegisterReport {
                     cx.tx(),
                     ReadGroup::new(asset_domain)
                         .groupby(["category_id", "asset_type", "state"])
-                        .aggregates(["original_value:sum"]),
+                        .aggregates(["original_value:sum", "opening_depreciation:sum"]),
                 )
                 .await?;
 
@@ -354,7 +355,8 @@ impl ReportProvider for AssetRegisterReport {
             }
 
             // Derive Accumulated Depreciation strictly from posted depreciation lines <= `to`
-            // (never `original_value - value_residual`, which misclassifies disposal write-offs as depreciation).
+            // plus the opening depreciation brought forward by adoption (never
+            // `original_value - value_residual`, which misclassifies disposal write-offs as depreciation).
             let dep_groups = cx
                 .env()
                 .records("account.asset.depreciation.line")?
@@ -413,12 +415,15 @@ impl ReportProvider for AssetRegisterReport {
                 let atype = gtext(row.get(1))?;
                 let state = gtext(row.get(2))?;
                 let orig = gnum(row.get(3))?;
+                let opening = gnum(row.get(4))?;
 
                 let entry = by_cat.entry(cat_id).or_default();
                 if atype != "cip" {
                     entry.gross += orig;
+                    *dep_by_cat.entry(cat_id).or_default() += opening;
                     if state != "disposed" {
                         *active_orig_by_cat.entry(cat_id).or_insert(Decimal::ZERO) += orig;
+                        *active_dep_by_cat.entry(cat_id).or_default() += opening;
                     }
                 }
             }
@@ -582,6 +587,7 @@ impl ReportProvider for AssetRegisterReport {
                         "asset_type",
                         "state",
                         "original_value",
+                        "opening_depreciation",
                     ],
                     Load::Raw,
                 )
@@ -665,18 +671,20 @@ impl ReportProvider for AssetRegisterReport {
                     }
                 } else {
                     let orig = dec_field(&row, "original_value")?;
-                    let dep = dep_by_asset.get(&aid).copied().unwrap_or(Decimal::ZERO);
+                    let opening = dec_field(&row, "opening_depreciation")?;
+                    let posted = dep_by_asset.get(&aid).copied().unwrap_or(Decimal::ZERO);
+                    let accumulated = posted + opening;
                     let nbv = if state == "disposed" {
                         Decimal::ZERO
                     } else {
-                        (orig - dep).max(Decimal::ZERO)
+                        (orig - accumulated).max(Decimal::ZERO)
                     };
                     AssetTotals {
                         kind_text: "Fixed Asset".to_owned(),
                         state_text: state,
                         gross: orig,
                         settled: Decimal::ZERO,
-                        depreciation: dep,
+                        depreciation: accumulated,
                         nbv,
                     }
                 };

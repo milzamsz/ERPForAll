@@ -328,6 +328,20 @@ pub fn require_connection_owner(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
+/// The latest expiry an owner will receive at the current policy maximum.
+/// Issuance resolves policy again while holding its own subject lock.
+pub async fn connection_expiry(tx: &mut Transaction) -> Result<DateTime> {
+    require_connection_owner(tx)?;
+    let uid = tx.env().user_id().get();
+    let rows = tx
+        .query(super::apikey_store::POLICY_SQL, &[&uid, &uid])
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::db("Missing MCP connection policy"))?;
+    super::apikey_store::policy_maximum(DateTime::from_micros(column(row, 5)?), column(row, 3)?)
+}
+
 /// Revoke one owned MCP bearer, including expired credentials. A missing, foreign, legacy or
 /// other-audience id yields the same refusal. Owners can still revoke after new issuance is disabled.
 pub async fn revoke_mcp_connection(tx: &mut Transaction, id: i64) -> Result<bool> {

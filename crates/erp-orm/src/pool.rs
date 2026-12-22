@@ -484,7 +484,11 @@ pub fn pool_builder_with_min_version(config: Config, min_version: i32) -> PoolBu
             recycling_method: RecyclingMethod::Fast,
         },
     );
-    Pool::builder(manager).post_create(pg_version_hook_with_min(min_version))
+    // Reuse hot prepared statements when a burst leaves more idle connections
+    // than active writers. This selects a socket, not the next waiting caller.
+    Pool::builder(manager)
+        .queue_mode(deadpool::managed::QueueMode::Lifo)
+        .post_create(pg_version_hook_with_min(min_version))
 }
 
 /// Create a deadpool pool configured with the PG18 version gate hook and Tokio1 runtime.

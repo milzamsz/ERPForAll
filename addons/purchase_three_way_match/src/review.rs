@@ -254,16 +254,18 @@ async fn inspect(
     let peers: Vec<_> = peer_items.into_iter().collect();
     let rows=tx.query("SELECT s.bill_line_id,s.purchase_line_id,m.state,l.quantity,p.product_qty,
         l.price_unit=p.price_unit AND l.discount=p.discount,
-        l.move_id=s.bill_id AND m.move_type='in_invoice' AND l.product_id=p.product_id AND
+        l.move_id=s.bill_id AND m.move_type IN ('in_invoice','in_refund') AND l.product_id=p.product_id AND
         l.product_uom_id=p.uom_id AND l.currency_id=o.currency_id AND m.currency_id=o.currency_id AND
         l.company_id=s.company_id AND m.company_id=s.company_id AND o.company_id=s.company_id AND
-        p.order_id=s.order_id AND l.display_type='product'
+        p.order_id=s.order_id AND l.display_type='product',
+        m.move_type
         FROM purchase_direct_bill_line s JOIN account_move_line l ON l.id=s.bill_line_id
         JOIN account_move m ON m.id=s.bill_id JOIN purchase_order_line p ON p.id=s.purchase_line_id
         JOIN purchase_order o ON o.id=s.order_id WHERE s.bill_line_id=ANY($1)", &[&peers]).await?;
     let mut totals = BTreeMap::<i64, Decimal>::new();
     let mut incompatible = BTreeSet::new();
     let mut negative = BTreeSet::new();
+    let mut credit_price_mismatch = BTreeSet::new();
     let mut terms = BTreeMap::new();
     for row in &rows {
         let item: i64 = row.try_get(0).map_err(sql_error)?;
@@ -273,6 +275,7 @@ async fn inspect(
         let ordered: Decimal = row.try_get(4).map_err(sql_error)?;
         let price: bool = row.try_get(5).map_err(sql_error)?;
         let compatible = row.try_get::<_, Option<bool>>(6).map_err(sql_error)? == Some(true);
+        let kind: &str = row.try_get(7).map_err(sql_error)?;
         terms.insert(item, (ordered, price));
         match state {
             "cancel" => continue,
@@ -286,8 +289,20 @@ async fn inspect(
         if qty < Decimal::ZERO {
             negative.insert(source);
         }
+        // A vendor credit subtracts its quantity, as the billed quantity of the purchase does.
+        let signed = match kind {
+            "in_invoice" => qty,
+            "in_refund" => {
+                // Credits have no match status of their own. Flag their terms on the linked bills.
+                if !price {
+                    credit_price_mismatch.insert(source);
+                }
+                -qty
+            }
+            _ => return Err(Error::invariant("Unknown kind of a linked vendor bill.").into()),
+        };
         let total = totals.entry(source).or_default();
-        *total = total.checked_add(qty).ok_or_else(|| {
+        *total = total.checked_add(signed).ok_or_else(|| {
             Error::validation("The total billed quantity is outside its supported range.")
         })?;
     }
@@ -311,11 +326,13 @@ async fn inspect(
                 let billed = totals
                     .get(&s)
                     .ok_or_else(|| Error::invariant("Missing active billed quantity."))?;
-                if *billed > *receipt {
+                if *billed < Decimal::ZERO {
+                    Advice::Negative
+                } else if *billed > *receipt {
                     Advice::Received
                 } else if *billed > ordered_qty {
                     Advice::Ordered
-                } else if !price {
+                } else if !price || credit_price_mismatch.contains(&s) {
                     Advice::Price
                 } else {
                     Advice::Matched

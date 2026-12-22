@@ -1376,7 +1376,7 @@ async fn concurrent_posts_body() {
 }
 
 #[test]
-fn posting_runs_as_many_statements_for_one_entry_as_for_five() {
+fn posting_keeps_statement_count_constant_apart_from_the_single_entry_plan_probe() {
     big_stack(posting_statements_body);
 }
 
@@ -1397,11 +1397,21 @@ async fn posting_statements_body() {
     let one = model.create(&mut tx, create(1)).await.unwrap();
     let five = model.create(&mut tx, create(5)).await.unwrap();
     let mut counts = Vec::new();
-    for batch in [&one, &five] {
+    for (batch, expected_probes) in [(&one, 1), (&five, 0)] {
         tx.invalidate_all().await.unwrap();
+        tx.capture_statements(true);
         let before = tx.query_count();
         try_call(batch, &mut tx, "action_post").await.unwrap();
-        counts.push(tx.query_count() - before);
+        // Only a single entry checks whether monthly storage needs a generic plan.
+        let probe = "SELECT pg_catalog.set_config('plan_cache_mode','force_generic_plan',true)";
+        let probes = tx
+            .captured()
+            .iter()
+            .filter(|q| q.starts_with(probe))
+            .count();
+        tx.capture_statements(false);
+        assert_eq!(probes, expected_probes);
+        counts.push(tx.query_count() - before - probes as u64);
     }
     assert_eq!(
         counts[0], counts[1],

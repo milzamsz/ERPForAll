@@ -127,6 +127,17 @@ fn browser_files_honor_the_canonical_import_and_export_policies() {
                     .contains("res.partner.category.load through JSON-2")
             );
         }
+        // A scheduled delivery or a retry must pass the same approval gate as an upload.
+        for retry in [false, true] {
+            let options = json!({"model":TAG,"format":"csv","batch":{
+                "source":"pickup","profile":"Daily","name":"daily.csv","retry":retry}});
+            let response = browser.upload("import", &options, source);
+            assert_eq!(response.status, 422);
+            assert!(
+                String::from_utf8_lossy(&response.body)
+                    .contains("res.partner.category.load through JSON-2")
+            );
+        }
         let remaining = success(&fixture.rpc(
             Subject::Admin,
             TAG,
@@ -407,5 +418,289 @@ async fn bounded_preview_and_transactional_import_share_the_browser_session() {
         &first_sheet_has_invalid_headers,
     ));
     assert_eq!(preview["rows"], json!([["Use this sheet"]]));
+    fixture.cleanup().await;
+}
+
+async fn wait_for_imports(fixture: &NativeFixture) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let jobs = fixture
+            .client
+            .query(
+                "SELECT state, last_error_code FROM erp_job WHERE kind='web.import_batch'",
+                &[],
+            )
+            .await
+            .unwrap();
+        if jobs.is_empty() {
+            return;
+        }
+        for job in &jobs {
+            assert_ne!(
+                job.get::<_, &str>(0),
+                "dead",
+                "worker failure code {:?}",
+                job.get::<_, Option<&str>>(1)
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} files still queued",
+            jobs.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_import_recovers_only_failed_files_and_survives_redelivery() {
+    let fixture = NativeFixture::start().await;
+    let page = native_http::request(
+        fixture.port,
+        "GET",
+        "/erp",
+        &[("cookie", &fixture.cookies)],
+        "",
+    );
+    let browser = Browser {
+        fixture: &fixture,
+        csrf: native_http::embedded(&page, "erp-bootstrap")["csrf"]["logout"]
+            .as_str()
+            .unwrap()
+            .into(),
+    };
+    let rpc = |path: &str, args: Value| -> Value {
+        let response = native_http::json_post(
+            fixture.port,
+            &fixture.cookies,
+            &format!("/erp/json/2/{path}"),
+            &args.to_string(),
+        );
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        serde_json::from_str(&response.body).unwrap()
+    };
+    let monitor = || rpc("web.import.batch/monitor", json!({"model":TAG}));
+    let profile = json!({"model":TAG,"name":"Daily","fields":["name",null,"color"],
+        "header":["tag","note","colour"],"separator":",","sheet":null});
+    for _ in 0..2 {
+        assert_eq!(rpc("web.import.batch/save_profile", profile.clone()), true);
+    }
+    assert_eq!(monitor()["profiles"].as_array().unwrap().len(), 1);
+    let mut changed = profile.clone();
+    for (name, fields) in [
+        ("Daily", json!(["color", null, "name"])),
+        ("Missing field", json!(["missing", null, "name"])),
+    ] {
+        changed["name"] = json!(name);
+        changed["fields"] = fields;
+        let rejected = native_http::json_post(
+            fixture.port,
+            &fixture.cookies,
+            "/erp/json/2/web.import.batch/save_profile",
+            &changed.to_string(),
+        );
+        assert_eq!(rejected.status, 422);
+    }
+    let options = |n: i32, retry: bool| {
+        let format = if n == 99 { "xlsx" } else { "csv" };
+        json!({"model":TAG,"format":format,"batch":{"source":"upload","profile":"Daily",
+                "name":format!("{n}.{format}"),"retry":retry}})
+    };
+    let valid = |n: i32| format!("tag,note,colour\nContoh batch {n},,1\n");
+    let rejected = [0, 25, 50, 75];
+    let upload = |n: i32, retry: bool, bytes: &[u8]| {
+        json_ok(&browser.upload("import", &options(n, retry), bytes))
+    };
+    for n in 0..100 {
+        let data = if n == 99 {
+            erp_addon_web::table_xlsx::write_record_table(
+                &["tag".into(), "note".into(), "colour".into()],
+                &[vec![json!("Contoh batch 99"), json!(""), json!(1)]],
+                &[],
+            )
+            .unwrap()
+        } else if rejected.contains(&n) {
+            format!("{}Contoh private,,private-row-value\n", valid(n)).into_bytes()
+        } else {
+            valid(n).into_bytes()
+        };
+        assert_eq!(upload(n, false, &data)["state"], "queued");
+        if n == 1 {
+            assert_eq!(upload(n, false, &data)["state"], "queued", "double click");
+            assert!(browser.upload("import", &options(n, true), &data).status >= 400);
+        }
+    }
+    let queued = monitor();
+    let files = queued["files"].as_array().unwrap();
+    assert_eq!(files.len(), 100);
+    assert!(files.iter().all(|file| file["state"] == "queued"));
+    // The monitor projects a live worker lease without relying on a second
+    // transaction from the importer to publish a transient running state.
+    fixture.client.execute(
+        "UPDATE erp_job SET state='running',lease_owner=uuidv7(),lease_until=clock_timestamp()+interval '1 minute'
+         WHERE id=(SELECT job_id FROM web_import_batch WHERE name='1.csv')", &[],
+    ).await.unwrap();
+    let running = monitor();
+    let file = running["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "1.csv")
+        .unwrap();
+    assert_eq!(file["state"], "running");
+    assert_eq!(file["attempts"][0]["state"], "running");
+    fixture
+        .client
+        .execute(
+            "UPDATE erp_job SET state='ready',lease_owner=NULL,lease_until=NULL
+         WHERE id=(SELECT job_id FROM web_import_batch WHERE name='1.csv')",
+            &[],
+        )
+        .await
+        .unwrap();
+    // Preserve a real queue delivery from before the first commit. Replaying it later
+    // models a restart with a stale delivery even after the queue row was deleted.
+    fixture
+        .client
+        .batch_execute(
+            "CREATE TEMP TABLE retry_delivery AS SELECT j.* FROM erp_job j
+         JOIN web_import_batch b ON b.job_id=j.id WHERE b.name='1.csv'",
+        )
+        .await
+        .unwrap();
+    let worker = fixture.peer_with_config("jobs_run_in_app=true");
+    wait_for_imports(&fixture).await;
+    let result = monitor();
+    assert!(!result.to_string().contains("private-row-value"));
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(
+        files.iter().filter(|f| f["state"] == "successful").count(),
+        96
+    );
+    let failed: Vec<_> = files.iter().filter(|f| f["state"] == "failed").collect();
+    assert_eq!(failed.len(), 4);
+    for file in failed {
+        let attempt = &file["attempts"][0];
+        assert_eq!(attempt["row"], 3);
+        assert_eq!(attempt["field"], "color");
+        assert!(attempt["error"].is_string());
+        assert!(attempt["finished_at"].is_string());
+    }
+    let effects = || async {
+        let row = fixture
+            .client
+            .query_one(
+                "SELECT count(*),count(DISTINCT name::text) FROM res_partner_category
+             WHERE name::text LIKE '%Contoh batch %'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    };
+    assert_eq!(effects().await, (96, 96), "failed files left partial rows");
+    assert_eq!(upload(1, false, valid(1).as_bytes())["state"], "successful");
+    assert!(
+        browser
+            .upload("import", &options(1, false), valid(2).as_bytes())
+            .status
+            >= 400
+    );
+    assert!(
+        browser
+            .upload("import", &options(1, true), valid(1).as_bytes())
+            .status
+            >= 400
+    );
+    assert!(
+        browser
+            .upload("import", &options(0, false), valid(0).as_bytes())
+            .status
+            >= 400
+    );
+    assert_eq!(
+        fixture
+            .client
+            .execute(
+                "INSERT INTO erp_job OVERRIDING SYSTEM VALUE SELECT * FROM retry_delivery",
+                &[],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    wait_for_imports(&fixture).await;
+    assert_eq!(
+        effects().await,
+        (96, 96),
+        "stale worker delivery repeated a completed import"
+    );
+    let other = rpc(
+        "res.company/create",
+        json!({"vals_list":[{"name":"Contoh Imports"}]}),
+    )[0]
+    .as_i64()
+    .unwrap();
+    let admin: i64 = fixture
+        .client
+        .query_one("SELECT id FROM res_users WHERE login='fixture-admin'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    rpc(
+        "res.users/write",
+        json!({"ids":[admin],"vals":{"company_ids":[[4,other]]}}),
+    );
+    let context = json!({"allowed_company_ids":[other]});
+    assert_eq!(
+        rpc(
+            "web.import.batch/monitor",
+            json!({"model":TAG,"context":context})
+        ),
+        json!({"profiles":[],"files":[]})
+    );
+    let mut other_options = options(0, true);
+    other_options["context"] = context;
+    assert!(
+        browser
+            .upload("import", &other_options, valid(0).as_bytes())
+            .status
+            >= 400
+    );
+    for n in rejected {
+        assert_eq!(upload(n, true, valid(n).as_bytes())["state"], "queued");
+    }
+    wait_for_imports(&fixture).await;
+    let result = monitor();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 100);
+    assert!(
+        files
+            .iter()
+            .all(|f| f["state"] == "successful" && f["count"] == 1)
+    );
+    let recovered: Vec<_> = files
+        .iter()
+        .filter(|f| f["attempts"].as_array().unwrap().len() == 2)
+        .collect();
+    assert_eq!(recovered.len(), 4);
+    for file in recovered {
+        assert_eq!(file["attempts"][0]["state"], "failed");
+        assert_eq!(file["attempts"][1]["state"], "successful");
+    }
+    assert_eq!(effects().await, (100, 100));
+    assert_eq!(
+        fixture
+            .client
+            .query_one(
+                "SELECT count(*) FROM web_import_batch WHERE payload IS NOT NULL",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    drop(worker);
     fixture.cleanup().await;
 }

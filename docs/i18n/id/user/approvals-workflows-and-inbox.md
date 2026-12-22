@@ -8,7 +8,7 @@ kind: "task"
 module: "approvals"
 version: "next"
 lang: "id"
-source_hash: "d854c0bccaab91e2c2aa4447bdfc51195b3b49188d4ff99d2f42601670fa5e40"
+source_hash: "729e570c58a7541e8e59cb6786787014b45c183986908e275f2a0ebe968f0b93"
 models: []
 rpc: []
 spec_ids: []
@@ -108,7 +108,7 @@ Menonaktifkan alur opsional bertahap tetap hanya memengaruhi pengajuan baru. Dok
 
 Ikon jam **Activities** menampilkan jumlah tahap yang menunggu keputusan Anda. Tahap tersebut hilang dari daftar tugas saat peninjau lain menyetujui atau menolaknya, pemohon menarik pengajuan, atau hak akses Anda berubah. Klik ikon jam untuk melihat penugasan dan keputusan terbaru. Selama aplikasi terbuka, Anda menerima pemberitahuan jika ada perubahan. Klik salah satu entri untuk membuka bukti persetujuannya.
 
-Di Purchase, Sales, dan Accounting, gunakan filter **To Approve** untuk melihat dokumen yang menunggu keputusan Anda. Gunakan **Waiting Approval** untuk melihat semua pengajuan yang masih menunggu persetujuan dan dapat Anda akses. Hapus dahulu filter status lain jika filter tersebut menyembunyikan draf.
+Pada pesanan pembelian, **To Review** menampilkan dokumen yang menunggu keputusan Anda. **To Approve** menampilkan pesanan yang menunggu persetujuan standar dan menjadi dasar hitungan **Awaiting Approval** di Purchase Overview. Pada permintaan pembelian, pesanan penjualan, dan entri jurnal, gunakan **To Approve** untuk melihat dokumen yang menunggu keputusan Anda. Gunakan **Waiting Approval** untuk melihat semua pengajuan yang masih menunggu persetujuan dan dapat Anda akses. Hapus dahulu filter status lain jika filter tersebut menyembunyikan draf.
 
 Penyesuaian persediaan memerlukan persetujuan Manajer Akuntansi yang berbeda dari penyusun dokumen. Proses *landed cost* selesai setelah seluruh penyesuaian terkait dibukukan. Penyesuaian yang ditolak tetap terblokir sampai penyusun menarik dan mengajukannya kembali. Saat perencanaan ulang mengganti usulan pasokan, sistem membatalkan tinjauan yang masih tertunda atas usulan lama.
 

@@ -491,6 +491,7 @@ async fn top(cx: &mut ReportCx<'_>, report: &ReportDef, options: &Options) -> Re
     let root = LineId::root(report.id);
 
     let mut lines = Vec::new();
+    let _scan = cx.tx().historical_scan_slot().await?;
     let mut unallocated_bal = Decimal::ZERO;
     if let Some(domain) = unallocated(options)? {
         let balance = sums(cx, domain).await?[2];
@@ -505,31 +506,55 @@ async fn top(cx: &mut ReportCx<'_>, report: &ReportDef, options: &Options) -> Re
         }
     }
 
-    let groups = records
+    // Read disjoint date ranges. A full-history closing sum would scan the
+    // period a second time. Keep accounts from either side, even at zero balance.
+    let from = options
+        .period
+        .from
+        .ok_or_else(|| invalid("General Ledger requires a date range."))?;
+    let opening = records
         ._read_group(
             cx.tx(),
-            ReadGroup::new(history(options)?)
+            ReadGroup::new(history(options)? & condition(json!([["date", "<", day(from)]]))?)
                 .groupby(["account_id"])
                 .aggregates(["balance:sum"]),
         )
         .await?;
-
-    if groups.is_empty() && lines.is_empty() {
-        fresh(cx, options).await?;
-        return Ok(Expansion::new(Vec::new()));
-    }
-
-    let mut account_closing: Vec<(i64, Decimal)> = Vec::with_capacity(groups.len());
-    for row in groups.rows() {
+    let mut amounts = BTreeMap::new();
+    for row in opening.rows() {
         let key = row
             .first()
             .and_then(GroupValue::record_id)
-            .ok_or_else(|| Error::internal("General Ledger account group has no id."))?
+            .ok_or_else(|| Error::internal("General Ledger opening group has no id."))?
             .get();
-        account_closing.push((key, num(row.get(1))?));
+        amounts.insert(key, [Decimal::ZERO, Decimal::ZERO, num(row.get(1))?]);
     }
-
-    let ids: Vec<i64> = account_closing.iter().map(|(k, _)| *k).collect();
+    let activity = records
+        ._read_group(
+            cx.tx(),
+            ReadGroup::new(period(options)?)
+                .groupby(["account_id"])
+                .aggregates(["debit:sum", "credit:sum", "balance:sum"]),
+        )
+        .await?;
+    for row in activity.rows() {
+        let key = row
+            .first()
+            .and_then(GroupValue::record_id)
+            .ok_or_else(|| Error::internal("General Ledger period group has no id."))?
+            .get();
+        let entry = amounts.entry(key).or_insert([Decimal::ZERO; 3]);
+        entry[0] = num(row.get(1))?;
+        entry[1] = num(row.get(2))?;
+        entry[2] = entry[2]
+            .checked_add(num(row.get(3))?)
+            .ok_or_else(|| invalid("General Ledger closing balance is too large."))?;
+    }
+    if amounts.is_empty() && lines.is_empty() {
+        fresh(cx, options).await?;
+        return Ok(Expansion::new(Vec::new()));
+    }
+    let ids: Vec<i64> = amounts.keys().copied().collect();
     let account_codes = codes_by_account(cx.tx(), &env, &ids, layout.root_company).await?;
     let mut account_names: BTreeMap<i64, String> = BTreeMap::new();
     if !ids.is_empty() {
@@ -543,39 +568,12 @@ async fn top(cx: &mut ReportCx<'_>, report: &ReportDef, options: &Options) -> Re
         }
     }
 
-    let period_groups = if ids.is_empty() {
-        Vec::new()
-    } else {
-        records
-            ._read_group(
-                cx.tx(),
-                ReadGroup::new(period(options)? & condition(json!([["account_id", "in", ids]]))?)
-                    .groupby(["account_id"])
-                    .aggregates(["debit:sum", "credit:sum"]),
-            )
-            .await?
-            .rows()
-            .into_iter()
-            .map(|row| {
-                let key = row
-                    .first()
-                    .and_then(GroupValue::record_id)
-                    .ok_or_else(|| Error::internal("General Ledger period group has no id."))?
-                    .get();
-                Ok((key, [num(row.get(1))?, num(row.get(2))?]))
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-    let period_map: BTreeMap<i64, [Decimal; 2]> = period_groups.into_iter().collect();
-
-    let mut ordered: Vec<(String, String, i64, [Decimal; 3])> =
-        Vec::with_capacity(account_closing.len());
+    let mut ordered: Vec<(String, String, i64, [Decimal; 3])> = Vec::with_capacity(amounts.len());
     let mut grand_debit = Decimal::ZERO;
     let mut grand_credit = Decimal::ZERO;
     let mut grand_balance = unallocated_bal;
 
-    for (aid, closing) in account_closing {
-        let [debit, credit] = period_map.get(&aid).copied().unwrap_or([Decimal::ZERO; 2]);
+    for (aid, [debit, credit, closing]) in amounts {
         let code = account_codes.get(&aid).cloned().unwrap_or_default();
         let raw_name = account_names
             .get(&aid)
@@ -1006,9 +1004,9 @@ impl ReportProvider for GeneralLedger {
                 }
             }
             let records = cx.env().records("account.move.line")?;
-            records
-                ._read_group(cx.tx(), ReadGroup::new(source).aggregates(["__count"]))
-                .await?;
+            // Options only need to check source access. Stop after the first
+            // visible item, even when a full ledger is available.
+            records.search_count(cx.tx(), &source, Some(1)).await?;
             let supplied_start = fiscal_start(options)?;
             let resolved_start = resolve_fiscal_start(cx, options).await?;
             options
