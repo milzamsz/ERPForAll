@@ -107,4 +107,5 @@
     <field name="help" type="html"><p>Value the open foreign balances at the closing rate of a period end.</p><p>Enter the closing rates under the rate type Closing first.</p></field>
   </record>
   <menuitem id="menu_currency_revaluation" name="Currency Revaluations" parent="menu_finance_entries" action="action_currency_revaluation" groups="account.group_account_readonly" sequence="61"/>
+  <record id="menu_currency_revaluation" model="ir.ui.menu"><field name="web_icon">lucide:refresh-cw</field></record>
 </erp>
