@@ -311,6 +311,22 @@ async fn finish(
 
 type ResultLines = (Decimal, Decimal, Vec<(i64, Decimal)>);
 
+/// Whether every unit of the receipt went back to the vendor, so a price correction has no unit
+/// left to change.
+async fn all_returned(tx: &mut Transaction, u: Pool, receipt: i64) -> Result<bool> {
+    let rows = tx
+        .query(
+            "SELECT 1 FROM stock_cost_distribution d WHERE d.id=$1 AND d.quantity <= (
+                SELECT COALESCE(SUM(a.quantity),0) FROM stock_cost_allocation a
+                JOIN stock_cost_distribution r ON r.id=a.distribution_id
+                WHERE a.source_id=d.id AND a.kind='return' AND r.event='vendor_return'
+                  AND r.book_id=$2 AND r.company_id=$3)",
+            &[&receipt, &u.book, &u.company],
+        )
+        .await?;
+    Ok(!rows.is_empty())
+}
+
 async fn late_cost(
     env: &Env,
     tx: &mut Transaction,
@@ -348,7 +364,10 @@ async fn late_cost(
             "Enter a cost adjustment in multiples of the book currency increment ({inc})."
         )));
     }
-    if add(row.try_get(3).map_err(db)?, paid)? < Decimal::ZERO {
+    let ap_account = crate::billing::variance_account(tx, d.id).await?;
+    let returned = ap_account.is_some() && all_returned(tx, u, receipt).await?;
+    // the limit protects a value that units still carry
+    if !returned && add(row.try_get(3).map_err(db)?, paid)? < Decimal::ZERO {
         return Err(Error::validation(
             "The correction exceeds the original acquisition or conversion cost plus its previously approved adjustments.",
         ));
@@ -363,7 +382,6 @@ async fn late_cost(
     if let Some(j) = document_journal {
         p.journal_id = j;
     }
-    let ap_account = crate::billing::variance_account(tx, d.id).await?;
     let source = env.records("stock.cost.distribution")?.browse([receipt])?;
     let conversion_account = if d.kind == "production_settlement" {
         let expected: Option<Decimal> = source
@@ -423,7 +441,7 @@ async fn late_cost(
         .ok_or_else(|| {
             Error::validation("Configure the receipt cost correction clearing account.")
         })?;
-    if mode == Method::Standard {
+    if mode == Method::Standard || returned {
         let variance = p
             .variance_id
             .ok_or_else(|| Error::validation("Configure the purchase price variance account."))?;

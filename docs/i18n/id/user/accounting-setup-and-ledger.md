@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "8c83f9c6a76f49e81126259b2319b13818b07dbcf712574b50e9c9d5bfc046e3"
+source_hash: "ddf9cb5c23f0ea31d4982438bb76f00ab806ee19b9d2936d2fbb0364b687af64"
 models: []
 rpc: []
 spec_ids: []
@@ -93,7 +93,7 @@ Tagihan berikutnya untuk pesanan itu memotong uang muka dengan nilai saat dibuku
 
 * Total pesanan, komitmen anggaran, dan status tagihannya tidak berubah.
 * Uang muka kena pajak dalam mata uang asing memerlukan pajak yang punya akun sendiri. Pajak yang sudah termasuk dalam harga tidak dapat dipakai.
-* Pesanan dengan produk stok belum dapat memakai uang muka.
+* Untuk produk stok, barang masuk dengan kurs pesanan. Setelah tagihan akhir, manajer akuntansi meninjau selisih harga pada kliring persediaan. Peninjauan itu membawa kurs uang muka ke nilai stok dan ke harga pokok unit yang sudah terjual. Pada metode biaya standar, atau bila semua unit dikembalikan ke vendor, selisihnya masuk ke akun selisih harga pembelian. Periksa akun **barang diterima belum ditagih** pada akhir periode: selisih yang menunggu peninjauan ini tidak menghentikan penutupan.
 * Pesanan dengan uang muka yang masih terbuka tidak dapat dibatalkan atau diturunkan di bawah nilainya. Buat nota kredit atas tagihan uang mukanya terlebih dahulu.
 
 <a id="currency-revaluation"></a>

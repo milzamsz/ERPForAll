@@ -3,7 +3,8 @@
 //! it, so the approved total, the budget commitment and the billing status of the order do not
 //! change. Its amount is a quantity at the price of one: any part of it can be deducted exactly.
 //! The next bill of the order deducts what is left, at the value the down payment was booked at
-//! (`erp_addon_account::invoice::advances`).
+//! (`erp_addon_account::invoice::advances`). For a stocked product that value reaches the inventory
+//! clearing of the bill, and the review of its price difference brings it to the stock.
 
 use erp_addon_account::invoice::advances;
 use erp_addon_account::moves::AccountMove;
@@ -168,26 +169,6 @@ pub struct PurchaseAdvancePaymentBill {
 
 fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Reading the down payments of a purchase order failed.").with_source(error)
-}
-
-/// Refuses an order with stocked products: how their value takes an advance is not built yet.
-async fn refuse_stocked(tx: &mut Transaction, order: i64) -> Result<()> {
-    let stocked = tx
-        .query(
-            "SELECT 1 FROM purchase_order_line l JOIN product_product p ON p.id = l.product_id \
-             JOIN product_template t ON t.id = p.product_tmpl_id \
-             WHERE l.order_id = $1 AND t.is_storable LIMIT 1",
-            &[&order],
-        )
-        .await?;
-    if stocked.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::user(
-            "Down payments are for orders of services and goods that are not stocked. This order \
-             has a stocked product.",
-        ))
-    }
 }
 
 /// The part of the order before tax that is neither billed nor paid in advance.
@@ -370,9 +351,6 @@ impl AdvanceBill {
                 ));
             }
         }
-        for order in &orders {
-            refuse_stocked(tx, *order).await?;
-        }
         check_room(tx, &orders).await
     }
 }
@@ -400,8 +378,8 @@ impl PurchaseAdvancePaymentBill {
     ///
     /// # Errors
     ///
-    /// Refuses an order that is not confirmed or has stocked products, an amount above what is
-    /// not billed yet, a missing vendor advance account and a payment that does not fit.
+    /// Refuses an order that is not confirmed, an amount above what is not billed yet, a missing
+    /// vendor advance account and a payment that does not fit.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_create_bill(
@@ -487,7 +465,6 @@ async fn create(
     let Cell::Id(company) = order.cell(tx, "company_id").await? else {
         return Err(Error::invariant("The purchase order has no company."));
     };
-    refuse_stocked(tx, id).await?;
     advances::vendor_account(tx, company).await?;
     let mut context = Context::new();
     context.set("allowed_company_ids", Value::list([Value::Int(company)]));
@@ -635,7 +612,6 @@ pub(crate) async fn deduct(tx: &mut Transaction, env: &Env, order: i64, bill: i6
     if rows.is_empty() {
         return Ok(());
     }
-    refuse_stocked(tx, order).await?;
     let bills = env.records("account.move")?.browse([bill])?;
     let Cell::Decimal(mut room) = bills.cell(tx, "amount_untaxed").await? else {
         return Err(Error::invariant("A vendor bill has no total."));

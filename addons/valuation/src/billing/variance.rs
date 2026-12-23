@@ -225,9 +225,13 @@ impl BillClearing {
         let mut date = env.context_today()?.max(bills[0].try_get(4).map_err(db)?);
         let mut corrected = Decimal::ZERO;
         let mut drafts = Vec::new();
-        for r in tx.query("SELECT a.id,a.state,v.amount FROM stock_cost_bill_variance v JOIN stock_cost_adjustment a ON a.id=v.adjustment_id WHERE v.company_id=$1 AND v.purchase_line_id=$2 AND a.state<>'superseded' ORDER BY a.id",&[&company,&po]).await?{
+        let mut corrections = std::collections::BTreeMap::<i64, Decimal>::new();
+        for r in tx.query("SELECT a.id,a.state,v.amount,v.receipt_id::int8 FROM stock_cost_bill_variance v JOIN stock_cost_adjustment a ON a.id=v.adjustment_id WHERE v.company_id=$1 AND v.purchase_line_id=$2 AND a.state<>'superseded' ORDER BY a.id",&[&company,&po]).await?{
             if r.try_get::<_,&str>(1).map_err(db)?=="posted"{
-                corrected=corrected.checked_add(r.try_get(2).map_err(db)?).ok_or_else(difference_error)?;
+                let amount: Decimal = r.try_get(2).map_err(db)?;
+                corrected=corrected.checked_add(amount).ok_or_else(difference_error)?;
+                let own = corrections.entry(r.try_get(3).map_err(db)?).or_default();
+                *own = own.checked_add(amount).ok_or_else(difference_error)?;
             }else{drafts.push(r.try_get::<_,i64>(0).map_err(db)?);}
         }
         if !drafts.is_empty() {
@@ -241,6 +245,7 @@ impl BillClearing {
         let mut received = Decimal::ZERO;
         let mut ids = Vec::new();
         let mut quantities = Vec::new();
+        let mut returned = Vec::new();
         for r in receipts {
             if r.try_get::<_, i64>(4).map_err(db)? != account {
                 return Err(Error::validation(
@@ -256,12 +261,15 @@ impl BillClearing {
                 .checked_add(r.try_get(3).map_err(db)?)
                 .ok_or_else(difference_error)?;
             date = date.max(r.try_get(5).map_err(db)?);
+            let receipt = (
+                r.try_get::<_, i64>(0).map_err(db)?,
+                r.try_get::<_, Option<i64>>(1).map_err(db)?,
+            );
             if units > Decimal::ZERO {
-                ids.push((
-                    r.try_get::<_, i64>(0).map_err(db)?,
-                    r.try_get::<_, Option<i64>>(1).map_err(db)?,
-                ));
+                ids.push(receipt);
                 quantities.push(units);
+            } else {
+                returned.push(receipt);
             }
         }
         if billed != qty {
@@ -290,7 +298,25 @@ impl BillClearing {
                 "The purchase line has no unsettled price difference.",
             ));
         }
-        let amounts = prorate(&quantities, delta, rounding)?;
+        // Everything went back after an earlier correction: no unit is left to carry the rest. Each
+        // receipt gives back its own corrections, so the price variance account of its site takes
+        // them, and the last one takes what the documents still differ.
+        let amounts = if ids.is_empty() && !returned.is_empty() {
+            let mut rest = delta;
+            let mut parts = Vec::with_capacity(returned.len());
+            for (receipt, _) in &returned {
+                let part = -corrections.get(receipt).copied().unwrap_or_default();
+                rest = rest.checked_sub(part).ok_or_else(difference_error)?;
+                parts.push(part);
+            }
+            if let Some(last) = parts.last_mut() {
+                *last = last.checked_add(rest).ok_or_else(difference_error)?;
+            }
+            ids = returned;
+            parts
+        } else {
+            prorate(&quantities, delta, rounding)?
+        };
         for ((receipt, site), amount) in ids.into_iter().zip(amounts) {
             if amount.is_zero() {
                 continue;
