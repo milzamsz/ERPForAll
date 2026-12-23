@@ -907,6 +907,69 @@ async fn an_unmatched_refund_payment_is_left_out() {
     h.cleanup().await.unwrap();
 }
 
+/// The reversal of a payment that went through an outstanding account moves no bank balance, but
+/// it stays with the payment it undoes.
+#[tokio::test]
+async fn a_reversed_payment_leaves_no_result() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    let paid = item(&mut tx, &b, trade, ymd(2023, 12, 5), "-100", "16000").await;
+    tx.flush().await.unwrap();
+    tx.execute(
+        "WITH made AS (INSERT INTO account_payment (date, journal_id, company_id, state, \
+             payment_type, partner_type, currency_id, amount) \
+             VALUES ($1, $2, $3, 'paid', 'inbound', 'customer', $4, 100) RETURNING id) \
+         UPDATE account_move m SET origin_payment_id = made.id FROM made, account_move_line l \
+         WHERE l.id = $5 AND m.id = l.move_id",
+        &[
+            &ymd(2023, 12, 5),
+            &b.journal,
+            &b.company,
+            &b.foreign,
+            &paid.ids()[0],
+        ],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.move", None).await.unwrap();
+    let mut entry = paid.related(&mut tx, "move_id").await.unwrap();
+    // undone, and done again
+    for listed in [2, 3] {
+        entry
+            .call::<(), Value>(&mut tx, "action_reverse", ())
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
+        let id: i64 = tx
+            .query("SELECT max(id)::int8 FROM account_move", &[])
+            .await
+            .unwrap()[0]
+            .get(0);
+        entry = entry.browse([id]).unwrap();
+        entry
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("date", Cell::Date(ymd(2023, 12, 6))),
+            )
+            .await
+            .unwrap();
+        entry
+            .call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        let run = draft(&mut tx, b.company, year_end()).await;
+        act(&mut tx, &run, "action_compute").await.unwrap();
+        let found = lines(&mut tx, &run).await;
+        assert_eq!(found.len(), listed);
+        assert!(found.iter().all(|line| !line.4 && line.5), "{found:?}");
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// Balances of one company or date are never shown for another.
 #[tokio::test]
 async fn a_moved_draft_drops_its_balances() {

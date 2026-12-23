@@ -23,12 +23,12 @@ const CLOSING_RATE_TYPE: &str = "closing";
 ///
 /// A payment that is open on a receivable or payable account, in or out, may be an advance or the
 /// return of one, which is not a monetary item: it stays apart (`payment`). A payment is the entry of a payment or a bank
-/// statement line, or one that moves money itself. A bank or credit card has one balance per
+/// statement line, one that moves money itself, or the reversal of a payment. A bank or credit card has one balance per
 /// currency; every other balance is split by partner.
 const OPEN_ITEMS: &str = "\
 WITH item AS ( \
     SELECT l.id, l.move_id, l.account_id, l.currency_id, a.account_type, m.move_type, \
-           m.origin_payment_id, l.balance, l.amount_currency, \
+           m.origin_payment_id, l.analytic_reversal_line_id, l.balance, l.amount_currency, \
            CASE WHEN a.account_type NOT IN ('asset_cash', 'liability_credit_card') \
                 THEN l.partner_id END AS partner_id \
     FROM res_company c \
@@ -61,6 +61,13 @@ WITH item AS ( \
     SELECT o.*, CASE WHEN o.move_type = 'entry' \
         AND o.account_type IN ('asset_receivable', 'liability_payable') \
         AND (o.origin_payment_id IS NOT NULL \
+             OR EXISTS (WITH RECURSIVE undone(line) AS ( \
+                            SELECT o.analytic_reversal_line_id \
+                            UNION SELECT u.analytic_reversal_line_id \
+                            FROM undone JOIN account_move_line u ON u.id = undone.line) \
+                        SELECT 1 FROM undone JOIN account_move_line u ON u.id = undone.line \
+                        JOIN account_move s ON s.id = u.move_id \
+                        WHERE s.origin_payment_id IS NOT NULL) \
              OR EXISTS (SELECT 1 FROM account_bank_statement_line b WHERE b.move_id = o.move_id) \
              OR EXISTS (SELECT 1 FROM account_move_line t JOIN account_account k ON k.id = t.account_id \
                         WHERE t.move_id = o.move_id \
