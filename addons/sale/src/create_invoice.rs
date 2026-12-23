@@ -246,6 +246,7 @@ async fn invoice_items(
     }
     let ids = eligible.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     let taxes = source_taxes(tx, env, &ids, limit).await?;
+    let down_payments = down_payments(tx, &ids).await?;
     let source = lines.browse(ids)?;
     for field in ["product_id", "product_uom_id", "analytic_account_id"] {
         source
@@ -275,6 +276,10 @@ async fn invoice_items(
             .set_cell("analytic_distribution", distributions[index].clone())
             .set_cell("service_start_date", service_starts[index].clone())
             .set_cell("service_end_date", service_ends[index].clone());
+        let base = match down_payments.get(&id) {
+            Some(paid) => paid.deduct(base),
+            None => base,
+        };
         let price = crate::amounts::number(&prices[index], "price_unit")?;
         let discount = crate::amounts::number(&discounts[index], "discount")?;
         let snap = crate::bundle::snapshot(&line.cell(tx, "bundle_snapshot").await?)?;
@@ -410,6 +415,52 @@ async fn invoice_items(
         )));
     }
     Ok((move_type, commands))
+}
+
+/// The invoice item of a down payment.
+struct DownPayment {
+    item: i64,
+    /// Its account when it is held as a liability; an older one is on revenue, and its deduction
+    /// takes the default account as it did.
+    held: Option<i64>,
+}
+
+impl DownPayment {
+    fn deduct(&self, line: RawVals) -> RawVals {
+        let line = line.set_cell("advance_item_id", Cell::Id(self.item));
+        match self.held {
+            Some(account) => line.set_cell("account_id", Cell::Id(account)),
+            None => line,
+        }
+    }
+}
+
+/// The invoiced down payments among the sales order `lines`.
+async fn down_payments(tx: &mut Transaction, lines: &[i64]) -> Result<BTreeMap<i64, DownPayment>> {
+    let rows = tx
+        .query(
+            "SELECT DISTINCT ON (s.id) s.id::int8, l.id::int8, \
+                    CASE WHEN l.is_advance THEN l.account_id::int8 END \
+             FROM sale_order_line s JOIN sale_invoice_item k ON k.sale_line_id = s.id \
+             JOIN account_move_line l ON l.id = k.invoice_item_id \
+             JOIN account_move m ON m.id = l.move_id \
+             WHERE s.id = ANY($1) AND s.is_downpayment AND m.move_type = 'out_invoice' \
+               AND m.state <> 'cancel' AND l.advance_item_id IS NULL AND l.quantity > 0 \
+             ORDER BY s.id, l.id",
+            &[&lines],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get(0).map_err(decode)?,
+                DownPayment {
+                    item: row.try_get(1).map_err(decode)?,
+                    held: row.try_get(2).map_err(decode)?,
+                },
+            ))
+        })
+        .collect()
 }
 
 async fn source_taxes(

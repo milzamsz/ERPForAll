@@ -214,6 +214,41 @@ pub struct AccountMoveLine {
         string = "Reversed Journal Item"
     )]
     pub analytic_reversal_line_id: Option<RecId>,
+    /// A down payment: held on its account at the value of its own date until an invoice releases
+    /// it.
+    #[field(boolean, default = false, readonly = true, string = "Down Payment")]
+    pub is_advance: bool,
+    /// The down payment this line releases or pays back, at the value the down payment was booked
+    /// at.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        readonly = true,
+        ondelete = "restrict",
+        index = "btree_not_null",
+        string = "Released Down Payment"
+    )]
+    pub advance_item_id: Option<RecId>,
+    /// The lines that deduct or pay back this down payment.
+    #[field(
+        one2many,
+        comodel = "account.move.line",
+        inverse_name = "advance_item_id",
+        readonly = true,
+        copy = false,
+        string = "Deductions"
+    )]
+    pub advance_release_ids: Vec<RecId>,
+    /// A down payment from before down payments were held as a liability: it is on revenue, and
+    /// its order finishes that way. Set by the upgrade.
+    #[field(
+        boolean,
+        default = false,
+        readonly = true,
+        copy = false,
+        string = "Down Payment on Revenue"
+    )]
+    pub revenue_advance: bool,
     /// Optional CIP or Fixed Asset receiving construction costs from this line.
     #[field(
         many2one,
@@ -1109,6 +1144,9 @@ impl AccountMoveLine {
                 "move_id",
                 "parent_state",
                 "analytic_reversal_line_id",
+                "is_advance",
+                "advance_item_id",
+                "revenue_advance",
                 "dimension_set_id",
                 "bill_source_line_id",
                 "bill_commercial_only",

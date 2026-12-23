@@ -483,6 +483,7 @@ async fn post_authorized(
         crate::invoice::sync_lines(tx, moves.env(), ids).await?;
         super::refresh_entry_totals(tx, ids).await?;
         tx.flush().await?;
+        crate::invoice::advances::check_releases(tx, ids).await?;
         crate::invoice::post::check_and_snapshot(tx, moves.env(), ids).await?;
         crate::invoice::post::before_post(tx, moves.env(), ids).await?;
         tx.flush().await?;
@@ -1182,7 +1183,10 @@ async fn consequences(
                                 WHERE o.move_id=m.id AND o.display_type='product' AND r.display_type='product' \
                                   AND m.move_type<>'entry' AND c.state IN ('posted','draft')), \
                         EXISTS (SELECT 1 FROM account_currency_revaluation rv \
-                                WHERE m.id IN (rv.move_id, rv.reversal_move_id, rv.cancel_move_id, rv.cancel_reversal_move_id)) \
+                                WHERE m.id IN (rv.move_id, rv.reversal_move_id, rv.cancel_move_id, rv.cancel_reversal_move_id)), \
+                        EXISTS (SELECT 1 FROM account_move_line paid \
+                                JOIN account_move_line used ON used.advance_item_id=paid.id \
+                                WHERE paid.move_id=m.id AND paid.is_advance AND used.parent_state='posted') \
                  FROM account_move m LEFT JOIN account_payment p ON p.id = m.origin_payment_id \
                  WHERE m.id = ANY($1::int8[]) \
                  ORDER BY m.id"
@@ -1209,6 +1213,11 @@ async fn consequences(
         }
         if row.try_get::<_, bool>(12).map_err(db)? {
             reasons.push("it belongs to a currency revaluation".to_owned());
+        }
+        if row.try_get::<_, bool>(13).map_err(db)? {
+            reasons.push(
+                "a posted invoice deducts its down payment (reverse that invoice first)".to_owned(),
+            );
         }
         if has_recognition {
             reasons.push("it belongs to a recognition schedule".to_owned());
@@ -1713,7 +1722,8 @@ pub(super) async fn reverse_with_method(
                                        WHERE r.account_move_line_id = l.id ORDER BY r.account_tax_id), '{}'), \
                         l.analytic_account_id::int8, l.trading_partner_company_id::int8, \
                         CASE WHEN a.asset_type = 'cip' AND a.state IN ('draft', 'cip') THEN l.asset_id::int8 ELSE NULL END, l.analytic_distribution, l.bill_dimension_allocation, l.sequence, \
-                        l.service_start_date, l.service_end_date \
+                        l.service_start_date, l.service_end_date, \
+                        CASE WHEN l.is_advance THEN l.id ELSE l.advance_item_id END::int8 \
                  FROM account_move_line l \
                  LEFT JOIN account_asset a ON a.id = l.asset_id \
                  WHERE l.move_id = $1 ORDER BY l.sequence, l.id",
@@ -1812,6 +1822,11 @@ pub(super) async fn reverse_with_method(
                 lvals.insert("quantity".into(), Cell::Decimal(qty));
                 lvals.insert("price_unit".into(), Cell::Decimal(price_unit));
                 lvals.insert("discount".into(), Cell::Decimal(discount));
+                // a credit note restores the down payment its invoice released, and one on the
+                // down payment itself pays it back: both at the down payment's own value
+                if let Some(advance) = lrow.try_get::<_, Option<i64>>(22).map_err(db)? {
+                    lvals.insert("advance_item_id".into(), Cell::Id(advance));
+                }
                 // the service period too, so the credit note's deferral offsets the original's
                 for (field, column) in [("service_start_date", 20), ("service_end_date", 21)] {
                     if let Some(day) = lrow.try_get::<_, Option<Date>>(column).map_err(db)? {

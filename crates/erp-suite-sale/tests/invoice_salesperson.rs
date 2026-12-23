@@ -18,6 +18,8 @@ use erp_testkit::{TemplateDb, TestDb};
 
 #[path = "invoice_salesperson/accountant_form.rs"]
 mod accountant_form;
+#[path = "invoice_salesperson/advances.rs"]
+mod advances;
 #[path = "invoice_salesperson/credit_limits.rs"]
 mod credit_limits;
 #[path = "invoice_salesperson/credit_races.rs"]
@@ -509,6 +511,22 @@ fn sales_order_invoice_carries_salesperson_and_order_number() {
             Cell::Id(term)
         );
 
+        let held = create(
+            &mut tx,
+            f.company,
+            "account.account",
+            RawVals::new()
+                .set_cell("code", text("ISP230"))
+                .set_cell("name", text("Customer advances"))
+                .set_cell("account_type", text("liability_current")),
+        )
+        .await;
+        tx.execute(
+            "UPDATE res_company SET customer_advance_account_id = $2 WHERE id = $1",
+            &[&f.company, &held],
+        )
+        .await
+        .unwrap();
         let advance = confirmed_sale(&mut tx, f.company, f.customer, f.seller, f.desk).await;
         let advance_term = xmlid(&mut tx, "account", "account_payment_term_45days").await;
         advance

@@ -682,11 +682,24 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
         }
         _ => None,
     };
-    let reconverted = if mode == SyncMode::Redated {
+    tx.flush().await?;
+    // a release and the lines it covers leave the invoice rate, so they start from it every time
+    let releasing: Vec<&Invoice> = if mode == SyncMode::ValidateIssuedTax {
+        Vec::new()
+    } else {
+        let ids: Vec<i64> = invoices.iter().map(|i| i.id).collect();
+        let found = super::advances::releasing(tx, &ids).await?;
+        invoices
+            .iter()
+            .filter(|i| found.contains(&i.id) && i.currency != i.company_currency)
+            .collect()
+    };
+    let mut reconverted = if mode == SyncMode::Redated {
         foreign_invoices(tx, env, &invoices).await?
     } else {
         BTreeSet::new()
     };
+    reconverted.extend(releasing.iter().map(|i| i.id));
     check_journals(tx, env, &invoices).await?;
     let increments = load_increments(tx, env, &invoices).await?;
     let lines = load_lines(tx, env, &invoices).await?;
@@ -929,6 +942,18 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
     }
     if !creates.is_empty() {
         items.create(tx, std::mem::take(&mut creates)).await?;
+    }
+    if !releasing.is_empty() {
+        let releasing = releasing
+            .iter()
+            .map(|i| {
+                increments
+                    .get(&i.company_currency)
+                    .map(|increment| (i.id, increment.clone()))
+                    .ok_or_else(|| Error::invariant("a company currency has no loaded rounding"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        super::advances::apply(tx, &items, &releasing).await?;
     }
     let term_dues = sync_terms(
         tx,

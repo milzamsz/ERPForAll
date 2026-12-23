@@ -225,6 +225,9 @@ impl SaleAdvancePaymentInv {
                 let env = clean_env.with_company(company_id)?;
                 let invoices = env.records("account.move")?;
                 invoices.check_access(tx, Operation::Create).await?;
+                // a liability until the delivery is invoiced, never revenue
+                let advance_account =
+                    erp_addon_account::invoice::advances::customer_account(tx, company_id).await?;
 
                 // Align down-payment tax_ids between the tracking SO line and the DP invoice line
                 // so final regular invoice deduction cancels out taxes cleanly.
@@ -307,6 +310,8 @@ impl SaleAdvancePaymentInv {
                     .set_cell("sale_line_id", Cell::Id(dp_line_id))
                     .set_cell("product_uom_id", Cell::Id(uom_id))
                     .set_cell("name", Cell::Str(desc.into()))
+                    .set_cell("account_id", Cell::Id(advance_account))
+                    .set_cell("is_advance", Cell::Bool(true))
                     .set_cell("quantity", Cell::Decimal(Decimal::ONE))
                     .set_cell("price_unit", Cell::Decimal(dp_amount))
                     .set_commands(
