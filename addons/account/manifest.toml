@@ -11,6 +11,7 @@ required_migrations = [
     "migrations/1.21/post-backfill_analytic_postings.sql",
     "migrations/1.42/post-backfill_recognition_plan.sql",
     "migrations/1.48/post-flag_unposted_exchange_differences.sql",
+    "migrations/1.51/post-mark_period_end_consolidations.sql",
 ]
 depends = ["base", "web", "product", "analytic"]
 application = true

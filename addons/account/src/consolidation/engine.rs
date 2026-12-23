@@ -131,13 +131,13 @@ pub struct AccountConsolidationRun {
         string = "Status"
     )]
     pub state: Option<Arc<str>>,
-    /// How historical balances of foreign companies are translated. The earlier method remains
-    /// for a comparison only.
+    /// How historical balances of foreign companies were translated. The earlier method remains
+    /// for the runs that used it and for a comparison.
     #[field(
         selection,
         selection = [
             ("entry", "Rate of each entry"),
-            ("period_end", "One rate at the period end (comparison only)"),
+            ("period_end", "One rate at the period end (earlier method)"),
         ],
         required = true,
         readonly = true,
@@ -321,13 +321,23 @@ impl AccountConsolidationRun {
                 tx.flush().await?;
                 let rows = tx
                     .query(
-                        "SELECT id::int8, group_id::int8, state::text \
+                        "SELECT id::int8, group_id::int8, state::text, \
+                                compared_run_id IS NOT NULL \
                          FROM account_consolidation_run WHERE id = ANY($1::int8[])",
                         &[&ids],
                     )
                     .await?;
                 let mut gids = BTreeSet::new();
                 for r in rows {
+                    if r.try_get(3).map_err(db)?
+                        && ["group_id", "date_from", "date_to"]
+                            .iter()
+                            .any(|name| vals.contains(name))
+                    {
+                        return Err(Error::user(
+                            "The scope of a comparison is the one of the run it repeats.",
+                        ));
+                    }
                     let gid: i64 = r.try_get(1).map_err(db)?;
                     let st: String = r.try_get(2).map_err(db)?;
                     gids.insert(gid);
@@ -403,7 +413,7 @@ impl AccountConsolidationRun {
         let lock_rows = tx
             .query(
                 "SELECT state::text, group_id::int8, date_from, date_to, \
-                        COALESCE(historical_method, 'entry')::text \
+                        compared_run_id::int8 \
                  FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
                 &[&run_id],
             )
@@ -420,7 +430,8 @@ impl AccountConsolidationRun {
         let group_id: i64 = lock_row.try_get(1).map_err(db)?;
         let date_from: Date = lock_row.try_get(2).map_err(db)?;
         let date_to: Date = lock_row.try_get(3).map_err(db)?;
-        let per_entry = lock_row.try_get::<_, String>(4).map_err(db)? == "entry";
+        let compared: Option<i64> = lock_row.try_get(4).map_err(db)?;
+        let per_entry = compared.is_none();
         if date_to.days() < date_from.days() {
             return Err(Error::validation(
                 "Period End cannot be earlier than Period Start.",
@@ -968,15 +979,14 @@ impl AccountConsolidationRun {
             let mut dated = BTreeMap::new();
             let mut earlier = None;
             if by_entry {
-                let accounts: BTreeSet<i64> = balances
+                let holders: BTreeSet<historical::Holder> = balances
                     .iter()
                     .filter(|balance| is_historical(balance.fs_id))
-                    .map(|balance| balance.account)
+                    .map(|balance| (balance.account, balance.raw_tp))
                     .collect();
-                let accounts: Vec<i64> = accounts.into_iter().collect();
                 let read =
-                    historical::read(tx, unit.company_id, &accounts, date_from, date_to).await?;
-                dated = historical::by_entry(
+                    historical::read(tx, unit.company_id, &holders, date_from, date_to).await?;
+                let found = historical::by_entry(
                     tx,
                     &scope,
                     &read.accounts,
@@ -985,23 +995,24 @@ impl AccountConsolidationRun {
                     &mut rate_warnings,
                 )
                 .await?;
-                for (account, _) in dated.keys() {
-                    fixed_open.remove(&(unit.company_id, Some(*account)));
+                dated = found.values;
+                for account in found.fixed {
+                    fixed_open.remove(&(unit.company_id, Some(account)));
                 }
                 if !read.earlier.is_empty() {
-                    let fixed = fixed.get(&(unit.company_id, None)).copied();
-                    fixed_open.remove(&(unit.company_id, None));
-                    earlier = Some(
-                        historical::earlier_results(
-                            tx,
-                            &scope,
-                            &read.earlier,
-                            fixed,
-                            &average_code,
-                            date_from,
-                        )
-                        .await?,
-                    );
+                    let (value, fixed_used) = historical::earlier_results(
+                        tx,
+                        &scope,
+                        &read.earlier,
+                        fixed.get(&(unit.company_id, None)).copied(),
+                        &average_code,
+                        date_from,
+                    )
+                    .await?;
+                    if fixed_used {
+                        fixed_open.remove(&(unit.company_id, None));
+                    }
+                    earlier = Some(value);
                 }
             }
 
@@ -1624,7 +1635,8 @@ impl AccountConsolidationRun {
                  JOIN account_consolidation_adjustment a ON a.id = l.adjustment_id \
                  WHERE a.run_id = $1 AND a.state = 'posted' \
                  ORDER BY a.id, l.id",
-                &[&run_id],
+                // a comparison repeats the adjustments of the run it is compared with
+                &[&compared.unwrap_or(run_id)],
             )
             .await?;
         for arow in adj_rows {
@@ -1854,7 +1866,7 @@ impl AccountConsolidationRun {
                  SET state = 'executed', total_assets = $2, total_liabilities_equity = $3, \
                      balance_check_diff = $4, total_cta = $5, total_nci_equity = $6, \
                      total_nci_profit = $7, group_net_profit = $8, \
-                     rate_warnings = $10, write_uid = $9, write_date = now() AT TIME ZONE 'UTC' \
+                     rate_warnings = $10, historical_method = $11, write_uid = $9, write_date = now() AT TIME ZONE 'UTC' \
                  WHERE id = $1 AND state <> 'locked'",
                 &[
                     &run_id,
@@ -1867,6 +1879,7 @@ impl AccountConsolidationRun {
                     &group_net_profit,
                     &uid,
                     &rate_warnings,
+                    &(if per_entry { "entry" } else { "period_end" }),
                 ],
             )
             .await?;
@@ -1887,6 +1900,7 @@ impl AccountConsolidationRun {
                 "total_nci_profit",
                 "group_net_profit",
                 "rate_warnings",
+                "historical_method",
                 "line_ids",
             ]),
         )
@@ -1911,7 +1925,7 @@ impl AccountConsolidationRun {
                 "SELECT name::text, group_id::int8, date_from, date_to, state::text, \
                         COALESCE(historical_method, 'entry')::text, \
                         (SELECT max(o.id)::int8 FROM account_consolidation_run o \
-                         WHERE o.compared_run_id = r.id) \
+                         WHERE o.compared_run_id = r.id), r.compared_run_id IS NOT NULL \
                  FROM account_consolidation_run r WHERE r.id = $1 FOR UPDATE",
                 &[&id],
             )
@@ -1919,11 +1933,13 @@ impl AccountConsolidationRun {
         let row = rows
             .first()
             .ok_or_else(|| Error::missing("Consolidation run does not exist."))?;
-        if row.try_get::<_, String>(4).map_err(db)? == "draft"
+        if row.try_get::<_, String>(4).map_err(db)? != "executed"
             || row.try_get::<_, String>(5).map_err(db)? != "entry"
+            || row.try_get::<_, bool>(7).map_err(db)?
         {
             return Err(Error::user(
-                "Execute the consolidation run first, then compare it with the earlier method.",
+                "Execute the consolidation run, then compare it with the earlier method before \
+                 locking it.",
             ));
         }
         let group: i64 = row.try_get(1).map_err(db)?;
@@ -1952,17 +1968,25 @@ impl AccountConsolidationRun {
                     )
                     .await?;
                 created
-                    .write_base(
-                        tx,
-                        RawVals::new()
-                            .set_cell("historical_method", Cell::Str("period_end".into()))
-                            .set_cell("compared_run_id", Cell::Id(id)),
-                    )
+                    .write_base(tx, RawVals::new().set_cell("compared_run_id", Cell::Id(id)))
                     .await?;
                 created
             }
         };
         if known.is_some() {
+            // it follows the run it repeats; a write cannot move it to another group
+            let held = tx
+                .query(
+                    "SELECT group_id::int8 FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
+                    &[&other.ids()[0]],
+                )
+                .await?;
+            let held: i64 = held
+                .first()
+                .ok_or_else(|| Error::missing("Consolidation run does not exist."))?
+                .try_get(0)
+                .map_err(db)?;
+            ensure_group_company_access(tx, run.env(), held).await?;
             // the period of a draft can have changed since the last comparison
             other
                 .write_base(
@@ -1974,6 +1998,10 @@ impl AccountConsolidationRun {
                 )
                 .await?;
         }
+        // both from the books and adjustments of this moment
+        run.as_records()
+            .call::<(), ()>(tx, "action_execute_run", ())
+            .await?;
         other.call::<(), ()>(tx, "action_execute_run", ()).await?;
         let rows = tx
             .query(
@@ -2015,6 +2043,7 @@ impl AccountConsolidationRun {
         let rows = tx
             .query(
                 "SELECT group_id::int8, state::text, COALESCE(balance_check_diff, 0), \
+                        compared_run_id IS NOT NULL, \
                         COALESCE(historical_method, 'entry') = 'entry' \
                  FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
                 &[&id],
@@ -2027,10 +2056,16 @@ impl AccountConsolidationRun {
         let state: String = row.try_get(1).map_err(db)?;
         let diff: Decimal = row.try_get(2).map_err(db)?;
         ensure_group_company_access(tx, run.env(), group_id).await?;
-        if !row.try_get::<_, bool>(3).map_err(db)? {
+        if row.try_get(3).map_err(db)? {
             return Err(Error::user(
-                "This run uses the earlier method for historical rates. It is for a comparison \
-                 and cannot be locked.",
+                "This run repeats another one with the earlier method for historical rates. It is \
+                 for a comparison and cannot be locked.",
+            ));
+        }
+        if !row.try_get::<_, bool>(4).map_err(db)? {
+            return Err(Error::user(
+                "This run was executed with one historical rate at the period end. Execute it \
+                 again before locking it.",
             ));
         }
         if state != "executed" {
@@ -2122,6 +2157,30 @@ pub struct AccountConsolidationAdjustment {
 
 #[methods(AccountConsolidationAdjustment, addon = "account")]
 impl AccountConsolidationAdjustment {
+    /// A comparison repeats the adjustments of its run, so one of its own would be ignored.
+    #[constrains("run_id")]
+    async fn _check_comparison(
+        this: &RecordSet<AccountConsolidationAdjustment>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        tx.flush().await?;
+        let rows = tx
+            .query(
+                "SELECT 1 FROM account_consolidation_adjustment a \
+                 JOIN account_consolidation_run r ON r.id = a.run_id \
+                 WHERE a.id = ANY($1::int8[]) AND r.compared_run_id IS NOT NULL LIMIT 1",
+                &[&this.as_records().ids()],
+            )
+            .await?;
+        if rows.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::user(
+                "A comparison repeats the adjustments of its run. Enter the adjustment there.",
+            ))
+        }
+    }
+
     #[method(override)]
     async fn default_get(
         this: &RecordSet<AccountConsolidationAdjustment>,

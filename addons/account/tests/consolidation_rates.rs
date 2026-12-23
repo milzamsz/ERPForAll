@@ -411,7 +411,54 @@ async fn capital_keeps_the_rate_of_each_entry_and_leaves_no_false_goodwill() {
         shown,
         "rate of 2023-01-01: -150000000 = -10000\nrate of 2025-01-01: -160000000 = -10000"
     );
-    // the earlier method, repeated for a comparison
+    let items: Vec<i64> = {
+        let mut found = Vec::new();
+        for section in ["asset_current", "equity_retained"] {
+            found.push(
+                tx.query(
+                    "SELECT id::int8 FROM account_consolidation_account \
+                     WHERE group_id = $1 AND section = $2 ORDER BY sequence LIMIT 1",
+                    &[&g.id, &section],
+                )
+                .await
+                .unwrap()[0]
+                    .get(0),
+            );
+        }
+        found
+    };
+    let line = |item: i64, amount: &str| {
+        Command::create(
+            RawVals::new()
+                .set_cell("consolidation_account_id", Cell::Id(item))
+                .set_cell("name", text("Top side"))
+                .set_cell("amount", Cell::Decimal(dec(amount))),
+        )
+    };
+    let adjustment = run
+        .env()
+        .records("account.consolidation.adjustment")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Top side"))
+                    .set_cell("run_id", Cell::Id(run.ids()[0]))
+                    .set_cell("date", Cell::Date(d(2025, 12, 31)))
+                    .set_commands(
+                        "line_ids",
+                        vec![line(items[0], "100"), line(items[1], "-100")],
+                    ),
+            ],
+        )
+        .await
+        .unwrap();
+    adjustment
+        .call::<(), ()>(&mut tx, "action_post_adjustment", ())
+        .await
+        .unwrap();
+    // the earlier method, repeated for a comparison that takes this adjustment into both
     let _: Value = run
         .call(&mut tx, "action_compare_historical_rates", ())
         .await
@@ -428,11 +475,36 @@ async fn capital_keeps_the_rate_of_each_entry_and_leaves_no_false_goodwill() {
     assert_eq!(
         consolidated(&mut tx, &other).await,
         amounts([
-            ("asset_current", "19375"),
+            ("asset_current", "19475"),
             ("equity_capital", "-20000"),
+            ("equity_retained", "-100"),
             ("goodwill", "625"),
-        ])
+        ]),
+        "with the adjustments of the run it repeats"
     );
+    assert_eq!(
+        consolidated(&mut tx, &run).await["equity_retained"],
+        dec("-100")
+    );
+    let refused = tx
+        .savepoint(async |tx| {
+            adjustment
+                .browse([])?
+                .create(
+                    tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("name", text("Of its own"))
+                            .set_cell("run_id", Cell::Id(other.ids()[0]))
+                            .set_cell("date", Cell::Date(d(2025, 12, 31))),
+                    ],
+                )
+                .await?;
+            tx.flush().await
+        })
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("repeats"), "{refused}");
     let refused = tx
         .savepoint(async |tx| other.call::<(), ()>(tx, "action_lock_run", ()).await)
         .await
@@ -686,7 +758,13 @@ async fn ownership_takes_its_share_of_every_part() {
             "{method}"
         );
         let whole = consolidated(&mut tx, &run).await;
-        assert_eq!(whole.contains_key("equity_nci"), minority, "{whole:?}");
+        // a fifth of the 19,375 the subsidiary holds
+        let expected = minority.then(|| dec("-3875"));
+        assert_eq!(whole.get("equity_nci").copied(), expected, "{whole:?}");
+        let Cell::Decimal(total) = run.cell(&mut tx, "total_nci_equity").await.unwrap() else {
+            panic!("the run has no minority interest");
+        };
+        assert_eq!(total.normalize(), -expected.unwrap_or_default());
         assert_eq!(
             run.cell(&mut tx, "balance_check_diff").await.unwrap(),
             Cell::Decimal(Decimal::ZERO)
@@ -721,6 +799,174 @@ async fn more_entry_dates_need_no_more_queries() {
         }
     }
     assert_eq!(used[0], used[1]);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// One rate stays one rounding, however many days it was entered for, and every account rounds on
+/// its own as it did in its year.
+#[tokio::test]
+async fn rounding_follows_the_rate_and_the_account() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let g = group(&mut tx, "full", "100", false).await;
+    for (kind, date) in [
+        ("historical", d(2025, 1, 1)),
+        ("historical", d(2025, 2, 1)),
+        ("closing", d(2025, 12, 31)),
+        ("monthly_average", d(2025, 12, 1)),
+        ("monthly_average", d(2026, 12, 1)),
+    ] {
+        rate(&mut tx, &g, kind, date, "15000").await;
+    }
+    for month in [1, 2] {
+        entry(
+            &mut tx,
+            &g,
+            (g.sub, "1000", "3000"),
+            d(2025, month, 10),
+            "80",
+        )
+        .await;
+    }
+    let mut other = g.accounts.clone();
+    let second = create(
+        &mut tx,
+        Some(g.sub),
+        "account.account",
+        RawVals::new()
+            .set_cell("name", text("4100"))
+            .set_cell("code", text("4100"))
+            .set_cell("account_type", text("income")),
+    )
+    .await;
+    other.insert((g.sub, "4100"), second);
+    let g = Group {
+        accounts: other,
+        ..g
+    };
+    for code in ["4000", "4100"] {
+        entry(&mut tx, &g, (g.sub, "1000", code), d(2025, 5, 10), "80").await;
+    }
+    let first = draft(&mut tx, &g, 2025).await;
+    execute(&mut tx, &first).await.unwrap();
+    let then = translated(&mut tx, &g, &first).await;
+    assert_eq!(then["equity_capital"], dec("-0.01"), "160 at one rate");
+    let next = draft(&mut tx, &g, 2026).await;
+    execute(&mut tx, &next).await.unwrap();
+    let now = translated(&mut tx, &g, &next).await;
+    assert_eq!(now["equity_retained"], then["income"]);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A current rate of one currency does not hide the old rate of the other.
+#[tokio::test]
+async fn both_currencies_of_an_earlier_year_need_a_rate_of_that_year() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let g = group(&mut tx, "full", "100", false).await;
+    // the rates of the parent are kept against a third currency
+    let third = create(
+        &mut tx,
+        None,
+        "res.currency",
+        RawVals::new()
+            .set_cell("name", text("XTS"))
+            .set_cell("symbol", text("XTS"))
+            .set_cell("rounding", Cell::Decimal(dec("0.01")))
+            .set_cell("active", Cell::Bool(true)),
+    )
+    .await;
+    let usd: i64 = tx
+        .query("SELECT id::int8 FROM res_currency WHERE name = 'USD'", &[])
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.execute(
+        "UPDATE res_company SET currency_id = $2 WHERE id = $1",
+        &[&g.parent, &third],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("res.company", None).await.unwrap();
+    for (kind, date, idr, dollar) in [
+        ("closing", d(2026, 12, 31), "16000", "1.2"),
+        ("monthly_average", d(2026, 12, 1), "16000", "1.2"),
+        ("monthly_average", d(2024, 12, 31), "15000", ""),
+        ("monthly_average", d(2025, 12, 31), "", "1.2"),
+    ] {
+        for (currency, value) in [(g.idr, idr), (usd, dollar)] {
+            if !value.is_empty() {
+                tx.execute(
+                    "INSERT INTO res_currency_rate (name, currency_id, company_id, rate, \
+                     rate_type_id) SELECT $1, $2, $3, $4, id FROM res_currency_rate_type \
+                     WHERE code = $5",
+                    &[&date, &currency, &g.parent, &dec(value), &kind],
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+    entry(
+        &mut tx,
+        &g,
+        (g.sub, "1000", "4000"),
+        d(2025, 5, 1),
+        "150000000",
+    )
+    .await;
+    let run = draft(&mut tx, &g, 2026).await;
+    let refused = execute(&mut tx, &run).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("IDR") && refused.contains("2025-01-01"),
+        "{refused}"
+    );
+    rate(&mut tx, &g, "monthly_average", d(2025, 11, 1), "15000").await;
+    execute(&mut tx, &run).await.unwrap();
+    assert_eq!(
+        translated(&mut tx, &g, &run).await["equity_retained"],
+        dec("-12000")
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Runs from before the upgrade say how they were translated and are executed again before a lock.
+#[tokio::test]
+async fn the_upgrade_marks_the_runs_of_the_earlier_method() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let g = group(&mut tx, "full", "100", false).await;
+    paid_in_twice(&mut tx, &g).await;
+    let run = draft(&mut tx, &g, 2025).await;
+    execute(&mut tx, &run).await.unwrap();
+    // as an earlier release executed it
+    tx.execute(
+        "UPDATE account_consolidation_line SET rate_detail = NULL WHERE run_id = $1",
+        &[&run.ids()[0]],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        include_str!("../migrations/1.51/post-mark_period_end_consolidations.sql"),
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.consolidation.run", None)
+        .await
+        .unwrap();
+    let refused = tx
+        .savepoint(async |tx| run.call::<(), ()>(tx, "action_lock_run", ()).await)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("Execute it"), "{refused}");
+    execute(&mut tx, &run).await.unwrap();
+    run.call::<(), ()>(&mut tx, "action_lock_run", ())
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook};
 use erp_sdk::ErrorKind;
-use erp_sdk::money::{FxSnapshot, Increment};
+use erp_sdk::money::{ExactRatio, FxSnapshot, Increment};
 use erp_sdk::prelude::*;
 
 use super::db;
@@ -158,8 +158,8 @@ pub(super) type Holder = (i64, Option<i64>);
 /// The historical balances of one company by entry date.
 pub(super) struct Dated {
     pub accounts: BTreeMap<Holder, Vec<(Date, Decimal)>>,
-    /// Results before the period, by day.
-    pub earlier: Vec<(Date, Decimal)>,
+    /// Results before the period, by account and day.
+    pub earlier: BTreeMap<Holder, Vec<(Date, Decimal)>>,
 }
 
 const SCOPE: &str = "\
@@ -174,15 +174,21 @@ const SCOPE: &str = "\
     WHERE l.company_id = $1 AND l.parent_state = 'posted' AND j.journal_group_id IS NULL \
       AND a.account_type <> 'off_balance'";
 
-/// Reads the items of `accounts` up to `to` by day, and the results before `from` by day. The
-/// filters are those of the balances of the run.
+/// Reads the items of the historical `holders` up to `to` by day, and the results before `from` by
+/// day. The filters are those of the balances of the run.
 pub(super) async fn read(
     tx: &mut Transaction,
     company: i64,
-    accounts: &[i64],
+    holders: &BTreeSet<Holder>,
     from: Date,
     to: Date,
 ) -> Result<Dated> {
+    let accounts: Vec<i64> = holders
+        .iter()
+        .map(|(account, _)| *account)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut by_holder: BTreeMap<Holder, Vec<(Date, Decimal)>> = BTreeMap::new();
     if !accounts.is_empty() {
         let rows = tx
@@ -205,20 +211,27 @@ pub(super) async fn read(
                 .push((row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?));
         }
     }
-    let rows = tx
+    // items of one account can go to other group items by their trading partner
+    by_holder.retain(|holder, _| holders.contains(holder));
+    let mut earlier: BTreeMap<Holder, Vec<(Date, Decimal)>> = BTreeMap::new();
+    for row in &tx
         .query(
             &format!(
-                "SELECT l.date, SUM(l.balance) {SCOPE} \
+                "SELECT l.account_id::int8, \
+                    COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id)::int8, \
+                    l.date, SUM(l.balance) {SCOPE} \
                    AND NOT COALESCE(a.include_initial_balance, true) AND l.date < $2 \
-                 GROUP BY 1 HAVING SUM(l.balance) <> 0 ORDER BY 1"
+                 GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3"
             ),
             &[&company, &from],
         )
-        .await?;
-    let earlier = rows
-        .iter()
-        .map(|row| Ok((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?)))
-        .collect::<Result<_>>()?;
+        .await?
+    {
+        earlier
+            .entry((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?))
+            .or_default()
+            .push((row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?));
+    }
     Ok(Dated {
         accounts: by_holder,
         earlier,
@@ -286,26 +299,36 @@ pub(super) struct Scope<'a> {
     pub group_increment: &'a Increment,
 }
 
-/// Collects amounts per rate, so a balance with one rate is converted once and rounds as a whole.
+/// Collects amounts per rate, so a balance with one rate is converted once and rounds as a whole,
+/// however many days that rate was entered for.
 #[derive(Default)]
-struct Buckets(Vec<(String, FxSnapshot, Decimal)>);
+struct Buckets(Vec<Bucket>);
+
+struct Bucket {
+    labels: Vec<String>,
+    factor: ExactRatio,
+    snapshot: FxSnapshot,
+    amount: Decimal,
+}
 
 impl Buckets {
-    fn add(&mut self, label: String, snapshot: FxSnapshot, amount: Decimal) {
-        let same = |other: &FxSnapshot| match (other.rates(), snapshot.rates()) {
-            (Some((a, b)), Some((c, d))) => {
-                (a.rate_id(), b.rate_id()) == (c.rate_id(), d.rate_id())
+    fn add(&mut self, label: String, snapshot: FxSnapshot, amount: Decimal) -> Result<()> {
+        let factor = snapshot.factor()?;
+        match self.0.iter_mut().find(|bucket| bucket.factor == factor) {
+            Some(bucket) => {
+                if !bucket.labels.contains(&label) {
+                    bucket.labels.push(label);
+                }
+                bucket.amount += amount;
             }
-            _ => false,
-        };
-        match self
-            .0
-            .iter_mut()
-            .find(|(known, held, _)| *known == label && same(held))
-        {
-            Some((.., total)) => *total += amount,
-            None => self.0.push((label, snapshot, amount)),
+            None => self.0.push(Bucket {
+                labels: vec![label],
+                factor,
+                snapshot,
+                amount,
+            }),
         }
+        Ok(())
     }
 
     fn translate(self, scope: &Scope<'_>, fixed: Option<(Decimal, Fixed)>) -> Result<Translated> {
@@ -329,12 +352,13 @@ impl Buckets {
                 round(amount * scope.share, scope.group_increment)?,
             );
         }
-        for (label, snapshot, amount) in self.0 {
-            let local = round(amount * scope.share, scope.local_increment)?;
-            let group = snapshot
+        for bucket in self.0 {
+            let local = round(bucket.amount * scope.share, scope.local_increment)?;
+            let group = bucket
+                .snapshot
                 .convert_exact(local)?
                 .quantize(scope.group_increment, CURRENCY_ROUNDING_MODE)?;
-            push(label, local, group);
+            push(bucket.labels.join(", "), local, group);
         }
         Ok(out)
     }
@@ -398,18 +422,28 @@ fn snapshot(
     }
 }
 
-/// The latest day of the rates of a conversion.
-fn rate_day(snapshot: &FxSnapshot) -> Option<Date> {
+/// The days of the two rates of a conversion, the local currency first; none for the reference
+/// currency of the rates.
+fn rate_days(snapshot: &FxSnapshot) -> [Option<Date>; 2] {
     snapshot
         .rates()
-        .into_iter()
-        .flat_map(|(from, to)| [from.rate_date(), to.rate_date()])
-        .flatten()
-        .max()
+        .map(|(from, to)| [from.rate_date(), to.rate_date()])
+        .unwrap_or_default()
+}
+
+/// The latest day of the rates of a conversion, to name it.
+fn rate_day(snapshot: &FxSnapshot) -> Option<Date> {
+    rate_days(snapshot).into_iter().flatten().max()
 }
 
 fn on(day: Option<Date>) -> String {
     day.map_or_else(|| "no date".to_owned(), |day| day.to_string())
+}
+
+/// The translated balances, and the accounts whose fixed amount was used.
+pub(super) struct ByEntry {
+    pub values: BTreeMap<Holder, Translated>,
+    pub fixed: Vec<i64>,
 }
 
 /// Translates each holder's entries at the rate of type `code` of their own day. Without one the
@@ -426,8 +460,24 @@ pub(super) async fn by_entry(
     fixed: &BTreeMap<(i64, Option<i64>), Fixed>,
     (code, fallback): (&str, bool),
     warnings: &mut BTreeSet<String>,
-) -> Result<BTreeMap<Holder, Translated>> {
+) -> Result<ByEntry> {
     let fixed_of = |account: i64| fixed.get(&(scope.company, Some(account))).copied();
+    // a fixed amount belongs to the entries it covers; which part is whose cannot be guessed
+    let mut fixed_holder: BTreeMap<i64, Holder> = BTreeMap::new();
+    for (holder, entries) in accounts {
+        let Some((last, _)) = fixed_of(holder.0) else {
+            continue;
+        };
+        if entries.iter().any(|(date, _)| *date <= last)
+            && fixed_holder.insert(holder.0, *holder).is_some()
+        {
+            return Err(Error::user(format!(
+                "{}: a fixed group amount up to {last} covers entries with several trading \
+                 partners. Use one account per partner, so each has its own amount.",
+                scope.company_name
+            )));
+        }
+    }
     let open: BTreeMap<Holder, (Decimal, Vec<(Date, Decimal)>)> = accounts
         .iter()
         .map(|(holder, entries)| (*holder, split(entries, fixed_of(holder.0))))
@@ -449,12 +499,11 @@ pub(super) async fn by_entry(
         BTreeMap::new()
     };
     let mut out = BTreeMap::new();
-    let mut fixed_used = BTreeSet::new();
     for (holder, (covered, entries)) in open {
         let mut buckets = Buckets::default();
         for (date, amount) in entries {
             if let Some(found) = snapshot(&typed, scope, date)? {
-                buckets.add(format!("rate of {}", on(rate_day(&found))), found, amount);
+                buckets.add(format!("rate of {}", on(rate_day(&found))), found, amount)?;
             } else if let Some(found) = snapshot(&spot, scope, date)? {
                 let day = on(rate_day(&found));
                 warnings.insert(format!(
@@ -462,27 +511,33 @@ pub(super) async fn by_entry(
                     scope.company_name,
                     found.from_currency()
                 ));
-                buckets.add(format!("spot rate of {day}"), found, amount);
+                buckets.add(format!("spot rate of {day}"), found, amount)?;
             } else {
-                return Err(no_rate(tx, scope, code, &format!("on or before {date}")).await?);
+                return Err(no_rate(
+                    tx,
+                    scope,
+                    scope.local,
+                    code,
+                    &format!("on or before {date}"),
+                )
+                .await?);
             }
         }
-        // the amount is one per account, whatever partners its items name
-        let fixed = fixed_of(holder.0).map(|(date, amount)| {
-            let amount = if fixed_used.insert(holder.0) {
-                amount
-            } else {
-                Decimal::ZERO
-            };
-            (covered, (date, amount))
-        });
+        let fixed = fixed_of(holder.0)
+            .filter(|_| fixed_holder.get(&holder.0) == Some(&holder))
+            .map(|fixed| (covered, fixed));
         out.insert(holder, buckets.translate(scope, fixed)?);
     }
-    Ok(out)
+    Ok(ByEntry {
+        values: out,
+        fixed: fixed_holder.into_keys().collect(),
+    })
 }
 
 /// Translates the results of earlier years, each at the rate of type `code` at the end of its own
-/// fiscal year. The rate must be of that year; no other rate stands in for it.
+/// fiscal year. The rate must be of that year; no other rate stands in for it. Every account
+/// rounds on its own, as it did in the run of its year, so the opening equals that result.
+/// Returns whether `fixed` covered anything.
 ///
 /// # Errors
 ///
@@ -490,42 +545,75 @@ pub(super) async fn by_entry(
 pub(super) async fn earlier_results(
     tx: &mut Transaction,
     scope: &Scope<'_>,
-    earlier: &[(Date, Decimal)],
+    earlier: &BTreeMap<Holder, Vec<(Date, Decimal)>>,
     fixed: Option<Fixed>,
     code: &str,
     from: Date,
-) -> Result<Translated> {
-    let (covered, entries) = split(earlier, fixed);
-    let mut years: BTreeMap<Date, (Date, Decimal)> = BTreeMap::new();
-    if !entries.is_empty() {
-        let year_end = year_end(tx, scope.company).await?;
-        for (date, amount) in entries {
+) -> Result<(Translated, bool)> {
+    let mut covered = None;
+    // by the last day of the year: its first day and the result of each account
+    let mut years: BTreeMap<Date, (Date, Vec<Decimal>)> = BTreeMap::new();
+    let year_end = if earlier.is_empty() {
+        None
+    } else {
+        Some(year_end(tx, scope.company).await?)
+    };
+    for entries in earlier.values() {
+        let (before, entries_after) = split(entries, fixed);
+        if entries_after.len() < entries.len() {
+            *covered.get_or_insert(Decimal::ZERO) += before;
+        }
+        let mut results: BTreeMap<Date, (Date, Decimal)> = BTreeMap::new();
+        for (date, amount) in entries_after {
+            let year_end =
+                year_end.ok_or_else(|| Error::invariant("The fiscal calendar was not read."))?;
             let (first, last) = year_of(year_end, date)?;
             // a period that starts inside a year leaves the first part of it as earlier result
             let last = last.min(previous_day(from));
-            years.entry(last).or_insert((first, Decimal::ZERO)).1 += amount;
+            results.entry(last).or_insert((first, Decimal::ZERO)).1 += amount;
+        }
+        for (last, (first, amount)) in results {
+            if !amount.is_zero() {
+                years
+                    .entry(last)
+                    .or_insert((first, Vec::new()))
+                    .1
+                    .push(amount);
+            }
         }
     }
     let typed = books(tx, scope, &years.keys().copied().collect(), code, false).await?;
-    let mut buckets = Buckets::default();
-    for (last, (first, amount)) in years {
-        if amount.is_zero() {
-            continue;
-        }
-        let found = snapshot(&typed, scope, last)?
-            .filter(|found| rate_day(found).is_some_and(|day| day >= first));
-        let Some(found) = found else {
-            return Err(no_rate(
-                tx,
-                scope,
-                code,
-                &format!("between {first} and {last}, for the result of that year"),
-            )
-            .await?);
+    let mut out = Buckets::default().translate(scope, covered.zip(fixed))?;
+    for (last, (first, amounts)) in years {
+        let when = format!("between {first} and {last}, for the result of that year");
+        let Some(found) = snapshot(&typed, scope, last)? else {
+            return Err(no_rate(tx, scope, scope.local, code, &when).await?);
         };
-        buckets.add(format!("result up to {last}"), found, amount);
+        for (day, currency) in rate_days(&found)
+            .into_iter()
+            .zip([scope.local, scope.group])
+        {
+            if day.is_some_and(|day| day < first) {
+                return Err(no_rate(tx, scope, currency, code, &when).await?);
+            }
+        }
+        let mut year = Part {
+            label: format!("result up to {last}"),
+            local: Decimal::ZERO,
+            group: Decimal::ZERO,
+        };
+        for amount in amounts {
+            let mut one = Buckets::default();
+            one.add(String::new(), found, amount)?;
+            let value = one.translate(scope, None)?;
+            year.local += value.local;
+            year.group += value.group;
+        }
+        out.local += year.local;
+        out.group += year.group;
+        out.parts.push(year);
     }
-    buckets.translate(scope, fixed.map(|fixed| (covered, fixed)))
+    Ok((out, covered.is_some()))
 }
 
 async fn year_end(tx: &mut Transaction, company: i64) -> Result<FiscalYearEnd> {
@@ -548,11 +636,17 @@ fn year_of(end: FiscalYearEnd, date: Date) -> Result<(Date, Date)> {
     Ok((year.date_from(), year.date_to()))
 }
 
-async fn no_rate(tx: &mut Transaction, scope: &Scope<'_>, code: &str, when: &str) -> Result<Error> {
+async fn no_rate(
+    tx: &mut Transaction,
+    scope: &Scope<'_>,
+    currency: RecId,
+    code: &str,
+    when: &str,
+) -> Result<Error> {
     let currency: String = tx
         .query(
             "SELECT name::text FROM res_currency WHERE id = $1",
-            &[&scope.local.get()],
+            &[&currency.get()],
         )
         .await?
         .first()
