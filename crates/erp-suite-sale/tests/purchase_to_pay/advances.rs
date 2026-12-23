@@ -2,6 +2,7 @@
 //! A vendor advance on stocked goods: the bill carries its rate, and the review of the price
 //! difference brings it to the stock and to the units already sold.
 
+use super::controls::Overlap;
 use super::*;
 
 /// 100 dollars of goods ordered at 16,200, 30 paid in advance at 16,000, billed at 16,500.
@@ -572,6 +573,282 @@ fn what_a_bill_cannot_take_waits_for_the_next_one() {
             dec("1635000"),
             "30 at 16,000 and 70 at 16,500"
         );
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// With standard cost the stock keeps its standard and the difference is a purchase variance.
+#[test]
+fn standard_cost_takes_the_difference_as_a_variance() {
+    run(async {
+        let (db, orm) = installed().await;
+        let mut tx = begin(&orm).await;
+        let i = import(&mut tx, "standard", goods).await;
+        let (company, books) = (i.world.company, &i.world.books);
+        let mut managers = Vec::new();
+        for login in ["std-one", "std-two"] {
+            let id = user(
+                &mut tx,
+                company,
+                login,
+                &[("account", "group_account_manager")],
+            )
+            .await;
+            managers.push(env_for(&tx, id, company));
+        }
+        let price = create(
+            &mut tx,
+            &managers[0],
+            "stock.cost.adjustment",
+            RawVals::new()
+                .set_cell("name", text("Standard"))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("product_id", Cell::Id(i.world.goods))
+                .set_cell("date", Cell::Date(i.world.today))
+                .set_cell("kind", text("standard_revaluation"))
+                .set_cell("amount", Cell::Decimal(dec("160000")))
+                .set_cell("reason", text("First standard")),
+        )
+        .await
+        .ids()[0];
+        for (env, action) in managers.iter().zip(["action_submit", "action_approve"]) {
+            rec(env, "stock.cost.adjustment", price)
+                .call::<(), ()>(&mut tx, action, ())
+                .await
+                .unwrap();
+        }
+        arrived(&mut tx, &i).await;
+        assert_eq!(
+            balance(&mut tx, company, books.variance).await,
+            dec("20000"),
+            "the order at 16,200 against the standard"
+        );
+        let (_, clearing) = billed(&mut tx, &i).await;
+        settle(&mut tx, &i, clearing, ["adv-one", "adv-two"]).await;
+        assert_eq!(
+            balance(&mut tx, company, books.inventory).await,
+            dec("1600000")
+        );
+        assert_eq!(
+            balance(&mut tx, company, books.variance).await,
+            dec("35000")
+        );
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// Other stock in the pool takes its share of a sale, so less of the difference is sold.
+#[test]
+fn a_moving_average_with_other_stock_dilutes_the_difference() {
+    run(async {
+        let (db, orm) = installed().await;
+        let mut tx = begin(&orm).await;
+        let i = import(&mut tx, "average", goods).await;
+        let (company, books) = (i.world.company, &i.world.books);
+        let su = tx.env().with_company(company).unwrap();
+        let (other, line) =
+            confirmed_order(&mut tx, &su, &i.world, i.world.goods, "10", "100000").await;
+        let (_, movement) = receipt_of(&mut tx, line).await;
+        receive(&mut tx, &su, movement, "10").await;
+        let bill = document(&mut tx, &other, "action_create_vendor_bill", "account.move").await;
+        bill.write(
+            &mut tx,
+            RawVals::new().set_cell("invoice_date", Cell::Date(i.world.today)),
+        )
+        .await
+        .unwrap();
+        bill.call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        arrived(&mut tx, &i).await;
+        sell(&mut tx, &i, "4").await;
+        assert_eq!(balance(&mut tx, company, books.cogs).await, dec("524000"));
+        let (_, clearing) = billed(&mut tx, &i).await;
+        settle(&mut tx, &i, clearing, ["adv-one", "adv-two"]).await;
+        assert_eq!(
+            balance(&mut tx, company, books.cogs).await,
+            dec("527000"),
+            "4 of 20 units took 3,000 of 15,000"
+        );
+        assert_eq!(
+            balance(&mut tx, company, books.inventory).await,
+            dec("2108000")
+        );
+        assert_eq!(
+            book_value(&mut tx, company, books.book, i.world.goods).await,
+            dec("2108000")
+        );
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// Billed on ordered quantities: the bill clears before the goods arrive.
+#[test]
+fn a_bill_before_the_receipt_settles_after_it() {
+    run(async {
+        let (db, orm) = installed().await;
+        let mut tx = begin(&orm).await;
+        let i = import(&mut tx, "fifo", goods).await;
+        let (company, books) = (i.world.company, &i.world.books);
+        let su = tx.env().with_company(company).unwrap();
+        rec(&su, "product.product", i.world.goods)
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("purchase_method", text("purchase")),
+            )
+            .await
+            .unwrap();
+        let (_, clearing) = billed(&mut tx, &i).await;
+        assert_eq!(balance(&mut tx, company, books.grni).await, dec("1635000"));
+        arrived(&mut tx, &i).await;
+        assert_eq!(balance(&mut tx, company, books.grni).await, dec("15000"));
+        settle(&mut tx, &i, clearing, ["adv-one", "adv-two"]).await;
+        assert_eq!(
+            balance(&mut tx, company, books.inventory).await,
+            dec("1635000")
+        );
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// A service order of 100 in the company currency with its vendor advance account.
+async fn service_order(tx: &mut Transaction) -> (World, i64, i64) {
+    let world = world(tx).await;
+    let su = tx.env().with_company(world.company).unwrap();
+    let prepaid = create(
+        tx,
+        &su,
+        "account.account",
+        RawVals::new()
+            .set_cell("code", text("PT1400"))
+            .set_cell("name", text("PT1400"))
+            .set_cell("account_type", text("asset_prepayments")),
+    )
+    .await
+    .ids()[0];
+    rec(&su, "res.company", world.company)
+        .write(
+            tx,
+            RawVals::new().set_cell("vendor_advance_account_id", Cell::Id(prepaid)),
+        )
+        .await
+        .unwrap();
+    let (order, _) = confirmed_order(tx, &su, &world, world.service, "1", "100").await;
+    (world, prepaid, order.ids()[0])
+}
+
+/// The draft down payment bill of `amount`.
+async fn down_payment(
+    tx: &mut Transaction,
+    company: i64,
+    order: i64,
+    amount: &str,
+) -> erp_fields::Result<i64> {
+    let env = tx.env().with_company(company)?;
+    let wizard = env
+        .records("purchase.advance.payment.bill")?
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("purchase_order_id", Cell::Id(order))
+                    .set_cell("method", text("fixed"))
+                    .set_cell("fixed_amount", Cell::Decimal(dec(amount))),
+            ],
+        )
+        .await?;
+    let _: Value = wizard.call(tx, "action_create_bill", ()).await?;
+    let rows = tx
+        .query(
+            "SELECT max(bill_id)::int8 FROM purchase_advance WHERE order_id=$1",
+            &[&order],
+        )
+        .await?;
+    Ok(rows[0].get(0))
+}
+
+/// Two users ask for 60 of an order of 100 at once: one gets it.
+#[test]
+fn two_connections_cannot_both_take_the_room_of_an_order() {
+    run(async {
+        let (db, orm) = installed().await;
+        let mut setup = begin(&orm).await;
+        let (world, _, order) = service_order(&mut setup).await;
+        let company = world.company;
+        setup.commit().await.unwrap();
+        drop(setup);
+        let overlap = std::sync::Arc::new(Overlap::default());
+        let ask = || {
+            let overlap = std::sync::Arc::clone(&overlap);
+            let mut attempt = 0usize;
+            orm.run(SUPERUSER_ID, Context::new(), async move |tx| {
+                attempt += 1;
+                overlap.meet(tx, attempt).await.expect("both arrive");
+                down_payment(tx, company, order, "60").await
+            })
+        };
+        let (first, second) = tokio::join!(ask(), ask());
+        overlap.assert_two();
+        assert_eq!(
+            usize::from(first.is_ok()) + usize::from(second.is_ok()),
+            1,
+            "{first:?} {second:?}"
+        );
+        let mut tx = begin(&orm).await;
+        assert_eq!(
+            scalar::<i64>(&mut tx, "SELECT count(*) FROM purchase_advance", &[]).await,
+            1
+        );
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// Two down payments of one order are posted at once: neither waits for the other for ever.
+#[test]
+fn two_connections_post_two_vendor_advances_of_one_order() {
+    run(async {
+        let (db, orm) = installed().await;
+        let mut setup = begin(&orm).await;
+        let (world, prepaid, order) = service_order(&mut setup).await;
+        let company = world.company;
+        let one = down_payment(&mut setup, company, order, "30")
+            .await
+            .unwrap();
+        let two = down_payment(&mut setup, company, order, "40")
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+        drop(setup);
+        let overlap = std::sync::Arc::new(Overlap::default());
+        let post = |bill: i64| {
+            let overlap = std::sync::Arc::clone(&overlap);
+            let mut attempt = 0usize;
+            orm.run(SUPERUSER_ID, Context::new(), async move |tx| {
+                attempt += 1;
+                overlap.meet(tx, attempt).await.expect("both arrive");
+                let env = tx.env().with_company(company)?;
+                env.records("account.move")?
+                    .browse([bill])?
+                    .call::<(), ()>(tx, "action_post", ())
+                    .await
+            })
+        };
+        let (first, second) = tokio::join!(post(one), post(two));
+        overlap.assert_two();
+        first.unwrap();
+        second.unwrap();
+        let mut tx = begin(&orm).await;
+        assert_eq!(balance(&mut tx, company, prepaid).await, dec("70"));
         drop(tx);
         drop(orm);
         db.cleanup().await.unwrap();

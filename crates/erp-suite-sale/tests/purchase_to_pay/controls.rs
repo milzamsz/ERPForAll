@@ -12,7 +12,7 @@ use erp_testkit::begin_audited_fixture;
 /// because a late peer could otherwise turn a serial pair into a passing concurrency test. A retry
 /// skips the wait: `orm.run` retries a serialization conflict in a new transaction, and that retry
 /// must not wait for a peer that already left.
-struct Overlap {
+pub(super) struct Overlap {
     grace: std::time::Duration,
     arrived: std::sync::atomic::AtomicUsize,
     pids: std::sync::Mutex<Vec<i32>>,
@@ -20,7 +20,7 @@ struct Overlap {
 
 /// The peer did not arrive before the rendezvous deadline.
 #[derive(Debug)]
-struct BarrierTimeout;
+pub(super) struct BarrierTimeout;
 
 impl Default for Overlap {
     fn default() -> Self {
@@ -41,7 +41,11 @@ impl Overlap {
         }
     }
 
-    async fn meet(&self, tx: &mut Transaction, attempt: usize) -> Result<(), BarrierTimeout> {
+    pub(super) async fn meet(
+        &self,
+        tx: &mut Transaction,
+        attempt: usize,
+    ) -> Result<(), BarrierTimeout> {
         if attempt != 1 {
             return Ok(());
         }
@@ -59,7 +63,7 @@ impl Overlap {
         Ok(())
     }
 
-    fn assert_two(&self) {
+    pub(super) fn assert_two(&self) {
         let pids = self.pids.lock().unwrap();
         assert_eq!(pids.len(), 2, "both first attempts recorded a backend");
         assert_ne!(
