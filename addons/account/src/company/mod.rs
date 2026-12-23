@@ -98,6 +98,61 @@ struct AccountingCompany {
         string = "Exchange loss account"
     )]
     pub expense_currency_exchange_account_id: Option<RecId>,
+    /// Company-owned configuration; used by the period-end currency revaluation.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Unrealised exchange gain account"
+    )]
+    pub unrealised_exchange_gain_account_id: Option<RecId>,
+    /// Company-owned configuration; used by the period-end currency revaluation.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Unrealised exchange loss account"
+    )]
+    pub unrealised_exchange_loss_account_id: Option<RecId>,
+    /// Company-owned configuration; used by the period-end currency revaluation.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Receivable revaluation account"
+    )]
+    pub receivable_revaluation_account_id: Option<RecId>,
+    /// Company-owned configuration; used by the period-end currency revaluation.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Payable revaluation account"
+    )]
+    pub payable_revaluation_account_id: Option<RecId>,
+    /// Company-owned configuration; used by the period-end currency revaluation.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Bank revaluation account"
+    )]
+    pub bank_revaluation_account_id: Option<RecId>,
     /// Company-owned configuration; unset until its chart or an administrator supplies it.
     #[field(
         many2one,

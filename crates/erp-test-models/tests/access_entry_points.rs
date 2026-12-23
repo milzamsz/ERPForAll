@@ -2508,6 +2508,26 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads subsidiary posted ledger lines across the consolidation group's member companies after explicitly checking `account.group_account_manager`, `account.group_group_consolidation`, and access to every member company of the group",
     ),
     (
+        "account/revaluation/mod.rs::_compute_outdated",
+        1,
+        "compares the caller's readable revaluation run with the current open items and closing rates of its own company and returns only whether they still agree",
+    ),
+    (
+        "account/revaluation/mod.rs::action_compute",
+        1,
+        "reads the open foreign items of the run's own company after the write check on the run; a caller who cannot read every one of those items is refused, so the generated balances show nothing hidden",
+    ),
+    (
+        "account/revaluation/mod.rs::action_post",
+        1,
+        "reads the same open items again after the write check on the run and refuses the same callers, to compare them with the reviewed balances before posting under the caller's own rights",
+    ),
+    (
+        "account/revaluation/mod.rs::clear",
+        1,
+        "deletes the generated balances of runs the caller holds with write access, in draft; users have no delete right on balances",
+    ),
+    (
         "account_dividend/resolution.rs::submit",
         1,
         "After checking write access and locking the draft resolution, creates only its calculated entitlement lines from the validated effective register, with caller defaults stripped.",

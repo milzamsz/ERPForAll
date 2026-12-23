@@ -33,6 +33,7 @@
               <field name="non_trade"/>
               <field name="cost_center_policy" feature_group="account.group_cost_center_controlling"/>
               <field name="currency_id"/>
+              <field name="revaluation_account_id" invisible="account_type not in ('asset_receivable', 'asset_cash', 'asset_current', 'asset_non_current', 'liability_payable', 'liability_credit_card', 'liability_current', 'liability_non_current')"/>
             </group>
             <group>
               <field name="company_ids" widget="many2many_tags"/>

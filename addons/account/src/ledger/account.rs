@@ -137,6 +137,19 @@ pub struct AccountAccount {
     /// Belongs to Non Trade Receivable/Payable in reports.
     #[field(boolean, default = false)]
     pub non_trade: bool,
+    /// Where a period-end currency revaluation posts the difference of this account, instead of
+    /// the company's default. A balance sheet account that is not a receivable, payable, bank or
+    /// credit card account (a foreign loan, for example) is revalued only when this is set.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Revaluation Account"
+    )]
+    pub revaluation_account_id: Option<RecId>,
     /// Controlling policy for Cost Center assignment on journal items using this account.
     #[field(
         selection,
@@ -617,6 +630,33 @@ impl AccountAccount {
                 let label = code_label(tx, &account).await?;
                 return Err(Error::validation(format!(
                     "A receivable or payable account must allow reconciliation (account code: {label})."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A revaluation account on an account that is never revalued would be ignored in silence.
+    #[constrains("account_type", "revaluation_account_id")]
+    async fn _check_revaluation(
+        this: &RecordSet<AccountAccount>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        for account in this.iter() {
+            let account_type = account.get(tx, AccountAccount::ACCOUNT_TYPE).await?;
+            if account
+                .get(tx, AccountAccount::REVALUATION_ACCOUNT_ID)
+                .await?
+                .is_some()
+                && (!matches!(
+                    internal_group_of(text_of(&account_type)),
+                    "asset" | "liability"
+                ) || matches!(text_of(&account_type), "asset_fixed" | "asset_prepayments"))
+            {
+                let label = code_label(tx, &account).await?;
+                return Err(Error::validation(format!(
+                    "Fixed assets, prepayments, equity and result accounts are never revalued: \
+                     remove the revaluation account (account code: {label})."
                 )));
             }
         }
