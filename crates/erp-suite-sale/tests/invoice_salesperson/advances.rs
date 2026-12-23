@@ -458,10 +458,7 @@ fn a_deduction_needs_the_posted_down_payment_and_no_more_than_it() {
         deduction.write(tx, set("quantity", "-1")).await.unwrap();
         deduction.write(tx, set("price_unit", "10")).await.unwrap();
         let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
-        assert!(
-            refused.to_string().contains("change the quantity"),
-            "{refused}"
-        );
+        assert!(refused.to_string().contains("exact part"), "{refused}");
         deduction.write(tx, set("price_unit", "30")).await.unwrap();
         // a part of it leaves the rest for the next invoice
         deduction.write(tx, set("quantity", "-0.5")).await.unwrap();
@@ -489,6 +486,73 @@ async fn deduction(tx: &mut Transaction, invoice: &Records) -> Records {
         }
     }
     panic!("the invoice deducts no down payment");
+}
+
+/// A part that rounds, or another tax, would leave an amount that no quantity can release.
+#[test]
+fn a_deduction_is_an_exact_part_of_its_down_payment() {
+    traded(async |tx, t| {
+        let account = advance_account(tx, t).await;
+        let kind = create(
+            tx,
+            t.f.company,
+            "account.tax.group",
+            RawVals::new()
+                .set_cell("name", text("ISP taxes"))
+                .set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        let country: i64 = tx
+            .query("SELECT min(id)::int8 FROM res_country", &[])
+            .await
+            .unwrap()[0]
+            .get(0);
+        let included = create(
+            tx,
+            t.f.company,
+            "account.tax",
+            RawVals::new()
+                .set_cell("name", text("ISP 10% included"))
+                .set_cell("type_tax_use", text("sale"))
+                .set_cell("country_id", Cell::Id(country))
+                .set_cell("tax_group_id", Cell::Id(kind))
+                .set_cell("amount_type", text("percent"))
+                .set_cell("amount", Cell::Decimal(Decimal::TEN))
+                .set_cell("price_include_override", text("tax_included"))
+                .set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30.01").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        let line = deduction(tx, &last).await;
+        let whole = RawVals::new().set_cell("quantity", Cell::Decimal(-Decimal::ONE));
+        line.write(
+            tx,
+            RawVals::new().set_cell("quantity", Cell::Decimal(dec("-0.5"))),
+        )
+        .await
+        .unwrap();
+        let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
+        assert!(refused.to_string().contains("exact part"), "{refused}");
+        line.write(
+            tx,
+            whole.set_commands("tax_ids", [Command::set([id(included)])]),
+        )
+        .await
+        .unwrap();
+        let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
+        assert!(refused.to_string().contains("exact part"), "{refused}");
+        line.write(
+            tx,
+            RawVals::new().set_commands("tax_ids", [Command::set([])]),
+        )
+        .await
+        .unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+    });
 }
 
 /// Without its deduction an invoice is at its own rate again.

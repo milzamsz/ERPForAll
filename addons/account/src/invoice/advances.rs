@@ -416,8 +416,8 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
                     bool_and(l.account_id = s.account_id AND l.company_id = s.company_id \
                              AND l.currency_id = s.currency_id \
                              AND l.partner_id IS NOT DISTINCT FROM s.partner_id), \
-                    bool_and(l.amount_currency = 0 OR (l.price_unit = s.price_unit \
-                             AND COALESCE(l.discount, 0) = COALESCE(s.discount, 0))), \
+                    bool_and(l.amount_currency * s.quantity = s.amount_currency * l.quantity \
+                             * CASE WHEN own.move_type = 'out_refund' THEN -1 ELSE 1 END), \
                     count(DISTINCT l.move_id)::int8, \
                     s.amount_currency, SUM(l.amount_currency) + COALESCE((SELECT \
                         SUM(r.amount_currency) FROM account_move_line r \
@@ -426,7 +426,7 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
                     COALESCE(m.name, m.id::text) \
              FROM account_move_line l \
              JOIN account_move_line s ON s.id = l.advance_item_id AND s.is_advance \
-             JOIN account_move m ON m.id = s.move_id \
+             JOIN account_move m ON m.id = s.move_id JOIN account_move own ON own.id = l.move_id \
              WHERE l.move_id = ANY($1::int8[]) \
              GROUP BY s.id, s.parent_state, s.amount_currency, m.name, m.id \
              ORDER BY s.id",
@@ -436,7 +436,7 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
     for row in &rows {
         let posted: bool = row.try_get(0).map_err(db)?;
         let fits: bool = row.try_get(1).map_err(db)?;
-        let priced: bool = row.try_get(2).map_err(db)?;
+        let exact: bool = row.try_get(2).map_err(db)?;
         let invoices: i64 = row.try_get(3).map_err(db)?;
         let booked: Decimal = row.try_get(4).map_err(db)?;
         let released: Decimal = row.try_get(5).map_err(db)?;
@@ -452,11 +452,12 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
                  advance account."
             )));
         }
-        if !priced {
-            // the order counts deductions by quantity: another price would lose the rest
+        if !exact {
+            // the order counts deductions by quantity: an amount that is not the same part of the
+            // down payment, by another price or tax or by rounding, would strand the rest
             return Err(Error::user(format!(
-                "Keep the price of the down payment {name} on its deduction. To deduct a part of \
-                 it, change the quantity."
+                "The deduction of the down payment {name} must be an exact part of it. Keep its \
+                 price and taxes, and choose a quantity that gives an amount without rounding."
             )));
         }
         if invoices > 1 {
