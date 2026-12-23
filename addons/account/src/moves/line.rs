@@ -215,7 +215,7 @@ pub struct AccountMoveLine {
     )]
     pub analytic_reversal_line_id: Option<RecId>,
     /// A down payment: held on its account at the value of its own date until an invoice releases
-    /// it. Set by the invoicing workflow only, like the three fields below.
+    /// it. Set by the invoicing workflow only, like the four fields below.
     #[field(
         boolean,
         default = false,
@@ -236,6 +236,18 @@ pub struct AccountMoveLine {
         string = "Released Down Payment"
     )]
     pub advance_item_id: Option<RecId>,
+    /// The payment that was made before this down payment had a document. The down payment takes the
+    /// value of the payment, and posting matches the two.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        readonly = true,
+        copy = false,
+        ondelete = "restrict",
+        index = "btree_not_null",
+        string = "Paid Before"
+    )]
+    pub advance_payment_item_id: Option<RecId>,
     /// A down payment of an order that began before down payments were held as a liability: it is
     /// on revenue, and its order finishes that way.
     #[field(
@@ -736,6 +748,7 @@ fn refuse_line_inputs(vals: &RawVals) -> Result<()> {
     if [
         "is_advance",
         "advance_item_id",
+        "advance_payment_item_id",
         "revenue_advance",
         "revenue_advance_left",
     ]
@@ -1165,6 +1178,7 @@ impl AccountMoveLine {
                 "analytic_reversal_line_id",
                 "is_advance",
                 "advance_item_id",
+                "advance_payment_item_id",
                 "revenue_advance",
                 "revenue_advance_left",
                 "dimension_set_id",

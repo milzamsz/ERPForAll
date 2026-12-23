@@ -115,6 +115,7 @@
           <button name="button_approve" type="object" string="Approve Order" class="btn-primary" invisible="state != 'to approve'" groups="purchase.group_purchase_manager"/>
           <button name="action_create_vendor_bill" type="object" string="Create Bill" groups="account.group_account_user" invisible="state != 'purchase'"/>
           <button name="action_bill_remaining" type="object" string="Bill Remaining" groups="account.group_account_user" invisible="state != 'purchase'"/>
+          <button name="action_open_down_payment" type="object" string="Down Payment" groups="account.group_account_user" invisible="state != 'purchase'"/>
           <button name="action_send_receipt_reminder" type="object" string="Reminder" invisible="state != 'purchase' or mail_reminder_confirmed"/>
           <button name="button_lock" type="object" string="Lock" invisible="state != 'purchase' or locked"/>
           <button name="button_unlock" type="object" string="Unlock" invisible="not locked" groups="purchase.group_purchase_manager"/>
@@ -359,4 +360,27 @@
   <record id="menu_purchase_config" model="ir.ui.menu"><field name="web_icon">lucide:sliders-horizontal</field></record>
   <record id="menu_purchase_general_settings" model="ir.ui.menu"><field name="web_icon">lucide:settings</field></record>
   <record id="menu_purchase_config_supplierinfo" model="ir.ui.menu"><field name="web_icon">lucide:tag</field></record>
+
+  <record id="view_purchase_advance_payment_bill_form" model="ir.ui.view">
+    <field name="name">purchase.advance.payment.bill.form</field>
+    <field name="model">purchase.advance.payment.bill</field>
+    <field name="arch" type="xml">
+      <form string="Down Payment" record_mode="record">
+        <group>
+          <field name="purchase_order_id" readonly="1"/>
+          <field name="method" widget="radio"/>
+          <field name="percentage" invisible="method != 'percentage'"/>
+          <field name="fixed_amount" invisible="method != 'fixed'"/>
+          <field name="payment_item_id" options="{'no_create': True, 'no_open': True}" domain="[('partner_id', '=', partner_id), ('company_id', '=', company_id), ('currency_id', '=', currency_id), ('account_id.account_type', '=', 'liability_payable'), ('move_id.origin_payment_id', '!=', False), ('parent_state', '=', 'posted'), ('full_reconcile_id', '=', False), ('amount_currency', '&gt;', 0)]"/>
+          <field name="partner_id" invisible="1"/>
+          <field name="currency_id" invisible="1"/>
+          <field name="company_id" invisible="1"/>
+        </group>
+        <footer>
+          <button name="action_create_bill" type="object" string="Create Draft Bill" class="btn-primary"/>
+          <button special="cancel" string="Cancel" data-hotkey="x"/>
+        </footer>
+      </form>
+    </field>
+  </record>
 </erp>

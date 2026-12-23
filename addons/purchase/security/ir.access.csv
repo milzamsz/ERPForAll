@@ -1,4 +1,5 @@
 id,name,model_id/id,group_id/id,operation,domain
+access_purchase_advance_payment_bill_user,purchase.advance.payment.bill.user,model_purchase_advance_payment_bill,account.group_account_user,crud,"[('create_uid', '=', user.id)]"
 access_purchase_order_user,purchase.order.user,model_purchase_order,purchase.group_purchase_user,crud,
 access_purchase_order_account_readonly,purchase.order.account.readonly,model_purchase_order,account.group_account_readonly,r,
 access_purchase_order_line_user,purchase.order.line.user,model_purchase_order_line,purchase.group_purchase_user,crud,

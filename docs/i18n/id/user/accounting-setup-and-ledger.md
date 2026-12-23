@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "c41455571bc403a9083a96c9357a366c7181446ae1671f0213cf9f8010dfc3e8"
+source_hash: "8c83f9c6a76f49e81126259b2319b13818b07dbcf712574b50e9c9d5bfc046e3"
 models: []
 rpc: []
 spec_ids: []
@@ -73,10 +73,28 @@ Uang muka adalah liabilitas sampai penyerahannya difakturkan. Sebelum membuat ya
 * Faktur berikutnya untuk pesanan itu memotongnya dengan nilai yang sama, dan pendapatan yang ditutupnya memakai nilai itu juga.
 * Untuk memotong sebagian, ubah **Quantity** pada baris potongan, bukan harganya. Sisanya tetap terbuka untuk faktur berikutnya.
 * Nota kredit atas faktur itu mengembalikan uang mukanya.
+* Jika pelanggan membayar sebelum fakturnya ada, pilih pembayaran yang masih terbuka di **Already Paid With** saat membuat uang muka. Uang muka lalu memakai kurs pembayaran itu, dan posting mencocokkan keduanya. Pembayarannya harus menutup seluruh faktur uang muka.
 
-Beri setiap pajak penjualan akun sendiri. Pajak tanpa akun dibukukan ke akun barisnya, sehingga selisih kursnya bisa tertinggal di akun uang muka.
+Beri setiap pajak penjualan akun sendiri. Dalam mata uang asing, uang muka atau potongan dengan pajak tanpa akun ditolak, karena selisih kursnya akan tertinggal di akun uang muka.
 
 Pesanan yang uang mukanya sudah diposting sebagai pendapatan diselesaikan dengan cara lama. **Accounting → More → Accounting → Down Payments on Revenue** menampilkan sisa yang belum dipotong agar dapat Anda reklasifikasi pada akhir periode.
+
+<a id="vendor-down-payments"></a>
+## Uang Muka ke Vendor
+
+Uang muka ke vendor adalah biaya dibayar di muka sampai tagihan akhirnya. Sebelum membuat yang pertama, isi **Vendor advance account** di **Settings → Users & Companies → Companies → Accounting**. Akunnya harus bertipe biaya dibayar di muka (prepayments).
+
+1. Buka pesanan pembelian yang sudah dikonfirmasi lalu pilih **Down Payment**.
+2. Isi persentase atau nilainya, keduanya sebelum pajak. Nilainya tidak boleh melebihi bagian pesanan yang belum ditagih.
+3. Jika Anda membayar vendor sebelum dokumen ini ada, pilih pembayaran yang masih terbuka di **Already Paid With**. Uang muka lalu memakai kurs pembayaran itu, dan posting mencocokkan keduanya. Pembayarannya harus menutup seluruh dokumen; buat uang muka kedua untuk sisanya.
+4. Cocokkan draf tagihan dengan dokumen vendor lalu posting. Nilainya ada di kuantitas, dengan harga 1.
+
+Tagihan berikutnya untuk pesanan itu memotong uang muka dengan nilai saat dibukukan. Tagihan yang lebih kecil memotong sebagian, dan tagihan berikutnya memotong sisanya.
+
+* Total pesanan, komitmen anggaran, dan status tagihannya tidak berubah.
+* Uang muka kena pajak dalam mata uang asing memerlukan pajak yang punya akun sendiri. Pajak yang sudah termasuk dalam harga tidak dapat dipakai.
+* Pesanan dengan produk stok belum dapat memakai uang muka.
+* Pesanan dengan uang muka yang masih terbuka tidak dapat dibatalkan atau diturunkan di bawah nilainya. Buat nota kredit atas tagihan uang mukanya terlebih dahulu.
 
 <a id="currency-revaluation"></a>
 ## Revaluasi Kurs Akhir Periode

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Customer advances. A down payment is held on a liability account at the rate of its own date.
-//! The invoice that covers the delivery releases it at that booked value, and the revenue it
-//! covers takes the same value, so nothing stays on the advance account and no exchange result
-//! arises from a balance that is not settled in money. A down payment from before this rule is on
+//! Advances of customers and to vendors. A down payment is held on an account of its own at the rate
+//! of its own date, or of the payment when that came first. The invoice or bill that covers the
+//! delivery releases it at that booked value, and the revenue or cost it covers takes the same
+//! value, so nothing stays on the advance account and no exchange result arises from a balance that
+//! is not settled in money. A down payment from before this rule is on
 //! revenue (`revenue_advance`); its deduction names it too, but keeps the rate of its invoice.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +20,60 @@ fn range() -> Error {
     Error::validation("An advance is outside the range of amounts.")
 }
 
+/// The account that holds down payments of customers or to vendors: the company field, its type,
+/// and what to tell a user who lacks it.
+struct Holder {
+    field: &'static str,
+    kind: &'static str,
+    missing: &'static str,
+    wrong: &'static str,
+}
+
+const CUSTOMER: Holder = Holder {
+    field: "customer_advance_account_id",
+    kind: "liability_current",
+    missing: "Set the customer advance account of the company in the accounting settings before \
+              invoicing a down payment. A down payment is a liability until the delivery is \
+              invoiced.",
+    wrong: "The customer advance account must be a current liability account.",
+};
+const VENDOR: Holder = Holder {
+    field: "vendor_advance_account_id",
+    kind: "asset_prepayments",
+    missing: "Set the vendor advance account of the company in the accounting settings before \
+              recording a down payment to a vendor. A down payment is a prepayment until the final \
+              bill.",
+    wrong: "The vendor advance account must be a prepayments account.",
+};
+
+impl Holder {
+    /// The account of `company`, from the company or its nearest parent that sets one.
+    async fn account(&self, tx: &mut Transaction, company: i64) -> Result<i64> {
+        tx.flush().await?;
+        let field = self.field;
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT a.id::int8, a.account_type::text FROM res_company c \
+                     JOIN LATERAL (SELECT p.{field} AS id FROM res_company p \
+                         WHERE p.{field} IS NOT NULL \
+                           AND starts_with(c.parent_path, p.parent_path) \
+                         ORDER BY length(p.parent_path) DESC LIMIT 1) s ON true \
+                     JOIN account_account a ON a.id = s.id WHERE c.id = $1"
+                ),
+                &[&company],
+            )
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(Error::user(self.missing));
+        };
+        if row.try_get::<_, String>(1).map_err(db)? != self.kind {
+            return Err(Error::user(self.wrong));
+        }
+        row.try_get(0).map_err(db)
+    }
+}
+
 /// The customer advance account of `company`, from the company or its nearest parent that sets
 /// one.
 ///
@@ -26,45 +81,30 @@ fn range() -> Error {
 ///
 /// `UserError` when it is missing or is not a liability account that can hold an advance.
 pub async fn customer_account(tx: &mut Transaction, company: i64) -> Result<i64> {
-    tx.flush().await?;
-    let rows = tx
-        .query(
-            "SELECT a.id::int8, a.account_type::text FROM res_company c \
-             JOIN LATERAL (SELECT p.customer_advance_account_id AS id FROM res_company p \
-                 WHERE p.customer_advance_account_id IS NOT NULL \
-                   AND starts_with(c.parent_path, p.parent_path) \
-                 ORDER BY length(p.parent_path) DESC LIMIT 1) s ON true \
-             JOIN account_account a ON a.id = s.id WHERE c.id = $1",
-            &[&company],
-        )
-        .await?;
-    let Some(row) = rows.first() else {
-        return Err(Error::user(
-            "Set the customer advance account of the company in the accounting settings before \
-             invoicing a down payment. A down payment is a liability until the delivery is \
-             invoiced.",
-        ));
-    };
-    let kind: String = row.try_get(1).map_err(db)?;
-    if kind != "liability_current" {
-        return Err(Error::user(
-            "The customer advance account must be a current liability account.",
-        ));
-    }
-    row.try_get(0).map_err(db)
+    CUSTOMER.account(tx, company).await
 }
 
-/// Marks draft invoice `lines` as down payments and puts them on the customer advance account.
-/// The caller has checked that they are down payments.
+/// The vendor advance account of `company`, from the company or its nearest parent that sets one.
 ///
 /// # Errors
 ///
-/// As [`customer_account`].
+/// `UserError` when it is missing or is not a prepayments account.
+pub async fn vendor_account(tx: &mut Transaction, company: i64) -> Result<i64> {
+    VENDOR.account(tx, company).await
+}
+
+/// Marks lines of draft invoices or bills as down payments and puts them on the customer or vendor
+/// advance account. The caller has checked that they are down payments.
+///
+/// # Errors
+///
+/// As [`customer_account`] and [`vendor_account`].
 pub async fn hold(tx: &mut Transaction, env: &Env, lines: &[i64]) -> Result<()> {
     tx.flush().await?;
     let rows = tx
         .query(
-            "SELECT l.id::int8, l.move_id::int8, l.company_id::int8 FROM account_move_line l \
+            "SELECT l.id::int8, l.move_id::int8, l.company_id::int8, m.move_type = 'in_invoice' \
+             FROM account_move_line l JOIN account_move m ON m.id = l.move_id \
              WHERE l.id = ANY($1::int8[]) AND l.parent_state = 'draft' \
                AND l.display_type = 'product' ORDER BY l.id",
             &[&lines],
@@ -73,7 +113,12 @@ pub async fn hold(tx: &mut Transaction, env: &Env, lines: &[i64]) -> Result<()> 
     let mut moves = BTreeSet::new();
     for row in &rows {
         let company: i64 = row.try_get(2).map_err(db)?;
-        let account = customer_account(tx, company).await?;
+        let holder = if row.try_get(3).map_err(db)? {
+            VENDOR
+        } else {
+            CUSTOMER
+        };
+        let account = holder.account(tx, company).await?;
         tx.execute(
             "UPDATE account_move_line SET is_advance = true, account_id = $2 WHERE id = $1",
             &[&row.try_get::<_, i64>(0).map_err(db)?, &account],
@@ -82,6 +127,125 @@ pub async fn hold(tx: &mut Transaction, env: &Env, lines: &[i64]) -> Result<()> 
         moves.insert(row.try_get::<_, i64>(1).map_err(db)?);
     }
     resync(tx, env, moves).await
+}
+
+/// States that the payment item `payment` was made before the draft down payment `line`: the
+/// down payment takes its value, and posting matches the two.
+///
+/// # Errors
+///
+/// `UserError` when the item is not an open payment of the same partner, company and currency.
+pub async fn paid_by(tx: &mut Transaction, env: &Env, line: i64, payment: i64) -> Result<()> {
+    tx.flush().await?;
+    let moves = tx
+        .query(
+            &format!(
+                "UPDATE account_move_line l SET advance_payment_item_id = p.id \
+                 FROM account_move_line p {OPEN_PAYMENT} \
+                 WHERE l.id = $1 AND l.is_advance AND l.parent_state = 'draft' AND p.id = $2 \
+                   AND {PAYS} RETURNING l.move_id::int8"
+            ),
+            &[&line, &payment],
+        )
+        .await?;
+    let Some(row) = moves.first() else {
+        return Err(not_open());
+    };
+    let own = row.try_get(0).map_err(db)?;
+    check_covered(tx, &[own]).await?;
+    resync(tx, env, BTreeSet::from([own])).await
+}
+
+/// What a payment item `p` needs to be open. An item that was never matched has no open-item row
+/// and is open as a whole; one that is settled lost its row and names its settlement.
+const OPEN_PAYMENT: &str = "\
+    JOIN LATERAL (SELECT COALESCE(i.amount_residual_currency, p.amount_currency) \
+                             AS amount_residual_currency, \
+                         COALESCE(i.amount_residual, p.balance) AS amount_residual \
+                  FROM (SELECT 1) AS one LEFT JOIN account_open_item i ON i.line_id = p.id) o \
+      ON p.full_reconcile_id IS NULL AND o.amount_residual_currency <> 0 \
+    JOIN account_account pa ON pa.id = p.account_id \
+    JOIN account_move pm ON pm.id = p.move_id AND pm.origin_payment_id IS NOT NULL";
+/// When a payment item `p` can pay the down payment `l`: money moved in its direction.
+const PAYS: &str = "p.parent_state = 'posted' AND p.company_id = l.company_id \
+    AND pa.account_type = CASE WHEN l.amount_currency > 0 THEN 'liability_payable' \
+        ELSE 'asset_receivable' END \
+    AND p.currency_id = l.currency_id \
+    AND p.partner_id IS NOT DISTINCT FROM l.partner_id \
+    AND sign(o.amount_residual_currency) = sign(l.amount_currency)";
+
+fn not_open() -> Error {
+    Error::user(
+        "Choose an open payment of the same partner, company and currency for the down payment.",
+    )
+}
+
+/// Matches the posted down payments of `moves` with the payments that were made before them. The
+/// payment gave the down payment its value, so it must settle the whole document.
+///
+/// # Errors
+///
+/// `UserError` when the payment is later than the document, on another account, or no longer
+/// covers it.
+pub(crate) async fn match_payments(tx: &mut Transaction, env: &Env, moves: &[i64]) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT l.move_id::int8, p.id::int8, p.date > l.date, \
+                    ARRAY(SELECT t.id::int8 FROM account_move_line t \
+                        WHERE t.move_id = l.move_id AND t.display_type = 'payment_term' \
+                        ORDER BY t.date_maturity, t.id) \
+             FROM account_move_line l \
+             JOIN account_move_line p ON p.id = l.advance_payment_item_id \
+             WHERE l.move_id = ANY($1::int8[]) AND l.is_advance AND l.parent_state = 'posted' \
+             ORDER BY l.id",
+            &[&moves],
+        )
+        .await?;
+    for row in &rows {
+        if row.try_get(2).map_err(db)? {
+            return Err(Error::user(
+                "The payment is later than the down payment document. Remove the document and make \
+                 it again without the payment.",
+            ));
+        }
+        let mut items: Vec<i64> = row.try_get(3).map_err(db)?;
+        items.push(row.try_get(1).map_err(db)?);
+        let items = env.records("account.move.line")?.browse(items)?;
+        crate::reconcile::reconcile_lines(tx, &items).await?;
+        tx.flush().await?;
+        let open = tx
+            .query(
+                "SELECT 1 FROM account_move_line t \
+                 LEFT JOIN account_open_item o ON o.line_id = t.id \
+                 WHERE t.move_id = $1 AND t.display_type = 'payment_term' \
+                   AND t.full_reconcile_id IS NULL AND (o.line_id IS NULL OR o.amount_residual_currency <> 0 \
+                     OR o.amount_residual <> 0) LIMIT 1",
+                &[&row.try_get::<_, i64>(0).map_err(db)?],
+            )
+            .await?;
+        if !open.is_empty() {
+            return Err(Error::user(
+                "The payment no longer covers the down payment. Remove the document and make it \
+                 again for the amount that is still open on the payment.",
+            ));
+        }
+    }
+    // a document that its advances cover as a whole has nothing to pay and nothing to match
+    let covered = tx
+        .query(
+            "SELECT m.id::int8 FROM account_move m WHERE m.id = ANY($1::int8[]) \
+               AND m.amount_total = 0 AND EXISTS (SELECT 1 FROM account_move_line l \
+                   WHERE l.move_id = m.id AND l.advance_item_id IS NOT NULL) ORDER BY m.id",
+            &[&moves],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0).map_err(db))
+        .collect::<Result<Vec<i64>>>()?;
+    if !covered.is_empty() {
+        crate::reconcile::refresh_moves(tx, &covered).await?;
+    }
+    Ok(())
 }
 
 /// Marks draft invoice `lines` as down payments of an order that keeps them on revenue.
@@ -131,8 +295,8 @@ async fn resync(tx: &mut Transaction, env: &Env, moves: BTreeSet<i64>) -> Result
     crate::moves::check_balanced(tx, &moves).await
 }
 
-/// The invoices of `moves` that release an advance, and those that did at their last sync: the
-/// second ones return to the invoice rate.
+/// The invoices of `moves` that release an advance or hold one that was paid before, and those that
+/// did at their last sync: the second ones return to the invoice rate.
 pub(super) async fn releasing(
     tx: &mut Transaction,
     moves: &[i64],
@@ -141,7 +305,9 @@ pub(super) async fn releasing(
         .query(
             "SELECT m.id::int8, EXISTS (SELECT 1 FROM account_move_line l \
                  JOIN account_move_line s ON s.id = l.advance_item_id AND s.is_advance \
-                 WHERE l.move_id = m.id AND l.display_type = 'product'), \
+                 WHERE l.move_id = m.id AND l.display_type = 'product') \
+                 OR EXISTS (SELECT 1 FROM account_move_line l WHERE l.move_id = m.id \
+                     AND l.is_advance AND l.advance_payment_item_id IS NOT NULL), \
                  COALESCE(m.advance_valued, false) \
              FROM account_move m WHERE m.id = ANY($1::int8[])",
             &[&moves],
@@ -278,6 +444,91 @@ fn values(
     Ok(out)
 }
 
+/// Refuses `moves` whose earlier payments do not cover them. Several documents of one payment count
+/// together. A payment covers a whole document: with a part, the payable would mix two rates and
+/// the match would post a difference that is not there.
+async fn check_covered(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+    let short = tx
+        .query(
+            &format!(
+                "SELECT 1 FROM ( \
+                     SELECT l.advance_payment_item_id AS payment, SUM(total.amount) AS amount \
+                     FROM account_move_line l JOIN LATERAL (SELECT SUM(t.amount_currency) AS amount \
+                         FROM account_move_line t WHERE t.move_id = l.move_id \
+                           AND t.display_type IN ('product', 'tax')) total ON true \
+                     WHERE l.move_id = ANY($1::int8[]) AND l.is_advance \
+                       AND l.advance_payment_item_id IS NOT NULL \
+                     GROUP BY l.advance_payment_item_id) need \
+                 WHERE NOT EXISTS (SELECT 1 FROM account_move_line p {OPEN_PAYMENT} \
+                     WHERE p.id = need.payment \
+                       AND abs(need.amount) <= abs(o.amount_residual_currency)) LIMIT 1"
+            ),
+            &[&moves],
+        )
+        .await?;
+    if short.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::user(
+            "The payment is smaller than the down payment. Record one down payment for the paid \
+             amount and another one for the rest.",
+        ))
+    }
+}
+
+/// The company value of a down payment of `amount` that an open payment item paid before.
+fn prepaid(
+    amount: Decimal,
+    (paid, paid_value): (Decimal, Decimal),
+    increment: &Increment,
+) -> Result<Decimal> {
+    let value = paid_value
+        .checked_mul(amount)
+        .and_then(|value| value.checked_div(paid))
+        .ok_or_else(range)?;
+    Ok(increment.quantize(value, CURRENCY_ROUNDING_MODE)?)
+}
+
+/// Gives the held down payments of `invoice` that were paid before it their company values.
+async fn apply_payments(
+    tx: &mut Transaction,
+    items: &Records,
+    invoice: i64,
+    increment: &Increment,
+) -> Result<()> {
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT l.id::int8, l.amount_currency, paid.amount, paid.value \
+                 FROM account_move_line l LEFT JOIN LATERAL ( \
+                     SELECT o.amount_residual_currency AS amount, o.amount_residual AS value \
+                     FROM account_move_line p {OPEN_PAYMENT} \
+                     WHERE p.id = l.advance_payment_item_id AND {PAYS}) paid ON true \
+                 WHERE l.move_id = $1 AND l.is_advance AND l.advance_payment_item_id IS NOT NULL"
+            ),
+            &[&invoice],
+        )
+        .await?;
+    for row in &rows {
+        let amount = |index: usize| row.try_get::<_, Decimal>(index).map_err(db);
+        let Some(paid) = row.try_get::<_, Option<Decimal>>(2).map_err(db)? else {
+            return Err(not_open());
+        };
+        let own = amount(1)?;
+        let value = prepaid(own, (paid, amount(3)?), increment)?;
+        items
+            .browse([row.try_get::<_, i64>(0).map_err(db)?])?
+            .write(
+                tx,
+                RawVals::new()
+                    .set_cell("amount_currency", Cell::Decimal(own))
+                    .set_cell("balance", Cell::Decimal(value)),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Gives the product lines of the draft `invoices` that release an advance their company values.
 /// The lines hold the values at the invoice rate when this runs, and the receivable line is
 /// rebuilt after it. An invoice in the company currency has nothing to change.
@@ -288,6 +539,7 @@ pub(super) async fn apply(
 ) -> Result<()> {
     tx.flush().await?;
     for (invoice, increment) in invoices {
+        apply_payments(tx, items, *invoice, increment).await?;
         let rows = tx
             .query(
                 "SELECT l.id::int8, l.amount_currency, l.balance, \
@@ -373,9 +625,9 @@ pub(crate) async fn hold_sources(tx: &mut Transaction, moves: &[i64]) -> Result<
     Ok(true)
 }
 
-/// Checks, when `moves` are posted, that a down payment is on a current liability account, and
-/// that every release takes from a posted one of the same customer, company and currency, on its
-/// account and at its price, and no more than is left of it.
+/// Checks, when `moves` are posted, that a down payment is on a liability account for a customer or
+/// a prepayments account for a vendor, and that every release takes from a posted one of the same
+/// partner, company and currency, on its account and at its price, and no more than is left of it.
 ///
 /// # Errors
 ///
@@ -383,32 +635,55 @@ pub(crate) async fn hold_sources(tx: &mut Transaction, moves: &[i64]) -> Result<
 pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
     let loose = tx
         .query(
-            "SELECT COALESCE(l.is_advance, false) FROM account_move_line l \
+            "SELECT COALESCE(l.is_advance, false), m.move_type LIKE 'in%' \
+             FROM account_move_line l \
              JOIN account_move m ON m.id = l.move_id \
              JOIN account_account a ON a.id = l.account_id \
              JOIN res_company c ON c.id = l.company_id \
              WHERE l.move_id = ANY($1::int8[]) AND l.display_type = 'product' \
-               AND ((l.is_advance AND a.account_type <> 'liability_current') \
+               AND ((l.is_advance AND a.account_type <> CASE WHEN m.move_type LIKE 'in%' \
+                        THEN 'asset_prepayments' ELSE 'liability_current' END) \
                  OR (l.is_advance IS NOT TRUE AND l.advance_item_id IS NULL \
-                     AND l.analytic_reversal_line_id IS NULL AND l.amount_currency > 0 \
-                     AND m.move_type IN ('out_invoice', 'out_refund', 'out_receipt') \
-                     AND l.account_id = (SELECT p.customer_advance_account_id FROM res_company p \
-                         WHERE p.customer_advance_account_id IS NOT NULL \
-                           AND starts_with(c.parent_path, p.parent_path) \
-                         ORDER BY length(p.parent_path) DESC LIMIT 1))) LIMIT 1",
+                     AND l.analytic_reversal_line_id IS NULL \
+                     AND ((l.amount_currency > 0 \
+                           AND m.move_type IN ('out_invoice', 'out_refund', 'out_receipt') \
+                           AND l.account_id = (SELECT p.customer_advance_account_id \
+                             FROM res_company p WHERE p.customer_advance_account_id IS NOT NULL \
+                               AND starts_with(c.parent_path, p.parent_path) \
+                             ORDER BY length(p.parent_path) DESC LIMIT 1)) \
+                       OR (l.amount_currency < 0 \
+                           AND m.move_type IN ('in_invoice', 'in_refund', 'in_receipt') \
+                           AND l.account_id = (SELECT p.vendor_advance_account_id \
+                             FROM res_company p WHERE p.vendor_advance_account_id IS NOT NULL \
+                               AND starts_with(c.parent_path, p.parent_path) \
+                             ORDER BY length(p.parent_path) DESC LIMIT 1))))) LIMIT 1",
             &[&moves],
         )
         .await?;
     if let Some(row) = loose.first() {
-        return Err(Error::user(if row.try_get(0).map_err(db)? {
-            "A down payment must stay on a current liability account until the delivery is invoiced."
-        } else {
-            "This line takes from the customer advance account without naming a down payment. \
-             Create the invoice from the sales order to deduct it."
+        let held: bool = row.try_get(0).map_err(db)?;
+        let vendor: bool = row.try_get(1).map_err(db)?;
+        return Err(Error::user(match (held, vendor) {
+            (true, false) => {
+                "A down payment must stay on a current liability account until the delivery is \
+                 invoiced."
+            }
+            (true, true) => {
+                "A down payment to a vendor must stay on a prepayments account until the final bill."
+            }
+            (false, false) => {
+                "This line takes from the customer advance account without naming a down payment. \
+                 Create the invoice from the sales order to deduct it."
+            }
+            (false, true) => {
+                "This line takes from the vendor advance account without naming a down payment. \
+                 Create the bill from the purchase order to deduct it."
+            }
         }));
     }
+    check_covered(tx, moves).await?;
     if !hold_sources(tx, moves).await? {
-        return Ok(());
+        return check_tax_accounts(tx, moves).await;
     }
     let rows = tx
         .query(
@@ -417,7 +692,7 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
                              AND l.currency_id = s.currency_id \
                              AND l.partner_id IS NOT DISTINCT FROM s.partner_id), \
                     bool_and(l.amount_currency * s.quantity = s.amount_currency * l.quantity \
-                             * CASE WHEN own.move_type = 'out_refund' THEN -1 ELSE 1 END), \
+                             * CASE WHEN own.move_type IN ('out_refund', 'in_refund') THEN -1 ELSE 1 END), \
                     count(DISTINCT l.move_id)::int8, \
                     s.amount_currency, SUM(l.amount_currency) + COALESCE((SELECT \
                         SUM(r.amount_currency) FROM account_move_line r \
@@ -448,7 +723,7 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
         }
         if !fits {
             return Err(Error::user(format!(
-                "The deduction of the down payment {name} must keep its customer, currency and \
+                "The deduction of the down payment {name} must keep its partner, currency and \
                  advance account."
             )));
         }
@@ -474,6 +749,29 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
                 "This invoice deducts more than is left of the down payment {name}."
             )));
         }
+    }
+    check_tax_accounts(tx, moves).await
+}
+
+/// Refuses a tax that shares the advance account in a foreign currency: its rate difference would
+/// stay there.
+async fn check_tax_accounts(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+    let taxed = tx
+        .query(
+            "SELECT 1 FROM account_move_line x JOIN account_move m ON m.id = x.move_id \
+             JOIN res_company c ON c.id = m.company_id \
+             WHERE x.move_id = ANY($1::int8[]) AND x.display_type = 'tax' \
+               AND m.currency_id <> c.currency_id AND EXISTS (SELECT 1 FROM account_move_line l \
+                   WHERE l.move_id = x.move_id AND l.account_id = x.account_id \
+                     AND (l.is_advance OR l.advance_item_id IS NOT NULL)) LIMIT 1",
+            &[&moves],
+        )
+        .await?;
+    if !taxed.is_empty() {
+        return Err(Error::user(
+            "A tax of this down payment has no account of its own, so a rate difference would stay \
+             on the advance account. Set the account of the tax first.",
+        ));
     }
     Ok(())
 }
@@ -567,6 +865,31 @@ mod tests {
             out,
             vec![(2, d("30"), d("480000")), (1, d("-20"), d("-320000"))]
         );
+    }
+
+    #[test]
+    fn a_bill_mirrors_an_invoice() {
+        let items = [
+            item(1, "100", "1650000", None),
+            item(2, "-30", "-495000", Some(9)),
+        ];
+        let mut advances = open(("30", "480000"), ("30", "480000"));
+        let out = values(&items, &mut advances, &cents()).unwrap();
+        assert_eq!(
+            out,
+            vec![(2, d("-30"), d("-480000")), (1, d("100"), d("1635000"))]
+        );
+    }
+
+    #[test]
+    fn a_payment_made_before_the_document_gives_its_own_value() {
+        let value = |amount: &str, paid: &str, value: &str| {
+            prepaid(d(amount), (d(paid), d(value)), &cents()).unwrap()
+        };
+        assert_eq!(value("30", "30", "480000"), d("480000"));
+        assert_eq!(value("30", "50", "800000"), d("480000"));
+        assert_eq!(value("30", "33", "528000"), d("480000"));
+        assert_eq!(value("-30", "-30", "-480000"), d("-480000"));
     }
 
     #[test]
