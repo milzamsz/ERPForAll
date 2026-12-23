@@ -458,6 +458,15 @@ async fn capital_keeps_the_rate_of_each_entry_and_leaves_no_false_goodwill() {
         .call::<(), ()>(&mut tx, "action_post_adjustment", ())
         .await
         .unwrap();
+    let refused = tx
+        .savepoint(async |tx| run.call::<(), ()>(tx, "action_lock_run", ()).await)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("before locking"),
+        "the result does not hold the adjustment yet: {refused}"
+    );
+    execute(&mut tx, &run).await.unwrap();
     // the earlier method, repeated for a comparison that takes this adjustment into both
     let _: Value = run
         .call(&mut tx, "action_compare_historical_rates", ())
@@ -510,6 +519,15 @@ async fn capital_keeps_the_rate_of_each_entry_and_leaves_no_false_goodwill() {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("comparison"), "{refused}");
+    // executed by itself it takes its run along, so both hold a new entry
+    entry(&mut tx, &g, (g.parent, "1000", "3000"), d(2025, 6, 1), "50").await;
+    execute(&mut tx, &other).await.unwrap();
+    for run in [&run, &other] {
+        assert_eq!(
+            consolidated(&mut tx, run).await["equity_capital"],
+            dec("-20050")
+        );
+    }
     // comparing again repeats the same run
     let _: Value = run
         .call(&mut tx, "action_compare_historical_rates", ())

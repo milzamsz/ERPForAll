@@ -409,6 +409,34 @@ impl AccountConsolidationRun {
         tx.flush().await?;
         let run_id = run.as_records().ids()[0];
 
+        // A comparison follows the scope of the run it repeats and is executed after it, so both
+        // hold the same books and adjustments.
+        let source = tx
+            .query(
+                "UPDATE account_consolidation_run r SET group_id = s.group_id, \
+                        date_from = s.date_from, date_to = s.date_to \
+                 FROM account_consolidation_run s \
+                 WHERE r.id = $1 AND s.id = r.compared_run_id \
+                 RETURNING s.id::int8, s.state::text",
+                &[&run_id],
+            )
+            .await?;
+        if let Some(row) = source.first() {
+            if row.try_get::<_, String>(1).map_err(db)? != "executed" {
+                return Err(Error::user(
+                    "Execute the run this one repeats, then compare it again before locking it.",
+                ));
+            }
+            let source: i64 = row.try_get(0).map_err(db)?;
+            tx.invalidate_records(run.as_records(), None).await?;
+            Box::pin(run.as_records().browse([source])?.call::<(), ()>(
+                tx,
+                "action_execute_run",
+                (),
+            ))
+            .await?;
+        }
+
         // Lock run row FOR UPDATE to serialize concurrent executions / locks.
         let lock_rows = tx
             .query(
@@ -1987,21 +2015,7 @@ impl AccountConsolidationRun {
                 .try_get(0)
                 .map_err(db)?;
             ensure_group_company_access(tx, run.env(), held).await?;
-            // the period of a draft can have changed since the last comparison
-            other
-                .write_base(
-                    tx,
-                    RawVals::new()
-                        .set_cell("group_id", Cell::Id(group))
-                        .set_cell("date_from", Cell::Date(from))
-                        .set_cell("date_to", Cell::Date(to)),
-                )
-                .await?;
         }
-        // both from the books and adjustments of this moment
-        run.as_records()
-            .call::<(), ()>(tx, "action_execute_run", ())
-            .await?;
         other.call::<(), ()>(tx, "action_execute_run", ()).await?;
         let rows = tx
             .query(
@@ -2410,6 +2424,16 @@ impl AccountConsolidationAdjustment {
                 "Consolidation adjustment state changed concurrently; reload and retry.",
             ));
         }
+        // the result on record does not hold this adjustment: it is executed again before a lock
+        let run: i64 = arow.try_get(1).map_err(db)?;
+        tx.execute(
+            "UPDATE account_consolidation_run SET state = 'draft' \
+             WHERE id = $1 AND state = 'executed'",
+            &[&run],
+        )
+        .await?;
+        tx.invalidate_model("account.consolidation.run", Some(&["state"]))
+            .await?;
         tx.invalidate_records(adj.as_records(), Some(&["state"]))
             .await
     }
