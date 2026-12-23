@@ -268,6 +268,16 @@ pub struct PurchaseOrder {
     /// (`crate::bill_buttons`).
     #[field(integer, compute = "_compute_invoice_count", string = "Bill Count")]
     pub invoice_count: i32,
+    /// The down payment bills of the order, so what is read from its bills follows them too.
+    #[field(
+        one2many,
+        comodel = "purchase.advance",
+        inverse_name = "order_id",
+        readonly = true,
+        copy = false,
+        string = "Down Payments"
+    )]
+    pub advance_ids: Vec<RecId>,
     /// True while Cancel would be refused: a vendor bill of the order is posted, or a bridge's
     /// downstream document holds it (`_cancel_blocked`). The form hides Cancel with it.
     #[field(
