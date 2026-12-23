@@ -60,6 +60,13 @@ When your organization operates a holding company and one or more subsidiariesâ€
 * **Compare with Earlier Method** on an executed run repeats it with one historical rate for each whole balance and shows equity and goodwill side by side. The copy cannot be locked.
 * Posting a manual adjustment returns the run to draft. Execute it again before you lock it.
 
+<a id="who-reads-consolidation"></a>
+### Who can read a consolidation
+
+* A user finds a consolidation group, its runs, adjustments and statements only with access to **every** company of the group. The companies switched on at that moment do not matter for reading. Executing, adjusting and locking need all of them switched on.
+* A run stores its **Companies** when it is executed. A company that leaves the group later does not open earlier runs to other users.
+* After the upgrade to this version, earlier runs show **Companies to Confirm** and only an accounting administrator with access to all companies finds them. Open the run, remove the companies that were not part of the group at that time, and save. A company with figures in the run cannot be removed.
+
 <a id="review-consolidated-statements"></a>
 ## Reviewing Consolidated Reports and the IC Matrix
 

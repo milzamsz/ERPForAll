@@ -123,14 +123,21 @@ access_account_consolidation_account_map_readonly,account.consolidation.account.
 access_account_consolidation_account_map_manager,account.consolidation.account.map.manager,model_account_consolidation_account_map,account.group_account_manager,crud,
 access_account_consolidation_fixed_amount_readonly,account.consolidation.fixed.amount.readonly,model_account_consolidation_fixed_amount,account.group_account_readonly,r,
 access_account_consolidation_fixed_amount_manager,account.consolidation.fixed.amount.manager,model_account_consolidation_fixed_amount,account.group_account_manager,crud,
-access_account_consolidation_run_readonly,account.consolidation.run.readonly,model_account_consolidation_run,account.group_account_readonly,r,
-access_account_consolidation_run_user,account.consolidation.run.user,model_account_consolidation_run,account.group_account_user,crud,
+access_account_consolidation_run_readonly,account.consolidation.run.readonly,model_account_consolidation_run,account.group_account_readonly,r,"[('members_to_confirm', '!=', True)]"
+access_account_consolidation_run_user,account.consolidation.run.user,model_account_consolidation_run,account.group_account_user,crud,"[('members_to_confirm', '!=', True)]"
+access_account_consolidation_run_manager,account.consolidation.run.manager,model_account_consolidation_run,account.group_account_manager,crud,
 access_account_consolidation_adjustment_readonly,account.consolidation.adjustment.readonly,model_account_consolidation_adjustment,account.group_account_readonly,r,
 access_account_consolidation_adjustment_user,account.consolidation.adjustment.user,model_account_consolidation_adjustment,account.group_account_user,crud,
 access_account_consolidation_adjustment_line_readonly,account.consolidation.adjustment.line.readonly,model_account_consolidation_adjustment_line,account.group_account_readonly,r,
 access_account_consolidation_adjustment_line_user,account.consolidation.adjustment.line.user,model_account_consolidation_adjustment_line,account.group_account_user,crud,
 access_account_consolidation_line_readonly,account.consolidation.line.readonly,model_account_consolidation_line,account.group_account_readonly,r,
 access_account_consolidation_line_user,account.consolidation.line.user,model_account_consolidation_line,account.group_account_user,r,
+access_account_consolidation_group_companies,Only groups of which the user may use every company,model_account_consolidation_group,,crud,"[('unit_ids', 'not any', [('company_id', 'not in', user.company_ids.ids)])]"
+access_account_consolidation_account_group,Only items of readable groups,model_account_consolidation_account,,crud,"[('group_id', 'access', 'read')]"
+access_account_consolidation_run_companies,Only runs of which the user may use every company,model_account_consolidation_run,,crud,"[('group_id', 'access', 'read'), ('member_company_ids', 'not any', [('id', 'not in', user.company_ids.ids)])]"
+access_account_consolidation_adjustment_run,Only adjustments of readable runs,model_account_consolidation_adjustment,,crud,"[('run_id', 'access', 'read')]"
+access_account_consolidation_adjustment_line_run,Only lines of readable adjustments,model_account_consolidation_adjustment_line,,crud,"[('adjustment_id', 'access', 'read')]"
+access_account_consolidation_line_run,Only lines of readable runs,model_account_consolidation_line,,crud,"[('run_id', 'access', 'read')]"
 access_account_currency_revaluation_readonly,account.currency.revaluation.readonly,model_account_currency_revaluation,account.group_account_readonly,r,
 access_account_currency_revaluation_user,account.currency.revaluation.user,model_account_currency_revaluation,account.group_account_user,crud,
 access_account_currency_revaluation_line_readonly,account.currency.revaluation.line.readonly,model_account_currency_revaluation_line,account.group_account_readonly,r,

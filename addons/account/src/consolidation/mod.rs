@@ -5,6 +5,7 @@
 
 pub mod engine;
 pub mod historical;
+mod members;
 
 use erp_addon_base::ResPartner;
 use erp_sdk::Operation;

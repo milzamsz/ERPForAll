@@ -371,6 +371,8 @@
               <field name="currency_id" readonly="1"/>
               <field name="historical_method" readonly="1" invisible="state == 'draft'"/>
               <field name="compared_run_id" readonly="1" invisible="not compared_run_id"/>
+              <field name="members_to_confirm" readonly="1" invisible="not members_to_confirm"/>
+              <field name="member_company_ids" widget="many2many_tags" readonly="not members_to_confirm" invisible="state == 'draft' and not members_to_confirm"/>
               <field name="rate_warnings" readonly="1" invisible="not rate_warnings"/>
             </group>
             <group string="Consolidated Totals &amp; Verification">
