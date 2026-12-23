@@ -174,7 +174,7 @@ pub fn flat(found: BTreeMap<i64, Vec<i64>>) -> Vec<i64> {
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
     /// Follows the bill links of the order's lines.
-    #[compute(depends = ["order_line.direct_bill_line_ids"], depends_context = ["uid", "allowed_company_ids"])]
+    #[compute(depends = ["order_line.direct_bill_line_ids", "advance_ids"], depends_context = ["uid", "allowed_company_ids"])]
     async fn _compute_invoice_count(
         this: &RecordSet<PurchaseOrder>,
         tx: &mut Transaction,

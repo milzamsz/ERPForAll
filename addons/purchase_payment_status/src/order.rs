@@ -175,6 +175,11 @@ impl OrderPaymentStatus {
             "order_line.direct_bill_line_ids.bill_id.amount_residual",
             "order_line.direct_bill_line_ids.bill_id.invoice_date_due",
             "order_line.direct_bill_line_ids.bill_id.line_ids.date_maturity",
+            "advance_ids",
+            "advance_ids.bill_id.state",
+            "advance_ids.bill_id.payment_state",
+            "advance_ids.bill_id.amount_residual",
+            "advance_ids.bill_id.invoice_date_due",
             "currency_id",
             "company_id"
         ],

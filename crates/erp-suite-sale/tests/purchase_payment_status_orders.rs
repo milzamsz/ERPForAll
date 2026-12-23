@@ -375,6 +375,158 @@ fn posting_and_paying_the_bill_change_a_status_already_read_in_the_transaction()
     });
 }
 
+/// A down payment bill is one of the order's bills: it counts, is due and is paid, and the bill
+/// that deducts it stays attributable to the order.
+#[test]
+fn a_vendor_down_payment_counts_for_its_order() {
+    run(async {
+        let (db, installed) = installed().await;
+        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let company = xmlid(&mut tx, "base", "main_company").await;
+        books(&mut tx, company).await;
+        let prepaid = create(
+            &mut tx,
+            company,
+            "account.account",
+            RawVals::new()
+                .set_cell("code", text("PPS140"))
+                .set_cell("name", text("Vendor advances"))
+                .set_cell("account_type", text("asset_prepayments")),
+        )
+        .await;
+        let env = tx.env().with_company(company).unwrap();
+        env.records("res.company")
+            .unwrap()
+            .browse([company])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("vendor_advance_account_id", Cell::Id(prepaid)),
+            )
+            .await
+            .unwrap();
+        let vendor = create(
+            &mut tx,
+            company,
+            "res.partner",
+            RawVals::new().set_cell("name", text("Advance vendor")),
+        )
+        .await;
+        let service = create(
+            &mut tx,
+            company,
+            "product.product",
+            RawVals::new()
+                .set_cell("name", text("Advance service"))
+                .set_cell("type", text("service")),
+        )
+        .await;
+        let order = create(
+            &mut tx,
+            company,
+            "purchase.order",
+            RawVals::new()
+                .set_cell("partner_id", Cell::Id(vendor))
+                .set_cell("company_id", Cell::Id(company))
+                .set_commands(
+                    "order_line",
+                    [Command::create(
+                        RawVals::new()
+                            .set_cell("product_id", Cell::Id(service))
+                            .set_cell("name", text("Maintenance"))
+                            .set_cell("product_qty", Cell::Decimal(Decimal::ONE))
+                            .set_cell("price_unit", Cell::Decimal(Decimal::from(120))),
+                    )],
+                ),
+        )
+        .await;
+        let order = env
+            .records("purchase.order")
+            .unwrap()
+            .browse([order])
+            .unwrap();
+        order
+            .call::<(), ()>(&mut tx, "button_confirm", ())
+            .await
+            .unwrap();
+        let expect = async |tx: &mut Transaction, status: &str, count: i32, due: i32| {
+            assert_eq!(
+                order.cell(tx, "payment_status").await.unwrap(),
+                text(status)
+            );
+            assert_eq!(
+                order.cell(tx, "invoice_count").await.unwrap(),
+                Cell::Int(count)
+            );
+            assert_eq!(
+                order.cell(tx, "amount_due").await.unwrap(),
+                Cell::Decimal(Decimal::from(due))
+            );
+        };
+        expect(&mut tx, "no_invoice", 0, 0).await;
+        let wizard = env
+            .records("purchase.advance.payment.bill")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("purchase_order_id", Cell::Id(order.ids()[0]))
+                        .set_cell("method", text("fixed"))
+                        .set_cell("fixed_amount", Cell::Decimal(Decimal::from(20))),
+                ],
+            )
+            .await
+            .unwrap();
+        let bill_of = |action: Value| match action {
+            Value::Json(json) => env
+                .records("account.move")
+                .unwrap()
+                .browse([json["res_id"].as_i64().unwrap()])
+                .unwrap(),
+            other => panic!("not a window action: {other:?}"),
+        };
+        let action: Value = wizard
+            .call(&mut tx, "action_create_bill", ())
+            .await
+            .unwrap();
+        let paid = bill_of(action);
+        expect(&mut tx, "no_invoice", 1, 0).await;
+        paid.call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        expect(&mut tx, "not_paid", 1, 20).await;
+        let dialog = env
+            .records("account.payment.register")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![RawVals::new().set_commands(
+                    "invoice_ids",
+                    [Command::set([RecId::from_real(paid.ids()[0]).unwrap()])],
+                )],
+            )
+            .await
+            .unwrap();
+        dialog
+            .call::<(), Value>(&mut tx, "action_create_payments", ())
+            .await
+            .unwrap();
+        expect(&mut tx, "paid", 1, 0).await;
+        let action: Value = order
+            .call(&mut tx, "action_bill_remaining", ())
+            .await
+            .unwrap();
+        let last = bill_of(action);
+        last.call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        expect(&mut tx, "partial", 2, 100).await;
+        drop(tx);
+        drop(db);
+    });
+}
+
 /// A payment term of two 50% instalments: the first 30 days before the bill date and the second
 /// 31 days after it.
 async fn two_instalment_term(tx: &mut Transaction, company: i64) -> i64 {
