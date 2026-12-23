@@ -6,6 +6,8 @@ use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
 use erp_sdk::{Command, Operation, ValueMap};
 
+use erp_addon_account::invoice::advances;
+
 use crate::discount::default_unit_uom_id;
 use crate::order::{SaleOrder, strip_default_context};
 
@@ -46,6 +48,76 @@ pub fn compute_down_payment_amount(
             "Unsupported down payment method: {other}"
         ))),
     }
+}
+
+fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::db("Reading the down payments of a sales order failed.").with_source(error)
+}
+
+/// Whether `order` has a posted down payment on revenue, from before down payments were held as a
+/// liability. Such an order finishes that way.
+async fn on_revenue(tx: &mut Transaction, order: i64) -> Result<bool> {
+    Ok(!tx
+        .query(
+            "SELECT 1 FROM sale_order_line s JOIN sale_invoice_item k ON k.sale_line_id = s.id \
+             JOIN account_move_line l ON l.id = k.invoice_item_id \
+             WHERE s.order_id = $1 AND s.is_downpayment AND l.revenue_advance \
+               AND l.parent_state = 'posted' LIMIT 1",
+            &[&order],
+        )
+        .await?
+        .is_empty())
+}
+
+/// Gives the down payments and their deductions on the draft customer documents `moves` their
+/// place in accounting: a down payment is held, or stays on revenue with its order, and a
+/// deduction names the down payment it takes from and sits on its account. Other lines are left
+/// alone, so this also serves drafts from before an upgrade when they are posted.
+pub(crate) async fn adopt(tx: &mut Transaction, env: &Env, moves: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT l.id::int8, s.order_id::int8, m.move_type = 'out_invoice' AND l.quantity > 0, \
+                    (SELECT min(p.id)::int8 FROM sale_invoice_item f \
+                     JOIN account_move_line p ON p.id = f.invoice_item_id \
+                     JOIN account_move d ON d.id = p.move_id \
+                     WHERE f.sale_line_id = s.id AND p.id <> l.id AND p.quantity > 0 \
+                       AND d.move_type = 'out_invoice' AND d.state <> 'cancel') \
+             FROM account_move_line l JOIN account_move m ON m.id = l.move_id \
+             JOIN sale_invoice_item k ON k.invoice_item_id = l.id \
+             JOIN sale_order_line s ON s.id = k.sale_line_id \
+             WHERE l.move_id = ANY($1::int8[]) AND m.state = 'draft' AND s.is_downpayment \
+               AND l.display_type = 'product' \
+               AND (l.advance_item_id IS NULL OR EXISTS (SELECT 1 FROM account_move_line h \
+                    WHERE h.id = l.advance_item_id AND h.is_advance \
+                      AND h.account_id <> l.account_id)) \
+               AND l.is_advance IS NOT TRUE AND l.revenue_advance IS NOT TRUE \
+             ORDER BY l.id",
+            &[&moves],
+        )
+        .await?;
+    let (mut held, mut kept, mut links) = (Vec::new(), Vec::new(), Vec::new());
+    for row in &rows {
+        let line: i64 = row.try_get(0).map_err(decode)?;
+        let order: i64 = row.try_get(1).map_err(decode)?;
+        let source: Option<i64> = row.try_get(3).map_err(decode)?;
+        if row.try_get(2).map_err(decode)? {
+            if on_revenue(tx, order).await? {
+                kept.push(line);
+            } else {
+                held.push(line);
+            }
+        } else if let Some(source) = source {
+            links.push((line, source));
+        }
+    }
+    if !held.is_empty() {
+        advances::hold(tx, env, &held).await?;
+    }
+    if !kept.is_empty() {
+        advances::keep_on_revenue(tx, &kept).await?;
+    }
+    advances::release(tx, env, &links).await
 }
 
 /// `sale.advance.payment.inv`: transient wizard to create a regular invoice or a down-payment
@@ -225,6 +297,13 @@ impl SaleAdvancePaymentInv {
                 let env = clean_env.with_company(company_id)?;
                 let invoices = env.records("account.move")?;
                 invoices.check_access(tx, Operation::Create).await?;
+                // A liability until the delivery is invoiced, unless the order already has a down
+                // payment on revenue and finishes that way.
+                let advance_account = if on_revenue(tx, order_id).await? {
+                    None
+                } else {
+                    Some(advances::customer_account(tx, company_id).await?)
+                };
 
                 // Align down-payment tax_ids between the tracking SO line and the DP invoice line
                 // so final regular invoice deduction cancels out taxes cleanly.
@@ -303,7 +382,7 @@ impl SaleAdvancePaymentInv {
                 }
                 let dp_line_id = dp_line.ensure_one()?.int()?;
 
-                let inv_line = RawVals::new()
+                let mut inv_line = RawVals::new()
                     .set_cell("sale_line_id", Cell::Id(dp_line_id))
                     .set_cell("product_uom_id", Cell::Id(uom_id))
                     .set_cell("name", Cell::Str(desc.into()))
@@ -316,6 +395,9 @@ impl SaleAdvancePaymentInv {
                         )],
                     );
 
+                if let Some(account) = advance_account {
+                    inv_line.insert("account_id".into(), Cell::Id(account));
+                }
                 let mut inv_vals = RawVals::new()
                     .set_cell("move_type", Cell::Str("out_invoice".into()))
                     .set_cell("company_id", company)
@@ -338,6 +420,7 @@ impl SaleAdvancePaymentInv {
                 let invoice = invoices.create(tx, vec![inv_vals]).await?;
                 invoice.check_access(tx, Operation::Read).await?;
                 let inv_id = invoice.ensure_one()?.int()?;
+                adopt(tx, &env, &[inv_id]).await?;
                 wizard.as_records().unlink(tx).await?;
                 Ok(inv_id)
             })

@@ -417,6 +417,9 @@ impl SalesInvoiceHeader {
             }
         }
         validate_package_posting(tx, &moves.ids()).await?;
+        if !moves.is_empty() {
+            crate::downpayment::adopt(tx, this.env(), &moves.ids()).await?;
+        }
         sup.call(tx, moves, ()).await
     }
 

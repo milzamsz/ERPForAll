@@ -63,6 +63,20 @@ Choose the customer or vendor before adding products. Purchase orders and invoic
 2. When month-end or year-end review finishes, close or lock completed periods (or set lock dates in **Accounting → More → Configuration → Settings**) to prevent backdated postings from altering audited financial statements.
 3. Only authorized Accounting Administrators can adjust lock dates or reopen a closed period if a statutory adjustment is required.
 
+<a id="customer-down-payments"></a>
+## Customer Down Payments
+
+A down payment is a liability until the delivery is invoiced. Before the first one, set the **Customer advance account** under **Settings → Users & Companies → Companies → Accounting**. It must be a current liability account. Until it is set, creating a down payment invoice is refused.
+
+* The down payment invoice posts to the advance account at the rate of its own date.
+* The next invoice of the order deducts it at that same value, and the revenue it covers takes that value too.
+* To deduct only a part, change the **Quantity** of the deduction, not its price. The rest stays open for the next invoice.
+* A credit note on that invoice gives the down payment back.
+
+Give each sales tax its own account. A tax without one is booked on the account of its line, so its rate difference can stay on the advance account.
+
+Orders whose down payment was already posted as revenue finish that way. **Accounting → More → Accounting → Down Payments on Revenue** lists what they have not deducted yet, so you can reclassify it at the period end.
+
 <a id="currency-revaluation"></a>
 ## Period-End Currency Revaluation
 
