@@ -676,6 +676,7 @@ async fn post_authorized(
         }
         crate::recurring::origin::generate_for_moves(tx, moves.env(), &documents).await?;
         invalidate(tx, moves).await?;
+        crate::invoice::advances::match_payments(tx, moves.env(), &documents).await?;
         for header in &headers {
             if let Some(original) = header.full_reversal_of {
                 super::reversal::reconcile_full(tx, moves.env(), original, header.id).await?;

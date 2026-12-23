@@ -40,13 +40,21 @@ pub const CONFIRMED_FIELDS: [&str; 6] = [
 /// The posted vendor bills of the orders (a linked bill is always a vendor bill: the source guard
 /// of `direct_bill_integrity.rs`): order id, order number, bill number, bill id, the first per
 /// order first.
-const POSTED_BILLS: &str = "SELECT DISTINCT o.id::int8, o.name, m.name, m.id::int8 FROM purchase_direct_bill_line k \
+/// A down payment that was paid back in full no longer holds its order.
+const POSTED_BILLS: &str = "SELECT DISTINCT o.id::int8, o.name, m.name, m.id::int8 FROM ( \
+        SELECT order_id, bill_id FROM purchase_direct_bill_line \
+        UNION SELECT a.order_id, a.bill_id FROM purchase_advance a \
+        JOIN account_move_line s ON s.id = a.bill_line_id \
+        WHERE s.amount_currency + COALESCE((SELECT SUM(l.amount_currency) FROM account_move_line l \
+            WHERE l.advance_item_id = s.id AND l.parent_state = 'posted'), 0) <> 0) k \
     JOIN purchase_order o ON o.id = k.order_id \
     JOIN account_move m ON m.id = k.bill_id \
     WHERE k.order_id = ANY($1) AND m.state = 'posted' ORDER BY 1, 3";
 
-/// The draft vendor bills of the orders.
-const DRAFT_BILLS: &str = "SELECT DISTINCT k.bill_id::int8 FROM purchase_direct_bill_line k \
+/// The draft vendor bills of the orders, down payments included.
+const DRAFT_BILLS: &str = "SELECT DISTINCT k.bill_id::int8 FROM ( \
+        SELECT order_id, bill_id FROM purchase_direct_bill_line \
+        UNION SELECT order_id, bill_id FROM purchase_advance) k \
     JOIN account_move m ON m.id = k.bill_id \
     WHERE k.order_id = ANY($1) AND m.state = 'draft' ORDER BY 1";
 
@@ -260,6 +268,16 @@ pub struct PurchaseOrder {
     /// (`crate::bill_buttons`).
     #[field(integer, compute = "_compute_invoice_count", string = "Bill Count")]
     pub invoice_count: i32,
+    /// The down payment bills of the order, so what is read from its bills follows them too.
+    #[field(
+        one2many,
+        comodel = "purchase.advance",
+        inverse_name = "order_id",
+        readonly = true,
+        copy = false,
+        string = "Down Payments"
+    )]
+    pub advance_ids: Vec<RecId>,
     /// True while Cancel would be refused: a vendor bill of the order is posted, or a bridge's
     /// downstream document holds it (`_cancel_blocked`). The form hides Cancel with it.
     #[field(
@@ -1174,7 +1192,8 @@ async fn protect_billed_identity(
     let currency = id_cell(vals.get("currency_id"), "currency_id")?;
     let company = id_cell(vals.get("company_id"), "company_id")?;
     let found = tx.query(
-        "SELECT 1 FROM purchase_direct_bill_line s JOIN account_move m ON m.id=s.bill_id
+        "SELECT 1 FROM (SELECT order_id, bill_id FROM purchase_direct_bill_line
+             UNION SELECT order_id, bill_id FROM purchase_advance) s JOIN account_move m ON m.id=s.bill_id
          WHERE s.order_id=ANY($1) AND (($2 AND m.partner_id IS DISTINCT FROM $3)
              OR ($4 AND m.currency_id IS DISTINCT FROM $5) OR ($6 AND m.company_id IS DISTINCT FROM $7)) LIMIT 1",
         &[&orders.ids(), &vals.contains("partner_id"), &partner,

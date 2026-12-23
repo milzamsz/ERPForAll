@@ -120,6 +120,27 @@ pub(crate) async fn adopt(tx: &mut Transaction, env: &Env, moves: &[i64]) -> Res
     advances::release(tx, env, &links).await
 }
 
+/// Gives the down payment of draft `invoice` the value of the `payment` that arrived before it.
+async fn pay_before(tx: &mut Transaction, env: &Env, invoice: i64, payment: i64) -> Result<()> {
+    env.records("account.move.line")?
+        .browse([payment])?
+        .check_access(tx, Operation::Read)
+        .await?;
+    let held = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line WHERE move_id = $1 AND is_advance",
+            &[&invoice],
+        )
+        .await?;
+    let [line] = held.as_slice() else {
+        return Err(Error::user(
+            "The down payments of this order are on revenue, so an earlier payment cannot give \
+             its value. Leave the payment empty.",
+        ));
+    };
+    advances::paid_by(tx, env, line.try_get(0).map_err(decode)?, payment).await
+}
+
 /// `sale.advance.payment.inv`: transient wizard to create a regular invoice or a down-payment
 /// invoice (percentage or fixed amount) from a confirmed sales order.
 #[model(
@@ -181,6 +202,25 @@ pub struct SaleAdvancePaymentInv {
         string = "Down Payment Amount"
     )]
     pub fixed_amount: Decimal,
+    /// The customer the invoice goes to.
+    #[field(
+        many2one,
+        comodel = "res.partner",
+        related = "sale_order_id.partner_invoice_id",
+        store = true,
+        string = "Customer"
+    )]
+    pub partner_id: Option<RecId>,
+    /// An open payment that arrived before the down payment invoice. The down payment takes its
+    /// value and posting matches the two.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        ondelete = "cascade",
+        string = "Already Paid With",
+        help = "Choose the open payment if the customer paid before this invoice. The down payment then takes the exchange rate of the payment."
+    )]
+    pub payment_item_id: Option<RecId>,
 }
 
 #[methods(SaleAdvancePaymentInv, addon = "sale")]
@@ -208,6 +248,11 @@ impl SaleAdvancePaymentInv {
             .unwrap_or_else(|| Arc::from("delivered"));
         let pct = wizard.get(tx, SaleAdvancePaymentInv::AMOUNT).await?;
         let fixed = wizard.get(tx, SaleAdvancePaymentInv::FIXED_AMOUNT).await?;
+
+        let payment = wizard
+            .get(tx, SaleAdvancePaymentInv::PAYMENT_ITEM_ID)
+            .await?
+            .map(|id| id.get());
 
         let clean_env = strip_default_context(wizard.env());
         let order_raw = clean_env.records("sale.order")?.browse([order_id])?;
@@ -421,6 +466,9 @@ impl SaleAdvancePaymentInv {
                 invoice.check_access(tx, Operation::Read).await?;
                 let inv_id = invoice.ensure_one()?.int()?;
                 adopt(tx, &env, &[inv_id]).await?;
+                if let Some(payment) = payment {
+                    pay_before(tx, &env, inv_id, payment).await?;
+                }
                 wizard.as_records().unlink(tx).await?;
                 Ok(inv_id)
             })

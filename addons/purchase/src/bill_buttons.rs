@@ -12,13 +12,23 @@ use erp_sdk::{Operation, ValueMap};
 use crate::order::PurchaseOrder;
 
 /// Order id, bill id.
-const ORDER_BILLS: &str = "SELECT DISTINCT k.order_id::int8, m.id::int8 FROM purchase_direct_bill_line k \
-    JOIN account_move m ON m.id = k.bill_id \
-    WHERE k.order_id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund')";
+fn order_bills() -> String {
+    format!(
+        "SELECT DISTINCT k.order_id::int8, m.id::int8 FROM {} k \
+         JOIN account_move m ON m.id = k.bill_id \
+         WHERE k.order_id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund')",
+        crate::advance::ORDER_DOCUMENTS
+    )
+}
 /// Bill id, order id.
-const BILL_ORDERS: &str = "SELECT DISTINCT m.id::int8, k.order_id::int8 FROM account_move m \
-    JOIN purchase_direct_bill_line k ON k.bill_id = m.id \
-    WHERE m.id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund')";
+fn bill_orders() -> String {
+    format!(
+        "SELECT DISTINCT m.id::int8, k.order_id::int8 FROM account_move m \
+         JOIN {} k ON k.bill_id = m.id \
+         WHERE m.id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund')",
+        crate::advance::ORDER_DOCUMENTS
+    )
+}
 
 fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Reading the documents linked to a purchase order failed.").with_source(error)
@@ -164,14 +174,14 @@ pub fn flat(found: BTreeMap<i64, Vec<i64>>) -> Vec<i64> {
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
     /// Follows the bill links of the order's lines.
-    #[compute(depends = ["order_line.direct_bill_line_ids"], depends_context = ["uid", "allowed_company_ids"])]
+    #[compute(depends = ["order_line.direct_bill_line_ids", "advance_ids"], depends_context = ["uid", "allowed_company_ids"])]
     async fn _compute_invoice_count(
         this: &RecordSet<PurchaseOrder>,
         tx: &mut Transaction,
         out: &mut Assign<'_, PurchaseOrder>,
     ) -> Result<()> {
         let records = this.as_records();
-        let found = readable_links(tx, records, ORDER_BILLS, "account.move").await?;
+        let found = readable_links(tx, records, &order_bills(), "account.move").await?;
         for (index, count) in counts(records, &found)?.into_iter().enumerate() {
             out.set(index, PurchaseOrder::INVOICE_COUNT, count)?;
         }
@@ -188,7 +198,7 @@ impl PurchaseOrder {
         let records = this.as_records();
         records.check_access(tx, Operation::Read).await?;
         records.ensure_one()?;
-        let found = readable_links(tx, records, ORDER_BILLS, "account.move").await?;
+        let found = readable_links(tx, records, &order_bills(), "account.move").await?;
         let views = invoice_views(tx).await?;
         Ok(window("Vendor Bills", "account.move", views, flat(found)))
     }
@@ -217,7 +227,7 @@ impl PurchaseBillOrders {
         out: &mut Assign<'_, AccountMove>,
     ) -> Result<()> {
         let records = this.as_records();
-        let found = readable_links(tx, records, BILL_ORDERS, "purchase.order").await?;
+        let found = readable_links(tx, records, &bill_orders(), "purchase.order").await?;
         for (index, count) in counts(records, &found)?.into_iter().enumerate() {
             out.set(index, PurchaseBillOrders::PURCHASE_ORDER_COUNT, count)?;
         }
@@ -234,7 +244,7 @@ impl PurchaseBillOrders {
         let records = this.as_records();
         records.check_access(tx, Operation::Read).await?;
         records.ensure_one()?;
-        let found = readable_links(tx, records, BILL_ORDERS, "purchase.order").await?;
+        let found = readable_links(tx, records, &bill_orders(), "purchase.order").await?;
         Ok(window(
             "Purchase Orders",
             "purchase.order",

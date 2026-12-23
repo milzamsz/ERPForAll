@@ -5,6 +5,9 @@ use erp_fields::Date;
 
 use super::*;
 
+#[path = "vendor_advances.rs"]
+mod vendor;
+
 const ADVANCE_DAY: (i32, u32, u32) = (2024, 1, 10);
 const FINAL_DAY: (i32, u32, u32) = (2024, 2, 10);
 
