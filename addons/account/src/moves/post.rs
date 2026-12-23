@@ -671,6 +671,9 @@ async fn post_authorized(
             .map(|h| h.id)
             .collect();
         crate::partner_rank::increase_ranks(tx, &documents).await?;
+        if !documents.is_empty() {
+            crate::invoice::advances::refresh_revenue(tx, &documents).await?;
+        }
         crate::recurring::origin::generate_for_moves(tx, moves.env(), &documents).await?;
         invalidate(tx, moves).await?;
         for header in &headers {
@@ -868,6 +871,7 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             }
             let closed = read_closed(tx, &posted).await?;
             refuse_locked(tx, &closed, "reset to draft", LockScope::Tax, None).await?;
+            crate::invoice::advances::hold_sources(tx, &posted).await?;
             refuse_consequences(tx, &posted, "reset to draft").await?;
             crate::asset::cip::remove_cip_lines_for_moves(tx, &posted).await?;
             crate::recurring::origin::remove_drafts_for_moves(tx, moves.env(), &posted).await?;
@@ -899,6 +903,7 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
                 .await?;
             crate::budget::refresh_matching_budget_lines_for_moves(tx, &posted).await?;
             super::bill_ledger::reset(tx, &posted).await?;
+            crate::invoice::advances::refresh_revenue(tx, &posted).await?;
         }
         tx.track_external(
             moves,
@@ -1187,6 +1192,14 @@ async fn consequences(
                         EXISTS (SELECT 1 FROM account_move_line paid \
                                 JOIN account_move_line used ON used.advance_item_id=paid.id \
                                 WHERE paid.move_id=m.id AND paid.is_advance AND used.parent_state='posted') \
+                          OR EXISTS (SELECT 1 FROM account_move_line back \
+                                JOIN account_move_line paid ON paid.id=back.advance_item_id AND paid.is_advance \
+                                WHERE back.move_id=m.id AND back.parent_state='posted' \
+                                  AND paid.amount_currency + COALESCE((SELECT SUM(used.amount_currency) \
+                                        FROM account_move_line used WHERE used.advance_item_id=paid.id \
+                                          AND used.parent_state='posted' AND used.move_id<>m.id), 0) \
+                                      NOT BETWEEN LEAST(paid.amount_currency, 0) \
+                                              AND GREATEST(paid.amount_currency, 0)) \
                  FROM account_move m LEFT JOIN account_payment p ON p.id = m.origin_payment_id \
                  WHERE m.id = ANY($1::int8[]) \
                  ORDER BY m.id"
@@ -1723,7 +1736,7 @@ pub(super) async fn reverse_with_method(
                         l.analytic_account_id::int8, l.trading_partner_company_id::int8, \
                         CASE WHEN a.asset_type = 'cip' AND a.state IN ('draft', 'cip') THEN l.asset_id::int8 ELSE NULL END, l.analytic_distribution, l.bill_dimension_allocation, l.sequence, \
                         l.service_start_date, l.service_end_date, \
-                        CASE WHEN l.is_advance THEN l.id ELSE l.advance_item_id END::int8 \
+                        CASE WHEN l.is_advance OR l.revenue_advance THEN l.id ELSE l.advance_item_id END::int8 \
                  FROM account_move_line l \
                  LEFT JOIN account_asset a ON a.id = l.asset_id \
                  WHERE l.move_id = $1 ORDER BY l.sequence, l.id",
@@ -1753,6 +1766,9 @@ pub(super) async fn reverse_with_method(
         let unchecked_lines = super::unchecked(&env.records("account.move.line")?);
         let mut new_lines = Vec::new();
         let mut src_line_ids: Vec<i64> = Vec::new();
+        // a credit note restores the down payment its invoice released, and one on the down payment
+        // itself pays it back: both at the down payment's own value
+        let mut advances: Vec<Option<i64>> = Vec::new();
         for lrow in line_rows {
             let src_line_id: i64 = lrow.try_get(0).map_err(db)?;
             let display_type: String = lrow.try_get(4).map_err(db)?;
@@ -1822,11 +1838,6 @@ pub(super) async fn reverse_with_method(
                 lvals.insert("quantity".into(), Cell::Decimal(qty));
                 lvals.insert("price_unit".into(), Cell::Decimal(price_unit));
                 lvals.insert("discount".into(), Cell::Decimal(discount));
-                // a credit note restores the down payment its invoice released, and one on the
-                // down payment itself pays it back: both at the down payment's own value
-                if let Some(advance) = lrow.try_get::<_, Option<i64>>(22).map_err(db)? {
-                    lvals.insert("advance_item_id".into(), Cell::Id(advance));
-                }
                 // the service period too, so the credit note's deferral offsets the original's
                 for (field, column) in [("service_start_date", 20), ("service_end_date", 21)] {
                     if let Some(day) = lrow.try_get::<_, Option<Date>>(column).map_err(db)? {
@@ -1843,13 +1854,18 @@ pub(super) async fn reverse_with_method(
                 }
             }
             src_line_ids.push(src_line_id);
+            advances.push(if rev_type == "entry" {
+                None
+            } else {
+                lrow.try_get::<_, Option<i64>>(22).map_err(db)?
+            });
             new_lines.push(lvals);
         }
         let mut line_pairs: Vec<Value> = Vec::new();
         if !new_lines.is_empty() {
             let created_lines = unchecked_lines.create(tx, new_lines).await?;
             tx.flush().await?;
-            tx.execute("UPDATE account_move_line l SET analytic_reversal_line_id=p.src FROM unnest($1::int8[],$2::int8[]) p(id,src) WHERE l.id=p.id",&[&created_lines.ids(),&src_line_ids]).await?;
+            tx.execute("UPDATE account_move_line l SET analytic_reversal_line_id=p.src, advance_item_id=p.advance FROM unnest($1::int8[],$2::int8[],$3::int8[]) p(id,src,advance) WHERE l.id=p.id",&[&created_lines.ids(),&src_line_ids,&advances]).await?;
             for (src_id, rev_line_id) in src_line_ids.into_iter().zip(created_lines.ids()) {
                 line_pairs.push(Value::list([Value::Int(src_id), Value::Int(rev_line_id)]));
             }

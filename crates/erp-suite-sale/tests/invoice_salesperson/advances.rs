@@ -130,13 +130,23 @@ async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
 
 /// A confirmed order of one unit per price.
 async fn order(tx: &mut Transaction, t: &Trade, foreign: bool, prices: &[&str]) -> Records {
+    taxed_order(tx, t, foreign, prices, &[]).await
+}
+
+async fn taxed_order(
+    tx: &mut Transaction,
+    t: &Trade,
+    foreign: bool,
+    prices: &[&str],
+    taxes: &[i64],
+) -> Records {
     let lines = prices.iter().map(|price| {
         Command::create(
             RawVals::new()
                 .set_cell("product_id", Cell::Id(t.f.desk))
                 .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE))
                 .set_cell("price_unit", Cell::Decimal(dec(price)))
-                .set_commands("tax_ids", [Command::set([])]),
+                .set_commands("tax_ids", [Command::set(taxes.iter().map(|tax| id(*tax)))]),
         )
     });
     let mut vals = RawVals::new()
@@ -434,28 +444,233 @@ fn a_deduction_needs_the_posted_down_payment_and_no_more_than_it() {
             "{refused}"
         );
         post(tx, &advance, ADVANCE_DAY).await.unwrap();
-        let deduction = {
-            let mut found = None;
-            for line in last.related(tx, "invoice_line_ids").await.unwrap().iter() {
-                if matches!(line.cell(tx, "advance_item_id").await.unwrap(), Cell::Id(_)) {
-                    found = Some(line);
-                }
-            }
-            found.unwrap()
+        let deduction = deduction(tx, &last).await;
+        let set = |field: &'static str, value: &str| {
+            RawVals::new().set_cell(field, Cell::Decimal(dec(value)))
         };
-        let price = |value: &str| RawVals::new().set_cell("price_unit", Cell::Decimal(dec(value)));
-        deduction.write(tx, price("31")).await.unwrap();
+        deduction.write(tx, set("quantity", "-1.5")).await.unwrap();
         let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
         assert!(
             refused.to_string().contains("more than is left"),
             "{refused}"
         );
+        // another price would hide the rest from the order
+        deduction.write(tx, set("quantity", "-1")).await.unwrap();
+        deduction.write(tx, set("price_unit", "10")).await.unwrap();
+        let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("change the quantity"),
+            "{refused}"
+        );
+        deduction.write(tx, set("price_unit", "30")).await.unwrap();
         // a part of it leaves the rest for the next invoice
-        deduction.write(tx, price("10")).await.unwrap();
+        deduction.write(tx, set("quantity", "-0.5")).await.unwrap();
         post(tx, &last, FINAL_DAY).await.unwrap();
-        assert_eq!(balance(tx, account).await, dec("-320000"));
-        assert_eq!(balance(tx, t.revenue).await, dec("-1645000"));
+        assert_eq!(balance(tx, account).await, dec("-240000"));
+        assert_eq!(balance(tx, t.revenue).await, dec("-1642500"));
+        // only the rest of the down payment is open: it goes back to the customer
+        let rest = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &rest, (2024, 3, 5)).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(receivable(tx, &rest).await, dec("-240000"));
     });
+}
+
+/// The line of `invoice` that takes from a down payment.
+async fn deduction(tx: &mut Transaction, invoice: &Records) -> Records {
+    for line in invoice
+        .related(tx, "invoice_line_ids")
+        .await
+        .unwrap()
+        .iter()
+    {
+        if matches!(line.cell(tx, "advance_item_id").await.unwrap(), Cell::Id(_)) {
+            return line;
+        }
+    }
+    panic!("the invoice deducts no down payment");
+}
+
+/// Without its deduction an invoice is at its own rate again.
+#[test]
+fn removing_the_deduction_returns_the_invoice_to_its_rate() {
+    traded(async |tx, t| {
+        advance_account(tx, t).await;
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        last.write(
+            tx,
+            RawVals::new()
+                .set_cell("invoice_date", Cell::Date(day(FINAL_DAY)))
+                .set_cell("date", Cell::Date(day(FINAL_DAY))),
+        )
+        .await
+        .unwrap();
+        let line = deduction(tx, &last).await.rec_ids()[0];
+        last.write(
+            tx,
+            RawVals::new().set_commands("invoice_line_ids", [Command::delete(line)]),
+        )
+        .await
+        .unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, t.revenue).await, dec("-1650000"));
+        assert_eq!(receivable(tx, &last).await, dec("1650000"));
+    });
+}
+
+/// The marks decide which rule and rate a line follows, so nobody sets them by hand.
+#[test]
+fn down_payment_marks_cannot_be_written() {
+    traded(async |tx, t| {
+        let account = advance_account(tx, t).await;
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        let line = advance.related(tx, "invoice_line_ids").await.unwrap();
+        for (field, value) in [
+            ("is_advance", Cell::Bool(false)),
+            ("advance_item_id", Cell::Id(line.ids()[0])),
+            ("revenue_advance", Cell::Bool(true)),
+            ("revenue_advance_left", Cell::Decimal(Decimal::ONE)),
+        ] {
+            let refused = tx
+                .savepoint(async |tx| line.write(tx, RawVals::new().set_cell(field, value)).await)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Access, "{field}: {refused}");
+        }
+        line.write(
+            tx,
+            RawVals::new().set_cell("account_id", Cell::Id(t.revenue)),
+        )
+        .await
+        .unwrap();
+        let refused = post(tx, &advance, ADVANCE_DAY).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("current liability"),
+            "{refused}"
+        );
+        // nor is the account drained by a line that names no down payment
+        let env = env_of(tx, t.f.company);
+        let loose = manual_invoice(
+            &t.f,
+            &env,
+            tx,
+            RawVals::new().set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        loose
+            .write(
+                tx,
+                RawVals::new().set_commands(
+                    "invoice_line_ids",
+                    [Command::create(
+                        RawVals::new()
+                            .set_cell("name", text("Less advance"))
+                            .set_cell("account_id", Cell::Id(account))
+                            .set_cell("quantity", Cell::Decimal(-Decimal::ONE))
+                            .set_cell("price_unit", Cell::Decimal(Decimal::TEN)),
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        let refused = post(tx, &loose, FINAL_DAY).await.unwrap_err();
+        assert!(refused.to_string().contains("without naming"), "{refused}");
+    });
+}
+
+/// A credit note that gave a down payment back stays posted while another invoice uses it.
+#[test]
+fn a_restored_down_payment_is_not_released_twice_by_a_reset() {
+    traded(async |tx, t| {
+        let account = advance_account(tx, t).await;
+        env_of(tx, t.f.company)
+            .records("res.company")
+            .unwrap()
+            .browse([t.f.company])
+            .unwrap()
+            .write(
+                tx,
+                RawVals::new().set_cell("allow_posted_reset", Cell::Bool(true)),
+            )
+            .await
+            .unwrap();
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let first = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &first, FINAL_DAY).await.unwrap();
+        // a draft credit note that is posted without matching it
+        let note: Value = first.call(tx, "action_reverse", ()).await.unwrap();
+        let note = opened(&env_of(tx, t.f.company), note, "account.move");
+        post(tx, &note, (2024, 2, 12)).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-480000"));
+        let second = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &second, (2024, 2, 13)).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        let refused = tx
+            .savepoint(async |tx| note.call::<(), ()>(tx, "button_draft", ()).await)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("down payment"), "{refused}");
+    });
+}
+
+/// Puts the down payment `invoice` where an earlier release left it.
+async fn before_the_upgrade(tx: &mut Transaction, t: &Trade, invoice: &Records) {
+    tx.flush().await.unwrap();
+    tx.execute(
+        "UPDATE account_move_line SET is_advance = false, account_id = $2 \
+         WHERE move_id = $1 AND is_advance",
+        &[&invoice.ids()[0], &t.revenue],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.move.line", None)
+        .await
+        .unwrap();
+}
+
+async fn upgrade(tx: &mut Transaction) {
+    tx.flush().await.unwrap();
+    for statement in
+        include_str!("../../../../addons/sale/migrations/1.23/post-flag_revenue_down_payments.sql")
+            .split_inclusive(";\n")
+    {
+        tx.execute(statement, &[]).await.unwrap();
+    }
+    tx.invalidate_model("account.move.line", None)
+        .await
+        .unwrap();
+}
+
+/// The down payments of the report and what is left of each.
+async fn on_revenue(tx: &mut Transaction, t: &Trade) -> Vec<Decimal> {
+    let domain = erp_sdk::Domain::from_json(&erp_sdk::serde_json::json!([
+        ["revenue_advance", "=", true],
+        ["parent_state", "=", "posted"],
+        ["revenue_advance_left", "!=", 0]
+    ]))
+    .unwrap();
+    let found = env_of(tx, t.f.company)
+        .records("account.move.line")
+        .unwrap()
+        .search(tx, &domain)
+        .await
+        .unwrap();
+    found
+        .cells(tx, "revenue_advance_left")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|cell| match cell {
+            Cell::Decimal(value) => value.normalize(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
 }
 
 /// Today's behaviour, kept for an order whose down payment is already on revenue.
@@ -465,46 +680,133 @@ fn an_order_with_its_down_payment_on_revenue_finishes_as_it_began() {
         let account = advance_account(tx, t).await;
         let order = order(tx, t, true, &["100"]).await;
         let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
-        // as an earlier release invoiced it
-        tx.flush().await.unwrap();
-        tx.execute(
-            "UPDATE account_move_line SET is_advance = false, account_id = $2 \
-             WHERE move_id = $1 AND is_advance",
-            &[&advance.ids()[0], &t.revenue],
-        )
-        .await
-        .unwrap();
-        tx.invalidate_model("account.move.line", None)
-            .await
-            .unwrap();
         post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        before_the_upgrade(tx, t, &advance).await;
+        for _ in 0..2 {
+            upgrade(tx).await;
+            assert_eq!(on_revenue(tx, t).await, [dec("30")]);
+        }
+        // another down payment of the same order stays with the first
+        let more = invoice(tx, t, &order, "fixed", "20").await.unwrap();
+        post(tx, &more, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, t.revenue).await, dec("-800000"));
+        assert_eq!(on_revenue(tx, t).await.len(), 2);
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        assert_eq!(on_revenue(tx, t).await.len(), 2, "a draft deducts nothing");
+        for line in last.related(tx, "invoice_line_ids").await.unwrap().iter() {
+            if line.cell(tx, "price_unit").await.unwrap() == Cell::Decimal(dec("30")) {
+                line.write(
+                    tx,
+                    RawVals::new().set_cell("quantity", Cell::Decimal(dec("-0.5"))),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(on_revenue(tx, t).await, [dec("15")]);
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        // 50 in January, then 100 less 35 at the February rate
+        assert_eq!(balance(tx, t.revenue).await, dec("-1872500"));
+    });
+}
+
+/// A down payment that was still a draft at the upgrade is no revenue yet.
+#[test]
+fn a_draft_from_before_the_upgrade_is_held_when_it_is_posted() {
+    traded(async |tx, t| {
+        let account = advance_account(tx, t).await;
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        before_the_upgrade(tx, t, &advance).await;
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        upgrade(tx).await;
+        assert!(on_revenue(tx, t).await.is_empty());
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, t.revenue).await, Decimal::ZERO);
+        assert_eq!(balance(tx, account).await, dec("-480000"));
+        // its deduction was drafted against the revenue account
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, t.revenue).await, dec("-1635000"));
+    });
+}
+
+/// Taxes keep the rule of the invoice: the tax of the part already invoiced is taken back at the
+/// rate of the last invoice, and the net amounts follow the down payment.
+#[test]
+fn a_taxed_down_payment_changes_no_tax() {
+    traded(async |tx, t| {
+        let account = advance_account(tx, t).await;
+        let country: i64 = tx
+            .query("SELECT min(id)::int8 FROM res_country", &[])
+            .await
+            .unwrap()[0]
+            .get(0);
+        let kind = create(
+            tx,
+            t.f.company,
+            "account.tax.group",
+            RawVals::new()
+                .set_cell("name", text("ISP taxes"))
+                .set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        let tax = create(
+            tx,
+            t.f.company,
+            "account.tax",
+            RawVals::new()
+                .set_cell("name", text("ISP 10%"))
+                .set_cell("type_tax_use", text("sale"))
+                .set_cell("country_id", Cell::Id(country))
+                .set_cell("tax_group_id", Cell::Id(kind))
+                .set_cell("amount_type", text("percent"))
+                .set_cell("amount", Cell::Decimal(Decimal::TEN))
+                .set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        let owed = create(
+            tx,
+            t.f.company,
+            "account.account",
+            RawVals::new()
+                .set_cell("code", text("ISP240"))
+                .set_cell("name", text("Tax payable"))
+                .set_cell("account_type", text("liability_current")),
+        )
+        .await;
         tx.flush().await.unwrap();
         tx.execute(
-            include_str!(
-                "../../../../addons/sale/migrations/1.23/post-flag_revenue_down_payments.sql"
-            ),
-            &[],
+            "UPDATE account_tax_repartition_line SET account_id = $2 \
+             WHERE tax_id = $1 AND repartition_type = 'tax'",
+            &[&tax, &owed],
         )
         .await
         .unwrap();
-        tx.invalidate_model("account.move.line", None)
+        tx.invalidate_model("account.tax.repartition.line", None)
             .await
             .unwrap();
-        let listed = env_of(tx, t.f.company)
-            .records("account.move.line")
-            .unwrap();
-        let domain = erp_sdk::Domain::from_json(&erp_sdk::serde_json::json!([
-            ["revenue_advance", "=", true],
-            ["parent_state", "=", "posted"],
-            ["advance_release_ids", "=", false]
-        ]))
-        .unwrap();
-        assert_eq!(listed.search(tx, &domain).await.unwrap().len(), 1);
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-480000"));
         let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
         post(tx, &last, FINAL_DAY).await.unwrap();
         assert_eq!(balance(tx, account).await, Decimal::ZERO);
-        // 480,000 in January, then 100 less 30 at the February rate
-        assert_eq!(balance(tx, t.revenue).await, dec("-1635000"));
-        assert!(listed.search(tx, &domain).await.unwrap().is_empty());
+        let taxes: Vec<Decimal> = tx
+            .query(
+                "SELECT balance FROM account_move_line WHERE display_type = 'tax' \
+                 AND move_id = ANY($1) ORDER BY move_id",
+                &[&vec![advance.ids()[0], last.ids()[0]]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Decimal>(0).normalize())
+            .collect();
+        assert_eq!(taxes, [dec("-48000"), dec("-115500")]);
+        assert_eq!(receivable(tx, &last).await, dec("1270500"));
     });
 }

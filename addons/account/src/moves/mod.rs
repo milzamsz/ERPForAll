@@ -235,6 +235,11 @@ pub struct AccountMove {
         string = "Payment"
     )]
     pub origin_payment_id: Option<RecId>,
+    /// The lines of this draft carry the value of a down payment it deducts, not only the invoice
+    /// rate. Kept by the invoice line sync, which returns to the invoice rate when the deduction
+    /// is removed.
+    #[field(boolean, default = false, readonly = true, copy = false)]
+    pub advance_valued: bool,
     /// The journal items; deleted with the entry.
     #[field(
         one2many,

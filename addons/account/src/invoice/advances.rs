@@ -46,26 +46,138 @@ pub async fn customer_account(tx: &mut Transaction, company: i64) -> Result<i64>
         ));
     };
     let kind: String = row.try_get(1).map_err(db)?;
-    if !matches!(kind.as_str(), "liability_current" | "liability_non_current") {
+    if kind != "liability_current" {
         return Err(Error::user(
-            "The customer advance account must be a current or non-current liability account.",
+            "The customer advance account must be a current liability account.",
         ));
     }
     row.try_get(0).map_err(db)
 }
 
-/// The invoices of `moves` that release an advance.
-pub(super) async fn releasing(tx: &mut Transaction, moves: &[i64]) -> Result<BTreeSet<i64>> {
-    tx.query(
-        "SELECT DISTINCT l.move_id::int8 FROM account_move_line l \
-         JOIN account_move_line s ON s.id = l.advance_item_id AND s.is_advance \
-         WHERE l.move_id = ANY($1::int8[]) AND l.display_type = 'product'",
-        &[&moves],
+/// Marks draft invoice `lines` as down payments and puts them on the customer advance account.
+/// The caller has checked that they are down payments.
+///
+/// # Errors
+///
+/// As [`customer_account`].
+pub async fn hold(tx: &mut Transaction, env: &Env, lines: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT l.id::int8, l.move_id::int8, l.company_id::int8 FROM account_move_line l \
+             WHERE l.id = ANY($1::int8[]) AND l.parent_state = 'draft' \
+               AND l.display_type = 'product' ORDER BY l.id",
+            &[&lines],
+        )
+        .await?;
+    let mut moves = BTreeSet::new();
+    for row in &rows {
+        let company: i64 = row.try_get(2).map_err(db)?;
+        let account = customer_account(tx, company).await?;
+        tx.execute(
+            "UPDATE account_move_line SET is_advance = true, account_id = $2 WHERE id = $1",
+            &[&row.try_get::<_, i64>(0).map_err(db)?, &account],
+        )
+        .await?;
+        moves.insert(row.try_get::<_, i64>(1).map_err(db)?);
+    }
+    resync(tx, env, moves).await
+}
+
+/// Marks draft invoice `lines` as down payments of an order that keeps them on revenue.
+pub async fn keep_on_revenue(tx: &mut Transaction, lines: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    tx.execute(
+        "UPDATE account_move_line SET revenue_advance = true \
+         WHERE id = ANY($1::int8[]) AND parent_state = 'draft' AND is_advance IS NOT TRUE",
+        &[&lines],
     )
-    .await?
-    .iter()
-    .map(|row| row.try_get(0).map_err(db))
-    .collect()
+    .await?;
+    tx.invalidate_model("account.move.line", Some(&["revenue_advance"]))
+        .await
+}
+
+/// Links draft invoice lines to the down payment each deducts, `(line, down payment)`. The
+/// deduction of a held down payment moves to its account; one on revenue keeps the account and
+/// rate of its invoice.
+pub async fn release(tx: &mut Transaction, env: &Env, links: &[(i64, i64)]) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    tx.flush().await?;
+    let (lines, sources): (Vec<i64>, Vec<i64>) = links.iter().copied().unzip();
+    let rows = tx
+        .query(
+            "UPDATE account_move_line l SET advance_item_id = s.id, \
+                    account_id = CASE WHEN s.is_advance THEN s.account_id ELSE l.account_id END \
+             FROM unnest($1::int8[], $2::int8[]) AS k(line, source) \
+             JOIN account_move_line s ON s.id = k.source \
+             WHERE l.id = k.line AND l.id = ANY($1::int8[]) AND l.parent_state = 'draft' \
+             RETURNING l.move_id::int8",
+            &[&lines, &sources],
+        )
+        .await?;
+    let moves = rows
+        .iter()
+        .map(|row| row.try_get(0).map_err(db))
+        .collect::<Result<BTreeSet<i64>>>()?;
+    resync(tx, env, moves).await
+}
+
+async fn resync(tx: &mut Transaction, env: &Env, moves: BTreeSet<i64>) -> Result<()> {
+    tx.invalidate_model("account.move.line", None).await?;
+    let moves: Vec<i64> = moves.into_iter().collect();
+    super::sync_lines(tx, env, &moves).await?;
+    crate::moves::check_balanced(tx, &moves).await
+}
+
+/// The invoices of `moves` that release an advance, and those that did at their last sync: the
+/// second ones return to the invoice rate.
+pub(super) async fn releasing(
+    tx: &mut Transaction,
+    moves: &[i64],
+) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
+    let rows = tx
+        .query(
+            "SELECT m.id::int8, EXISTS (SELECT 1 FROM account_move_line l \
+                 JOIN account_move_line s ON s.id = l.advance_item_id AND s.is_advance \
+                 WHERE l.move_id = m.id AND l.display_type = 'product'), \
+                 COALESCE(m.advance_valued, false) \
+             FROM account_move m WHERE m.id = ANY($1::int8[])",
+            &[&moves],
+        )
+        .await?;
+    let (mut now, mut before) = (BTreeSet::new(), BTreeSet::new());
+    for row in &rows {
+        let id: i64 = row.try_get(0).map_err(db)?;
+        if row.try_get(1).map_err(db)? {
+            now.insert(id);
+        }
+        if row.try_get(2).map_err(db)? {
+            before.insert(id);
+        }
+    }
+    Ok((now, before))
+}
+
+/// Remembers which drafts leave the invoice rate, for the next sync.
+pub(super) async fn remember(
+    tx: &mut Transaction,
+    now: &BTreeSet<i64>,
+    before: &BTreeSet<i64>,
+) -> Result<()> {
+    for (ids, value) in [(now - before, true), (before - now, false)] {
+        if ids.is_empty() {
+            continue;
+        }
+        let ids: Vec<i64> = ids.into_iter().collect();
+        tx.execute(
+            "UPDATE account_move SET advance_valued = $2 WHERE id = ANY($1::int8[])",
+            &[&ids, &value],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// What an advance was booked at and what posted invoices have left of it, signed as the advance.
@@ -232,14 +344,9 @@ pub(super) async fn apply(
     Ok(())
 }
 
-/// Checks, when `moves` are posted, that every release takes from a posted advance of the same
-/// customer, company and currency, on its account, and no more than is left of it. The advance's
-/// entry is held, so two invoices cannot release it at the same time.
-///
-/// # Errors
-///
-/// `UserError` naming what is wrong; a serialization failure for the later of two postings.
-pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+/// Holds the entries of the advances that `moves` release or restore, and publishes a new version
+/// of them: two transactions cannot count the same advance at once.
+pub(crate) async fn hold_sources(tx: &mut Transaction, moves: &[i64]) -> Result<bool> {
     let rows = tx
         .query(
             "SELECT DISTINCT s.move_id::int8 FROM account_move_line l \
@@ -249,7 +356,7 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
         )
         .await?;
     if rows.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let sources = rows
         .iter()
@@ -263,12 +370,54 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
         &[&sources],
     )
     .await?;
+    Ok(true)
+}
+
+/// Checks, when `moves` are posted, that a down payment is on a current liability account, and
+/// that every release takes from a posted one of the same customer, company and currency, on its
+/// account and at its price, and no more than is left of it.
+///
+/// # Errors
+///
+/// `UserError` naming what is wrong; a serialization failure for the later of two postings.
+pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+    let loose = tx
+        .query(
+            "SELECT COALESCE(l.is_advance, false) FROM account_move_line l \
+             JOIN account_move m ON m.id = l.move_id \
+             JOIN account_account a ON a.id = l.account_id \
+             JOIN res_company c ON c.id = l.company_id \
+             WHERE l.move_id = ANY($1::int8[]) AND l.display_type = 'product' \
+               AND ((l.is_advance AND a.account_type <> 'liability_current') \
+                 OR (l.is_advance IS NOT TRUE AND l.advance_item_id IS NULL \
+                     AND l.analytic_reversal_line_id IS NULL AND l.amount_currency > 0 \
+                     AND m.move_type IN ('out_invoice', 'out_refund', 'out_receipt') \
+                     AND l.account_id = (SELECT p.customer_advance_account_id FROM res_company p \
+                         WHERE p.customer_advance_account_id IS NOT NULL \
+                           AND starts_with(c.parent_path, p.parent_path) \
+                         ORDER BY length(p.parent_path) DESC LIMIT 1))) LIMIT 1",
+            &[&moves],
+        )
+        .await?;
+    if let Some(row) = loose.first() {
+        return Err(Error::user(if row.try_get(0).map_err(db)? {
+            "A down payment must stay on a current liability account until the delivery is invoiced."
+        } else {
+            "This line takes from the customer advance account without naming a down payment. \
+             Create the invoice from the sales order to deduct it."
+        }));
+    }
+    if !hold_sources(tx, moves).await? {
+        return Ok(());
+    }
     let rows = tx
         .query(
             "SELECT s.parent_state = 'posted', \
                     bool_and(l.account_id = s.account_id AND l.company_id = s.company_id \
                              AND l.currency_id = s.currency_id \
                              AND l.partner_id IS NOT DISTINCT FROM s.partner_id), \
+                    bool_and(l.amount_currency = 0 OR (l.price_unit = s.price_unit \
+                             AND COALESCE(l.discount, 0) = COALESCE(s.discount, 0))), \
                     count(DISTINCT l.move_id)::int8, \
                     s.amount_currency, SUM(l.amount_currency) + COALESCE((SELECT \
                         SUM(r.amount_currency) FROM account_move_line r \
@@ -287,10 +436,11 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
     for row in &rows {
         let posted: bool = row.try_get(0).map_err(db)?;
         let fits: bool = row.try_get(1).map_err(db)?;
-        let invoices: i64 = row.try_get(2).map_err(db)?;
-        let booked: Decimal = row.try_get(3).map_err(db)?;
-        let released: Decimal = row.try_get(4).map_err(db)?;
-        let name: String = row.try_get(5).map_err(db)?;
+        let priced: bool = row.try_get(2).map_err(db)?;
+        let invoices: i64 = row.try_get(3).map_err(db)?;
+        let booked: Decimal = row.try_get(4).map_err(db)?;
+        let released: Decimal = row.try_get(5).map_err(db)?;
+        let name: String = row.try_get(6).map_err(db)?;
         if !posted {
             return Err(Error::user(format!(
                 "Post the down payment invoice {name} before the invoice that deducts it."
@@ -300,6 +450,13 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
             return Err(Error::user(format!(
                 "The deduction of the down payment {name} must keep its customer, currency and \
                  advance account."
+            )));
+        }
+        if !priced {
+            // the order counts deductions by quantity: another price would lose the rest
+            return Err(Error::user(format!(
+                "Keep the price of the down payment {name} on its deduction. To deduct a part of \
+                 it, change the quantity."
             )));
         }
         if invoices > 1 {
@@ -316,6 +473,32 @@ pub(crate) async fn check_releases(tx: &mut Transaction, moves: &[i64]) -> Resul
                 "This invoice deducts more than is left of the down payment {name}."
             )));
         }
+    }
+    Ok(())
+}
+
+/// Recounts what is left of the down payments on revenue that `moves` hold or deduct.
+pub(crate) async fn refresh_revenue(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+    let changed = tx
+        .execute(
+            "WITH touched AS ( \
+                 SELECT s.id FROM account_move_line s \
+                 WHERE s.move_id = ANY($1::int8[]) AND s.revenue_advance \
+                 UNION SELECT s.id FROM account_move_line l \
+                 JOIN account_move_line s ON s.id = l.advance_item_id AND s.revenue_advance \
+                 WHERE l.move_id = ANY($1::int8[]) \
+             ) UPDATE account_move_line s SET revenue_advance_left = CASE \
+                 WHEN s.parent_state = 'posted' THEN ABS(s.amount_currency + COALESCE(( \
+                     SELECT SUM(r.amount_currency) FROM account_move_line r \
+                     WHERE r.advance_item_id = s.id AND r.parent_state = 'posted'), 0)) \
+                 ELSE 0 END \
+             FROM touched WHERE s.id = touched.id",
+            &[&moves],
+        )
+        .await?;
+    if changed > 0 {
+        tx.invalidate_model("account.move.line", Some(&["revenue_advance_left"]))
+            .await?;
     }
     Ok(())
 }

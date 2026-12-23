@@ -684,22 +684,24 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
     };
     tx.flush().await?;
     // a release and the lines it covers leave the invoice rate, so they start from it every time
-    let releasing: Vec<&Invoice> = if mode == SyncMode::ValidateIssuedTax {
-        Vec::new()
+    let foreign: Vec<i64> = invoices
+        .iter()
+        .filter(|i| mode != SyncMode::ValidateIssuedTax && i.currency != i.company_currency)
+        .map(|i| i.id)
+        .collect();
+    let (now, before) = if foreign.is_empty() {
+        (BTreeSet::new(), BTreeSet::new())
     } else {
-        let ids: Vec<i64> = invoices.iter().map(|i| i.id).collect();
-        let found = super::advances::releasing(tx, &ids).await?;
-        invoices
-            .iter()
-            .filter(|i| found.contains(&i.id) && i.currency != i.company_currency)
-            .collect()
+        super::advances::releasing(tx, &foreign).await?
     };
+    super::advances::remember(tx, &now, &before).await?;
+    let releasing: Vec<&Invoice> = invoices.iter().filter(|i| now.contains(&i.id)).collect();
     let mut reconverted = if mode == SyncMode::Redated {
         foreign_invoices(tx, env, &invoices).await?
     } else {
         BTreeSet::new()
     };
-    reconverted.extend(releasing.iter().map(|i| i.id));
+    reconverted.extend(now.iter().chain(&before).copied());
     check_journals(tx, env, &invoices).await?;
     let increments = load_increments(tx, env, &invoices).await?;
     let lines = load_lines(tx, env, &invoices).await?;
