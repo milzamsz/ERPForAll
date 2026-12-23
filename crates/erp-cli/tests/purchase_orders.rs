@@ -1958,11 +1958,11 @@ fn a_company_change_converts_the_approval_total() {
             )
             .await;
         }
-        // older rates; a rate counts from the day after its date, so 31 May 2019 is told apart from 1 June
+        // older rates; a rate counts from its own day, so 31 May 2019 is told apart from 1 June
         for (currency, rate, year, month, day) in [
             (eur, "1", 2018, 1, 1),
             (usd, "0.5", 2018, 1, 1),
-            (usd, "0.25", 2019, 5, 31),
+            (usd, "0.25", 2019, 6, 1),
         ] {
             create(
                 &mut tx,
@@ -2064,8 +2064,8 @@ fn a_company_change_converts_the_approval_total() {
         act(&mut tx, &draft, "button_confirm").await.unwrap();
         assert_eq!(state(&mut tx, &draft).await, "to approve");
         // the stored total converts at the UTC day of the deadline, whoever saves it: 20:00 UTC on
-        // 31 May 2019 is 1 June in Jakarta, but the rate dated 31 May does not count before 31 May
-        // itself, so every reader gets two euros to the dollar (22), not four (44)
+        // 31 May 2019 is 1 June in Jakarta, but the rate of 1 June does not count yet, so every
+        // reader gets two euros to the dollar (22), not four (44)
         let late_may = DateTime::parse_odoo("2019-05-31 20:00:00").unwrap();
         for zone in [Some("Asia/Jakarta"), None] {
             let (model_orders, model_lines) = match zone {
