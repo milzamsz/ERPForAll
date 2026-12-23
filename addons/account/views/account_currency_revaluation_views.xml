@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="view_currency_revaluation_line_list" model="ir.ui.view">
+    <field name="name">account.currency.revaluation.line.list</field>
+    <field name="model">account.currency.revaluation.line</field>
+    <field name="arch" type="xml">
+      <list create="0" delete="0">
+        <field name="account_id" readonly="1"/>
+        <field name="partner_id" readonly="1"/>
+        <field name="payment_item_id" readonly="1"/>
+        <field name="included"/>
+        <field name="foreign_balance" readonly="1"/>
+        <field name="currency_id" readonly="1"/>
+        <field name="booked_value" readonly="1"/>
+        <field name="closing_rate" readonly="1"/>
+        <field name="rate_date" readonly="1"/>
+        <field name="closing_value" readonly="1"/>
+        <field name="difference" readonly="1"/>
+        <field name="company_currency_id" invisible="1"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_currency_revaluation_line_form" model="ir.ui.view">
+    <field name="name">account.currency.revaluation.line.form</field>
+    <field name="model">account.currency.revaluation.line</field>
+    <field name="arch" type="xml">
+      <form string="Currency Revaluation Balance" create="0" delete="0">
+        <sheet>
+          <group>
+            <group>
+              <field name="account_id" readonly="1"/>
+              <field name="partner_id" readonly="1"/>
+              <field name="payment_item_id" readonly="1" invisible="not payment_item_id"/>
+              <field name="included" readonly="not payment_item_id"/>
+            </group>
+            <group>
+              <field name="foreign_balance" readonly="1"/>
+              <field name="currency_id" readonly="1"/>
+              <field name="booked_value" readonly="1"/>
+              <field name="closing_rate" readonly="1"/>
+              <field name="rate_date" readonly="1"/>
+              <field name="closing_value" readonly="1"/>
+              <field name="difference" readonly="1"/>
+              <field name="company_currency_id" invisible="1"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="view_currency_revaluation_list" model="ir.ui.view">
+    <field name="name">account.currency.revaluation.list</field>
+    <field name="model">account.currency.revaluation</field>
+    <field name="arch" type="xml">
+      <list string="Currency Revaluations">
+        <field name="date"/>
+        <field name="company_id"/>
+        <field name="total_difference"/>
+        <field name="company_currency_id"/>
+        <field name="state" widget="badge" options="{'tone_warning': ['draft'], 'tone_success': ['posted']}"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_currency_revaluation_form" model="ir.ui.view">
+    <field name="name">account.currency.revaluation.form</field>
+    <field name="model">account.currency.revaluation</field>
+    <field name="arch" type="xml">
+      <form string="Currency Revaluation">
+        <header>
+          <button name="action_compute" type="object" string="Compute Balances" class="btn-primary" invisible="state != 'draft'" groups="account.group_account_user"/>
+          <button name="action_post" type="object" string="Post" invisible="state != 'draft' or not line_ids" groups="account.group_account_user"/>
+          <button name="action_cancel" type="object" string="Cancel Revaluation" invisible="state != 'posted'" confirm="Both journal entries are reversed on their own dates." groups="account.group_account_user"/>
+          <field name="state" widget="statusbar" statusbar_visible="draft,posted"/>
+        </header>
+        <sheet>
+          <div class="oe_title"><h1><field name="name" readonly="1"/></h1></div>
+          <group>
+            <group>
+              <field name="company_id" readonly="state != 'draft'"/>
+              <field name="date" readonly="state != 'draft'"/>
+              <field name="outdated" invisible="not outdated"/>
+            </group>
+            <group>
+              <field name="total_difference"/>
+              <field name="company_currency_id" invisible="1"/>
+              <field name="move_id" readonly="1" invisible="not move_id"/>
+              <field name="reversal_move_id" readonly="1" invisible="not reversal_move_id"/>
+            </group>
+          </group>
+          <notebook>
+            <page string="Balances" name="balances">
+              <field name="line_ids" readonly="state != 'draft'"/>
+            </page>
+          </notebook>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="action_currency_revaluation" model="ir.actions.act_window">
+    <field name="name">Currency Revaluations</field>
+    <field name="res_model">account.currency.revaluation</field>
+    <field name="view_mode">list,form</field>
+    <field name="view_id" ref="view_currency_revaluation_list"/>
+    <field name="help" type="html"><p>Value the open foreign balances at the closing rate of a period end.</p><p>Enter the closing rates under the rate type Closing first.</p></field>
+  </record>
+  <menuitem id="menu_currency_revaluation" name="Currency Revaluations" parent="menu_finance_entries" action="action_currency_revaluation" groups="account.group_account_readonly" sequence="61"/>
+</erp>

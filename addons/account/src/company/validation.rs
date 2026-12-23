@@ -8,7 +8,7 @@ const PREFIXES: [&str; 3] = [
     "cash_account_code_prefix",
     "transfer_account_code_prefix",
 ];
-const ACCOUNT_FIELDS: [&str; 11] = [
+const ACCOUNT_FIELDS: [&str; 16] = [
     "transfer_account_id",
     "default_cash_difference_income_account_id",
     "default_cash_difference_expense_account_id",
@@ -17,6 +17,11 @@ const ACCOUNT_FIELDS: [&str; 11] = [
     "account_journal_early_pay_discount_loss_account_id",
     "income_currency_exchange_account_id",
     "expense_currency_exchange_account_id",
+    "unrealised_exchange_gain_account_id",
+    "unrealised_exchange_loss_account_id",
+    "receivable_revaluation_account_id",
+    "payable_revaluation_account_id",
+    "bank_revaluation_account_id",
     "account_default_pos_receivable_account_id",
     "expense_accrual_account_id",
     "revenue_accrual_account_id",

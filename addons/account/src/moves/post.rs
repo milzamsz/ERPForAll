@@ -1180,7 +1180,9 @@ async fn consequences(
                                 JOIN account_move_line r ON r.analytic_reversal_line_id=o.id \
                                 JOIN account_move c ON c.id=r.move_id \
                                 WHERE o.move_id=m.id AND o.display_type='product' AND r.display_type='product' \
-                                  AND m.move_type<>'entry' AND c.state IN ('posted','draft')) \
+                                  AND m.move_type<>'entry' AND c.state IN ('posted','draft')), \
+                        EXISTS (SELECT 1 FROM account_currency_revaluation rv \
+                                WHERE rv.move_id=m.id OR rv.reversal_move_id=m.id) \
                  FROM account_move m LEFT JOIN account_payment p ON p.id = m.origin_payment_id \
                  WHERE m.id = ANY($1::int8[]) \
                  ORDER BY m.id"
@@ -1204,6 +1206,9 @@ async fn consequences(
         let mut reasons = Vec::new();
         if row.try_get::<_, bool>(11).map_err(db)? {
             reasons.push("it has a draft or posted credit or reversal".to_owned());
+        }
+        if row.try_get::<_, bool>(12).map_err(db)? {
+            reasons.push("it belongs to a currency revaluation".to_owned());
         }
         if has_recognition {
             reasons.push("it belongs to a recognition schedule".to_owned());
@@ -1573,6 +1578,19 @@ pub(super) async fn reverse_with_method(
     {
         return Err(Error::user(
             "This entry posts the exchange difference of a match. Remove the match to reverse it.",
+        ));
+    }
+    if !tx
+        .query(
+            "SELECT 1 FROM account_currency_revaluation \
+             WHERE state = 'posted' AND $1 IN (move_id, reversal_move_id) LIMIT 1",
+            &[&source_id],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::user(
+            "This entry belongs to a currency revaluation. Cancel the revaluation to reverse it.",
         ));
     }
     let env = moves.env().clone();
@@ -1975,7 +1993,7 @@ async fn line_facts(tx: &mut Transaction, headers: &[Header]) -> Result<BTreeMap
 }
 
 /// The names of the accounts a refusal lists, in one read.
-async fn account_names(
+pub(crate) async fn account_names(
     tx: &mut Transaction,
     env: &Env,
     ids: &BTreeSet<i64>,

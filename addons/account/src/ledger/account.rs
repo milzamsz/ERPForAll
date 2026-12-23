@@ -137,6 +137,19 @@ pub struct AccountAccount {
     /// Belongs to Non Trade Receivable/Payable in reports.
     #[field(boolean, default = false)]
     pub non_trade: bool,
+    /// Where a period-end currency revaluation posts the difference of this account, instead of
+    /// the company's default. A balance sheet account that is not a receivable, payable, bank or
+    /// credit card account (a foreign loan, for example) is revalued only when this is set.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Revaluation Account"
+    )]
+    pub revaluation_account_id: Option<RecId>,
     /// Controlling policy for Cost Center assignment on journal items using this account.
     #[field(
         selection,

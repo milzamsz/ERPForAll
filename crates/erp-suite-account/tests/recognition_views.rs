@@ -142,6 +142,63 @@ fn the_deferral_scheduler_extends_the_company_and_schedule_views()
     )
 }
 
+/// The revaluation run, its settings on the company and the account's own revaluation account.
+#[test]
+fn the_currency_revaluation_and_its_settings_render() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = erp_sdk::RegistryBuilder::new([
+        &erp_addon_base::ADDON,
+        &erp_addon_web::ADDON,
+        &erp_addon_uom::ADDON,
+        &erp_addon_product::ADDON,
+        &erp_addon_analytic::ADDON,
+        &erp_addon_account::ADDON,
+    ])
+    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
+    .build()?;
+    let views = [
+        "account.view_currency_revaluation_line_list",
+        "account.view_currency_revaluation_line_form",
+        "account.view_currency_revaluation_list",
+        "account.view_currency_revaluation_form",
+        "account.view_account_form",
+        "account.company_accounting_form",
+    ];
+    native_view_layouts::check_matching(
+        registry,
+        &[
+            (
+                "base",
+                "data/bootstrap_groups.xml",
+                include_str!("../../../addons/base/data/bootstrap_groups.xml"),
+            ),
+            (
+                "account",
+                "security/account_security.xml",
+                include_str!("../../../addons/account/security/account_security.xml"),
+            ),
+            (
+                "account",
+                "views/account_views.xml",
+                include_str!("../../../addons/account/views/account_views.xml"),
+            ),
+            (
+                "account",
+                "views/res_company_views.xml",
+                include_str!("../../../addons/account/views/res_company_views.xml"),
+            ),
+            (
+                "account",
+                "views/account_currency_revaluation_views.xml",
+                include_str!(
+                    "../../../addons/account/views/account_currency_revaluation_views.xml"
+                ),
+            ),
+        ],
+        views.len(),
+        |name| views.contains(&name),
+    )
+}
+
 /// A view that names an icon the web client does not ship keeps the whole form from opening
 /// ("Unknown button icon"), which no server-side view check notices.
 #[test]
