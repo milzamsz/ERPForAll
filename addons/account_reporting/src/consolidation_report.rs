@@ -134,6 +134,8 @@ async fn latest_consolidation_run(
     let mut domain_terms = vec![
         json!(["state", "in", ["executed", "locked"]]),
         json!(["date_to", "<=", day(options.period.to)]),
+        // a comparison shows an earlier method and is never the result of the group
+        json!(["compared_run_id", "=", false]),
     ];
     if !matching_groups.is_empty() {
         let gvec: Vec<i64> = matching_groups.into_iter().collect();

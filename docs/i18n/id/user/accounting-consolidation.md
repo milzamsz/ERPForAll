@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "6a87a323eb4ffd14ab236aa7d497e826349dbe07f8990b6745ec15c8d0c398fc"
+source_hash: "da546c60a882eff3ab345b0c620f65ed470c965b60c3a1256b33a5e214fcbbc1"
 models: []
 rpc: []
 spec_ids: []
@@ -44,13 +44,22 @@ Bila organisasi Anda menjalankan perusahaan induk beserta satu atau beberapa ana
 1. Buka **Accounting → More → Consolidation → Consolidation Runs** lalu klik **New**.
 2. Pilih **Consolidation Group**, tentukan **Period** (tanggal awal dan akhir), serta deskripsi run (misalnya `Holding consolidation Jan–Nov 2026`).
 3. Jalankan perhitungan konsolidasi. ERPForAll secara otomatis memproses:
-   * **Penjabaran Kurs & CTA**: Menjabarkan pos neraca entitas asing pada kurs penutupan, pos laba rugi pada kurs rata-rata, dan ekuitas historis pada kurs historis, lalu mencatat selisihnya ke **Cumulative Translation Adjustment (CTA)**.
+   * **Penjabaran Kurs & CTA**: Menjabarkan pos neraca entitas asing pada kurs penutupan, pos laba rugi pada kurs rata-rata, serta modal saham dan pos historis lain pada kurs historis setiap entri, lalu mencatat selisihnya ke **Cumulative Translation Adjustment (CTA)**. Laba tahun-tahun sebelumnya memakai kurs rata-rata tahunnya sendiri.
    * **Eliminasi Antarperusahaan (IC)**: Mencocokkan dan mengeliminasi piutang/utang, pendapatan/beban, serta saldo internal antar anggota grup.
    * **Kepentingan Nonpengendali (NCI)**: Memisahkan porsi minoritas atas laba bersih dan ekuitas anak perusahaan sesuai persentase kepemilikan.
    * **Verifikasi Keseimbangan Otomatis**: Memastikan **Total Aset Konsolidasian = Total Liabilitas & Ekuitas Konsolidasian** (`Diff $0.00`).
 4. Tinjau tab **Totals**, **Verification**, dan **Consolidation Ledger**, lalu kunci run konsolidasi setelah diaudit.
 
 ![Consolidation Run merangkum Total Aset, Liabilitas & Ekuitas, Laba Bersih grup, verifikasi saldo (selisih $0.00), dan entri buku besar konsolidasi.](../../../assets/user-manual/accounting/consolidation-run.webp)
+
+<a id="historical-rates"></a>
+### Kurs historis dan nilai tetap
+
+* Masukkan kurs berjenis **Historical** pada atau sebelum tanggal setiap entri modal, dan kurs **Average** di dalam setiap tahun sebelumnya yang memiliki laba atau rugi. Kurs yang lebih baru tidak pernah dipakai.
+* Jika grup mengizinkan **Fallback to Spot Rate**, kurs historis yang tidak ada diganti kurs spot hari itu, dan **Rate Warnings** pada run menyebutkannya. Kurs rata-rata tahun sebelumnya yang tidak ada menghentikan run.
+* Untuk ekuitas dari sebelum akuisisi atau sebelum kurs pertama yang diketahui, tambahkan baris pada tab **Fixed Group Amounts** di grup: perusahaan, akun, hari terakhir yang dicakup, dan nilainya dalam mata uang grup. Kredit seperti modal saham bernilai negatif. Kosongkan akun untuk laba tahun-tahun sebelumnya.
+* **Compare with Earlier Method** pada run yang sudah dieksekusi mengulanginya dengan satu kurs historis untuk setiap saldo, lalu menampilkan ekuitas dan goodwill berdampingan. Salinannya tidak dapat dikunci.
+* Memposting penyesuaian manual mengembalikan run ke draf. Eksekusi lagi sebelum menguncinya.
 
 <a id="review-consolidated-statements"></a>
 ## Meninjau Laporan Konsolidasian dan Matriks IC

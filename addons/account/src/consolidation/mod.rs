@@ -4,6 +4,7 @@
 //! `account.consolidation.account.map`) and Trading Partner intercompany tagging.
 
 pub mod engine;
+pub mod historical;
 
 use erp_addon_base::ResPartner;
 use erp_sdk::Operation;
@@ -156,6 +157,14 @@ pub struct AccountConsolidationGroup {
         string = "Entity Account Mappings"
     )]
     pub mapping_ids: Vec<RecId>,
+    /// Historical balances the group carries at a fixed amount up to a date.
+    #[field(
+        one2many,
+        comodel = "account.consolidation.fixed.amount",
+        inverse_name = "group_id",
+        string = "Fixed Group Amounts"
+    )]
+    pub fixed_amount_ids: Vec<RecId>,
     /// Consolidation execution runs.
     #[field(
         one2many,

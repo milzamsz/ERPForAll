@@ -10,6 +10,7 @@ use erp_sdk::money::{Increment, RateDateRule};
 use erp_sdk::prelude::*;
 use erp_sdk::{ErrorKind, Operation};
 
+use super::historical;
 use super::{
     AccountConsolidationGroup, db, default_fs_code_for_account_type, ensure_group_company_access,
     strip_default_context,
@@ -130,6 +131,35 @@ pub struct AccountConsolidationRun {
         string = "Status"
     )]
     pub state: Option<Arc<str>>,
+    /// How historical balances of foreign companies were translated. The earlier method remains
+    /// for the runs that used it and for a comparison.
+    #[field(
+        selection,
+        selection = [
+            ("entry", "Rate of each entry"),
+            ("period_end", "One rate at the period end (earlier method)"),
+        ],
+        required = true,
+        readonly = true,
+        copy = false,
+        default = "entry",
+        string = "Historical Rates"
+    )]
+    pub historical_method: Option<Arc<str>>,
+    /// Spot rates that stood in for missing historical rates in the last execution.
+    #[field(text, readonly = true, copy = false, string = "Rate Warnings")]
+    pub rate_warnings: Option<Arc<str>>,
+    /// The run this one repeats with the earlier method.
+    #[field(
+        many2one,
+        comodel = "account.consolidation.run",
+        ondelete = "cascade",
+        readonly = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Compared Run"
+    )]
+    pub compared_run_id: Option<RecId>,
     /// Consolidated Total Assets (positive).
     #[field(
         monetary,
@@ -249,6 +279,14 @@ impl AccountConsolidationRun {
                         "Consolidation runs must start in Draft status.",
                     ));
                 }
+                if ["historical_method", "compared_run_id", "rate_warnings"]
+                    .iter()
+                    .any(|name| vals.contains(name))
+                {
+                    return Err(Error::validation(
+                        "The rate method of a consolidation run is set by its actions.",
+                    ));
+                }
                 if let Some(Cell::Id(gid)) = vals.get("group_id") {
                     ensure_group_company_access(tx, this.env(), *gid).await?;
                 }
@@ -270,18 +308,36 @@ impl AccountConsolidationRun {
                     "Consolidation run status must be changed through Execute or Lock actions.",
                 ));
             }
+            if ["historical_method", "compared_run_id", "rate_warnings"]
+                .iter()
+                .any(|name| vals.contains(name))
+            {
+                return Err(Error::validation(
+                    "The rate method of a consolidation run is set by its actions.",
+                ));
+            }
             let ids: Vec<i64> = this.as_records().ids().to_vec();
             if !ids.is_empty() {
                 tx.flush().await?;
                 let rows = tx
                     .query(
-                        "SELECT id::int8, group_id::int8, state::text \
+                        "SELECT id::int8, group_id::int8, state::text, \
+                                compared_run_id IS NOT NULL \
                          FROM account_consolidation_run WHERE id = ANY($1::int8[])",
                         &[&ids],
                     )
                     .await?;
                 let mut gids = BTreeSet::new();
                 for r in rows {
+                    if r.try_get(3).map_err(db)?
+                        && ["group_id", "date_from", "date_to"]
+                            .iter()
+                            .any(|name| vals.contains(name))
+                    {
+                        return Err(Error::user(
+                            "The scope of a comparison is the one of the run it repeats.",
+                        ));
+                    }
                     let gid: i64 = r.try_get(1).map_err(db)?;
                     let st: String = r.try_get(2).map_err(db)?;
                     gids.insert(gid);
@@ -353,10 +409,39 @@ impl AccountConsolidationRun {
         tx.flush().await?;
         let run_id = run.as_records().ids()[0];
 
+        // A comparison follows the scope of the run it repeats and is executed after it, so both
+        // hold the same books and adjustments.
+        let source = tx
+            .query(
+                "UPDATE account_consolidation_run r SET group_id = s.group_id, \
+                        date_from = s.date_from, date_to = s.date_to \
+                 FROM account_consolidation_run s \
+                 WHERE r.id = $1 AND s.id = r.compared_run_id \
+                 RETURNING s.id::int8, s.state::text",
+                &[&run_id],
+            )
+            .await?;
+        if let Some(row) = source.first() {
+            if row.try_get::<_, String>(1).map_err(db)? != "executed" {
+                return Err(Error::user(
+                    "Execute the run this one repeats, then compare it again before locking it.",
+                ));
+            }
+            let source: i64 = row.try_get(0).map_err(db)?;
+            tx.invalidate_records(run.as_records(), None).await?;
+            Box::pin(run.as_records().browse([source])?.call::<(), ()>(
+                tx,
+                "action_execute_run",
+                (),
+            ))
+            .await?;
+        }
+
         // Lock run row FOR UPDATE to serialize concurrent executions / locks.
         let lock_rows = tx
             .query(
-                "SELECT state::text, group_id::int8, date_from, date_to \
+                "SELECT state::text, group_id::int8, date_from, date_to, \
+                        compared_run_id::int8 \
                  FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
                 &[&run_id],
             )
@@ -373,6 +458,8 @@ impl AccountConsolidationRun {
         let group_id: i64 = lock_row.try_get(1).map_err(db)?;
         let date_from: Date = lock_row.try_get(2).map_err(db)?;
         let date_to: Date = lock_row.try_get(3).map_err(db)?;
+        let compared: Option<i64> = lock_row.try_get(4).map_err(db)?;
+        let per_entry = compared.is_none();
         if date_to.days() < date_from.days() {
             return Err(Error::validation(
                 "Period End cannot be earlier than Period Start.",
@@ -625,6 +712,7 @@ impl AccountConsolidationRun {
             exchange_rate: Decimal,
             group_amount: Decimal,
             label: String,
+            detail: Option<String>,
         }
         let mut out_lines: Vec<OutLine> = Vec::new();
 
@@ -753,6 +841,14 @@ impl AccountConsolidationRun {
             Ok((converted, unit_rate))
         };
 
+        let fixed = if per_entry {
+            historical::fixed_amounts(tx, group_id, date_from, date_to).await?
+        } else {
+            BTreeMap::new()
+        };
+        let mut fixed_open: BTreeSet<(i64, Option<i64>)> = fixed.keys().copied().collect();
+        let mut rate_warnings = BTreeSet::new();
+
         // =====================================================================
         // STAGE 1 (Posting Level 00): Local Extraction, Multi-Rate Translation & CTA
         // =====================================================================
@@ -808,6 +904,16 @@ impl AccountConsolidationRun {
             let mut unit_translated_sum = Decimal::ZERO;
             let mut prior_retained_local = Decimal::ZERO;
 
+            // Choose the Group FS Item of every balance first: the historical ones of a foreign
+            // company are read again by entry date.
+            struct Balance {
+                account: i64,
+                raw_tp: Option<i64>,
+                tp_co: Option<i64>,
+                fs_id: i64,
+                local: Decimal,
+            }
+            let mut balances = Vec::with_capacity(rows.len());
             for row in rows {
                 let acc_id: i64 = row.try_get(0).map_err(db)?;
                 let atype: String = row.try_get(1).map_err(db)?;
@@ -817,10 +923,6 @@ impl AccountConsolidationRun {
                 let prior_pl_local: Decimal = row.try_get(5).map_err(db)?;
 
                 prior_retained_local += prior_pl_local;
-                if main_local.is_zero() {
-                    continue;
-                }
-                let scaled_local = quantize_inc(main_local * scale_factor, local_inc)?;
 
                 // Resolve Trading Partner only when it is another company inside this consolidation group.
                 let tp_co =
@@ -876,11 +978,95 @@ impl AccountConsolidationRun {
                     }
                 }
 
+                balances.push(Balance {
+                    account: acc_id,
+                    raw_tp,
+                    tp_co,
+                    fs_id,
+                    local: main_local,
+                });
+            }
+
+            let by_entry = per_entry && unit.local_currency_id != group_currency_id;
+            let is_historical = |fs_id: i64| {
+                fs_by_id
+                    .get(&fs_id)
+                    .is_some_and(|item| item.rate_method == "historical")
+            };
+            let scope = historical::Scope {
+                env: run.env(),
+                rates_of: rate_co_rec,
+                company: unit.company_id,
+                company_name: &unit.company_name,
+                local: real_id(unit.local_currency_id)?,
+                group: group_cur_rec,
+                share: scale_factor,
+                local_increment: local_inc,
+                group_increment: group_inc,
+            };
+            let mut dated = BTreeMap::new();
+            let mut earlier = None;
+            if by_entry {
+                let holders: BTreeSet<historical::Holder> = balances
+                    .iter()
+                    .filter(|balance| is_historical(balance.fs_id))
+                    .map(|balance| (balance.account, balance.raw_tp))
+                    .collect();
+                let read =
+                    historical::read(tx, unit.company_id, &holders, date_from, date_to).await?;
+                let found = historical::by_entry(
+                    tx,
+                    &scope,
+                    &read.accounts,
+                    &fixed,
+                    (&historical_code, fallback_to_spot),
+                    &mut rate_warnings,
+                )
+                .await?;
+                dated = found.values;
+                for account in found.fixed {
+                    fixed_open.remove(&(unit.company_id, Some(account)));
+                }
+                if !read.earlier.is_empty() {
+                    let (value, fixed_used) = historical::earlier_results(
+                        tx,
+                        &scope,
+                        &read.earlier,
+                        fixed.get(&(unit.company_id, None)).copied(),
+                        &average_code,
+                        date_from,
+                    )
+                    .await?;
+                    if fixed_used {
+                        fixed_open.remove(&(unit.company_id, None));
+                    }
+                    earlier = Some(value);
+                }
+            }
+
+            for balance in balances {
+                let (tp_co, fs_id) = (balance.tp_co, balance.fs_id);
                 let fs_item = fs_by_id
                     .get(&fs_id)
                     .ok_or_else(|| Error::invariant("Missing Group FS item in map"))?;
-                let (grp_amt, eff_rate) =
-                    translate_amount(unit.local_currency_id, scaled_local, &fs_item.rate_method)?;
+                let (scaled_local, grp_amt, eff_rate, detail) = if by_entry && is_historical(fs_id)
+                {
+                    // entries can cancel out in the local currency and not in the group's
+                    match dated.get(&(balance.account, balance.raw_tp)) {
+                        Some(value) => {
+                            (value.local, value.group, value.rate(), Some(value.detail()))
+                        }
+                        None => continue,
+                    }
+                } else {
+                    if balance.local.is_zero() {
+                        continue;
+                    }
+                    let local = quantize_inc(balance.local * scale_factor, local_inc)?;
+                    let (group, rate) =
+                        translate_amount(unit.local_currency_id, local, &fs_item.rate_method)?;
+                    (local, group, rate, None)
+                };
 
                 unit_translated_sum += grp_amt;
 
@@ -959,14 +1145,22 @@ impl AccountConsolidationRun {
                     exchange_rate: eff_rate,
                     group_amount: grp_amt,
                     label: format!("{} ({})", unit.company_name, fs_item.code),
+                    detail,
                 });
             }
 
-            // Prior-year P&L rolls into Retained Earnings at historical rate.
-            if !prior_retained_local.is_zero() {
-                let scaled_prior = quantize_inc(prior_retained_local * scale_factor, local_inc)?;
-                let (grp_amt, eff_rate) =
-                    translate_amount(unit.local_currency_id, scaled_prior, "historical")?;
+            // Prior-year P&L rolls into Retained Earnings, each year at its own average rate.
+            let prior = match earlier {
+                Some(value) => Some((value.local, value.group, value.rate(), Some(value.detail()))),
+                None if !by_entry && !prior_retained_local.is_zero() => {
+                    let local = quantize_inc(prior_retained_local * scale_factor, local_inc)?;
+                    let (group, rate) =
+                        translate_amount(unit.local_currency_id, local, "historical")?;
+                    Some((local, group, rate, None))
+                }
+                None => None,
+            };
+            if let Some((scaled_prior, grp_amt, eff_rate, detail)) = prior {
                 unit_translated_sum += grp_amt;
                 *unit_equity_components
                     .entry(unit.company_id)
@@ -983,6 +1177,7 @@ impl AccountConsolidationRun {
                     exchange_rate: eff_rate,
                     group_amount: grp_amt,
                     label: format!("{} Prior-Year Retained Earnings", unit.company_name),
+                    detail,
                 });
             }
 
@@ -1006,6 +1201,7 @@ impl AccountConsolidationRun {
                         exchange_rate: Decimal::ONE,
                         group_amount: plug,
                         label: format!("{} Translation Reserve (CTA)", unit.company_name),
+                        detail: None,
                     });
                 } else if unit.method == "proportional" {
                     *unit_equity_components
@@ -1026,6 +1222,7 @@ impl AccountConsolidationRun {
                             "{} Proportional Consolidation Rounding Adjustment",
                             unit.company_name
                         ),
+                        detail: None,
                     });
                 } else {
                     return Err(Error::invariant(format!(
@@ -1034,6 +1231,20 @@ impl AccountConsolidationRun {
                     )));
                 }
             }
+        }
+
+        if let Some((company, _)) = fixed_open.first() {
+            let name = units
+                .iter()
+                .find(|unit| unit.company_id == *company)
+                .map_or("A company outside the group", |unit| {
+                    unit.company_name.as_str()
+                });
+            return Err(Error::user(format!(
+                "{name} has a fixed group amount that applies to nothing. It needs entries on an \
+                 account with historical rates, or results of earlier years, in a company with \
+                 another currency than the group."
+            )));
         }
 
         // =====================================================================
@@ -1074,6 +1285,7 @@ impl AccountConsolidationRun {
                     exchange_rate: Decimal::ONE,
                     group_amount: -matched,
                     label: format!("IC AR Elimination (Co {creditor_co} vs Co {debtor_co})"),
+                    detail: None,
                 });
                 out_lines.push(OutLine {
                     fs_id: ap_fs,
@@ -1085,6 +1297,7 @@ impl AccountConsolidationRun {
                     exchange_rate: Decimal::ONE,
                     group_amount: matched,
                     label: format!("IC AP Elimination (Co {debtor_co} vs Co {creditor_co})"),
+                    detail: None,
                 });
             }
             if !variance.is_zero() {
@@ -1104,6 +1317,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC AR Variance Clearing (Co {creditor_co} vs Co {debtor_co})"
                         ),
+                        detail: None,
                     });
                     out_lines.push(OutLine {
                         fs_id: ic_var_fs_id,
@@ -1117,6 +1331,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC AR/AP Reconciliation Variance (Co {creditor_co} vs Co {debtor_co})"
                         ),
+                        detail: None,
                     });
                 }
                 if !ap_rem.is_zero() {
@@ -1132,6 +1347,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC AP Variance Clearing (Co {debtor_co} vs Co {creditor_co})"
                         ),
+                        detail: None,
                     });
                     out_lines.push(OutLine {
                         fs_id: ic_var_fs_id,
@@ -1145,6 +1361,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC AR/AP Reconciliation Variance (Co {debtor_co} vs Co {creditor_co})"
                         ),
+                        detail: None,
                     });
                 }
             }
@@ -1185,6 +1402,7 @@ impl AccountConsolidationRun {
                     exchange_rate: Decimal::ONE,
                     group_amount: matched,
                     label: format!("IC Revenue Elimination (Co {seller_co} -> Co {buyer_co})"),
+                    detail: None,
                 });
                 out_lines.push(OutLine {
                     fs_id: exp_fs,
@@ -1196,6 +1414,7 @@ impl AccountConsolidationRun {
                     exchange_rate: Decimal::ONE,
                     group_amount: -matched,
                     label: format!("IC Expense Elimination (Co {buyer_co} <- Co {seller_co})"),
+                    detail: None,
                 });
             }
             if !variance.is_zero() {
@@ -1214,6 +1433,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC Expense Variance Clearing (Co {buyer_co} <- Co {seller_co})"
                         ),
+                        detail: None,
                     });
                     out_lines.push(OutLine {
                         fs_id: ic_var_fs_id,
@@ -1227,6 +1447,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC Rev/Exp Reconciliation Variance (Co {buyer_co} <- Co {seller_co})"
                         ),
+                        detail: None,
                     });
                 }
                 if !rev_rem.is_zero() {
@@ -1242,6 +1463,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC Revenue Variance Clearing (Co {seller_co} -> Co {buyer_co})"
                         ),
+                        detail: None,
                     });
                     out_lines.push(OutLine {
                         fs_id: ic_var_fs_id,
@@ -1255,6 +1477,7 @@ impl AccountConsolidationRun {
                         label: format!(
                             "IC Rev/Exp Reconciliation Variance (Co {seller_co} -> Co {buyer_co})"
                         ),
+                        detail: None,
                     });
                 }
             }
@@ -1300,6 +1523,7 @@ impl AccountConsolidationRun {
                     "Subsidiary Share Capital Elimination ({}, {}%)",
                     unit.company_name, unit.ownership_pct
                 ),
+                detail: None,
             });
             out_lines.push(OutLine {
                 fs_id: inv_fs,
@@ -1314,6 +1538,7 @@ impl AccountConsolidationRun {
                     "Investment in Subsidiary Elimination ({})",
                     unit.company_name
                 ),
+                detail: None,
             });
             let goodwill = quantize_inc(sub_inv - parent_portion, group_inc)?;
             if !goodwill.is_zero() {
@@ -1339,6 +1564,7 @@ impl AccountConsolidationRun {
                             unit.company_name
                         )
                     },
+                    detail: None,
                 });
             }
         }
@@ -1374,6 +1600,7 @@ impl AccountConsolidationRun {
                             "Subsidiary Share Capital Elimination ({}, {}%)",
                             unit.company_name, unit.ownership_pct
                         ),
+                        detail: None,
                     });
                     out_lines.push(OutLine {
                         fs_id: inv_fs,
@@ -1388,6 +1615,7 @@ impl AccountConsolidationRun {
                             "Investment in Subsidiary Elimination ({})",
                             unit.company_name
                         ),
+                        detail: None,
                     });
                     let goodwill = quantize_inc(parent_inv_untagged - parent_portion, group_inc)?;
                     if !goodwill.is_zero() {
@@ -1413,6 +1641,7 @@ impl AccountConsolidationRun {
                                     unit.company_name
                                 )
                             },
+                            detail: None,
                         });
                     }
                 }
@@ -1434,7 +1663,8 @@ impl AccountConsolidationRun {
                  JOIN account_consolidation_adjustment a ON a.id = l.adjustment_id \
                  WHERE a.run_id = $1 AND a.state = 'posted' \
                  ORDER BY a.id, l.id",
-                &[&run_id],
+                // a comparison repeats the adjustments of the run it is compared with
+                &[&compared.unwrap_or(run_id)],
             )
             .await?;
         for arow in adj_rows {
@@ -1475,6 +1705,7 @@ impl AccountConsolidationRun {
                 exchange_rate: Decimal::ONE,
                 group_amount: amt,
                 label: format!("Adjustment: {lbl}"),
+                detail: None,
             });
         }
 
@@ -1512,6 +1743,7 @@ impl AccountConsolidationRun {
                         unit.company_name,
                         Decimal::from(100) - unit.ownership_pct
                     ),
+                    detail: None,
                 });
                 out_lines.push(OutLine {
                     fs_id: nci_eq_fs_id,
@@ -1523,6 +1755,7 @@ impl AccountConsolidationRun {
                     exchange_rate: Decimal::ONE,
                     group_amount: -nci_profit_share,
                     label: format!("NCI Current-Year Profit to Equity ({})", unit.company_name),
+                    detail: None,
                 });
                 total_nci_equity += nci_profit_share;
             }
@@ -1554,6 +1787,7 @@ impl AccountConsolidationRun {
                             "NCI Equity Reclassification ({}, FS {fs_code})",
                             unit.company_name
                         ),
+                        detail: None,
                     });
                     out_lines.push(OutLine {
                         fs_id: nci_eq_fs_id,
@@ -1569,6 +1803,7 @@ impl AccountConsolidationRun {
                             unit.company_name,
                             Decimal::from(100) - unit.ownership_pct
                         ),
+                        detail: None,
                     });
                 }
             }
@@ -1628,6 +1863,9 @@ impl AccountConsolidationRun {
             v.insert("exchange_rate".into(), Cell::Decimal(ol.exchange_rate));
             v.insert("group_amount".into(), Cell::Decimal(ol.group_amount));
             v.insert("label".into(), Cell::Str(ol.label.as_str().into()));
+            if let Some(detail) = &ol.detail {
+                v.insert("rate_detail".into(), Cell::Str(detail.as_str().into()));
+            }
             vals_list.push(v);
         }
 
@@ -1648,13 +1886,15 @@ impl AccountConsolidationRun {
         let total_nci_profit = quantize_inc(total_nci_profit, group_inc)?;
         let uid = run.env().uid();
 
+        let rate_warnings = (!rate_warnings.is_empty())
+            .then(|| rate_warnings.into_iter().collect::<Vec<_>>().join("\n"));
         let updated = tx
             .execute(
                 "UPDATE account_consolidation_run \
                  SET state = 'executed', total_assets = $2, total_liabilities_equity = $3, \
                      balance_check_diff = $4, total_cta = $5, total_nci_equity = $6, \
                      total_nci_profit = $7, group_net_profit = $8, \
-                     write_uid = $9, write_date = now() AT TIME ZONE 'UTC' \
+                     rate_warnings = $10, historical_method = $11, write_uid = $9, write_date = now() AT TIME ZONE 'UTC' \
                  WHERE id = $1 AND state <> 'locked'",
                 &[
                     &run_id,
@@ -1666,6 +1906,8 @@ impl AccountConsolidationRun {
                     &total_nci_profit,
                     &group_net_profit,
                     &uid,
+                    &rate_warnings,
+                    &(if per_entry { "entry" } else { "period_end" }),
                 ],
             )
             .await?;
@@ -1685,10 +1927,119 @@ impl AccountConsolidationRun {
                 "total_nci_equity",
                 "total_nci_profit",
                 "group_net_profit",
+                "rate_warnings",
+                "historical_method",
                 "line_ids",
             ]),
         )
         .await
+    }
+
+    /// Repeats this run with one historical rate at the period end, as before each entry had its
+    /// own, and opens the equity, goodwill and translation difference of both side by side.
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn action_compare_historical_rates(
+        this: &RecordSet<AccountConsolidationRun>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        crate::require_feature(tx, crate::CONSOLIDATION_GROUP).await?;
+        let run = this.ensure_one()?;
+        run.as_records().check_access(tx, Operation::Write).await?;
+        tx.flush().await?;
+        let id = run.as_records().ids()[0];
+        let rows = tx
+            .query(
+                "SELECT name::text, group_id::int8, date_from, date_to, state::text, \
+                        COALESCE(historical_method, 'entry')::text, \
+                        (SELECT max(o.id)::int8 FROM account_consolidation_run o \
+                         WHERE o.compared_run_id = r.id), r.compared_run_id IS NOT NULL \
+                 FROM account_consolidation_run r WHERE r.id = $1 FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::missing("Consolidation run does not exist."))?;
+        if row.try_get::<_, String>(4).map_err(db)? != "executed"
+            || row.try_get::<_, String>(5).map_err(db)? != "entry"
+            || row.try_get::<_, bool>(7).map_err(db)?
+        {
+            return Err(Error::user(
+                "Execute the consolidation run, then compare it with the earlier method before \
+                 locking it.",
+            ));
+        }
+        let group: i64 = row.try_get(1).map_err(db)?;
+        ensure_group_company_access(tx, run.env(), group).await?;
+        let from: Date = row.try_get(2).map_err(db)?;
+        let to: Date = row.try_get(3).map_err(db)?;
+        let known: Option<i64> = row.try_get(6).map_err(db)?;
+        let runs = strip_default_context(run.env()).records("account.consolidation.run")?;
+        let other = match known {
+            Some(other) => runs.browse([other])?,
+            None => {
+                let name: String = row.try_get(0).map_err(db)?;
+                let created = runs
+                    .create(
+                        tx,
+                        vec![
+                            RawVals::new()
+                                .set_cell(
+                                    "name",
+                                    Cell::Str(format!("{name} (earlier method)").into()),
+                                )
+                                .set_cell("group_id", Cell::Id(group))
+                                .set_cell("date_from", Cell::Date(from))
+                                .set_cell("date_to", Cell::Date(to)),
+                        ],
+                    )
+                    .await?;
+                created
+                    .write_base(tx, RawVals::new().set_cell("compared_run_id", Cell::Id(id)))
+                    .await?;
+                created
+            }
+        };
+        if known.is_some() {
+            // it follows the run it repeats; a write cannot move it to another group
+            let held = tx
+                .query(
+                    "SELECT group_id::int8 FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
+                    &[&other.ids()[0]],
+                )
+                .await?;
+            let held: i64 = held
+                .first()
+                .ok_or_else(|| Error::missing("Consolidation run does not exist."))?
+                .try_get(0)
+                .map_err(db)?;
+            ensure_group_company_access(tx, run.env(), held).await?;
+        }
+        other.call::<(), ()>(tx, "action_execute_run", ()).await?;
+        let rows = tx
+            .query(
+                "SELECT res_id::int8 FROM ir_model_data \
+                 WHERE module = 'account' AND name = 'view_consolidation_line_comparison'",
+                &[],
+            )
+            .await?;
+        let view: Option<i64> = rows
+            .first()
+            .map(|row| row.try_get(0).map_err(db))
+            .transpose()?;
+        Ok(Value::Json(Arc::new(erp_sdk::serde_json::json!({
+            "type": "ir.actions.act_window",
+            "name": "Historical Rates: Both Methods",
+            "res_model": "account.consolidation.line",
+            "target": "current",
+            "views": [[view, "pivot"], [false, "list"]],
+            "domain": [
+                ["run_id", "in", [id, other.ids()[0]]],
+                ["consolidation_account_id.section", "in",
+                 ["equity_capital", "equity_retained", "equity_cta", "equity_nci", "goodwill"]],
+            ],
+        }))))
     }
 
     /// Locks an executed consolidation run after verifying exact double-entry balance (`diff == 0.00`).
@@ -1705,7 +2056,9 @@ impl AccountConsolidationRun {
         let id = run.as_records().ids()[0];
         let rows = tx
             .query(
-                "SELECT group_id::int8, state::text, COALESCE(balance_check_diff, 0) \
+                "SELECT group_id::int8, state::text, COALESCE(balance_check_diff, 0), \
+                        compared_run_id IS NOT NULL, \
+                        COALESCE(historical_method, 'entry') = 'entry' \
                  FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
                 &[&id],
             )
@@ -1717,6 +2070,18 @@ impl AccountConsolidationRun {
         let state: String = row.try_get(1).map_err(db)?;
         let diff: Decimal = row.try_get(2).map_err(db)?;
         ensure_group_company_access(tx, run.env(), group_id).await?;
+        if row.try_get(3).map_err(db)? {
+            return Err(Error::user(
+                "This run repeats another one with the earlier method for historical rates. It is \
+                 for a comparison and cannot be locked.",
+            ));
+        }
+        if !row.try_get::<_, bool>(4).map_err(db)? {
+            return Err(Error::user(
+                "This run was executed with one historical rate at the period end. Execute it \
+                 again before locking it.",
+            ));
+        }
         if state != "executed" {
             return Err(Error::user(
                 "Execute the consolidation run before locking it.",
@@ -1806,6 +2171,30 @@ pub struct AccountConsolidationAdjustment {
 
 #[methods(AccountConsolidationAdjustment, addon = "account")]
 impl AccountConsolidationAdjustment {
+    /// A comparison repeats the adjustments of its run, so one of its own would be ignored.
+    #[constrains("run_id")]
+    async fn _check_comparison(
+        this: &RecordSet<AccountConsolidationAdjustment>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        tx.flush().await?;
+        let rows = tx
+            .query(
+                "SELECT 1 FROM account_consolidation_adjustment a \
+                 JOIN account_consolidation_run r ON r.id = a.run_id \
+                 WHERE a.id = ANY($1::int8[]) AND r.compared_run_id IS NOT NULL LIMIT 1",
+                &[&this.as_records().ids()],
+            )
+            .await?;
+        if rows.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::user(
+                "A comparison repeats the adjustments of its run. Enter the adjustment there.",
+            ))
+        }
+    }
+
     #[method(override)]
     async fn default_get(
         this: &RecordSet<AccountConsolidationAdjustment>,
@@ -2035,6 +2424,16 @@ impl AccountConsolidationAdjustment {
                 "Consolidation adjustment state changed concurrently; reload and retry.",
             ));
         }
+        // the result on record does not hold this adjustment: it is executed again before a lock
+        let run: i64 = arow.try_get(1).map_err(db)?;
+        tx.execute(
+            "UPDATE account_consolidation_run SET state = 'draft' \
+             WHERE id = $1 AND state = 'executed'",
+            &[&run],
+        )
+        .await?;
+        tx.invalidate_model("account.consolidation.run", Some(&["state"]))
+            .await?;
         tx.invalidate_records(adj.as_records(), Some(&["state"]))
             .await
     }
@@ -2346,6 +2745,9 @@ pub struct AccountConsolidationLine {
     /// Audit label.
     #[field(char, string = "Label")]
     pub label: Option<Arc<str>>,
+    /// The parts of a balance translated at several rates.
+    #[field(text, string = "Rate Detail")]
+    pub rate_detail: Option<Arc<str>>,
 }
 
 #[methods(AccountConsolidationLine, addon = "account")]

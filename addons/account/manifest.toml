@@ -3,7 +3,7 @@ summary = "Journals, ledgers, taxes, invoices and payments"
 category = "Accounting"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.50.0"
+version = "1.51.0"
 required_migrations = [
     "migrations/1.45/post-backfill_fiscal_tax_lines.sql",
     "migrations/1.17/post-procurement-ledger.sql",
@@ -11,6 +11,7 @@ required_migrations = [
     "migrations/1.21/post-backfill_analytic_postings.sql",
     "migrations/1.42/post-backfill_recognition_plan.sql",
     "migrations/1.48/post-flag_unposted_exchange_differences.sql",
+    "migrations/1.51/post-mark_period_end_consolidations.sql",
 ]
 depends = ["base", "web", "product", "analytic"]
 application = true
