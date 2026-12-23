@@ -23,4 +23,5 @@
     <field name="help" type="html"><p>No earlier match at two exchange rates is left.</p><p>Remove a listed match and match its items again to post the difference. Use an open period.</p></field>
   </record>
   <menuitem id="menu_unposted_exchange_difference" name="Unposted Exchange Differences" parent="menu_finance_entries" action="action_unposted_exchange_difference" groups="account.group_account_readonly" sequence="60"/>
+  <record id="menu_unposted_exchange_difference" model="ir.ui.menu"><field name="web_icon">lucide:globe</field></record>
 </erp>

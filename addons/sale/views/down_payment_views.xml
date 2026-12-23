@@ -23,4 +23,5 @@
     <field name="help" type="html"><p>No earlier down payment is left on revenue.</p><p>These were invoiced before down payments were held as a liability, and their orders are not fully invoiced. Reclassify them by journal entry at the period end, and reverse that entry on the next day.</p></field>
   </record>
   <menuitem id="menu_revenue_down_payment" name="Down Payments on Revenue" parent="account.menu_finance_entries" action="action_revenue_down_payment" groups="account.group_account_readonly" sequence="62"/>
+  <record id="menu_revenue_down_payment" model="ir.ui.menu"><field name="web_icon">lucide:layers</field></record>
 </erp>
