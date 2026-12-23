@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "d0d1162057a91eba4c679ea4f29aaa6c9360cca4f82f219eb6ef3cc535aeaf71"
+source_hash: "c41455571bc403a9083a96c9357a366c7181446ae1671f0213cf9f8010dfc3e8"
 models: []
 rpc: []
 spec_ids: []
@@ -63,6 +63,20 @@ Pilih pelanggan atau pemasok sebelum menambahkan produk. Saat mengusulkan pajak 
 1. Buka **Accounting → More → Configuration → Fiscal Periods** untuk memeriksa periode akuntansi terbuka pada tahun buku berjalan.
 2. Setelah tutup buku bulanan atau tahunan selesai, tutup periode terkait (atau tetapkan tanggal kunci di **Accounting → More → Configuration → Settings**) guna mencegah posting mundur yang mengubah laporan keuangan final.
 3. Hanya Administrator Akuntansi berwenang yang dapat mengubah tanggal kunci atau membuka kembali periode tertutup bila diperlukan penyesuaian audit.
+
+<a id="customer-down-payments"></a>
+## Uang Muka Pelanggan
+
+Uang muka adalah liabilitas sampai penyerahannya difakturkan. Sebelum membuat yang pertama, isi **Customer advance account** di **Settings → Users & Companies → Companies → Accounting**. Akunnya harus liabilitas jangka pendek. Selama belum diisi, faktur uang muka tidak dapat dibuat.
+
+* Faktur uang muka diposting ke akun uang muka pada kurs tanggalnya sendiri.
+* Faktur berikutnya untuk pesanan itu memotongnya dengan nilai yang sama, dan pendapatan yang ditutupnya memakai nilai itu juga.
+* Untuk memotong sebagian, ubah **Quantity** pada baris potongan, bukan harganya. Sisanya tetap terbuka untuk faktur berikutnya.
+* Nota kredit atas faktur itu mengembalikan uang mukanya.
+
+Beri setiap pajak penjualan akun sendiri. Pajak tanpa akun dibukukan ke akun barisnya, sehingga selisih kursnya bisa tertinggal di akun uang muka.
+
+Pesanan yang uang mukanya sudah diposting sebagai pendapatan diselesaikan dengan cara lama. **Accounting → More → Accounting → Down Payments on Revenue** menampilkan sisa yang belum dipotong agar dapat Anda reklasifikasi pada akhir periode.
 
 <a id="currency-revaluation"></a>
 ## Revaluasi Kurs Akhir Periode
