@@ -43,13 +43,22 @@ When your organization operates a holding company and one or more subsidiaries�
 1. Open **Accounting → More → Consolidation → Consolidation Runs** and click **New**.
 2. Select the **Consolidation Group**, target **Period** (start and end dates), and run description (for example, `Holding consolidation Jan–Nov 2026`).
 3. Run the consolidation calculation. ERPForAll executes:
-   * **Currency Translation & CTA**: Translates foreign-subsidiary balance sheet items at closing rate, P&L items at average rate, and historical equity at historical rate, posting the difference automatically to **Cumulative Translation Adjustment (CTA)**.
+   * **Currency Translation & CTA**: Translates foreign-subsidiary balance sheet items at closing rate, P&L items at average rate, and share capital and other historical items at the historical rate of each entry, posting the difference automatically to **Cumulative Translation Adjustment (CTA)**. The results of earlier years take the average rate of their own year.
    * **Intercompany (IC) Elimination**: Matches and eliminates intercompany receivables/payables, revenues/expenses, and internal balances across group members.
    * **Non-Controlling Interest (NCI)**: Separates minority share of subsidiary net income and equity based on ownership percentage.
    * **Automatic Balance Verification**: Confirms **Total Consolidated Assets = Total Consolidated Liabilities & Equity** (`Diff $0.00`).
 4. Review the **Totals**, **Verification**, and **Consolidation Ledger** tabs, then confirm/lock the consolidation run once audited.
 
 ![A Consolidation Run summarizes group Assets, Liabilities & Equity, Net Profit, balance verification ($0.00 difference), and consolidation ledger entries.](../assets/user-manual/accounting/consolidation-run.webp)
+
+<a id="historical-rates"></a>
+### Historical rates and fixed amounts
+
+* Enter a rate of the type **Historical** on or before the day of each capital entry, and an **Average** rate inside every earlier year with a result. A later rate is never used.
+* If the group allows **Fallback to Spot Rate**, a missing historical rate takes the spot rate of that day, and **Rate Warnings** on the run says so. A missing average rate of an earlier year stops the run.
+* For equity from before the acquisition or before the first known rate, add a line on the **Fixed Group Amounts** tab of the group: company, account, last day covered, and the amount in group currency. A credit such as share capital is negative. Leave the account empty for the results of earlier years.
+* **Compare with Earlier Method** on an executed run repeats it with one historical rate for each whole balance and shows equity and goodwill side by side. The copy cannot be locked.
+* Posting a manual adjustment returns the run to draft. Execute it again before you lock it.
 
 <a id="review-consolidated-statements"></a>
 ## Reviewing Consolidated Reports and the IC Matrix
