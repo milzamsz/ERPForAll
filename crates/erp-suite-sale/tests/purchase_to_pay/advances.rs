@@ -649,12 +649,20 @@ fn a_moving_average_with_other_stock_dilutes_the_difference() {
         let mut tx = begin(&orm).await;
         let i = import(&mut tx, "average", goods).await;
         let (company, books) = (i.world.company, &i.world.books);
-        let su = tx.env().with_company(company).unwrap();
+        let buyer = env_for(&tx, i.team.buyer, company);
+        let stocker = env_for(&tx, i.team.stocker, company);
+        let clerk = env_for(&tx, i.team.clerk, company);
         let (other, line) =
-            confirmed_order(&mut tx, &su, &i.world, i.world.goods, "10", "100000").await;
+            confirmed_order(&mut tx, &buyer, &i.world, i.world.goods, "10", "100000").await;
         let (_, movement) = receipt_of(&mut tx, line).await;
-        receive(&mut tx, &su, movement, "10").await;
-        let bill = document(&mut tx, &other, "action_create_vendor_bill", "account.move").await;
+        receive(&mut tx, &stocker, movement, "10").await;
+        let bill = document(
+            &mut tx,
+            &other.with_env(clerk),
+            "action_create_vendor_bill",
+            "account.move",
+        )
+        .await;
         bill.write(
             &mut tx,
             RawVals::new().set_cell("invoice_date", Cell::Date(i.world.today)),
