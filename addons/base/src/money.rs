@@ -79,6 +79,24 @@ macro_rules! rates_sql {
 const RATES_BEFORE_SQL: &str = rates_sql!("<");
 const RATES_ON_OR_BEFORE_SQL: &str = rates_sql!("<=");
 
+// The same lookup for several days at once, without the earliest later rate.
+macro_rules! dated_rates_sql {
+    ($cmp:literal) => {
+        concat!(
+            "SELECT d.day, c.id, cur.name, b.id, b.rate, b.name \
+             FROM unnest($2::date[]) AS d(day) CROSS JOIN unnest($1::int8[]) AS c(id) \
+             JOIN res_currency cur ON cur.id = c.id \
+             LEFT JOIN LATERAL (SELECT r.id, r.rate, r.name FROM res_currency_rate r \
+               WHERE r.currency_id = c.id AND r.rate_type_id = $4::int8 AND r.name ",
+            $cmp,
+            " d.day AND (r.company_id IS NULL OR r.company_id = $3::int8) \
+               ORDER BY r.company_id ASC NULLS LAST, r.name DESC LIMIT 1) b ON TRUE"
+        )
+    };
+}
+const DATED_RATES_BEFORE_SQL: &str = dated_rates_sql!("<");
+const DATED_RATES_ON_OR_BEFORE_SQL: &str = dated_rates_sql!("<=");
+
 /// The code of currency `id` as stored; the error names both when it is not a valid code.
 fn stored_code(id: i64, name: &str) -> Result<CurrencyCode> {
     CurrencyCode::new(name).map_err(|e| {
@@ -581,6 +599,90 @@ impl RateBook {
             typed,
             entries,
         })
+    }
+
+    /// Reads the rates of `currencies` of the rate type `rate_type_code` for `company` on each of
+    /// `dates` in one statement, one book per date. The type's date rule applies; its later
+    /// fallback does not: a date before the first rate has no rate.
+    ///
+    /// # Errors
+    ///
+    /// As [`RateBook::load_typed`].
+    pub async fn load_dates(
+        env: &Env,
+        tx: &mut Transaction,
+        company: RecId,
+        dates: &[Date],
+        rate_type_code: &str,
+        currencies: &[RecId],
+    ) -> Result<std::collections::BTreeMap<Date, Self>> {
+        let wanted = distinct_ids(currencies)?;
+        for model in ["res.currency", "res.currency.rate"] {
+            env.records(model)?
+                .check_access(tx, Operation::Read)
+                .await?;
+        }
+        authorize_company(tx, env, company.get()).await?;
+        let chain = company_chain(tx, company.get()).await?;
+        flush_named(tx, "res.currency").await?;
+        flush_named(tx, "res.currency.rate").await?;
+        let rate_type = RateTypeRef::by_code(tx, rate_type_code).await?;
+        let sql = match rate_type.rule {
+            RateDateRule::StrictlyBefore => DATED_RATES_BEFORE_SQL,
+            RateDateRule::OnOrBefore => DATED_RATES_ON_OR_BEFORE_SQL,
+            _ => {
+                return Err(Error::programming(
+                    "unsupported rate date rule: add its statement to money::RateBook",
+                ));
+            }
+        };
+        let mut books = std::collections::BTreeMap::new();
+        if dates.is_empty() {
+            return Ok(books);
+        }
+        let days: Vec<Date> = dates
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for row in &tx
+            .query(sql, &[&wanted, &days, &chain.root_id(), &rate_type.id])
+            .await?
+        {
+            let date: Date = row.try_get(0).map_err(|e| db_error("a rate date", e))?;
+            let id: i64 = row.try_get(1).map_err(|e| db_error("res_currency.id", e))?;
+            let name: String = row
+                .try_get(2)
+                .map_err(|e| db_error("res_currency.name", e))?;
+            let rate = match read_rate(row, 3, RateOrigin::Preceding)? {
+                None if id == chain.root_currency_id() => Some(RateRef::reference()),
+                other => other,
+            };
+            let code = stored_code(id, &name)?;
+            books
+                .entry(date)
+                .or_insert_with(|| Self {
+                    company_id: chain.root_id(),
+                    date,
+                    rule: rate_type.rule,
+                    rate_type: rate_type.clone(),
+                    typed: true,
+                    entries: HashMap::new(),
+                })
+                .entries
+                .insert(id, BookEntry { code, rate });
+        }
+        if books.len() != days.len()
+            || books
+                .values()
+                .any(|book: &Self| book.entries.len() != wanted.len())
+        {
+            return Err(Error::missing(format!(
+                "Some of the currencies {wanted:?} do not exist."
+            )));
+        }
+        Ok(books)
     }
 
     /// The root company whose rates were read.
