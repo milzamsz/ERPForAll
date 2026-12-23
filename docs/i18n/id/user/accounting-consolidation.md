@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "da546c60a882eff3ab345b0c620f65ed470c965b60c3a1256b33a5e214fcbbc1"
+source_hash: "eac0da9289b50e39a962a4f28b12cf84921bed6ff2bc425596fcf90fe3000d36"
 models: []
 rpc: []
 spec_ids: []
@@ -60,6 +60,13 @@ Bila organisasi Anda menjalankan perusahaan induk beserta satu atau beberapa ana
 * Untuk ekuitas dari sebelum akuisisi atau sebelum kurs pertama yang diketahui, tambahkan baris pada tab **Fixed Group Amounts** di grup: perusahaan, akun, hari terakhir yang dicakup, dan nilainya dalam mata uang grup. Kredit seperti modal saham bernilai negatif. Kosongkan akun untuk laba tahun-tahun sebelumnya.
 * **Compare with Earlier Method** pada run yang sudah dieksekusi mengulanginya dengan satu kurs historis untuk setiap saldo, lalu menampilkan ekuitas dan goodwill berdampingan. Salinannya tidak dapat dikunci.
 * Memposting penyesuaian manual mengembalikan run ke draf. Eksekusi lagi sebelum menguncinya.
+
+<a id="who-reads-consolidation"></a>
+### Siapa yang dapat membaca konsolidasi
+
+* Pengguna menemukan grup konsolidasi, run, penyesuaian, dan laporannya hanya bila memiliki akses ke **semua** perusahaan dalam grup. Untuk membaca, perusahaan yang sedang diaktifkan tidak berpengaruh. Untuk mengeksekusi, menyesuaikan, dan mengunci, semuanya harus diaktifkan.
+* Run menyimpan daftar **Companies** saat dieksekusi. Perusahaan yang kemudian keluar dari grup tidak membuka run lama bagi pengguna lain.
+* Setelah peningkatan ke versi ini, run lama menampilkan **Companies to Confirm** dan hanya ditemukan oleh administrator akuntansi yang memiliki akses ke semua perusahaan. Buka run tersebut, hapus perusahaan yang saat itu bukan bagian grup, lalu simpan. Perusahaan yang angkanya ada di run tidak dapat dihapus.
 
 <a id="review-consolidated-statements"></a>
 ## Meninjau Laporan Konsolidasian dan Matriks IC

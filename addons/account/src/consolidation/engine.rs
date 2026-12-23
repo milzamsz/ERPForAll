@@ -79,6 +79,30 @@ pub fn pair_ic_balances_inc(
     Ok((matched, variance))
 }
 
+/// What the actions of a run fill in. Nobody else may, and a copy starts without them: the
+/// figures would lose the companies they belong to.
+const RUN_RESULTS: [&str; 14] = [
+    "state",
+    "historical_method",
+    "compared_run_id",
+    "rate_warnings",
+    "member_company_ids",
+    "members_to_confirm",
+    "total_assets",
+    "total_liabilities_equity",
+    "balance_check_diff",
+    "total_cta",
+    "total_nci_equity",
+    "total_nci_profit",
+    "group_net_profit",
+    "line_ids",
+];
+
+/// Whether `vals` sets `name`, as a value or as commands on its records.
+fn given(vals: &RawVals, name: &str) -> bool {
+    vals.contains(name) || vals.commands(name).is_some()
+}
+
 /// `account.consolidation.run`: persisted, auditable group financial consolidation run for a
 /// Consolidation Group and reporting period.
 #[model(
@@ -160,11 +184,33 @@ pub struct AccountConsolidationRun {
         string = "Compared Run"
     )]
     pub compared_run_id: Option<RecId>,
+    /// Companies whose figures the run holds, stored when it is executed. Reading it needs access
+    /// to all of them and to every company now in the group.
+    #[field(
+        many2many,
+        comodel = "res.company",
+        relation = "account_consolidation_run_company_rel",
+        column1 = "run_id",
+        column2 = "company_id",
+        copy = false,
+        string = "Companies"
+    )]
+    pub member_company_ids: Vec<RecId>,
+    /// The run is from before its companies were stored: an accounting administrator checks them.
+    #[field(
+        boolean,
+        default = false,
+        readonly = true,
+        copy = false,
+        string = "Companies to Confirm"
+    )]
+    pub members_to_confirm: bool,
     /// Consolidated Total Assets (positive).
     #[field(
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Consolidated Assets"
     )]
     pub total_assets: Decimal,
@@ -173,6 +219,7 @@ pub struct AccountConsolidationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Consolidated Liabilities & Equity"
     )]
     pub total_liabilities_equity: Decimal,
@@ -181,6 +228,7 @@ pub struct AccountConsolidationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Balance Check Diff"
     )]
     pub balance_check_diff: Decimal,
@@ -189,6 +237,7 @@ pub struct AccountConsolidationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Total CTA"
     )]
     pub total_cta: Decimal,
@@ -197,6 +246,7 @@ pub struct AccountConsolidationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "NCI (Equity)"
     )]
     pub total_nci_equity: Decimal,
@@ -205,6 +255,7 @@ pub struct AccountConsolidationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "NCI (Net Profit)"
     )]
     pub total_nci_profit: Decimal,
@@ -213,6 +264,7 @@ pub struct AccountConsolidationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Group Net Profit"
     )]
     pub group_net_profit: Decimal,
@@ -271,6 +323,7 @@ impl AccountConsolidationRun {
         sup: Super,
     ) -> Result<Records> {
         if !this.env().su() {
+            crate::moves::refuse_context_defaults(this.env(), &RUN_RESULTS)?;
             for vals in &vals_list {
                 if let Some(Cell::Str(st)) = vals.get("state")
                     && st.as_ref() != "draft"
@@ -279,12 +332,9 @@ impl AccountConsolidationRun {
                         "Consolidation runs must start in Draft status.",
                     ));
                 }
-                if ["historical_method", "compared_run_id", "rate_warnings"]
-                    .iter()
-                    .any(|name| vals.contains(name))
-                {
+                if RUN_RESULTS[1..].iter().any(|name| given(vals, name)) {
                     return Err(Error::validation(
-                        "The rate method of a consolidation run is set by its actions.",
+                        "The results of a consolidation run are set by its actions.",
                     ));
                 }
                 if let Some(Cell::Id(gid)) = vals.get("group_id") {
@@ -292,7 +342,22 @@ impl AccountConsolidationRun {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals_list,)).await
+        let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        if !this.env().su() {
+            // the group can also come from the context
+            tx.flush().await?;
+            for row in tx
+                .query(
+                    "SELECT DISTINCT group_id::int8 FROM account_consolidation_run \
+                     WHERE id = ANY($1::int8[])",
+                    &[&created.ids()],
+                )
+                .await?
+            {
+                ensure_group_company_access(tx, this.env(), row.try_get(0).map_err(db)?).await?;
+            }
+        }
+        Ok(created)
     }
 
     #[method(override)]
@@ -308,13 +373,26 @@ impl AccountConsolidationRun {
                     "Consolidation run status must be changed through Execute or Lock actions.",
                 ));
             }
-            if ["historical_method", "compared_run_id", "rate_warnings"]
+            if RUN_RESULTS
                 .iter()
-                .any(|name| vals.contains(name))
+                .any(|name| *name != "member_company_ids" && given(&vals, name))
             {
                 return Err(Error::validation(
-                    "The rate method of a consolidation run is set by its actions.",
+                    "The results of a consolidation run are set by its actions.",
                 ));
+            }
+            if given(&vals, "member_company_ids") {
+                if vals.len() != 1 {
+                    return Err(Error::user(
+                        "Save the companies of the run before any other change.",
+                    ));
+                }
+                let runs = this.as_records();
+                tx.flush().await?;
+                super::members::check_confirmation(tx, runs).await?;
+                let vals = vals.set_cell("members_to_confirm", Cell::Bool(false));
+                let (): () = sup.call(tx, runs, (vals,)).await?;
+                return super::members::check_named(tx, runs).await;
             }
             let ids: Vec<i64> = this.as_records().ids().to_vec();
             if !ids.is_empty() {
@@ -411,6 +489,13 @@ impl AccountConsolidationRun {
 
         // A comparison follows the scope of the run it repeats and is executed after it, so both
         // hold the same books and adjustments.
+        // The source is locked first, as when it is compared.
+        tx.query(
+            "SELECT s.id FROM account_consolidation_run s WHERE s.id = ( \
+                 SELECT compared_run_id FROM account_consolidation_run WHERE id = $1) FOR UPDATE",
+            &[&run_id],
+        )
+        .await?;
         let source = tx
             .query(
                 "UPDATE account_consolidation_run r SET group_id = s.group_id, \
@@ -1916,6 +2001,7 @@ impl AccountConsolidationRun {
                 "Consolidation run was locked concurrently and cannot be re-executed.",
             ));
         }
+        super::members::remember(tx, run.as_records()).await?;
         tx.invalidate_records(
             run.as_records(),
             Some(&[
@@ -2219,6 +2305,7 @@ impl AccountConsolidationAdjustment {
         sup: Super,
     ) -> Result<Records> {
         if !this.env().su() {
+            crate::moves::refuse_context_defaults(this.env(), &["state"])?;
             let mut run_ids = BTreeSet::new();
             for vals in &vals_list {
                 if let Some(Cell::Str(st)) = vals.get("state")
@@ -2252,7 +2339,9 @@ impl AccountConsolidationAdjustment {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals_list,)).await
+        let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        super::members::hold(tx, this.env(), &created.ids(), &[]).await?;
+        Ok(created)
     }
 
     #[method(override)]
@@ -2298,7 +2387,11 @@ impl AccountConsolidationAdjustment {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let ids = this.as_records().ids();
+        tx.flush().await?;
+        let from = super::members::runs_of(tx, &ids).await?;
+        let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
+        super::members::hold(tx, this.env(), &ids, &from).await
     }
 
     #[method(override)]
@@ -2445,7 +2538,7 @@ impl AccountConsolidationAdjustment {
     inherit = [crate::feature_gates::AccountingFeatureMixin],
     description = "Consolidation Adjustment Line",
     order = "id",
-    company_access = unrestricted(reason = "Adjustment lines inherit scope from their parent consolidation run.")
+    company_access = unrestricted(reason = "The access rows limit adjustment lines to the readers of their consolidation run.")
 )]
 pub struct AccountConsolidationAdjustmentLine {
     /// Parent adjustment.
@@ -2490,6 +2583,20 @@ pub struct AccountConsolidationAdjustmentLine {
     /// Signed amount in Group Currency (debit positive, credit negative).
     #[field(monetary, currency_field = "currency_id", string = "Signed Amount")]
     pub amount: Decimal,
+}
+
+/// The adjustments of `lines`.
+async fn adjustments_of(tx: &mut Transaction, lines: &[i64]) -> Result<Vec<i64>> {
+    tx.flush().await?;
+    tx.query(
+        "SELECT DISTINCT adjustment_id::int8 FROM account_consolidation_adjustment_line \
+         WHERE id = ANY($1::int8[])",
+        &[&lines],
+    )
+    .await?
+    .iter()
+    .map(|row| row.try_get(0).map_err(db))
+    .collect()
 }
 
 #[methods(AccountConsolidationAdjustmentLine, addon = "account")]
@@ -2562,7 +2669,10 @@ impl AccountConsolidationAdjustmentLine {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals_list,)).await
+        let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        let adjustments = adjustments_of(tx, &created.ids()).await?;
+        super::members::hold(tx, this.env(), &adjustments, &[]).await?;
+        Ok(created)
     }
 
     #[method(override)]
@@ -2599,7 +2709,13 @@ impl AccountConsolidationAdjustmentLine {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let ids = this.as_records().ids();
+        let sources = adjustments_of(tx, &ids).await?;
+        super::members::hold(tx, this.env(), &sources, &[]).await?;
+        let from = super::members::runs_of(tx, &sources).await?;
+        let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
+        let adjustments = adjustments_of(tx, &ids).await?;
+        super::members::hold(tx, this.env(), &adjustments, &from).await
     }
 
     #[method(override)]
@@ -2635,6 +2751,8 @@ impl AccountConsolidationAdjustmentLine {
                 }
             }
         }
+        let sources = adjustments_of(tx, &this.as_records().ids()).await?;
+        super::members::hold(tx, this.env(), &sources, &[]).await?;
         sup.call(tx, this.as_records(), ()).await
     }
 }
@@ -2646,7 +2764,7 @@ impl AccountConsolidationAdjustmentLine {
     inherit = [crate::feature_gates::AccountingFeatureMixin],
     description = "Consolidation Ledger Line",
     order = "consolidation_account_id, posting_level, id",
-    company_access = unrestricted(reason = "Consolidation lines are generated from authorized unit reads inside a consolidation run."),
+    company_access = unrestricted(reason = "The access rows limit consolidation lines to the readers of their run."),
     indexes = [
         ("_run_level", "(run_id, posting_level)"),
         ("_run_account", "(run_id, consolidation_account_id)"),
