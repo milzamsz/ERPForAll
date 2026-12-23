@@ -11,7 +11,7 @@
 use erp_addon_account::locking::{LockField, LockPatch, change_lock_dates};
 use erp_addon_account::reconcile::reconcile_lines;
 use erp_sdk::prelude::*;
-use erp_sdk::{BeginOptions, Command, OperationIdentity, SUPERUSER_ID};
+use erp_sdk::{BeginOptions, Command, ErrorKind, OperationIdentity, SUPERUSER_ID};
 use erp_testkit::Harness;
 
 #[path = "support/external_ids.rs"]
@@ -225,12 +225,35 @@ async fn company_write(tx: &mut Transaction, b: &Books, vals: RawVals) {
     tx.flush().await.unwrap();
 }
 
-/// Posts `usd` at `rate` on `control` against `other`; returns the control item. The other side
-/// stays in the company currency, so only `control` holds a foreign balance.
+/// Posts `usd` at `rate` on `control` against sales; returns the control item.
 async fn item(
     tx: &mut Transaction,
     b: &Books,
     (company, control): (i64, i64),
+    date: Date,
+    usd: &str,
+    rate: &str,
+) -> Records {
+    entry(tx, b, (company, control, b.sales), date, usd, rate).await
+}
+
+/// [`item`] against a rupiah bank balance, so it is a payment.
+async fn payment(
+    tx: &mut Transaction,
+    b: &Books,
+    (company, control): (i64, i64),
+    date: Date,
+    usd: &str,
+    rate: &str,
+) -> Records {
+    entry(tx, b, (company, control, b.bank), date, usd, rate).await
+}
+
+/// The other side stays in the company currency, so only `control` holds a foreign balance.
+async fn entry(
+    tx: &mut Transaction,
+    b: &Books,
+    (company, control, other): (i64, i64, i64),
     date: Date,
     usd: &str,
     rate: &str,
@@ -263,7 +286,7 @@ async fn item(
                         "line_ids",
                         vec![
                             line(control, b.foreign, balance, usd),
-                            line(b.sales, b.home, -balance, -balance),
+                            line(other, b.home, -balance, -balance),
                         ],
                     ),
             ],
@@ -422,7 +445,7 @@ async fn a_receivable_is_restated_and_the_next_period_carries_only_the_rest() {
     assert_eq!(
         balance(&mut tx, b.receivable).await,
         dec("1600000"),
-        "the control account and the ageing keep the booked value"
+        "the control account keeps the booked value"
     );
     let payment = item(&mut tx, &b, trade, ymd(2024, 1, 20), "-100", "16300").await;
     settle(&mut tx, &invoice, &payment).await;
@@ -551,7 +574,7 @@ async fn an_unmatched_payment_is_revalued_only_when_included() {
     rate(&mut tx, &b, year_end(), "16500").await;
     let trade = (b.company, b.receivable);
     item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
-    item(&mut tx, &b, trade, ymd(2023, 12, 6), "-30", "16000").await;
+    payment(&mut tx, &b, trade, ymd(2023, 12, 6), "-30", "16000").await;
     let run = draft(&mut tx, b.company, year_end()).await;
     act(&mut tx, &run, "action_compute").await.unwrap();
     let listed = lines(&mut tx, &run).await;
@@ -561,11 +584,11 @@ async fn an_unmatched_payment_is_revalued_only_when_included() {
     );
     tx.invalidate_records(&run, None).await.unwrap();
     let balances = run.related(&mut tx, "line_ids").await.unwrap();
-    let mut payment = None;
+    let mut paid = None;
     let mut invoice = None;
     for line in balances.iter() {
         match line.cell(&mut tx, "payment_item_id").await.unwrap() {
-            Cell::Id(_) => payment = Some(line),
+            Cell::Id(_) => paid = Some(line),
             _ => invoice = Some(line),
         }
     }
@@ -579,15 +602,14 @@ async fn an_unmatched_payment_is_revalued_only_when_included() {
         refused.to_string().contains("unmatched payment"),
         "{refused}"
     );
-    let payment = payment.unwrap();
+    let paid = paid.unwrap();
     let refused = tx
         .savepoint(async |tx| {
-            payment
-                .write(
-                    tx,
-                    RawVals::new().set_cell("closing_value", Cell::Decimal(Decimal::ZERO)),
-                )
-                .await
+            paid.write(
+                tx,
+                RawVals::new().set_cell("closing_value", Cell::Decimal(Decimal::ZERO)),
+            )
+            .await
         })
         .await
         .unwrap_err();
@@ -595,7 +617,7 @@ async fn an_unmatched_payment_is_revalued_only_when_included() {
         refused.to_string().contains("come from the books"),
         "{refused}"
     );
-    payment.write(&mut tx, include(true)).await.unwrap();
+    paid.write(&mut tx, include(true)).await.unwrap();
     // computing again keeps the choice
     act(&mut tx, &run, "action_compute").await.unwrap();
     assert!(lines(&mut tx, &run).await.iter().all(|line| line.4));
@@ -633,10 +655,21 @@ async fn a_missing_closing_rate_or_account_is_refused() {
     .unwrap();
     let refused = act(&mut tx, &run, "action_compute").await.unwrap_err();
     assert!(refused.to_string().contains("dated after"), "{refused}");
+    // nor on one side of the pair only
+    tx.execute(
+        "UPDATE res_currency_rate SET name = $1 WHERE currency_id = $2",
+        &[&ymd(2023, 12, 30), &b.foreign],
+    )
+    .await
+    .unwrap();
+    let refused = act(&mut tx, &run, "action_compute").await.unwrap_err();
+    assert!(refused.to_string().contains("dated after"), "{refused}");
     rate(&mut tx, &b, year_end(), "16500").await;
     act(&mut tx, &run, "action_compute").await.unwrap();
     for (field, value) in [
         ("unrealised_exchange_gain_account_id", b.unrealised_gain),
+        // needed before the first run, also when this one has no loss
+        ("unrealised_exchange_loss_account_id", b.unrealised_loss),
         ("receivable_revaluation_account_id", b.receivable_reval),
         ("currency_exchange_journal_id", b.journal),
     ] {
@@ -648,6 +681,18 @@ async fn a_missing_closing_rate_or_account_is_refused() {
         );
         company_write(&mut tx, &b, RawVals::new().set_cell(field, Cell::Id(value))).await;
     }
+    let same = RawVals::new().set_cell(
+        "unrealised_exchange_loss_account_id",
+        Cell::Id(b.unrealised_gain),
+    );
+    company_write(&mut tx, &b, same).await;
+    let refused = act(&mut tx, &run, "action_post").await.unwrap_err();
+    assert!(refused.to_string().contains("two different"), "{refused}");
+    let apart = RawVals::new().set_cell(
+        "unrealised_exchange_loss_account_id",
+        Cell::Id(b.unrealised_loss),
+    );
+    company_write(&mut tx, &b, apart).await;
     // the control account itself would change the ageing
     let own = RawVals::new().set_cell("receivable_revaluation_account_id", Cell::Id(b.receivable));
     company_write(&mut tx, &b, own).await;
@@ -713,7 +758,7 @@ async fn cancelling_reverses_both_entries_and_frees_the_date() {
             .await
             .unwrap_err();
         assert!(
-            refused.to_string().contains("Cancel the revaluation"),
+            refused.to_string().contains("Cancel a posted revaluation"),
             "{refused}"
         );
     }
@@ -726,6 +771,19 @@ async fn cancelling_reverses_both_entries_and_frees_the_date() {
                 "{month}"
             );
         }
+    }
+    for field in ["move_id", "cancel_move_id", "cancel_reversal_move_id"] {
+        tx.invalidate_records(&run, None).await.unwrap();
+        let entry = run.related(&mut tx, field).await.unwrap();
+        assert_eq!(entry.len(), 1, "{field}");
+        let refused = tx
+            .savepoint(async |tx| entry.call::<(), Value>(tx, "action_reverse", ()).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("currency revaluation"),
+            "the cancelled result must not come back: {refused}"
+        );
     }
     posted(&mut tx, &b, year_end()).await;
     assert_eq!(
@@ -772,34 +830,120 @@ async fn a_locked_period_end_is_refused_for_posting_and_cancelling() {
     h.cleanup().await.unwrap();
 }
 
-/// Without this check two differences would stand at one period end.
+/// The reversal has no chosen date: it goes to the first open one. Until then the difference
+/// stands, so a period end in between would count it twice.
 #[tokio::test]
-async fn a_period_end_before_the_reversal_of_an_earlier_run_is_refused() {
+async fn a_locked_next_period_moves_the_reversal_and_blocks_the_periods_it_skips() {
     let h = harness().await;
     let mut tx = begin(&h).await;
     let b = books(&mut tx).await;
     rate(&mut tx, &b, year_end(), "16500").await;
     let trade = (b.company, b.receivable);
     item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    // January exists and is locked while December stays open
+    item(&mut tx, &b, trade, ymd(2024, 1, 5), "1", "16500").await;
+    let locked = tx
+        .execute(
+            "UPDATE account_fiscal_period SET status = 'hard_locked', closed_at = now(), \
+                    hard_locked_at = now(), stock_lock_status = 'stock_locked' \
+             WHERE company_id = $1 AND date_from = $2",
+            &[&b.company, &ymd(2024, 1, 1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked, 1);
     let run = posted(&mut tx, &b, year_end()).await;
-    // as a lock on January would have left it
-    let later = item(&mut tx, &b, trade, ymd(2024, 2, 1), "1", "16500")
-        .await
-        .related(&mut tx, "move_id")
-        .await
-        .unwrap()
-        .ids()[0];
-    tx.flush().await.unwrap();
-    tx.execute(
-        "UPDATE account_currency_revaluation SET reversal_move_id = $2 WHERE id = $1",
-        &[&run.ids()[0], &later],
-    )
-    .await
-    .unwrap();
+    let reversal = run.related(&mut tx, "reversal_move_id").await.unwrap();
+    assert_eq!(
+        reversal.cell(&mut tx, "date").await.unwrap(),
+        Cell::Date(ymd(2024, 2, 1))
+    );
     let january = draft(&mut tx, b.company, ymd(2024, 1, 31)).await;
     act(&mut tx, &january, "action_compute").await.unwrap();
     let refused = act(&mut tx, &january, "action_post").await.unwrap_err();
     assert!(refused.to_string().contains("count twice"), "{refused}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// An entry and its reversal cancel out, matched or not: a reversal is not a payment.
+#[tokio::test]
+async fn a_reversed_entry_leaves_nothing_to_revalue() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    item(&mut tx, &b, trade, ymd(2023, 12, 6), "-100", "16000").await;
+    let run = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &run, "action_compute").await.unwrap();
+    assert!(lines(&mut tx, &run).await.is_empty());
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A removed match counts as never made, so the run on record no longer agrees with the books.
+#[tokio::test]
+async fn removing_a_match_marks_the_run() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    let invoice = item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    let paid = payment(&mut tx, &b, trade, ymd(2023, 12, 20), "-40", "16000").await;
+    settle(&mut tx, &invoice, &paid).await;
+    let run = posted(&mut tx, &b, year_end()).await;
+    assert!(!outdated(&mut tx, &run).await);
+    invoice
+        .call::<(), ()>(&mut tx, "remove_move_reconcile", ())
+        .await
+        .unwrap();
+    assert!(outdated(&mut tx, &run).await);
+    let again = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &again, "action_compute").await.unwrap();
+    assert_eq!(
+        lines(&mut tx, &again)
+            .await
+            .iter()
+            .map(|l| (l.0, l.4, l.5))
+            .collect::<Vec<_>>(),
+        vec![(dec("100"), true, false), (dec("-40"), false, true)]
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn accounts_that_are_never_monetary_take_no_revaluation_account() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    for (code, kind) in [
+        ("1500", "asset_fixed"),
+        ("1300", "asset_prepayments"),
+        ("3000", "equity"),
+    ] {
+        let id = account(&mut tx, b.company, code, kind).await;
+        let refused = tx
+            .savepoint(async |tx| {
+                tx.env()
+                    .with_company(b.company)?
+                    .records("account.account")?
+                    .browse([id])?
+                    .write(
+                        tx,
+                        RawVals::new()
+                            .set_cell("revaluation_account_id", Cell::Id(b.receivable_reval)),
+                    )
+                    .await?;
+                tx.flush().await
+            })
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("never revalued"), "{refused}");
+    }
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
@@ -895,7 +1039,101 @@ async fn a_branch_is_revalued_apart_from_its_parent() {
         in_month(&mut tx, b.unrealised_gain, ymd(2023, 12, 1)).await,
         dec("-50000")
     );
+    // the parent pays another item of the branch: neither company holds it any more
+    act(&mut tx, &run, "action_cancel").await.unwrap();
+    for (usd, paid) in [("70", "-70"), ("-70", "70")] {
+        let theirs = item(
+            &mut tx,
+            &b,
+            (branch, b.receivable),
+            ymd(2023, 12, 6),
+            usd,
+            "16000",
+        )
+        .await;
+        let ours = payment(
+            &mut tx,
+            &b,
+            (b.company, b.receivable),
+            ymd(2023, 12, 7),
+            paid,
+            "16000",
+        )
+        .await;
+        settle(&mut tx, &theirs, &ours).await;
+    }
+    for (company, open) in [(b.company, vec![]), (branch, vec![dec("100")])] {
+        let run = draft(&mut tx, company, year_end()).await;
+        act(&mut tx, &run, "action_compute").await.unwrap();
+        assert_eq!(
+            lines(&mut tx, &run)
+                .await
+                .iter()
+                .map(|l| l.0)
+                .collect::<Vec<_>>(),
+            open,
+            "company {company}"
+        );
+    }
     tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A choice on a payment and a posting at the same time: one of them reads the other's result.
+#[tokio::test]
+async fn a_choice_made_during_the_posting_is_not_lost() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    payment(&mut tx, &b, trade, ymd(2023, 12, 6), "-30", "16000").await;
+    let run = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &run, "action_compute").await.unwrap();
+    let id = run.ids()[0];
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut choosing = begin(&h).await;
+    let mut posting = begin(&h).await;
+    let line: i64 = posting
+        .query(
+            "SELECT id::int8 FROM account_currency_revaluation_line \
+             WHERE payment_item_id IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let line = choosing
+        .env()
+        .with_company(b.company)
+        .unwrap()
+        .records("account.currency.revaluation.line")
+        .unwrap()
+        .browse([line])
+        .unwrap();
+    line.write(
+        &mut choosing,
+        RawVals::new().set_cell("included", Cell::Bool(true)),
+    )
+    .await
+    .unwrap();
+    choosing.commit().await.unwrap();
+    let run = posting
+        .env()
+        .with_company(b.company)
+        .unwrap()
+        .records("account.currency.revaluation")
+        .unwrap()
+        .browse([id])
+        .unwrap();
+    let refused = run
+        .call::<(), ()>(&mut posting, "action_post", ())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Concurrency, "{refused}");
+    posting.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
 
@@ -945,7 +1183,8 @@ async fn two_sessions_post_one_revaluation() {
         theirs.call::<(), ()>(&mut second, "action_post", ())
     );
     committed.unwrap();
-    refused.unwrap_err();
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Concurrency, "{refused}");
     second.rollback().await.unwrap();
     let mut tx = begin(&h).await;
     assert_eq!(

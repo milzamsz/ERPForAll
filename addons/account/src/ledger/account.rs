@@ -636,6 +636,33 @@ impl AccountAccount {
         Ok(())
     }
 
+    /// A revaluation account on an account that is never revalued would be ignored in silence.
+    #[constrains("account_type", "revaluation_account_id")]
+    async fn _check_revaluation(
+        this: &RecordSet<AccountAccount>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        for account in this.iter() {
+            let account_type = account.get(tx, AccountAccount::ACCOUNT_TYPE).await?;
+            if account
+                .get(tx, AccountAccount::REVALUATION_ACCOUNT_ID)
+                .await?
+                .is_some()
+                && (!matches!(
+                    internal_group_of(text_of(&account_type)),
+                    "asset" | "liability"
+                ) || matches!(text_of(&account_type), "asset_fixed" | "asset_prepayments"))
+            {
+                let label = code_label(tx, &account).await?;
+                return Err(Error::validation(format!(
+                    "Fixed assets, prepayments, equity and result accounts are never revalued: \
+                     remove the revaluation account (account code: {label})."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Off-balance accounts carry neither reconciliation nor default taxes.
     #[constrains("account_type", "reconcile")]
     async fn _check_off_balance(

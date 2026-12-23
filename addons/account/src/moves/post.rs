@@ -1182,7 +1182,7 @@ async fn consequences(
                                 WHERE o.move_id=m.id AND o.display_type='product' AND r.display_type='product' \
                                   AND m.move_type<>'entry' AND c.state IN ('posted','draft')), \
                         EXISTS (SELECT 1 FROM account_currency_revaluation rv \
-                                WHERE rv.move_id=m.id OR rv.reversal_move_id=m.id) \
+                                WHERE m.id IN (rv.move_id, rv.reversal_move_id, rv.cancel_move_id, rv.cancel_reversal_move_id)) \
                  FROM account_move m LEFT JOIN account_payment p ON p.id = m.origin_payment_id \
                  WHERE m.id = ANY($1::int8[]) \
                  ORDER BY m.id"
@@ -1582,15 +1582,19 @@ pub(super) async fn reverse_with_method(
     }
     if !tx
         .query(
+            // while a run is being cancelled its reversals are not linked yet
             "SELECT 1 FROM account_currency_revaluation \
-             WHERE state = 'posted' AND $1 IN (move_id, reversal_move_id) LIMIT 1",
+             WHERE (state = 'posted' OR cancel_move_id IS NOT NULL) \
+               AND (move_id = $1 OR reversal_move_id = $1 \
+                    OR cancel_move_id = $1 OR cancel_reversal_move_id = $1) LIMIT 1",
             &[&source_id],
         )
         .await?
         .is_empty()
     {
         return Err(Error::user(
-            "This entry belongs to a currency revaluation. Cancel the revaluation to reverse it.",
+            "This entry belongs to a currency revaluation. Cancel a posted revaluation to reverse \
+             its entries.",
         ));
     }
     let env = moves.env().clone();
@@ -2305,6 +2309,54 @@ async fn hard_locked_through(
     .try_get::<_, Option<Date>>(0)
     .map_err(db)?
     .ok_or_else(|| Error::invariant("A hard-locked period has no last day."))
+}
+
+/// The first day from `date` on that takes an entry of a general journal of `company`.
+///
+/// # Errors
+///
+/// The refusal of a date that no later one can replace, such as one beyond the fiscal horizon.
+pub(crate) async fn first_open_date(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    mut date: Date,
+) -> Result<Date> {
+    loop {
+        let check = [LockCheck::new(
+            company,
+            date,
+            JournalClass::Other,
+            TaxImpact::None,
+        )?];
+        ensure_periods_for(tx, env, &check).await?;
+        let verdict = check_lock_dates(tx, &check)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invariant("A lock check returned no verdict."))?;
+        let through = match verdict {
+            LockVerdict::Allowed => return Ok(date),
+            LockVerdict::Refused(LockRefusal::Dates { ref violations, .. }) => {
+                violations.iter().map(|v| v.through()).max()
+            }
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. })) => {
+                Some(hard_locked_through(tx, company, JournalClass::Other, false).await?)
+            }
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::FiscalLock {
+                date_to,
+                ..
+            })) => Some(date_to),
+            LockVerdict::Refused(_) => None,
+        };
+        match through {
+            Some(through) if through >= date => date = next_day(through),
+            _ => {
+                verdict.into_result()?;
+                return Err(Error::invariant("A lock date refuses a later day."));
+            }
+        }
+    }
 }
 
 /// Posting creates the fiscal periods it needs (a system step, R2): the first entry of

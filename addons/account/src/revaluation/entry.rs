@@ -9,7 +9,7 @@ use super::items::{Key, Valued};
 use super::{Header, db};
 use crate::fiscal::calendar::next_day;
 use crate::moves::post::{
-    account_names, post_moves, post_scheduled_moves, reverse_move_with_options,
+    account_names, first_open_date, post_moves, post_scheduled_moves, reverse_move_with_options,
     strip_default_context,
 };
 
@@ -160,6 +160,18 @@ pub(super) async fn post(
         ));
     }
     let settings = settings(tx, header.company).await?;
+    let gain_account = settings
+        .gain
+        .ok_or_else(|| missing("unrealised exchange gain account"))?;
+    let loss_account = settings
+        .loss
+        .ok_or_else(|| missing("unrealised exchange loss account"))?;
+    if gain_account == loss_account {
+        return Err(Error::user(
+            "Set two different accounts for unrealised exchange gains and losses in the \
+             accounting settings.",
+        ));
+    }
     let sources: Vec<i64> = differences.keys().map(|(account, _)| *account).collect();
     let source = accounts(tx, env, &sources).await?;
     let mut items: Vec<(i64, Decimal, String)> = Vec::new();
@@ -184,35 +196,27 @@ pub(super) async fn post(
         ));
     }
     let label = format!("Currency revaluation at {}", header.date);
-    let mut results = Vec::new();
-    if !gain.is_zero() {
-        let account = settings
-            .gain
-            .ok_or_else(|| missing("unrealised exchange gain account"))?;
-        results.push((account, -gain, label.clone()));
+    check_targets(tx, env, &items, &[gain_account, loss_account]).await?;
+    for (account, balance) in [(gain_account, -gain), (loss_account, loss)] {
+        if !balance.is_zero() {
+            items.push((account, balance, label.clone()));
+        }
     }
-    if !loss.is_zero() {
-        let account = settings
-            .loss
-            .ok_or_else(|| missing("unrealised exchange loss account"))?;
-        results.push((account, loss, label.clone()));
-    }
-    check_targets(tx, env, &items, &results).await?;
-    items.append(&mut results);
     let entry = create(tx, env, header, settings.journal, &label, items).await?;
     let clean = strip_default_context(env).with_company(header.company)?;
     let moves = clean.records("account.move")?;
     Box::pin(post_moves(tx, &moves.browse([entry])?)).await?;
     require_date(tx, entry, header.date, "post").await?;
+    // nobody chooses this date: a lock moves the reversal to the first open one
+    let reversed_on = first_open_date(tx, &clean, header.company, next_day(header.date)).await?;
     let reversal = Box::pin(reverse_move_with_options(
         tx,
         &moves.browse([entry])?,
-        Some(next_day(header.date)),
+        Some(reversed_on),
         None,
         Some("start of the next period"),
     ))
     .await?;
-    // nobody chose this date: a lock moves the reversal to the first open one
     Box::pin(post_scheduled_moves(tx, &moves.browse([reversal])?)).await?;
     Ok((entry, reversal))
 }
@@ -232,9 +236,13 @@ async fn check_targets(
     tx: &mut Transaction,
     env: &Env,
     items: &[(i64, Decimal, String)],
-    results: &[(i64, Decimal, String)],
+    results: &[i64],
 ) -> Result<()> {
-    let ids: Vec<i64> = items.iter().chain(results).map(|(id, ..)| *id).collect();
+    let ids: Vec<i64> = items
+        .iter()
+        .map(|(id, ..)| *id)
+        .chain(results.iter().copied())
+        .collect();
     let found = accounts(tx, env, &ids).await?;
     for (id, ..) in items {
         let account = found
@@ -252,7 +260,7 @@ async fn check_targets(
             )));
         }
     }
-    for (id, ..) in results {
+    for id in results {
         let account = found
             .get(id)
             .ok_or_else(|| Error::missing("An unrealised exchange account no longer exists."))?;
@@ -337,13 +345,14 @@ async fn require_date(tx: &mut Transaction, entry: i64, date: Date, what: &str) 
     )))
 }
 
-/// Reverses the entries of a run, each on its own date. The run is already marked as cancelled.
-pub(super) async fn cancel(tx: &mut Transaction, env: &Env, run: i64) -> Result<()> {
+/// Reverses the entries of a run, each on its own date, and returns the two new entries. The run
+/// is already marked as cancelled.
+pub(super) async fn cancel(tx: &mut Transaction, env: &Env, run: i64) -> Result<[i64; 2]> {
     let rows = tx
         .query(
             "SELECT m.id::int8, m.date FROM account_currency_revaluation r \
              JOIN account_move m ON m.id IN (r.move_id, r.reversal_move_id) \
-             WHERE r.id = $1 ORDER BY m.date, m.id",
+             WHERE r.id = $1 ORDER BY m.id = r.reversal_move_id",
             &[&run],
         )
         .await?;
@@ -353,7 +362,8 @@ pub(super) async fn cancel(tx: &mut Transaction, env: &Env, run: i64) -> Result<
         ));
     }
     let moves = strip_default_context(env).records("account.move")?;
-    for row in &rows {
+    let mut entries = [0; 2];
+    for (row, slot) in rows.iter().zip(&mut entries) {
         let entry: i64 = row.try_get(0).map_err(db)?;
         let date: Date = row.try_get(1).map_err(db)?;
         let reversal = Box::pin(reverse_move_with_options(
@@ -366,6 +376,7 @@ pub(super) async fn cancel(tx: &mut Transaction, env: &Env, run: i64) -> Result<
         .await?;
         Box::pin(post_moves(tx, &moves.browse([reversal])?)).await?;
         require_date(tx, reversal, date, "cancel").await?;
+        *slot = reversal;
     }
-    Ok(())
+    Ok(entries)
 }

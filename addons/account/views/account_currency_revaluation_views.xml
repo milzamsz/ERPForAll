@@ -86,6 +86,8 @@
               <field name="company_currency_id" invisible="1"/>
               <field name="move_id" readonly="1" invisible="not move_id"/>
               <field name="reversal_move_id" readonly="1" invisible="not reversal_move_id"/>
+              <field name="cancel_move_id" readonly="1" invisible="not cancel_move_id"/>
+              <field name="cancel_reversal_move_id" readonly="1" invisible="not cancel_reversal_move_id"/>
             </group>
           </group>
           <notebook>

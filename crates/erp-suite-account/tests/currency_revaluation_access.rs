@@ -32,6 +32,7 @@ async fn access() {
     let gain = account(&mut tx, company, "710000", "income_other").await;
     let loss = account(&mut tx, company, "720000", "expense").await;
     let control = account(&mut tx, company, "121900", "asset_current").await;
+    let cash = account(&mut tx, company, "101900", "asset_cash").await;
     let exchange = journal(&mut tx, company, "EXC", "general", None).await;
     let settings = RawVals::new()
         .set_cell("currency_exchange_journal_id", Cell::Id(exchange))
@@ -90,7 +91,7 @@ async fn access() {
                 .set_cell("amount_currency", Cell::Decimal(num(amount))),
         )
     };
-    for (balance, foreign_amount) in [("150", "100"), ("-15", "-10")] {
+    for (balance, foreign_amount, other) in [("150", "100", b.income), ("-15", "-10", cash)] {
         let opposite = (-num(balance)).to_string();
         let entry = moves(&tx, company)
             .create(
@@ -106,7 +107,7 @@ async fn access() {
                             "line_ids",
                             vec![
                                 line(b.receivable, foreign, balance, foreign_amount),
-                                line(b.income, home, &opposite, &opposite),
+                                line(other, home, &opposite, &opposite),
                             ],
                         ),
                 ],
@@ -247,4 +248,44 @@ async fn access() {
     try_call(&mine, &mut tx, "action_cancel").await.unwrap();
     assert_eq!(string(&mine, &mut tx, "state").await, "cancel");
     tx.commit().await.unwrap();
+
+    // An accountant whom a record rule keeps from one open item cannot run it: the balances
+    // would show the item or leave it out.
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let hidden: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line WHERE account_id = $1 AND balance > 0",
+            &[&b.receivable],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let model = xml_id(&mut tx, "account", "model_account_move_line").await;
+    tx.env()
+        .records("ir.access")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Restricted journal item"))
+                    .set_cell("model_id", Cell::Id(model))
+                    .set_cell("operation", text("r"))
+                    .set_cell("domain", text(&format!("[('id', '!=', {hidden})]"))),
+            ],
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let restricted = policy_orm(&db, &orm).await;
+    let mut tx = erp_testkit::begin_audited_fixture(&restricted, accountant)
+        .await
+        .unwrap();
+    let model = tx.env().records("account.currency.revaluation").unwrap();
+    let run = model.create(&mut tx, vec![vals()]).await.unwrap();
+    let refused = try_call(&run, &mut tx, "action_compute").await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
+    tx.rollback().await.unwrap();
 }

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook, RoundingTable};
 use erp_sdk::prelude::*;
+use erp_sdk::{ErrorKind, Operation};
 
 use super::db;
 
@@ -12,54 +13,65 @@ use super::db;
 const CLOSING_RATE_TYPE: &str = "closing";
 
 /// Open items of `$1` at `$2`: an item counts with what the matches dated up to that day left
-/// open, so a payment of the next period does not shrink it. An item without an open foreign
-/// amount is settled; a difference it still carries is realised, not revalued.
+/// open, so a payment of the next period does not shrink it. A match that was removed counts as
+/// never made, as its exchange difference is reversed on its own date. An item without an open
+/// foreign amount is settled; a difference it still carries is realised, not revalued.
 ///
-/// Receivable, payable, bank and credit card accounts are always in scope, any other balance
-/// sheet account only with a revaluation account of its own.
+/// Receivable, payable, bank and credit card accounts are always in scope, other current and
+/// non-current assets and liabilities only with a revaluation account of their own. Prepayments,
+/// fixed assets and equity are not monetary and never in scope.
 ///
-/// An item against the normal side of its control account that no invoice or credit note posted
-/// may be an advance, which is not a monetary item: it stays apart (`payment`). Only receivable
-/// and payable balances are split by partner.
+/// A payment against the normal side of its control account may be an advance, which is not a
+/// monetary item: it stays apart (`payment`). A payment is the entry of a payment or a bank
+/// statement line, or one that moves money itself. A bank or credit card has one balance per
+/// currency; every other balance is split by partner.
 const OPEN_ITEMS: &str = "\
-WITH scope AS ( \
-    SELECT c.id AS company, c.currency_id AS home FROM res_company c WHERE c.id = $1 \
-), item AS ( \
-    SELECT l.id, l.account_id, l.partner_id, l.currency_id, a.account_type, m.move_type, \
-           l.balance, l.amount_currency \
-    FROM scope s \
-    JOIN account_move_line l ON l.company_id = s.company AND l.currency_id <> s.home \
+WITH item AS ( \
+    SELECT l.id, l.move_id, l.account_id, l.currency_id, a.account_type, m.move_type, \
+           m.origin_payment_id, l.balance, l.amount_currency, \
+           CASE WHEN a.account_type NOT IN ('asset_cash', 'liability_credit_card') \
+                THEN l.partner_id END AS partner_id \
+    FROM res_company c \
+    JOIN account_move_line l ON l.company_id = c.id AND l.currency_id <> c.currency_id \
     JOIN account_move m ON m.id = l.move_id AND m.state = 'posted' \
     JOIN account_account a ON a.id = l.account_id \
-    WHERE l.date <= $2 AND m.date <= $2 \
+    WHERE c.id = $1 AND l.date <= $2 AND m.date <= $2 \
       AND (a.account_type IN ('asset_receivable', 'liability_payable', 'asset_cash', \
                               'liability_credit_card') \
-           OR (a.revaluation_account_id IS NOT NULL AND a.internal_group IN ('asset', 'liability'))) \
+           OR (a.revaluation_account_id IS NOT NULL \
+               AND a.account_type IN ('asset_current', 'asset_non_current', \
+                                      'liability_current', 'liability_non_current'))) \
 ), matched AS ( \
     SELECT side.line, SUM(side.company) AS company, SUM(side.foreign_amount) AS foreign_amount \
-    FROM account_partial_reconcile p \
-    CROSS JOIN LATERAL (VALUES \
-        (p.debit_move_id, p.amount, p.debit_amount_currency), \
-        (p.credit_move_id, -p.amount, -p.credit_amount_currency) \
-    ) AS side(line, company, foreign_amount) \
-    WHERE p.company_id = $1 AND p.max_date <= $2 GROUP BY side.line \
+    FROM ( \
+        SELECT p.debit_move_id AS line, p.amount AS company, \
+               p.debit_amount_currency AS foreign_amount \
+        FROM item i JOIN account_partial_reconcile p ON p.debit_move_id = i.id \
+        WHERE p.max_date <= $2 \
+        UNION ALL \
+        SELECT p.credit_move_id, -p.amount, -p.credit_amount_currency \
+        FROM item i JOIN account_partial_reconcile p ON p.credit_move_id = i.id \
+        WHERE p.max_date <= $2 \
+    ) AS side GROUP BY side.line \
 ), open AS ( \
-    SELECT i.id, i.account_id, i.account_type, i.move_type, i.currency_id, \
-           CASE WHEN i.account_type IN ('asset_receivable', 'liability_payable') \
-                THEN i.partner_id END AS partner_id, \
-           i.balance - COALESCE(x.company, 0) AS booked, \
+    SELECT i.*, i.balance - COALESCE(x.company, 0) AS booked, \
            i.amount_currency - COALESCE(x.foreign_amount, 0) AS foreign_open \
     FROM item i LEFT JOIN matched x ON x.line = i.id \
 ), sorted AS ( \
     SELECT o.*, CASE WHEN o.move_type = 'entry' \
         AND ((o.account_type = 'asset_receivable' AND o.foreign_open < 0) \
              OR (o.account_type = 'liability_payable' AND o.foreign_open > 0)) \
+        AND (o.origin_payment_id IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM account_bank_statement_line b WHERE b.move_id = o.move_id) \
+             OR EXISTS (SELECT 1 FROM account_move_line t JOIN account_account k ON k.id = t.account_id \
+                        WHERE t.move_id = o.move_id \
+                          AND k.account_type IN ('asset_cash', 'liability_credit_card'))) \
         THEN o.id END AS payment \
     FROM open o \
     WHERE o.foreign_open <> 0 OR o.account_type NOT IN ('asset_receivable', 'liability_payable') \
 ) \
 SELECT account_id::int8, partner_id::int8, currency_id::int8, payment::int8, \
-       SUM(foreign_open), SUM(booked) \
+       SUM(foreign_open), SUM(booked), array_agg(id::int8) \
 FROM sorted GROUP BY 1, 2, 3, 4 HAVING SUM(foreign_open) <> 0 OR SUM(booked) <> 0 \
 ORDER BY 1, 3, 2 NULLS FIRST, 4 NULLS FIRST";
 
@@ -74,11 +86,29 @@ pub(super) struct Valued {
     pub closing: Decimal,
     /// Company currency per unit of the foreign one, for display.
     pub rate: Decimal,
-    /// The day of the rate that was used.
+    /// The day of the rate that was used, the older one when two rates were needed.
     pub rate_date: Option<Date>,
 }
 
-/// Every foreign balance of `company` at `date`.
+/// Refuses a caller whom a record rule keeps from some of the items: the run would show them, or
+/// leave them out of the books.
+async fn require_readable(tx: &mut Transaction, caller: &Env, items: &[i64]) -> Result<()> {
+    if caller.su() || items.is_empty() {
+        return Ok(());
+    }
+    let lines = caller
+        .records("account.move.line")?
+        .browse(items.iter().copied())?;
+    match lines.check_access(tx, Operation::Read).await {
+        Err(error) if error.kind() == ErrorKind::Access => Err(Error::access(
+            "You cannot read every open foreign item of this company, so you cannot revalue it.",
+        )),
+        other => other,
+    }
+}
+
+/// Every foreign balance of `company` at `date`. With `caller`, that user must be able to read
+/// all the items behind them.
 ///
 /// # Errors
 ///
@@ -86,11 +116,13 @@ pub(super) struct Valued {
 pub(super) async fn read(
     tx: &mut Transaction,
     env: &Env,
+    caller: Option<&Env>,
     company: i64,
     date: Date,
 ) -> Result<BTreeMap<Key, Valued>> {
     tx.flush().await?;
     let mut open = Vec::new();
+    let mut read = Vec::new();
     for row in &tx.query(OPEN_ITEMS, &[&company, &date]).await? {
         let key: Key = (
             row.try_get(0).map_err(db)?,
@@ -101,6 +133,10 @@ pub(super) async fn read(
         let foreign: Decimal = row.try_get(4).map_err(db)?;
         let booked: Decimal = row.try_get(5).map_err(db)?;
         open.push((key, foreign, booked));
+        read.extend(row.try_get::<_, Vec<i64>>(6).map_err(db)?);
+    }
+    if let Some(caller) = caller {
+        require_readable(tx, caller, &read).await?;
     }
     if open.is_empty() {
         return Ok(BTreeMap::new());
@@ -128,9 +164,14 @@ pub(super) async fn read(
     let mut valued = BTreeMap::new();
     for (key, foreign, booked) in open {
         let snapshot = book.snapshot(currency(key.2)?, home)?;
-        let rate_date = snapshot.rates().and_then(|(from, _)| from.rate_date());
+        // the reference currency has a rate of one and no day
+        let days = snapshot
+            .rates()
+            .map(|(from, to)| [from.rate_date(), to.rate_date()])
+            .unwrap_or_default();
+        let rate_date = days.into_iter().flatten().min();
         // the type's own settings can allow a later rate; a period end never takes one
-        if rate_date.is_some_and(|day| day > date) {
+        if days.into_iter().flatten().any(|day| day > date) {
             return Err(Error::user(format!(
                 "The first closing rate of {} is dated after {date}. Enter a closing rate on or \
                  before that day.",

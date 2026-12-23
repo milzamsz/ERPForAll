@@ -102,6 +102,28 @@ pub struct AccountCurrencyRevaluation {
         string = "Reversal Entry"
     )]
     pub reversal_move_id: Option<RecId>,
+    /// The entries that reversed a cancelled run, on the same dates.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        ondelete = "restrict",
+        readonly = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Cancelled Revaluation"
+    )]
+    pub cancel_move_id: Option<RecId>,
+    /// The entry that reversed the reversal of a cancelled run.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        ondelete = "restrict",
+        readonly = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Cancelled Reversal"
+    )]
+    pub cancel_reversal_move_id: Option<RecId>,
     /// The books or the closing rates changed after the balances were computed. A posted run is
     /// not corrected by itself: the accountant cancels it and posts a new one.
     #[field(
@@ -330,23 +352,28 @@ async fn stored(tx: &mut Transaction, run: i64) -> Result<BTreeMap<Key, (Valued,
     Ok(lines)
 }
 
-/// Whether the books now give other balances or closing values than `lines`. The day of the rate
-/// alone does not matter.
+/// Whether the books now give other balances, rates or closing values than `lines`.
 fn differs(lines: &BTreeMap<Key, (Valued, bool)>, now: &BTreeMap<Key, Valued>) -> bool {
     lines.len() != now.len()
         || lines.iter().any(|(key, (line, _))| {
             now.get(key).is_none_or(|value| {
-                (value.foreign, value.booked, value.closing)
-                    != (line.foreign, line.booked, line.closing)
+                (value.foreign, value.booked, value.closing, value.rate)
+                    != (line.foreign, line.booked, line.closing, line.rate)
             })
         })
 }
 
+/// What only the actions write.
+const OUTCOME: [&str; 5] = [
+    "state",
+    "move_id",
+    "reversal_move_id",
+    "cancel_move_id",
+    "cancel_reversal_move_id",
+];
+
 fn protect_outcome(vals: &RawVals) -> Result<()> {
-    if ["state", "move_id", "reversal_move_id"]
-        .iter()
-        .any(|name| vals.contains(name))
-    {
+    if OUTCOME.iter().any(|name| vals.contains(name)) {
         return Err(Error::validation(
             "The status and entries of a currency revaluation are maintained by its actions.",
         ));
@@ -395,9 +422,10 @@ impl AccountCurrencyRevaluation {
         for vals in &mut vals_list {
             protect_outcome(vals)?;
             // default_* context values must not supply a finished run either
+            for name in OUTCOME {
+                vals.insert(name.into(), Cell::Null);
+            }
             vals.insert("state".into(), Cell::Str("draft".into()));
-            vals.insert("move_id".into(), Cell::Null);
-            vals.insert("reversal_move_id".into(), Cell::Null);
         }
         sup.call(tx, this.as_records(), (vals_list,)).await
     }
@@ -478,7 +506,7 @@ impl AccountCurrencyRevaluation {
             let lines = stored(tx, id).await?;
             let active = states[index].as_deref() != Some("cancel") && !lines.is_empty();
             let outdated = active
-                && match items::read(tx, &env, company.get(), date).await {
+                && match items::read(tx, &env, None, company.get(), date).await {
                     Ok(now) => differs(&lines, &now),
                     // the rate the run used is gone
                     Err(error) if error.kind() == ErrorKind::UserError => true,
@@ -503,7 +531,7 @@ impl AccountCurrencyRevaluation {
             .filter(|(key, (_, included))| key.3.is_some() && *included)
             .map(|(key, _)| key)
             .collect();
-        let balances = items::read(tx, &env, header.company, header.date).await?;
+        let balances = items::read(tx, &env, Some(run.env()), header.company, header.date).await?;
         run.as_records()
             .with_env(env.clone())
             .related(tx, "line_ids")
@@ -555,7 +583,8 @@ impl AccountCurrencyRevaluation {
             .await?;
             let lines = stored(tx, header.id).await?;
             let reader = run.env().sudo(true);
-            let now = items::read(tx, &reader, header.company, header.date).await?;
+            let now =
+                items::read(tx, &reader, Some(run.env()), header.company, header.date).await?;
             if differs(&lines, &now) {
                 return Err(Error::user(
                     "The open items or closing rates are not those of the computed balances. \
@@ -599,7 +628,15 @@ impl AccountCurrencyRevaluation {
                 )
                 .await?;
             tx.flush().await?;
-            entry::cancel(tx, run.env(), header.id).await
+            let [entry, reversal] = entry::cancel(tx, run.env(), header.id).await?;
+            run.as_records()
+                .write_base(
+                    tx,
+                    RawVals::new()
+                        .set_cell("cancel_move_id", Cell::Id(entry))
+                        .set_cell("cancel_reversal_move_id", Cell::Id(reversal)),
+                )
+                .await
         })
         .await
     }
@@ -623,6 +660,18 @@ impl AccountCurrencyRevaluationLine {
         }
         this.as_records().check_access(tx, Operation::Write).await?;
         tx.flush().await?;
+        // Publish a new version of the run: a posting at the same time read the old choice, so
+        // one of the two fails and is retried.
+        tx.execute(
+            "WITH held AS (SELECT r.id FROM account_currency_revaluation r \
+                 WHERE r.id IN (SELECT run_id FROM account_currency_revaluation_line \
+                                WHERE id = ANY($1::int8[])) \
+                 ORDER BY r.id FOR UPDATE) \
+             UPDATE account_currency_revaluation r SET write_date = r.write_date \
+             FROM held WHERE r.id = held.id",
+            &[&this.as_records().ids()],
+        )
+        .await?;
         let rows = tx
             .query(
                 "SELECT 1 FROM account_currency_revaluation_line l \
