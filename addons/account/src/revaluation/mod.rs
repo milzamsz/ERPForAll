@@ -363,6 +363,29 @@ fn differs(lines: &BTreeMap<Key, (Valued, bool)>, now: &BTreeMap<Key, Valued>) -
         })
 }
 
+/// Removes the computed balances of `runs`; the caller holds them.
+async fn clear(tx: &mut Transaction, runs: &Records) -> Result<()> {
+    let env = strip_default_context(runs.env()).sudo(true);
+    tx.flush().await?;
+    let ids = tx
+        .query(
+            "SELECT id::int8 FROM account_currency_revaluation_line WHERE run_id = ANY($1::int8[])",
+            &[&runs.ids()],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0).map_err(db))
+        .collect::<Result<Vec<i64>>>()?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    env.records("account.currency.revaluation.line")?
+        .browse(ids)?
+        .unlink(tx)
+        .await?;
+    tx.invalidate_records(runs, None).await
+}
+
 /// What only the actions write.
 const OUTCOME: [&str; 5] = [
     "state",
@@ -439,7 +462,13 @@ impl AccountCurrencyRevaluation {
     ) -> Result<()> {
         protect_outcome(&vals)?;
         lock(tx, this.as_records(), Operation::Write, "draft", NOT_DRAFT).await?;
-        sup.call(tx, this.as_records(), (vals,)).await
+        let moved = vals.contains("company_id") || vals.contains("date");
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        if moved {
+            // the balances are those of the earlier company and date
+            clear(tx, this.as_records()).await?;
+        }
+        Ok(())
     }
 
     #[method(override)]
@@ -532,12 +561,7 @@ impl AccountCurrencyRevaluation {
             .map(|(key, _)| key)
             .collect();
         let balances = items::read(tx, &env, Some(run.env()), header.company, header.date).await?;
-        run.as_records()
-            .with_env(env.clone())
-            .related(tx, "line_ids")
-            .await?
-            .unlink(tx)
-            .await?;
+        clear(tx, run.as_records()).await?;
         let values: Vec<RawVals> = balances
             .iter()
             .map(|(key, value)| {

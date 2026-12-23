@@ -447,6 +447,20 @@ async fn a_receivable_is_restated_and_the_next_period_carries_only_the_rest() {
         dec("1600000"),
         "the control account keeps the booked value"
     );
+    // ageing and partner statements read partner items of receivable and payable accounts
+    let touched: i64 = tx
+        .query(
+            "SELECT count(*)::int8 FROM account_currency_revaluation r \
+             JOIN account_move_line l ON l.move_id IN (r.move_id, r.reversal_move_id) \
+             JOIN account_account a ON a.id = l.account_id \
+             WHERE l.partner_id IS NOT NULL \
+                OR a.account_type IN ('asset_receivable', 'liability_payable')",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(touched, 0);
     let payment = item(&mut tx, &b, trade, ymd(2024, 1, 20), "-100", "16300").await;
     settle(&mut tx, &invoice, &payment).await;
     assert_eq!(
@@ -862,6 +876,56 @@ async fn a_locked_next_period_moves_the_reversal_and_blocks_the_periods_it_skips
     act(&mut tx, &january, "action_compute").await.unwrap();
     let refused = act(&mut tx, &january, "action_post").await.unwrap_err();
     assert!(refused.to_string().contains("count twice"), "{refused}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Money returned to a customer or by a vendor is a payment too, on the other side.
+#[tokio::test]
+async fn an_unmatched_refund_payment_is_left_out() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    for (control, usd) in [(b.receivable, "100"), (b.payable, "-100")] {
+        payment(
+            &mut tx,
+            &b,
+            (b.company, control),
+            ymd(2023, 12, 5),
+            usd,
+            "16000",
+        )
+        .await;
+    }
+    let run = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &run, "action_compute").await.unwrap();
+    let listed = lines(&mut tx, &run).await;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|line| !line.4 && line.5), "{listed:?}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Balances of one company or date are never shown for another.
+#[tokio::test]
+async fn a_moved_draft_drops_its_balances() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    let run = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &run, "action_compute").await.unwrap();
+    assert_eq!(lines(&mut tx, &run).await.len(), 1);
+    run.write(
+        &mut tx,
+        RawVals::new().set_cell("date", Cell::Date(ymd(2023, 11, 30))),
+    )
+    .await
+    .unwrap();
+    assert!(lines(&mut tx, &run).await.is_empty());
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

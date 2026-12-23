@@ -21,8 +21,8 @@ const CLOSING_RATE_TYPE: &str = "closing";
 /// non-current assets and liabilities only with a revaluation account of their own. Prepayments,
 /// fixed assets and equity are not monetary and never in scope.
 ///
-/// A payment against the normal side of its control account may be an advance, which is not a
-/// monetary item: it stays apart (`payment`). A payment is the entry of a payment or a bank
+/// A payment that is open on a receivable or payable account, in or out, may be an advance or the
+/// return of one, which is not a monetary item: it stays apart (`payment`). A payment is the entry of a payment or a bank
 /// statement line, or one that moves money itself. A bank or credit card has one balance per
 /// currency; every other balance is split by partner.
 const OPEN_ITEMS: &str = "\
@@ -59,8 +59,7 @@ WITH item AS ( \
     FROM item i LEFT JOIN matched x ON x.line = i.id \
 ), sorted AS ( \
     SELECT o.*, CASE WHEN o.move_type = 'entry' \
-        AND ((o.account_type = 'asset_receivable' AND o.foreign_open < 0) \
-             OR (o.account_type = 'liability_payable' AND o.foreign_open > 0)) \
+        AND o.account_type IN ('asset_receivable', 'liability_payable') \
         AND (o.origin_payment_id IS NOT NULL \
              OR EXISTS (SELECT 1 FROM account_bank_statement_line b WHERE b.move_id = o.move_id) \
              OR EXISTS (SELECT 1 FROM account_move_line t JOIN account_account k ON k.id = t.account_id \
