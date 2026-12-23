@@ -348,19 +348,6 @@ fn a_vendor_advance_that_does_not_fit_is_refused() {
         assert_eq!(balance(tx, p.prepaid).await, Decimal::ZERO);
         order.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
 
-        // stocked goods wait for their own rules
-        tx.execute(
-            "UPDATE product_template SET is_storable = true WHERE id = ( \
-                 SELECT product_tmpl_id FROM product_product WHERE id = $1)",
-            &[&t.f.desk],
-        )
-        .await
-        .unwrap();
-        tx.invalidate_model("product.template", None).await.unwrap();
-        let stocked = bought(tx, t, &p, false, &["100"], t.f.desk).await;
-        let refused = advance(tx, t, &stocked, "30", None).await.unwrap_err();
-        assert!(refused.to_string().contains("stocked"), "{refused}");
-
         // a line on the account that names no down payment, and the wrong kind of account
         let other = bought(tx, t, &p, false, &["100"], t.f.service).await;
         let manual = bill(tx, t, &other).await.unwrap();

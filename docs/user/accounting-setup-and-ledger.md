@@ -92,7 +92,7 @@ The next bill of the order deducts the down payment at the value it was booked a
 
 * The order total, its budget commitment and its billing status do not change.
 * A taxed down payment in a foreign currency needs a tax with an account of its own. A tax included in the price cannot be used.
-* Orders with stocked products cannot have a down payment yet.
+* For stocked products the goods come in at the rate of the order. After the final bill, an accounting manager reviews the price difference on the inventory clearing. It brings the rate of the down payment to the stock, and to the cost of the units already sold. With standard cost, or when all units went back to the vendor, the difference goes to the purchase price variance account. Check **goods received not invoiced** at the period end: a difference that waits for this review does not stop the closing.
 * An order with an open down payment cannot be cancelled or lowered below it. Credit the down payment bill first.
 
 <a id="currency-revaluation"></a>
