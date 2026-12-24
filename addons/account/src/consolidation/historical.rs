@@ -357,7 +357,7 @@ pub(super) async fn refuse_closing(
                        AND a.account_type IN ('equity', 'equity_unaffected') \
                        AND l.date BETWEEN $4 AND $5 \
                      GROUP BY l.move_id, l.date \
-                     HAVING SUM(l.balance) = (SELECT SUM(o.balance) FROM result o \
+                     HAVING SUM(l.balance) <> 0 AND SUM(l.balance) = (SELECT SUM(o.balance) FROM result o \
                          WHERE o.date >= $2 AND o.date < l.date)) \
                  AND EXISTS (SELECT 1 FROM result WHERE date BETWEEN $2 AND $3::date - 1 \
                              GROUP BY account_id HAVING SUM(balance) <> 0) \
