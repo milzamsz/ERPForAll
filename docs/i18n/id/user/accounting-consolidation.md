@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "eac0da9289b50e39a962a4f28b12cf84921bed6ff2bc425596fcf90fe3000d36"
+source_hash: "d28419ad418762ce28b0cf4e5a5e55c198d25e6b4e56e453efcea651476c7713"
 models: []
 rpc: []
 spec_ids: []
@@ -56,10 +56,30 @@ Bila organisasi Anda menjalankan perusahaan induk beserta satu atau beberapa ana
 ### Kurs historis dan nilai tetap
 
 * Masukkan kurs berjenis **Historical** pada atau sebelum tanggal setiap entri modal, dan kurs **Average** di dalam setiap tahun sebelumnya yang memiliki laba atau rugi. Kurs yang lebih baru tidak pernah dipakai.
-* Jika grup mengizinkan **Fallback to Spot Rate**, kurs historis yang tidak ada diganti kurs spot hari itu, dan **Rate Warnings** pada run menyebutkannya. Kurs rata-rata tahun sebelumnya yang tidak ada menghentikan run.
-* Untuk ekuitas dari sebelum akuisisi atau sebelum kurs pertama yang diketahui, tambahkan baris pada tab **Fixed Group Amounts** di grup: perusahaan, akun, hari terakhir yang dicakup, dan nilainya dalam mata uang grup. Kredit seperti modal saham bernilai negatif. Kosongkan akun untuk laba tahun-tahun sebelumnya.
-* **Compare with Earlier Method** pada run yang sudah dieksekusi mengulanginya dengan satu kurs historis untuk setiap saldo, lalu menampilkan ekuitas dan goodwill berdampingan. Salinannya tidak dapat dikunci.
+* Jika grup mengizinkan **Fallback to Spot Rate**, kurs historis yang tidak ada diganti kurs spot hari itu, dan **Warnings** pada run menyebutkannya. Kurs rata-rata tahun sebelumnya yang tidak ada menghentikan run.
+* Untuk ekuitas dari sebelum kurs pertama yang diketahui, tambahkan baris pada tab **Fixed Group Amounts** di grup: perusahaan, akun, hari terakhir yang dicakup, dan nilainya dalam mata uang grup. Kredit seperti modal saham bernilai negatif. Kosongkan akun untuk laba tahun-tahun sebelumnya.
+* **Compare with Earlier Method** pada run yang sudah dieksekusi mengulanginya dengan satu kurs historis untuk setiap saldo, lalu menampilkan ekuitas dan goodwill berdampingan. Salinannya tidak dapat dikunci dan tidak memakai tanggal akuisisi.
 * Memposting penyesuaian manual mengembalikan run ke draf. Eksekusi lagi sebelum menguncinya.
+
+<a id="acquisition-date"></a>
+### Perusahaan yang dibeli grup
+
+Perusahaan yang didirikan grup tidak memerlukan tanggal akuisisi: modal sahamnya dieliminasi terhadap investasi. Perusahaan yang dibeli dari pihak lain sudah memiliki cadangan dan laba. Keduanya bagian dari harga beli, bukan laba ditahan grup.
+
+1. Pada tab **Entities**, buka perusahaan tersebut dan isi **Acquisition Date** dengan hari pertamanya di dalam grup. Metodenya harus *Full Consolidation*.
+2. Posting investasi di perusahaan induk pada akun investasi, dengan perusahaan itu sebagai mitra dagang (trading partner). Setoran modal berikutnya juga dicatat di sana.
+3. Eksekusi run, lalu buka tab **Acquisitions**: investasi, ekuitas saat akuisisi, setoran modal berikutnya, dan goodwill.
+
+Contoh: induk membayar 1.000 untuk 80% perusahaan dengan modal saham 500 dan laba ditahan 400. Bagian grup atas ekuitas itu 720, sehingga goodwill 280.
+
+* Laba dari sebelum tanggal akuisisi pindah dari laba grup ke ekuitas saat akuisisi. Penjualan ke perusahaan itu sebelum tanggal tersebut dihitung sebagai penjualan ke pihak ketiga. Periode yang berakhir sebelum tanggal itu tidak memuat perusahaan tersebut.
+* Untuk perusahaan dengan mata uang lain, ekuitas saat akuisisi memakai kurs **Historical** pada tanggal akuisisi, juga untuk entri yang lebih lama. Goodwill disimpan dalam mata uang perusahaan itu dan memakai kurs penutupan setiap periode; perubahannya masuk ke **CTA**.
+* Jika pembukuan lama tidak ada di ERPForAll, masukkan ekuitasnya pada tab **Fixed Group Amounts**, satu baris untuk setiap akun ekuitas, dengan hari sebelum akuisisi sebagai hari terakhir yang dicakup.
+* Run pertama yang **dikunci** menetapkan goodwill. Perubahan investasi sesudahnya yang bukan setoran modal masuk ke laba ditahan, disertai peringatan pada run.
+* Harga di bawah bagian grup atas aset neto tetap menjadi cadangan, disertai peringatan. Akuntan memutuskan apakah itu penghasilan.
+* Pembelian **Under Common Control** (entitas sepengendali) tidak menghasilkan goodwill. Run menolaknya sampai akun untuk selisihnya diputuskan.
+* Penyesuaian nilai wajar, pembelian bertahap, penurunan nilai, dan penjualan perusahaan tidak dihitung. Masukkan sebagai penyesuaian manual. Jika sebelumnya Anda mengoreksi cadangan perusahaan yang dibeli dengan penyesuaian manual, hapus penyesuaian itu saat mengisi tanggalnya.
+* **Compare without Acquisition Dates** mengulangi run yang sudah dieksekusi seolah-olah grup mendirikan semua perusahaan, lalu menampilkan ekuitas, goodwill, dan laba berdampingan. Gunakan untuk memutuskan apakah angka yang sudah terbit perlu dikoreksi. Run yang dikunci tidak pernah berubah.
 
 <a id="who-reads-consolidation"></a>
 ### Siapa yang dapat membaca konsolidasi

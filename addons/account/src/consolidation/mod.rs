@@ -3,6 +3,7 @@
 //! `account.consolidation.unit`, `account.consolidation.account`,
 //! `account.consolidation.account.map`) and Trading Partner intercompany tagging.
 
+pub mod acquisition;
 pub mod engine;
 pub mod historical;
 mod members;
@@ -699,6 +700,27 @@ pub struct AccountConsolidationUnit {
         string = "Investment in Subsidiary Account"
     )]
     pub investment_account_id: Option<RecId>,
+    /// The first day of a company the group bought; empty for one the group founded.
+    #[field(
+        date,
+        string = "Acquisition Date",
+        help = "For a company bought from others. Its equity from before this day is eliminated \
+                against the investment. Leave empty for a company the group founded."
+    )]
+    pub acquisition_date: Option<Date>,
+    /// Who sold the company.
+    #[field(
+        selection,
+        selection = [
+            ("purchase", "Purchase from Others"),
+            ("common_control", "Under Common Control"),
+        ],
+        default = "purchase",
+        string = "Acquisition Type",
+        help = "A purchase between companies with the same owner has no goodwill. A run refuses \
+                it until its treatment is decided."
+    )]
+    pub acquisition_kind: Option<Arc<str>>,
 }
 
 #[methods(AccountConsolidationUnit, addon = "account")]
@@ -709,7 +731,8 @@ impl AccountConsolidationUnit {
         "group_id",
         "company_id",
         "investment_account_id",
-        "consolidation_method"
+        "consolidation_method",
+        "acquisition_date"
     )]
     async fn _check_unit_integrity(
         this: &RecordSet<AccountConsolidationUnit>,
@@ -754,6 +777,19 @@ impl AccountConsolidationUnit {
         if !multi_parent.is_empty() {
             return Err(Error::validation(
                 "A Consolidation Group can have at most one Parent Entity.",
+            ));
+        }
+        let bad_date = tx
+            .query(
+                "SELECT 1 FROM account_consolidation_unit \
+                 WHERE id = ANY($1::int8[]) AND acquisition_date IS NOT NULL \
+                   AND (COALESCE(is_parent, false) OR consolidation_method <> 'full') LIMIT 1",
+                &[&ids],
+            )
+            .await?;
+        if !bad_date.is_empty() {
+            return Err(Error::validation(
+                "Only a subsidiary with full consolidation can have an acquisition date.",
             ));
         }
         let bad_inv = tx

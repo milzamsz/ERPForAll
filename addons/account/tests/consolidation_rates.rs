@@ -14,6 +14,8 @@ use erp_sdk::prelude::*;
 use erp_sdk::{BeginOptions, Command, Context, OperationIdentity, SUPERUSER_ID};
 use erp_testkit::Harness;
 
+#[path = "consolidation_rates/acquisitions.rs"]
+mod acquisitions;
 #[path = "support/external_ids.rs"]
 mod external_ids;
 #[path = "support/posting_groups.rs"]
@@ -71,8 +73,61 @@ async fn create(tx: &mut Transaction, company: Option<i64>, model: &str, vals: R
         .ids()[0]
 }
 
+/// Creates the accounts and the journal of `company`.
+async fn chart(
+    tx: &mut Transaction,
+    company: i64,
+    accounts: &mut BTreeMap<(i64, &'static str), i64>,
+    journals: &mut BTreeMap<i64, i64>,
+) {
+    for (code, kind) in [
+        ("1000", "asset_cash"),
+        ("1500", "asset_non_current"),
+        ("3000", "equity"),
+        ("3200", "equity_unaffected"),
+        ("4000", "income"),
+        ("5000", "expense"),
+    ] {
+        let id = create(
+            tx,
+            Some(company),
+            "account.account",
+            RawVals::new()
+                .set_cell("name", text(code))
+                .set_cell("code", text(code))
+                .set_cell("account_type", text(kind)),
+        )
+        .await;
+        accounts.insert((company, code), id);
+    }
+    let journal: i64 = tx
+        .query(
+            "INSERT INTO account_journal (name, code, active, type, company_id, sequence, \
+             refund_sequence, payment_sequence, sequence_reset, sequence_padding, color, \
+             show_on_dashboard) \
+             VALUES (jsonb_build_object('en_US', 'General'), 'GEN', true, 'general', $1, 10, \
+             false, false, 'month', 4, 0, true) RETURNING id::int8",
+            &[&company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    journals.insert(company, journal);
+}
+
 /// A dollar parent with one rupiah subsidiary of which it owns `share` percent.
 async fn group(tx: &mut Transaction, method: &str, share: &str, fallback: bool) -> Group {
+    group_with(tx, method, share, fallback, true).await
+}
+
+/// The same, with a subsidiary in dollars unless it is `foreign`.
+async fn group_with(
+    tx: &mut Transaction,
+    method: &str,
+    share: &str,
+    fallback: bool,
+    foreign: bool,
+) -> Group {
     posting_groups::seed(tx, false).await;
     tx.execute(
         "INSERT INTO res_groups_implied_rel (gid, hid) \
@@ -120,7 +175,8 @@ async fn group(tx: &mut Transaction, method: &str, share: &str, fallback: bool) 
         .unwrap();
     }
     let mut companies = Vec::new();
-    for (name, currency) in [("Parent", currencies[0]), ("Subsidiary", currencies[1])] {
+    let local = currencies[usize::from(foreign)];
+    for (name, currency) in [("Parent", currencies[0]), ("Subsidiary", local)] {
         companies.push(
             create(
                 tx,
@@ -137,37 +193,7 @@ async fn group(tx: &mut Transaction, method: &str, share: &str, fallback: bool) 
     let mut accounts = BTreeMap::new();
     let mut journals = BTreeMap::new();
     for company in [parent, sub] {
-        for (code, kind) in [
-            ("1000", "asset_cash"),
-            ("1500", "asset_non_current"),
-            ("3000", "equity"),
-            ("4000", "income"),
-        ] {
-            let id = create(
-                tx,
-                Some(company),
-                "account.account",
-                RawVals::new()
-                    .set_cell("name", text(code))
-                    .set_cell("code", text(code))
-                    .set_cell("account_type", text(kind)),
-            )
-            .await;
-            accounts.insert((company, code), id);
-        }
-        let journal: i64 = tx
-            .query(
-                "INSERT INTO account_journal (name, code, active, type, company_id, sequence, \
-                 refund_sequence, payment_sequence, sequence_reset, sequence_padding, color, \
-                 show_on_dashboard) \
-                 VALUES (jsonb_build_object('en_US', 'General'), 'GEN', true, 'general', $1, 10, \
-                 false, false, 'month', 4, 0, true) RETURNING id::int8",
-                &[&company],
-            )
-            .await
-            .unwrap()[0]
-            .get(0);
-        journals.insert(company, journal);
+        chart(tx, company, &mut accounts, &mut journals).await;
     }
     let unit = |company: i64, parent: bool, method: &str, share: &str| {
         RawVals::new()
@@ -239,17 +265,31 @@ async fn rate(tx: &mut Transaction, g: &Group, kind: &str, date: Date, value: &s
 async fn entry(
     tx: &mut Transaction,
     g: &Group,
-    (company, debit, credit): (i64, &'static str, &'static str),
+    accounts: (i64, &'static str, &'static str),
     date: Date,
     amount: &str,
 ) {
+    entry_with(tx, g, accounts, date, amount, None).await;
+}
+
+/// The same with another company of the group as the partner.
+async fn entry_with(
+    tx: &mut Transaction,
+    g: &Group,
+    (company, debit, credit): (i64, &'static str, &'static str),
+    date: Date,
+    amount: &str,
+    partner: Option<i64>,
+) {
     let line = |code: &'static str, amount: Decimal| {
-        Command::create(
-            RawVals::new()
-                .set_cell("account_id", Cell::Id(g.accounts[&(company, code)]))
-                .set_cell("name", text("Entry"))
-                .set_cell("balance", Cell::Decimal(amount)),
-        )
+        let vals = RawVals::new()
+            .set_cell("account_id", Cell::Id(g.accounts[&(company, code)]))
+            .set_cell("name", text("Entry"))
+            .set_cell("balance", Cell::Decimal(amount));
+        Command::create(match partner {
+            Some(partner) => vals.set_cell("trading_partner_company_id", Cell::Id(partner)),
+            None => vals,
+        })
     };
     let entry = tx
         .env()

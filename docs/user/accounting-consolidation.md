@@ -55,10 +55,30 @@ When your organization operates a holding company and one or more subsidiariesâ€
 ### Historical rates and fixed amounts
 
 * Enter a rate of the type **Historical** on or before the day of each capital entry, and an **Average** rate inside every earlier year with a result. A later rate is never used.
-* If the group allows **Fallback to Spot Rate**, a missing historical rate takes the spot rate of that day, and **Rate Warnings** on the run says so. A missing average rate of an earlier year stops the run.
-* For equity from before the acquisition or before the first known rate, add a line on the **Fixed Group Amounts** tab of the group: company, account, last day covered, and the amount in group currency. A credit such as share capital is negative. Leave the account empty for the results of earlier years.
-* **Compare with Earlier Method** on an executed run repeats it with one historical rate for each whole balance and shows equity and goodwill side by side. The copy cannot be locked.
+* If the group allows **Fallback to Spot Rate**, a missing historical rate takes the spot rate of that day, and **Warnings** on the run says so. A missing average rate of an earlier year stops the run.
+* For equity from before the first known rate, add a line on the **Fixed Group Amounts** tab of the group: company, account, last day covered, and the amount in group currency. A credit such as share capital is negative. Leave the account empty for the results of earlier years.
+* **Compare with Earlier Method** on an executed run repeats it with one historical rate for each whole balance and shows equity and goodwill side by side. The copy cannot be locked and does not use acquisition dates.
 * Posting a manual adjustment returns the run to draft. Execute it again before you lock it.
+
+<a id="acquisition-date"></a>
+### Companies the group bought
+
+A company the group founded needs no acquisition date: its share capital is eliminated against the investment. A company bought from others already had reserves and results. They are a part of the price and not of the group's retained earnings.
+
+1. On the **Entities** tab, open the company and set **Acquisition Date** to its first day in the group. It needs *Full Consolidation*.
+2. Post the investment in the parent on the investment account, with the company as trading partner. Later share capital belongs there too.
+3. Execute the run and open its **Acquisitions** tab: investment, equity at acquisition, later share capital and goodwill.
+
+Example: the parent pays 1,000 for 80% of a company with share capital of 500 and retained earnings of 400. The group's share of that equity is 720, so goodwill is 280.
+
+* The result from before the acquisition date moves from the profit of the group to equity at acquisition. A sale to the company before that day counts as a sale to a third party. A period that ends before the date leaves the company out.
+* For a company with another currency, equity at acquisition takes the **Historical** rate of the acquisition date, also for older entries. Goodwill is kept in the currency of the company and takes the closing rate of each period; the change goes to **CTA**.
+* If the older books are not in ERPForAll, enter the equity on the **Fixed Group Amounts** tab, one line for each equity account, with the day before the acquisition as the last day covered.
+* The first **locked** run fixes the goodwill. A later change of the investment that is not share capital goes to retained earnings, with a warning on the run.
+* A price below the share of the net assets stays a reserve, with a warning. An accountant decides whether it is income.
+* A purchase **Under Common Control** has no goodwill. A run refuses it until the accounts for the difference are decided.
+* Fair value adjustments, buying in steps, impairment and the sale of a company are not calculated. Enter them as manual adjustments. If you corrected the reserves of a bought company with a manual adjustment before, remove it when you set the date.
+* **Compare without Acquisition Dates** repeats an executed run as if the group had founded every company, and shows equity, goodwill and result side by side. Use it to decide whether published figures need a correction. Locked runs never change.
 
 <a id="who-reads-consolidation"></a>
 ### Who can read a consolidation
