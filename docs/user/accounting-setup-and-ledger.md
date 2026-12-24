@@ -79,6 +79,31 @@ Before the first run, open **Settings → Users & Companies → Companies → Ac
 
 A run marked **Out of Date** no longer agrees with the books, for example after a back-dated payment. Click **Cancel Revaluation** and post a new run. Other accounts, such as a foreign loan, take part when you set a **Revaluation Account** on the account itself.
 
+<a id="tax-exchange-rate"></a>
+## Taxes With Their Own Exchange Rate
+
+Some laws convert a tax at an official rate and not at the rate of the books. In Indonesia, VAT on an invoice in foreign currency takes the rate of the Minister of Finance on the day the tax invoice should have been made.
+
+Set it up once:
+
+1. Open **Accounting → More → Configuration → Taxes** and the tax. Set **Exchange Rate** to **Tax rate**. Leave the other taxes on **Rate of the document**.
+2. If the law taxes a part of the price at a higher rate, such as 12% on 11/12 of it, keep the amount at 11% and enter 12 as **Rate on Tax Invoice (%)**. The document then shows the reduced tax base.
+3. Check the **exchange gain** and **exchange loss** accounts of the company.
+
+Enter the official rate each week under **Settings → Reference Data → Currencies**: open the currency, add a rate with **Rate Type** *Tax*, its first day, and the amount as **Company Currency per Unit** (16,300 for one dollar). A tax rate is valid for 7 days. Fill **Valid Until** only when the decree names another last day.
+
+On an invoice or bill in foreign currency:
+
+* **Tax Date** gives the rate. Leave it empty for the invoice date. Change it when the tax invoice had to be made on another day.
+* The tab **Taxes in Company Currency** shows the rate, the converted price, the tax base and the tax.
+* The receivable or payable and the revenue or cost keep the rate of the books. The difference is an item **Tax exchange difference** on the exchange gain or loss account.
+* Without a valid rate, the draft says what is missing under **Tax Rate Missing**, and it cannot be posted. No other rate stands in for it.
+* On a vendor bill, enter the tax the vendor's tax invoice shows under **Tax on Tax Invoice**. Posting stops when it differs. Correct the tax date, or tick **Difference Confirmed**.
+* A credit note gives back the tax at the rate of its original document.
+* A tax date in a period that is locked for tax is refused.
+
+**Accounting → More → Accounting → Taxes by Tax Date** lists these taxes per month, also for documents in company currency. Use it to prepare the tax return. The **Tax Report** follows the accounting date.
+
 <a id="manual-journal-entries"></a>
 ## Posting and Reversing Manual Journal Entries
 

@@ -35,6 +35,23 @@ pub struct ResCurrencyRate {
     /// (`numeric`, no digits cap: `digits = 0`).
     #[field(float, digits = 0, required = true)]
     pub rate: Decimal,
+    /// The same rate the other way round: units of the company's reference currency for one unit of
+    /// this currency, as official rates are published.
+    #[field(
+        float,
+        digits = 0,
+        compute = "_compute_inverse_rate",
+        inverse = "_inverse_inverse_rate",
+        string = "Company Currency per Unit"
+    )]
+    pub inverse_rate: Decimal,
+    /// The last day the rate is valid; empty for the validity of its type.
+    #[field(
+        date,
+        string = "Valid Until",
+        help = "Only when the rate is valid for another time than its type says, such as an extended weekly rate."
+    )]
+    pub valid_until: Option<Date>,
     /// The currency the rate belongs to.
     #[field(
         many2one,
@@ -59,8 +76,106 @@ pub struct ResCurrencyRate {
     pub rate_type_id: Option<RecId>,
 }
 
+/// One over `rate`, with every digit an amount can hold.
+fn exact_inverse(rate: Decimal) -> Result<Decimal> {
+    if rate <= Decimal::ZERO {
+        return Err(Error::validation(
+            "The currency rate must be strictly positive.",
+        ));
+    }
+    Decimal::ONE
+        .checked_div(rate)
+        .ok_or_else(|| Error::validation("The currency rate is out of range."))
+}
+
+/// One over `rate` for display, without the noise of a rate that has no finite inverse.
+fn shown_inverse(rate: Decimal) -> Decimal {
+    if rate <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    Decimal::ONE
+        .checked_div(rate)
+        .map_or(Decimal::ZERO, |inverse| inverse.round_dp(10).normalize())
+}
+
 #[methods(ResCurrencyRate, addon = "base")]
 impl ResCurrencyRate {
+    #[compute(depends = ["rate"])]
+    fn _compute_inverse_rate(batch: &mut Batch<'_, ResCurrencyRate>) -> Result<()> {
+        for i in batch.indices() {
+            let rate = batch.get(i, ResCurrencyRate::RATE)?;
+            batch.set(i, ResCurrencyRate::INVERSE_RATE, shown_inverse(rate))?;
+        }
+        Ok(())
+    }
+
+    #[method]
+    async fn _inverse_inverse_rate(
+        this: &RecordSet<ResCurrencyRate>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        for record in this.iter() {
+            let inverse = record.get(tx, ResCurrencyRate::INVERSE_RATE).await?;
+            record
+                .set(tx, ResCurrencyRate::RATE, exact_inverse(inverse)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[onchange("inverse_rate")]
+    async fn _onchange_inverse_rate(
+        this: &RecordSet<ResCurrencyRate>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let inverse = this.get(tx, ResCurrencyRate::INVERSE_RATE).await?;
+        if inverse > Decimal::ZERO {
+            this.set(tx, ResCurrencyRate::RATE, exact_inverse(inverse)?)
+                .await?;
+        }
+        Ok(OnchangeResult::none())
+    }
+
+    /// `rate` is required, so a rate given the other way round is turned before the record exists.
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<ResCurrencyRate>,
+        tx: &mut Transaction,
+        mut vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        for vals in &mut vals_list {
+            if let Some(inverse) = vals.remove("inverse_rate")
+                && !vals.contains("rate")
+            {
+                let inverse = match inverse {
+                    Cell::Decimal(value) => value,
+                    Cell::Int(value) => Decimal::from(value),
+                    _ => Decimal::ZERO,
+                };
+                vals.insert("rate".into(), Cell::Decimal(exact_inverse(inverse)?));
+            }
+        }
+        sup.call(tx, this.as_records(), (vals_list,)).await
+    }
+
+    #[constrains("valid_until", "name")]
+    async fn _check_validity(
+        this: &RecordSet<ResCurrencyRate>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        for record in this.iter() {
+            let first = record.get(tx, ResCurrencyRate::NAME).await?;
+            let last = record.get(tx, ResCurrencyRate::VALID_UNTIL).await?;
+            if last.is_some() && last < first {
+                return Err(Error::validation(
+                    "A currency rate cannot end before its first day.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[constrains("company_id")]
     async fn _check_company_id(
         this: &RecordSet<ResCurrencyRate>,

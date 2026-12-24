@@ -1,0 +1,1297 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Taxes with an exchange rate of their own: a rupiah company that invoices in dollars books its
+//! VAT at the weekly tax rate, and everything else at the rate of its books.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+use erp_addon_account::invoice::sync_lines;
+use erp_addon_account::locking::{LockField, LockPatch, change_lock_dates};
+use erp_addon_account::reconcile::reconcile_lines;
+use erp_sdk::prelude::*;
+use erp_sdk::{BeginOptions, Command, OperationIdentity, SUPERUSER_ID};
+use erp_testkit::Harness;
+
+#[path = "support/external_ids.rs"]
+mod external_ids;
+#[path = "support/posting_groups.rs"]
+mod posting_groups;
+
+fn text(value: &str) -> Cell {
+    Cell::Str(value.into())
+}
+
+fn dec(value: &str) -> Decimal {
+    value.parse().unwrap()
+}
+
+/// A day of 2026.
+fn on(month: u32, day: u32) -> Date {
+    Date::from_ymd(2026, month, day).unwrap()
+}
+
+struct Books {
+    company: i64,
+    home: i64,
+    foreign: i64,
+    sale: i64,
+    purchase: i64,
+    general: i64,
+    bank: i64,
+    income: i64,
+    expense: i64,
+    receivable: i64,
+    vat_out: i64,
+    vat_in: i64,
+    gain: i64,
+    sale_vat: i64,
+    purchase_vat: i64,
+    exempt: i64,
+    partner: i64,
+}
+
+async fn harness() -> Harness {
+    Harness::builder([
+        &erp_addon_base::ADDON,
+        &erp_addon_web::ADDON,
+        &erp_addon_uom::ADDON,
+        &erp_addon_product::ADDON,
+        &erp_addon_analytic::ADDON,
+        &erp_addon_account::ADDON,
+        &external_ids::ADDON,
+    ])
+    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
+    .schema_sync_options(erp_testkit::SchemaSyncOptions::inline().lifecycle(true))
+    .build()
+    .await
+    .unwrap()
+}
+
+async fn begin(h: &Harness) -> Transaction {
+    h.orm()
+        .begin_opts(
+            BeginOptions::new(SUPERUSER_ID)
+                .operation_identity(OperationIdentity::generate().unwrap()),
+        )
+        .await
+        .unwrap()
+}
+
+async fn create(tx: &mut Transaction, company: i64, model: &str, vals: RawVals) -> i64 {
+    tx.env()
+        .with_company(company)
+        .unwrap()
+        .records(model)
+        .unwrap()
+        .create(tx, vec![vals])
+        .await
+        .unwrap()
+        .ids()[0]
+}
+
+async fn account(tx: &mut Transaction, company: i64, code: &str, kind: &str) -> i64 {
+    create(
+        tx,
+        company,
+        "account.account",
+        RawVals::new()
+            .set_cell("name", text(code))
+            .set_cell("code", text(code))
+            .set_cell("account_type", text(kind)),
+    )
+    .await
+}
+
+async fn journal(tx: &mut Transaction, company: i64, code: &str, kind: &str, default: i64) -> i64 {
+    tx.query(
+        "INSERT INTO account_journal (name, code, active, type, company_id, sequence, \
+         refund_sequence, payment_sequence, sequence_reset, sequence_padding, color, \
+         show_on_dashboard, default_account_id) \
+         VALUES (jsonb_build_object('en_US', $2::text), $2::text, true, $3::text, $1, 10, \
+         false, false, 'month', 4, 0, true, $4) RETURNING id::int8",
+        &[&company, &code, &kind, &default],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+/// A percent tax with `parts` of (factor, account) for invoices and credit notes.
+async fn tax(
+    tx: &mut Transaction,
+    company: i64,
+    (name, kind, amount): (&str, &str, &str),
+    own_rate: bool,
+    parts: &[(&str, i64)],
+) -> i64 {
+    let known = tx
+        .query("SELECT id::int8 FROM res_country ORDER BY id LIMIT 1", &[])
+        .await
+        .unwrap();
+    let country: i64 = match known.first() {
+        Some(row) => row.get(0),
+        None => {
+            create(
+                tx,
+                company,
+                "res.country",
+                RawVals::new()
+                    .set_cell("name", text("Testland"))
+                    .set_cell("code", text("TL")),
+            )
+            .await
+        }
+    };
+    let group: i64 = tx
+        .query(
+            "INSERT INTO account_tax_group (name, sequence, company_id) \
+             VALUES (jsonb_build_object('en_US', 'VAT'), 10, $1) RETURNING id::int8",
+            &[&company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let id: i64 = tx
+        .query(
+            "INSERT INTO account_tax (name, type_tax_use, amount_type, active, company_id, \
+             root_company_id, sequence, amount, include_base_amount, is_base_affected, \
+             tax_group_id, country_id, repartition_serial, analytic, exchange_rate) \
+             VALUES (jsonb_build_object('en_US', $2::text), $3::text, 'percent', true, $1, $1, 1, \
+             $4::text::numeric, false, true, $5, $6, 0, false, $7::text) RETURNING id::int8",
+            &[
+                &company,
+                &name,
+                &kind,
+                &amount,
+                &group,
+                &country,
+                &(if own_rate { "tax" } else { "document" }),
+            ],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    for document in ["invoice", "refund"] {
+        tx.query(
+            "INSERT INTO account_tax_repartition_line (factor_percent, repartition_type, \
+             document_type, tax_id, company_id, sequence, use_in_tax_closing) \
+             VALUES (100, 'base', $3::text, $1, $2, 1, false)",
+            &[&id, &company, &document],
+        )
+        .await
+        .unwrap();
+        for (index, (factor, account)) in parts.iter().enumerate() {
+            tx.query(
+                "INSERT INTO account_tax_repartition_line (factor_percent, repartition_type, \
+                 document_type, account_id, tax_id, company_id, sequence, use_in_tax_closing) \
+                 VALUES ($4::text::numeric, 'tax', $3::text, $5, $1, $2, $6, true)",
+                &[
+                    &id,
+                    &company,
+                    &document,
+                    factor,
+                    account,
+                    &(i32::try_from(index).unwrap() + 2),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+    }
+    id
+}
+
+/// Enters `idr` rupiah for one dollar from `date`, the way official rates are published.
+async fn rate(tx: &mut Transaction, b: &Books, kind: &str, date: Date, idr: &str) -> i64 {
+    let kind: i64 = tx
+        .query(
+            "SELECT id::int8 FROM res_currency_rate_type WHERE code = $1",
+            &[&kind],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    for (currency, inverse) in [(b.home, Decimal::ONE), (b.foreign, dec(idr))] {
+        let known = tx
+            .query(
+                "SELECT 1 FROM res_currency_rate WHERE currency_id = $1 AND rate_type_id = $2",
+                &[&currency, &kind],
+            )
+            .await
+            .unwrap();
+        // the rupiah is worth one rupiah at any time
+        if currency == b.home && !known.is_empty() {
+            continue;
+        }
+        let day = if currency == b.home { on(1, 1) } else { date };
+        let mut vals = RawVals::new()
+            .set_cell("name", Cell::Date(day))
+            .set_cell("currency_id", Cell::Id(currency))
+            .set_cell("company_id", Cell::Id(b.company))
+            .set_cell("rate_type_id", Cell::Id(kind))
+            .set_cell("inverse_rate", Cell::Decimal(inverse));
+        if currency == b.home {
+            vals = vals.set_cell("valid_until", Cell::Date(on(12, 31)));
+        }
+        create(tx, b.company, "res.currency.rate", vals).await;
+    }
+    tx.query(
+        "SELECT id::int8 FROM res_currency_rate \
+         WHERE currency_id = $1 AND rate_type_id = $2 AND name = $3",
+        &[&b.foreign, &kind, &date],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+/// Books in rupiah: spot 16,500 in July and 17,000 from August; tax rates of 16,300, 16,400 and
+/// 16,500 for the weeks from 1, 8 and 15 July, and 16,900 for the week from 1 August.
+async fn books(tx: &mut Transaction) -> Books {
+    posting_groups::seed(tx, false).await;
+    let home: i64 = tx
+        .query(
+            "INSERT INTO res_currency (name, symbol, rounding, active) \
+             VALUES ('IDR', 'Rp', 0.01, true) RETURNING id::int8",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let foreign = erp_testkit::fixtures::seed_currency_in(tx).await.unwrap();
+    tx.execute("UPDATE res_currency SET decimal_places = 2", &[])
+        .await
+        .unwrap();
+    for (code, fallback, validity) in [("spot", true, 0), ("closing", false, 0), ("tax", false, 7)]
+    {
+        tx.execute(
+            "INSERT INTO res_currency_rate_type \
+                 (code, name, date_rule, later_fallback, active, validity_days) \
+             SELECT $1::text, $1::text, 'on_or_before', $2, true, $3 \
+             WHERE NOT EXISTS (SELECT 1 FROM res_currency_rate_type WHERE code = $1::text)",
+            &[&code, &fallback, &validity],
+        )
+        .await
+        .unwrap();
+    }
+    let company = tx
+        .env()
+        .records("res.company")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Rupiah books"))
+                    .set_cell("currency_id", Cell::Id(home)),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let bank = account(tx, company, "1010", "asset_cash").await;
+    let income = account(tx, company, "4000", "income").await;
+    let expense = account(tx, company, "5000", "expense").await;
+    let gain = account(tx, company, "7100", "income_other").await;
+    let loss = account(tx, company, "7200", "expense").await;
+    let vat_out = account(tx, company, "2500", "liability_current").await;
+    let vat_in = account(tx, company, "1300", "asset_current").await;
+    let general = journal(tx, company, "GEN", "general", bank).await;
+    let partner = create(
+        tx,
+        company,
+        "res.partner",
+        RawVals::new().set_cell("name", text("Partner")),
+    )
+    .await;
+    let b = Books {
+        company,
+        home,
+        foreign,
+        sale: journal(tx, company, "INV", "sale", income).await,
+        purchase: journal(tx, company, "BILL", "purchase", expense).await,
+        general,
+        bank,
+        income,
+        expense,
+        receivable: account(tx, company, "1100", "asset_receivable").await,
+        vat_out,
+        vat_in,
+        gain,
+        sale_vat: tax(
+            tx,
+            company,
+            ("VAT", "sale", "11"),
+            true,
+            &[("100", vat_out)],
+        )
+        .await,
+        purchase_vat: tax(
+            tx,
+            company,
+            ("VAT in", "purchase", "11"),
+            true,
+            &[("100", vat_in)],
+        )
+        .await,
+        exempt: tax(
+            tx,
+            company,
+            ("Exempt", "sale", "0"),
+            true,
+            &[("100", vat_out)],
+        )
+        .await,
+        partner,
+    };
+    account(tx, company, "2100", "liability_payable").await;
+    tx.execute(
+        "UPDATE account_tax SET statutory_rate = 12 WHERE id = $1",
+        &[&b.sale_vat],
+    )
+    .await
+    .unwrap();
+    tx.env()
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new()
+                .set_cell("currency_exchange_journal_id", Cell::Id(general))
+                .set_cell("income_currency_exchange_account_id", Cell::Id(gain))
+                .set_cell("expense_currency_exchange_account_id", Cell::Id(loss)),
+        )
+        .await
+        .unwrap();
+    for (kind, date, idr) in [
+        ("spot", on(7, 1), "16500"),
+        ("spot", on(8, 1), "17000"),
+        ("tax", on(7, 1), "16300"),
+        ("tax", on(7, 8), "16400"),
+        ("tax", on(7, 15), "16500"),
+        ("tax", on(8, 1), "16900"),
+    ] {
+        rate(tx, &b, kind, date, idr).await;
+    }
+    b
+}
+
+fn env(tx: &Transaction, b: &Books) -> Env {
+    tx.env().with_company(b.company).unwrap()
+}
+
+fn line(name: &str, price: &str, taxes: &[i64]) -> Command {
+    let taxes = taxes
+        .iter()
+        .map(|id| RecId::from_real(*id).unwrap())
+        .collect();
+    Command::create(
+        RawVals::new()
+            .set_cell("name", text(name))
+            .set_cell("quantity", Cell::Decimal(Decimal::ONE))
+            .set_cell("price_unit", Cell::Decimal(dec(price)))
+            .set_commands("tax_ids", vec![Command::Set(taxes)]),
+    )
+}
+
+/// A draft in dollars, or in `currency`.
+async fn draft_in(
+    tx: &mut Transaction,
+    b: &Books,
+    kind: &str,
+    currency: i64,
+    date: Date,
+    lines: Vec<Command>,
+) -> Records {
+    let journal = if kind.starts_with("out") {
+        b.sale
+    } else {
+        b.purchase
+    };
+    let draft = env(tx, b)
+        .records("account.move")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("move_type", text(kind))
+                    .set_cell("journal_id", Cell::Id(journal))
+                    .set_cell("currency_id", Cell::Id(currency))
+                    .set_cell("partner_id", Cell::Id(b.partner))
+                    .set_cell("invoice_date", Cell::Date(date))
+                    .set_commands("invoice_line_ids", lines),
+            ],
+        )
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+    draft
+}
+
+async fn draft(
+    tx: &mut Transaction,
+    b: &Books,
+    kind: &str,
+    date: Date,
+    lines: Vec<Command>,
+) -> Records {
+    draft_in(tx, b, kind, b.foreign, date, lines).await
+}
+
+async fn post(tx: &mut Transaction, document: &Records) -> Result<()> {
+    let document = document.clone();
+    tx.savepoint(async |tx| document.call::<(), ()>(tx, "action_post", ()).await)
+        .await
+}
+
+/// (kind, amount in currency, balance) of every journal item, by kind and amount.
+async fn items(tx: &mut Transaction, document: &Records) -> Vec<(String, Decimal, Decimal)> {
+    tx.flush().await.unwrap();
+    tx.query(
+        "SELECT display_type::text, amount_currency, balance FROM account_move_line \
+         WHERE move_id = $1 ORDER BY 1, 2, 3",
+        &[&document.ids()[0]],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.get(0),
+            row.get::<_, Decimal>(1).normalize(),
+            row.get::<_, Decimal>(2).normalize(),
+        )
+    })
+    .collect()
+}
+
+fn listed<const N: usize>(rows: [(&str, &str, &str); N]) -> Vec<(String, Decimal, Decimal)> {
+    rows.into_iter()
+        .map(|(kind, amount, balance)| (kind.to_owned(), dec(amount), dec(balance)))
+        .collect()
+}
+
+/// (rate, converted price, tax base, tax) of every stored tax of `document`.
+async fn stored(tx: &mut Transaction, document: &Records) -> Vec<[Decimal; 4]> {
+    tx.query(
+        "SELECT rate, converted_price, tax_base, tax_amount FROM account_move_tax_amount \
+         WHERE move_id = $1 ORDER BY tax_id",
+        &[&document.ids()[0]],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| [0, 1, 2, 3].map(|index| row.get::<_, Decimal>(index).normalize()))
+    .collect()
+}
+
+async fn note(tx: &mut Transaction, document: &Records) -> String {
+    match document.cell(tx, "tax_rate_note").await.unwrap() {
+        Cell::Str(note) => note.to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn write(tx: &mut Transaction, document: &Records, field: &'static str, value: Cell) {
+    document
+        .write(tx, RawVals::new().set_cell(field, value))
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn vat_takes_the_tax_rate_and_the_receivable_keeps_the_rate_of_the_books() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[b.sale_vat])],
+    )
+    .await;
+    let wanted = listed([
+        ("payment_term", "1110", "18315000"),
+        ("product", "-1000", "-16500000"),
+        ("tax", "-110", "-1793000"),
+        ("tax_exchange", "0", "-22000"),
+    ]);
+    assert_eq!(items(&mut tx, &sale).await, wanted);
+    post(&mut tx, &sale).await.unwrap();
+    assert_eq!(items(&mut tx, &sale).await, wanted);
+    // 11/12 of the converted price is the base of a tax of 12%
+    assert_eq!(
+        stored(&mut tx, &sale).await,
+        [["16300", "16300000", "14941666.67", "1793000"].map(dec)]
+    );
+    let account: i64 = tx
+        .query(
+            "SELECT account_id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND display_type = 'tax_exchange'",
+            &[&sale.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(account, b.gain);
+    assert_eq!(
+        sale.cell(&mut tx, "tax_date").await.unwrap(),
+        Cell::Date(on(7, 3)),
+        "posting keeps the day that gave the rate"
+    );
+
+    let bill = draft(
+        &mut tx,
+        &b,
+        "in_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[b.purchase_vat])],
+    )
+    .await;
+    post(&mut tx, &bill).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &bill).await,
+        listed([
+            ("payment_term", "-1110", "-18315000"),
+            ("product", "1000", "16500000"),
+            ("tax", "110", "1793000"),
+            ("tax_exchange", "0", "22000"),
+        ])
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tax_at_the_rate_of_the_document_and_a_home_invoice_stay_as_they_are() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let plain = tax(
+        &mut tx,
+        b.company,
+        ("Plain", "sale", "10"),
+        false,
+        &[("100", b.vat_out)],
+    )
+    .await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[plain])],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &sale).await,
+        listed([
+            ("payment_term", "1100", "18150000"),
+            ("product", "-1000", "-16500000"),
+            ("tax", "-100", "-1650000"),
+        ])
+    );
+    assert!(stored(&mut tx, &sale).await.is_empty());
+
+    // both kinds on one line
+    let mixed = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[plain, b.sale_vat])],
+    )
+    .await;
+    assert_eq!(
+        items(&mut tx, &mixed).await,
+        listed([
+            ("payment_term", "1210", "19965000"),
+            ("product", "-1000", "-16500000"),
+            ("tax", "-110", "-1793000"),
+            ("tax", "-100", "-1650000"),
+            ("tax_exchange", "0", "-22000"),
+        ])
+    );
+
+    // an invoice in rupiah needs no rate and is on the list by tax date all the same
+    let home = draft_in(
+        &mut tx,
+        &b,
+        "out_invoice",
+        b.home,
+        on(3, 1),
+        vec![line("Service", "1200", &[b.sale_vat])],
+    )
+    .await;
+    post(&mut tx, &home).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &home).await,
+        listed([
+            ("payment_term", "1332", "1332"),
+            ("product", "-1200", "-1200"),
+            ("tax", "-132", "-132"),
+        ])
+    );
+    assert_eq!(
+        stored(&mut tx, &home).await,
+        [["1", "1200", "1100", "132"].map(dec)]
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A weekly rate is used up to its last day. After it the draft says what is missing, and nothing
+/// stands in for it when the document posts.
+#[tokio::test]
+async fn an_expired_or_missing_rate_stops_the_posting() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = || vec![line("Service", "1000", &[b.sale_vat])];
+    let last_day = draft(&mut tx, &b, "out_invoice", on(7, 21), lines()).await;
+    assert_eq!(
+        items(&mut tx, &last_day).await[2],
+        ("tax".to_owned(), dec("-110"), dec("-1815000"))
+    );
+    post(&mut tx, &last_day).await.unwrap();
+
+    let late = draft(&mut tx, &b, "out_invoice", on(7, 22), lines()).await;
+    let missing = note(&mut tx, &late).await;
+    assert!(
+        missing.contains("2026-07-21") && missing.contains("2026-07-22"),
+        "{missing}"
+    );
+    assert_eq!(items(&mut tx, &late).await.len(), 3);
+    let refused = post(&mut tx, &late).await.unwrap_err().to_string();
+    assert_eq!(refused, missing);
+    // the decree extends the rate
+    tx.execute(
+        "UPDATE res_currency_rate SET valid_until = $1 WHERE name = $2 AND currency_id = $3 \
+         AND rate_type_id = (SELECT id FROM res_currency_rate_type WHERE code = 'tax')",
+        &[&on(7, 31), &on(7, 15), &b.foreign],
+    )
+    .await
+    .unwrap();
+    post(&mut tx, &late).await.unwrap();
+    assert_eq!(note(&mut tx, &late).await, "");
+
+    let early = draft(&mut tx, &b, "out_invoice", on(6, 1), lines()).await;
+    let refused = post(&mut tx, &early).await.unwrap_err().to_string();
+    assert!(refused.contains("2026-06-01"), "{refused}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The tax date alone gives the rate. A draft follows it without a trace of the rate before.
+#[tokio::test]
+async fn a_draft_follows_its_tax_date() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[b.sale_vat])],
+    )
+    .await;
+    for (date, tax, difference) in [
+        (on(7, 8), "-1804000", Some("-11000")),
+        (on(7, 15), "-1815000", None),
+        (on(7, 7), "-1793000", Some("-22000")),
+    ] {
+        write(&mut tx, &sale, "tax_date", Cell::Date(date)).await;
+        let mut wanted = listed([
+            ("payment_term", "1110", "18315000"),
+            ("product", "-1000", "-16500000"),
+            ("tax", "-110", tax),
+        ]);
+        if let Some(difference) = difference {
+            wanted.extend(listed([("tax_exchange", "0", difference)]));
+        }
+        assert_eq!(items(&mut tx, &sale).await, wanted, "{date}");
+        let ids = |rows: Vec<erp_sdk::Row>| -> Vec<i64> { rows.iter().map(|r| r.get(0)).collect() };
+        let sql = "SELECT id::int8 FROM account_move_line WHERE move_id = $1 \
+                   UNION ALL SELECT id::int8 FROM account_move_tax_amount WHERE move_id = $1";
+        let before = ids(tx.query(sql, &[&sale.ids()[0]]).await.unwrap());
+        let env = env(&tx, &b);
+        sync_lines(&mut tx, &env, &sale.ids()).await.unwrap();
+        tx.flush().await.unwrap();
+        assert_eq!(items(&mut tx, &sale).await, wanted, "{date}, again");
+        let after = ids(tx.query(sql, &[&sale.ids()[0]]).await.unwrap());
+        assert_eq!(before, after, "nothing is written again");
+    }
+
+    // the tax goes back to the rate of the document
+    env(&tx, &b)
+        .records("account.tax")
+        .unwrap()
+        .browse([b.sale_vat])
+        .unwrap()
+        .write_base(
+            &mut tx,
+            RawVals::new().set_cell("exchange_rate", text("document")),
+        )
+        .await
+        .unwrap();
+    let env = env(&tx, &b);
+    sync_lines(&mut tx, &env, &sale.ids()).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &sale).await,
+        listed([
+            ("payment_term", "1110", "18315000"),
+            ("product", "-1000", "-16500000"),
+            ("tax", "-110", "-1815000"),
+        ])
+    );
+    assert!(stored(&mut tx, &sale).await.is_empty());
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The tax is calculated from the converted price, not from the rounded tax in dollars, and each
+/// tax has a base of its own.
+#[tokio::test]
+async fn the_tax_comes_from_the_converted_price() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000.04", &[b.sale_vat])],
+    )
+    .await;
+    assert_eq!(
+        items(&mut tx, &sale).await,
+        listed([
+            ("payment_term", "1110.04", "18315660"),
+            ("product", "-1000.04", "-16500660"),
+            ("tax", "-110", "-1793071.72"),
+            ("tax_exchange", "0", "-21928.28"),
+        ])
+    );
+
+    let two = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![
+            line("Taxed", "600", &[b.sale_vat]),
+            line("Exempt", "400", &[b.exempt]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        stored(&mut tx, &two).await,
+        [
+            ["16300", "9780000", "8965000", "1075800"].map(dec),
+            ["16300", "6520000", "6520000", "0"].map(dec),
+        ]
+    );
+
+    // a price with the tax in it
+    tx.execute(
+        "UPDATE account_tax SET price_include_override = 'tax_included' WHERE id = $1",
+        &[&b.purchase_vat],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let bill = draft(
+        &mut tx,
+        &b,
+        "in_invoice",
+        on(7, 3),
+        vec![line("Service", "1110", &[b.purchase_vat])],
+    )
+    .await;
+    assert_eq!(
+        items(&mut tx, &bill).await,
+        listed([
+            ("payment_term", "-1110", "-18315000"),
+            ("product", "1000", "16500000"),
+            ("tax", "110", "1793000"),
+            ("tax_exchange", "0", "22000"),
+        ])
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A tax the buyer owes itself is on both sides at one rate, so there is no difference.
+#[tokio::test]
+async fn a_self_assessed_tax_has_no_difference() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let own = tax(
+        &mut tx,
+        b.company,
+        ("Self", "purchase", "11"),
+        true,
+        &[("100", b.vat_in), ("-100", b.vat_out)],
+    )
+    .await;
+    let bill = draft(
+        &mut tx,
+        &b,
+        "in_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[own])],
+    )
+    .await;
+    post(&mut tx, &bill).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &bill).await,
+        listed([
+            ("payment_term", "-1000", "-16500000"),
+            ("product", "1000", "16500000"),
+            ("tax", "-110", "-1793000"),
+            ("tax", "110", "1793000"),
+        ])
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The difference is known before the instalments, so each of them keeps the rate of the books,
+/// and the payment realises only what the receivable lost or won.
+#[tokio::test]
+async fn instalments_and_payments_do_not_see_the_tax_rate() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let half = |days: i32| {
+        Command::create(
+            RawVals::new()
+                .set_cell("value", text("percent"))
+                .set_cell("value_amount", Cell::Decimal(dec("50")))
+                .set_cell("nb_days", Cell::Int(days)),
+        )
+    };
+    let term = create(
+        &mut tx,
+        b.company,
+        "account.payment.term",
+        RawVals::new()
+            .set_cell("name", text("Two halves"))
+            .set_commands("line_ids", vec![half(0), half(30)]),
+    )
+    .await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[b.sale_vat])],
+    )
+    .await;
+    write(&mut tx, &sale, "invoice_payment_term_id", Cell::Id(term)).await;
+    post(&mut tx, &sale).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &sale).await[..2],
+        listed([
+            ("payment_term", "555", "9157500"),
+            ("payment_term", "555", "9157500"),
+        ])
+    );
+
+    let side = |account: i64, amount: &str, balance: &str| {
+        Command::create(
+            RawVals::new()
+                .set_cell("account_id", Cell::Id(account))
+                .set_cell("name", text("Payment"))
+                .set_cell("partner_id", Cell::Id(b.partner))
+                .set_cell("currency_id", Cell::Id(b.foreign))
+                .set_cell("amount_currency", Cell::Decimal(dec(amount)))
+                .set_cell("balance", Cell::Decimal(dec(balance))),
+        )
+    };
+    let paid = create(
+        &mut tx,
+        b.company,
+        "account.move",
+        RawVals::new()
+            .set_cell("move_type", text("entry"))
+            .set_cell("journal_id", Cell::Id(b.general))
+            .set_cell("currency_id", Cell::Id(b.foreign))
+            .set_cell("date", Cell::Date(on(8, 3)))
+            .set_commands(
+                "line_ids",
+                vec![
+                    side(b.bank, "1110", "18537000"),
+                    side(b.receivable, "-1110", "-18537000"),
+                ],
+            ),
+    )
+    .await;
+    let paid = env(&tx, &b)
+        .records("account.move")
+        .unwrap()
+        .browse([paid])
+        .unwrap();
+    post(&mut tx, &paid).await.unwrap();
+    let open: Vec<i64> = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line WHERE account_id = $1 AND parent_state = 'posted'",
+            &[&b.receivable],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let open = env(&tx, &b)
+        .records("account.move.line")
+        .unwrap()
+        .browse(open)
+        .unwrap();
+    reconcile_lines(&mut tx, &open).await.unwrap();
+    // 1,110 dollars from 16,500 to 16,700, next to the 22,000 of the tax
+    for (account, wanted) in [
+        (b.gain, "-244000"),
+        (b.vat_out, "-1793000"),
+        (b.receivable, "0"),
+    ] {
+        let balance: Decimal = tx
+            .query(
+                "SELECT COALESCE(SUM(balance), 0) FROM account_move_line \
+                 WHERE account_id = $1 AND parent_state = 'posted'",
+                &[&account],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_eq!(balance, dec(wanted));
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+async fn credit(tx: &mut Transaction, b: &Books, document: &Records, date: Date) -> Records {
+    let wizard = create(
+        tx,
+        b.company,
+        "account.move.reversal",
+        RawVals::new()
+            .set_cell("move_id", Cell::Id(document.ids()[0]))
+            .set_cell("refund_method", text("refund"))
+            .set_cell("date", Cell::Date(date)),
+    )
+    .await;
+    let _: Value = env(tx, b)
+        .records("account.move.reversal")
+        .unwrap()
+        .browse([wizard])
+        .unwrap()
+        .call(tx, "reverse_moves", ())
+        .await
+        .unwrap();
+    let id: i64 = tx
+        .query(
+            "SELECT max(id)::int8 FROM account_move WHERE move_type = 'out_refund'",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    env(tx, b)
+        .records("account.move")
+        .unwrap()
+        .browse([id])
+        .unwrap()
+}
+
+/// A credit note gives back the tax at the rate of its original and the difference anew, at any
+/// rate of the books.
+#[tokio::test]
+async fn a_credit_note_gives_back_the_tax_of_its_original() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[b.sale_vat])],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    // no tax rate is valid on that day, and none is needed
+    let credit = credit(&mut tx, &b, &sale, on(8, 20)).await;
+    post(&mut tx, &credit).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &credit).await,
+        listed([
+            ("payment_term", "-1110", "-18870000"),
+            ("product", "1000", "17000000"),
+            ("tax", "110", "1793000"),
+            ("tax_exchange", "0", "77000"),
+        ])
+    );
+    assert_eq!(
+        stored(&mut tx, &credit).await,
+        [["16300", "-16300000", "-14941666.67", "-1793000"].map(dec)]
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Credit notes in parts leave nothing of the original tax, and one for an exempt line gives back
+/// no tax.
+#[tokio::test]
+async fn partial_credit_notes_give_back_the_exact_tax() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![
+            line("Taxed", "1000.04", &[b.sale_vat]),
+            line("Exempt", "400", &[b.exempt]),
+        ],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    let original = stored(&mut tx, &sale).await;
+    let mut left = original.clone();
+    for parts in [
+        [("Taxed", None), ("Exempt", Some("1"))],
+        [("Taxed", Some("0.3")), ("Exempt", None)],
+        [("Taxed", Some("0.7")), ("Exempt", None)],
+    ] {
+        let credit = credit(&mut tx, &b, &sale, on(8, 20)).await;
+        for (name, quantity) in parts {
+            let id: Vec<i64> = tx
+                .query(
+                    "SELECT id::int8 FROM account_move_line \
+                     WHERE move_id = $1 AND name = $2 AND display_type = 'product'",
+                    &[&credit.ids()[0], &name],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            if id.is_empty() {
+                continue; // the exempt line is credited already
+            }
+            let id = RecId::from_real(id[0]).unwrap();
+            let command = match quantity {
+                Some(quantity) => Command::update(
+                    id,
+                    RawVals::new().set_cell("quantity", Cell::Decimal(dec(quantity))),
+                ),
+                None => Command::delete(id),
+            };
+            credit
+                .write(
+                    &mut tx,
+                    RawVals::new().set_commands("invoice_line_ids", vec![command]),
+                )
+                .await
+                .unwrap();
+        }
+        post(&mut tx, &credit).await.unwrap();
+        let back = stored(&mut tx, &credit).await;
+        if parts[0].1.is_none() {
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0][3], Decimal::ZERO, "no tax for the exempt line");
+            left.remove(1);
+        } else {
+            for index in 1..4 {
+                left[0][index] += back[0][index];
+            }
+        }
+    }
+    assert_eq!(left[0][1], Decimal::ZERO, "the price");
+    assert_eq!(left[0][3], Decimal::ZERO, "the tax");
+    let balance: Decimal = tx
+        .query(
+            "SELECT COALESCE(SUM(balance), 0) FROM account_move_line \
+             WHERE account_id = $1 AND parent_state = 'posted'",
+            &[&b.vat_out],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(balance, Decimal::ZERO, "nothing stays on the tax account");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The return of a locked period is filed. A lock date that only moves the accounting date leaves
+/// the tax date alone.
+#[tokio::test]
+async fn a_tax_date_in_a_locked_tax_period_is_refused() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = || vec![line("Service", "1000", &[b.sale_vat])];
+    let before = draft(&mut tx, &b, "out_invoice", on(7, 3), lines()).await;
+    let after = draft(&mut tx, &b, "out_invoice", on(8, 3), lines()).await;
+    write(&mut tx, &after, "tax_date", Cell::Date(on(7, 3))).await;
+    change_lock_dates(
+        &mut tx,
+        b.company,
+        &LockPatch::default().set(LockField::Sale, Some(on(7, 31))),
+    )
+    .await
+    .unwrap();
+    post(&mut tx, &before).await.unwrap();
+    assert_eq!(
+        before.cell(&mut tx, "date").await.unwrap(),
+        Cell::Date(on(8, 31)),
+        "the accounting date moves"
+    );
+    assert_eq!(stored(&mut tx, &before).await[0][0], dec("16300"));
+    change_lock_dates(
+        &mut tx,
+        b.company,
+        &LockPatch::default().set(LockField::Tax, Some(on(7, 31))),
+    )
+    .await
+    .unwrap();
+    let refused = post(&mut tx, &after).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("2026-07-03") && refused.contains("2026-07-31"),
+        "{refused}"
+    );
+    write(&mut tx, &after, "tax_date", Cell::Date(on(8, 3))).await;
+    post(&mut tx, &after).await.unwrap();
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A vendor that made its tax invoice in another week shows another tax.
+#[tokio::test]
+async fn a_different_tax_on_the_vendors_tax_invoice_needs_a_confirmation() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = || vec![line("Service", "1000", &[b.purchase_vat])];
+    let bill = draft(&mut tx, &b, "in_invoice", on(7, 7), lines()).await;
+    write(
+        &mut tx,
+        &bill,
+        "tax_invoice_amount",
+        Cell::Decimal(dec("1804000")),
+    )
+    .await;
+    let refused = post(&mut tx, &bill).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("1804000") && refused.contains("1793000"),
+        "{refused}"
+    );
+    write(&mut tx, &bill, "tax_difference_confirmed", Cell::Bool(true)).await;
+    post(&mut tx, &bill).await.unwrap();
+
+    let same = draft(&mut tx, &b, "in_invoice", on(7, 7), lines()).await;
+    write(
+        &mut tx,
+        &same,
+        "tax_invoice_amount",
+        Cell::Decimal(dec("1793000")),
+    )
+    .await;
+    post(&mut tx, &same).await.unwrap();
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The tax is owed in rupiah: a period end does not restate it, also when its account is marked.
+#[tokio::test]
+async fn a_period_end_leaves_the_tax_alone() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[b.sale_vat])],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    rate(&mut tx, &b, "closing", on(7, 31), "16800").await;
+    let reval = account(&mut tx, b.company, "2590", "liability_current").await;
+    let gain = account(&mut tx, b.company, "7110", "income_other").await;
+    let loss = account(&mut tx, b.company, "7210", "expense").await;
+    let receivable = account(&mut tx, b.company, "1190", "asset_current").await;
+    let env = env(&tx, &b);
+    env.records("account.account")
+        .unwrap()
+        .browse([b.vat_out])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("revaluation_account_id", Cell::Id(reval)),
+        )
+        .await
+        .unwrap();
+    env.records("res.company")
+        .unwrap()
+        .browse([b.company])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("unrealised_exchange_gain_account_id", Cell::Id(gain))
+                .set_cell("unrealised_exchange_loss_account_id", Cell::Id(loss))
+                .set_cell("receivable_revaluation_account_id", Cell::Id(receivable))
+                .set_cell("payable_revaluation_account_id", Cell::Id(reval))
+                .set_cell("bank_revaluation_account_id", Cell::Id(receivable)),
+        )
+        .await
+        .unwrap();
+    let run = create(
+        &mut tx,
+        b.company,
+        "account.currency.revaluation",
+        RawVals::new()
+            .set_cell("company_id", Cell::Id(b.company))
+            .set_cell("date", Cell::Date(on(7, 31))),
+    )
+    .await;
+    let run = env
+        .records("account.currency.revaluation")
+        .unwrap()
+        .browse([run])
+        .unwrap();
+    run.call::<(), ()>(&mut tx, "action_compute", ())
+        .await
+        .unwrap();
+    let accounts: Vec<i64> = tx
+        .query(
+            "SELECT account_id::int8 FROM account_currency_revaluation_line WHERE run_id = $1",
+            &[&run.ids()[0]],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(accounts, [b.receivable]);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}

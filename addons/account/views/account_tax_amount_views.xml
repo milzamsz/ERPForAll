@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- The taxes with an exchange rate of their own, by tax date: what belongs on the tax return of a month. -->
+<erp>
+  <record id="view_move_tax_amount_list" model="ir.ui.view">
+    <field name="name">account.move.tax.amount.list</field>
+    <field name="model">account.move.tax.amount</field>
+    <field name="arch" type="xml">
+      <list string="Taxes by Tax Date" create="0" edit="0" delete="0">
+        <field name="tax_date"/>
+        <field name="move_id"/>
+        <field name="partner_id"/>
+        <field name="tax_id"/>
+        <field name="document_base"/>
+        <field name="document_tax"/>
+        <field name="currency_id"/>
+        <field name="rate"/>
+        <field name="converted_price"/>
+        <field name="tax_base"/>
+        <field name="tax_amount"/>
+        <field name="company_currency_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_move_tax_amount_form" model="ir.ui.view">
+    <field name="name">account.move.tax.amount.form</field>
+    <field name="model">account.move.tax.amount</field>
+    <field name="arch" type="xml">
+      <form string="Tax in Company Currency" create="0" edit="0">
+        <sheet>
+          <group>
+            <group>
+              <field name="move_id" readonly="1"/>
+              <field name="partner_id" readonly="1"/>
+              <field name="tax_id" readonly="1"/>
+              <field name="origin_move_id" readonly="1" invisible="not origin_move_id"/>
+              <field name="tax_date" readonly="1"/>
+              <field name="rate" readonly="1"/>
+              <field name="document_rate" readonly="1"/>
+            </group>
+            <group>
+              <field name="document_base" readonly="1"/>
+              <field name="document_tax" readonly="1"/>
+              <field name="currency_id" readonly="1"/>
+              <field name="converted_price" readonly="1"/>
+              <field name="tax_base" readonly="1"/>
+              <field name="tax_amount" readonly="1"/>
+              <field name="company_currency_id" readonly="1"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="view_move_tax_amount_search" model="ir.ui.view">
+    <field name="name">account.move.tax.amount.search</field>
+    <field name="model">account.move.tax.amount</field>
+    <field name="arch" type="xml">
+      <search string="Taxes by Tax Date">
+        <field name="move_id"/>
+        <field name="tax_id"/>
+        <field name="tax_date"/>
+        <group>
+          <filter name="groupby_tax" string="Tax" context="{'group_by': 'tax_id'}"/>
+          <filter name="groupby_tax_month" string="Tax Date" context="{'group_by': 'tax_date:month'}"/>
+        </group>
+      </search>
+    </field>
+  </record>
+  <record id="action_move_tax_amount" model="ir.actions.act_window">
+    <field name="name">Taxes by Tax Date</field>
+    <field name="res_model">account.move.tax.amount</field>
+    <field name="view_mode">list,form</field>
+    <field name="view_id" ref="view_move_tax_amount_list"/>
+    <field name="search_view_id" ref="view_move_tax_amount_search"/>
+    <field name="domain">[('move_id.state', '=', 'posted')]</field>
+    <field name="context">{'search_default_groupby_tax_month': 1, 'search_default_groupby_tax': 1}</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_readonly'))]"/>
+  </record>
+  <menuitem id="menu_move_tax_amount" name="Taxes by Tax Date" parent="menu_finance_entries" action="action_move_tax_amount" groups="account.group_account_readonly" sequence="61"/>
+  <record id="menu_move_tax_amount" model="ir.ui.menu"><field name="web_icon">lucide:coins</field></record>
+</erp>

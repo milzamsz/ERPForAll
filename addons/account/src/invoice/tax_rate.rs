@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Taxes with an exchange rate of their own (`account.tax.exchange_rate`), such as a VAT that the
+//! law converts at a ministerial rate. The invoice line sync books them at the rate of type `tax`
+//! that is valid on the tax date of the document. The other items keep the rate of the books, and
+//! so does the receivable or payable: the difference is an exchange result on the document.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook};
+use erp_sdk::ErrorKind;
+use erp_sdk::money::{FxSnapshot, Increment, RateDateRule};
+use erp_sdk::prelude::*;
+
+use crate::tax::compute::{self, AmountType, BaseLine, LineTaxes, TaxDef, TaxKind};
+
+/// The rate type of these taxes. No other type stands in for it.
+const TAX_RATE_TYPE: &str = "tax";
+/// The decimals a rate is stored and applied with.
+const RATE_DECIMALS: u32 = 16;
+
+/// `account.move.tax.amount`: what a tax of a document amounts to in company currency, at which
+/// rate. Written by the invoice line sync for the taxes with a rate of their own; credit notes
+/// are negative.
+#[model(
+    name = "account.move.tax.amount",
+    description = "Tax in Company Currency",
+    order = "tax_date desc, id desc",
+    company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
+    unique_indexes = [(
+        "_document_tax",
+        "(move_id, tax_id, COALESCE(origin_move_id, 0))",
+        "A tax has one amount per document."
+    )]
+)]
+pub struct AccountMoveTaxAmount {
+    /// The document.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        required = true,
+        ondelete = "cascade",
+        index = true,
+        string = "Document"
+    )]
+    pub move_id: Option<RecId>,
+    /// Its company.
+    #[field(
+        many2one,
+        comodel = "res.company",
+        required = true,
+        ondelete = "restrict",
+        string = "Company"
+    )]
+    pub company_id: Option<RecId>,
+    /// Its partner.
+    #[field(
+        many2one,
+        comodel = "res.partner",
+        related = "move_id.partner_id",
+        string = "Partner"
+    )]
+    pub partner_id: Option<RecId>,
+    /// The tax.
+    #[field(
+        many2one,
+        comodel = "account.tax",
+        required = true,
+        ondelete = "restrict",
+        index = true,
+        string = "Tax"
+    )]
+    pub tax_id: Option<RecId>,
+    /// The document this one credits, whose rate it uses.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        ondelete = "restrict",
+        index = "btree_not_null",
+        string = "Credited Document"
+    )]
+    pub origin_move_id: Option<RecId>,
+    /// The day that gave the rate.
+    #[field(date, required = true, index = true, string = "Tax Date")]
+    pub tax_date: Option<Date>,
+    /// Currency of the document.
+    #[field(
+        many2one,
+        comodel = "res.currency",
+        required = true,
+        ondelete = "restrict",
+        string = "Currency"
+    )]
+    pub currency_id: Option<RecId>,
+    /// Currency of the company.
+    #[field(
+        many2one,
+        comodel = "res.currency",
+        required = true,
+        ondelete = "restrict",
+        string = "Company Currency"
+    )]
+    pub company_currency_id: Option<RecId>,
+    /// Company currency per unit of the document currency, for the tax.
+    #[field(float, digits = 0, string = "Tax Rate")]
+    pub rate: Decimal,
+    /// The same for the other items of the document.
+    #[field(float, digits = 0, string = "Rate of the Books")]
+    pub document_rate: Decimal,
+    /// The price the tax is calculated on, in the document currency.
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        string = "Price in Document Currency"
+    )]
+    pub document_base: Decimal,
+    /// The tax in the document currency.
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        string = "Tax in Document Currency"
+    )]
+    pub document_tax: Decimal,
+    /// The price at the tax rate.
+    #[field(
+        monetary,
+        currency_field = "company_currency_id",
+        string = "Converted Price"
+    )]
+    pub converted_price: Decimal,
+    /// The base on the tax invoice: a part of the price when the law reduces it.
+    #[field(monetary, currency_field = "company_currency_id", string = "Tax Base")]
+    pub tax_base: Decimal,
+    /// The tax, as it is booked.
+    #[field(
+        monetary,
+        currency_field = "company_currency_id",
+        string = "Tax Amount"
+    )]
+    pub tax_amount: Decimal,
+}
+
+fn kept_by_sync() -> Error {
+    Error::access("The taxes in company currency follow the lines and the tax date of a document.")
+}
+
+#[methods(AccountMoveTaxAmount, addon = "account")]
+impl AccountMoveTaxAmount {
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountMoveTaxAmount>,
+        tx: &mut Transaction,
+        vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        if !this.env().su() {
+            return Err(kept_by_sync());
+        }
+        sup.call(tx, this.as_records(), (vals_list,)).await
+    }
+
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<AccountMoveTaxAmount>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        if !this.env().su() {
+            return Err(kept_by_sync());
+        }
+        sup.call(tx, this.as_records(), (vals,)).await
+    }
+
+    #[method(override)]
+    async fn unlink(
+        this: &RecordSet<AccountMoveTaxAmount>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        if !this.env().su() {
+            return Err(kept_by_sync());
+        }
+        sup.call(tx, this.as_records(), ()).await
+    }
+}
+
+fn db(error: impl std::fmt::Display) -> Error {
+    Error::db(format!(
+        "The tax rate of a document could not be read: {error}"
+    ))
+}
+
+fn range() -> Error {
+    Error::validation("A tax in company currency exceeds the range of amounts.")
+}
+
+fn plus(a: Decimal, b: Decimal) -> Result<Decimal> {
+    a.checked_add(b).ok_or_else(range)
+}
+
+fn round(value: Decimal, increment: &Increment) -> Result<Decimal> {
+    Ok(increment.quantize(value, CURRENCY_ROUNDING_MODE)?)
+}
+
+fn record(id: i64) -> Result<RecId> {
+    RecId::from_real(id).ok_or_else(|| Error::invariant(format!("record {id} is not stored")))
+}
+
+/// Company currency per unit of the document currency, with [`RATE_DECIMALS`] decimals.
+fn unit_rate(snapshot: &FxSnapshot) -> Result<Decimal> {
+    let increment = Increment::new(Decimal::new(1, RATE_DECIMALS))?;
+    Ok(snapshot
+        .convert_exact(Decimal::ONE)?
+        .quantize(&increment, CURRENCY_ROUNDING_MODE)?)
+}
+
+/// The taxes of `tax_ids` that have a rate of their own, with the rate the tax invoice names when
+/// the law reduces the base.
+pub(super) async fn own_rate_taxes(
+    tx: &mut Transaction,
+    env: &Env,
+    tax_ids: &BTreeSet<i64>,
+) -> Result<BTreeMap<i64, Option<Decimal>>> {
+    if tax_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let taxes = env
+        .records("account.tax")?
+        .browse(tax_ids.iter().copied())?;
+    let sources = taxes.cells(tx, "exchange_rate").await?;
+    let statutory = taxes.cells(tx, "statutory_rate").await?;
+    let mut own = BTreeMap::new();
+    for ((id, source), statutory) in taxes.ids().into_iter().zip(sources).zip(statutory) {
+        if matches!(source, Cell::Str(source) if source.as_ref() == "tax") {
+            let statutory = match statutory {
+                Cell::Decimal(rate) if rate > Decimal::ZERO => Some(rate),
+                _ => None,
+            };
+            own.insert(id, statutory);
+        }
+    }
+    Ok(own)
+}
+
+/// What the sync knows of a document.
+#[derive(Clone, Copy)]
+pub(super) struct Document {
+    pub id: i64,
+    pub company: i64,
+    pub currency: i64,
+    pub company_currency: i64,
+    pub accounting_date: Date,
+    pub tax_date: Date,
+    pub refund: bool,
+}
+
+/// A tax of the credited document, and what its posted credit notes gave back of it.
+#[derive(Clone, Copy)]
+struct Credited {
+    rate: Decimal,
+    document_rate: Decimal,
+    tax_date: Date,
+    document_tax: Decimal,
+    document_base: Decimal,
+    converted_price: Decimal,
+    tax_amount: Decimal,
+}
+
+/// The rate of a tax on one line.
+#[derive(Clone, Copy)]
+pub(super) struct Rate {
+    pub tax: Decimal,
+    /// The rate the other items of the line keep, when it is not the one of today's books.
+    pub kept: Option<Decimal>,
+    pub origin: Option<i64>,
+    date: Date,
+}
+
+/// The rates of one document.
+pub(super) struct Rates {
+    document: Document,
+    /// The credited document of a line, and its taxes with a rate of their own.
+    origins: BTreeMap<i64, i64>,
+    credited: BTreeMap<(i64, i64), Credited>,
+    /// The rate of the tax date, or why there is none.
+    tax: std::result::Result<Decimal, String>,
+    books: Option<FxSnapshot>,
+}
+
+impl Rates {
+    /// Reads the rates of `document`, whose product lines are `lines`.
+    pub(super) async fn load(
+        tx: &mut Transaction,
+        env: &Env,
+        document: Document,
+        lines: &[i64],
+    ) -> Result<Self> {
+        let mut origins = BTreeMap::new();
+        let mut credited = BTreeMap::new();
+        tx.flush().await?;
+        for row in &tx
+            .query(
+                "SELECT l.id::int8, o.move_id::int8, r.tax_id::int8, r.rate, r.document_rate, \
+                        r.tax_date, r.document_tax + COALESCE(c.document_tax, 0), \
+                        r.document_base + COALESCE(c.document_base, 0), \
+                        r.converted_price + COALESCE(c.converted_price, 0), \
+                        r.tax_amount + COALESCE(c.tax_amount, 0) \
+                 FROM account_move_line l \
+                 JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
+                 JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
+                     AND om.move_type <> 'entry' \
+                 LEFT JOIN account_move_tax_amount r ON r.move_id = o.move_id \
+                 LEFT JOIN LATERAL (SELECT SUM(c.document_tax) AS document_tax, \
+                         SUM(c.document_base) AS document_base, \
+                         SUM(c.converted_price) AS converted_price, SUM(c.tax_amount) AS tax_amount \
+                     FROM account_move_tax_amount c JOIN account_move cm ON cm.id = c.move_id \
+                     WHERE c.origin_move_id = o.move_id AND c.tax_id = r.tax_id \
+                       AND cm.state = 'posted') c ON true \
+                 WHERE l.id = ANY($1::int8[])",
+                &[&lines],
+            )
+            .await?
+        {
+            let origin: i64 = row.try_get(1).map_err(db)?;
+            origins.insert(row.try_get(0).map_err(db)?, origin);
+            if let Some(tax) = row.try_get::<_, Option<i64>>(2).map_err(db)? {
+                credited.insert(
+                    (origin, tax),
+                    Credited {
+                        rate: row.try_get(3).map_err(db)?,
+                        document_rate: row.try_get(4).map_err(db)?,
+                        tax_date: row.try_get(5).map_err(db)?,
+                        document_tax: row.try_get(6).map_err(db)?,
+                        document_base: row.try_get(7).map_err(db)?,
+                        converted_price: row.try_get(8).map_err(db)?,
+                        tax_amount: row.try_get(9).map_err(db)?,
+                    },
+                );
+            }
+        }
+        let mut rates = Self {
+            document,
+            origins,
+            credited,
+            tax: Ok(Decimal::ONE),
+            books: None,
+        };
+        if document.currency != document.company_currency {
+            if lines.iter().any(|line| !rates.origins.contains_key(line)) {
+                rates.tax = valid_rate(tx, env, document).await?;
+            }
+            let currencies = [
+                record(document.currency)?,
+                record(document.company_currency)?,
+            ];
+            rates.books = Some(
+                RateBook::load(
+                    env,
+                    tx,
+                    record(document.company)?,
+                    document.accounting_date,
+                    RateDateRule::OnOrBefore,
+                    &currencies,
+                )
+                .await?
+                .snapshot(currencies[0], currencies[1])?,
+            );
+        }
+        Ok(rates)
+    }
+
+    /// The rate of `tax` on `line`: the one of the credited document, else the one of the tax
+    /// date. `None` when the credited document booked the tax at the rate of its books. `kept`
+    /// says that the line keeps the company amount of the credited one.
+    ///
+    /// # Errors
+    ///
+    /// The reason in the inner result, when there is no valid rate.
+    pub(super) fn of(
+        &self,
+        line: i64,
+        tax: i64,
+        kept: bool,
+    ) -> Option<std::result::Result<Rate, String>> {
+        if let Some(origin) = self.origins.get(&line) {
+            let credited = self.credited.get(&(*origin, tax))?;
+            return Some(Ok(Rate {
+                tax: credited.rate,
+                kept: kept.then_some(credited.document_rate),
+                origin: Some(*origin),
+                date: credited.tax_date,
+            }));
+        }
+        Some(self.tax.clone().map(|rate| Rate {
+            tax: rate,
+            kept: None,
+            origin: None,
+            date: self.document.tax_date,
+        }))
+    }
+
+    /// `amount` of the document currency at the rate of the books.
+    fn booked(&self, amount: Decimal, kept: Option<Decimal>, to: &Increment) -> Result<Decimal> {
+        match (kept, &self.books) {
+            (Some(rate), _) => round(amount.checked_mul(rate).ok_or_else(range)?, to),
+            (None, Some(books)) => Ok(books
+                .convert_exact(amount)?
+                .quantize(to, CURRENCY_ROUNDING_MODE)?),
+            (None, None) => Ok(amount),
+        }
+    }
+
+    fn book_rate(&self, kept: Option<Decimal>) -> Result<Decimal> {
+        match (kept, &self.books) {
+            (Some(rate), _) => Ok(rate),
+            (None, Some(books)) => unit_rate(books),
+            (None, None) => Ok(Decimal::ONE),
+        }
+    }
+}
+
+/// The rate of type `tax` that is valid on the tax date, or why there is none.
+async fn valid_rate(
+    tx: &mut Transaction,
+    env: &Env,
+    document: Document,
+) -> Result<std::result::Result<Decimal, String>> {
+    let currencies = [
+        record(document.currency)?,
+        record(document.company_currency)?,
+    ];
+    let loaded = RateBook::load_typed(
+        env,
+        tx,
+        record(document.company)?,
+        document.tax_date,
+        TAX_RATE_TYPE,
+        &currencies,
+    )
+    .await
+    .and_then(|book| book.snapshot(currencies[0], currencies[1]));
+    let snapshot = match loaded {
+        Ok(snapshot) => snapshot,
+        Err(error) if matches!(error.kind(), ErrorKind::Missing | ErrorKind::UserError) => {
+            return Ok(Err(format!(
+                "There is no tax rate for {}. {error}",
+                document.tax_date
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    let used: Vec<i64> = snapshot
+        .rates()
+        .into_iter()
+        .flat_map(|(from, to)| [from.rate_id(), to.rate_id()])
+        .flatten()
+        .collect();
+    let expired = tx
+        .query(
+            "SELECT c.name::text, r.name, v.last FROM res_currency_rate r \
+             JOIN res_currency c ON c.id = r.currency_id \
+             JOIN res_currency_rate_type t ON t.id = r.rate_type_id \
+             CROSS JOIN LATERAL (SELECT COALESCE(r.valid_until, \
+                 CASE WHEN t.validity_days > 0 THEN r.name + (t.validity_days - 1) END) AS last) v \
+             WHERE r.id = ANY($1::int8[]) AND v.last < $2 ORDER BY v.last LIMIT 1",
+            &[&used, &document.tax_date],
+        )
+        .await?;
+    if let Some(row) = expired.first() {
+        let (currency, first, last): (String, Date, Date) = (
+            row.try_get(0).map_err(db)?,
+            row.try_get(1).map_err(db)?,
+            row.try_get(2).map_err(db)?,
+        );
+        return Ok(Err(format!(
+            "The tax rate of {currency} from {first} was valid until {last}. Enter the tax rate \
+             for {}.",
+            document.tax_date
+        )));
+    }
+    Ok(Ok(unit_rate(&snapshot)?))
+}
+
+/// The taxes of `line` in company currency, calculated from its price at `rate`. The amounts of
+/// the document currency are not converted: they are rounded already.
+pub(super) fn converted(
+    line: &BaseLine<'_>,
+    rate: Decimal,
+    increment: &Increment,
+) -> Result<LineTaxes> {
+    let price = compute::line_price(line)?
+        .checked_mul(rate)
+        .ok_or_else(range)?;
+    let per_unit = line.quantity.abs().checked_mul(rate).ok_or_else(range)?;
+    let taxes = line
+        .taxes
+        .iter()
+        .map(|tax| {
+            let mut tax: TaxDef = tax.clone();
+            if matches!(tax.kind, TaxKind::Simple(AmountType::Fixed)) {
+                tax.amount = tax.amount.checked_mul(per_unit).ok_or_else(range)?;
+            }
+            Ok(tax)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    compute::compute(&BaseLine {
+        price_unit: price,
+        quantity: Decimal::ONE,
+        discount: Decimal::ZERO,
+        taxes: &taxes,
+        increment,
+    })
+}
+
+/// A tax of one line. `K` says where it is booked.
+pub(super) struct Part<K> {
+    pub tax: i64,
+    pub rate: Rate,
+    pub document_base: Decimal,
+    pub document_tax: Decimal,
+    pub price: Decimal,
+    pub amount: Decimal,
+    pub place: K,
+}
+
+/// The stored amounts of one tax of a document.
+#[derive(Clone, PartialEq)]
+struct Stored {
+    tax_date: Date,
+    rate: Decimal,
+    document_rate: Decimal,
+    document_base: Decimal,
+    document_tax: Decimal,
+    converted_price: Decimal,
+    tax_base: Decimal,
+    tax_amount: Decimal,
+}
+
+/// Gives the last credit note of a tax what is left of it, so that nothing remains of the
+/// original amounts.
+pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>]) -> Result<()> {
+    let sign = if rates.document.refund {
+        -Decimal::ONE
+    } else {
+        Decimal::ONE
+    };
+    for ((origin, tax), left) in &rates.credited {
+        let own: Vec<usize> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.tax == *tax && part.rate.origin == Some(*origin))
+            .map(|(index, _)| index)
+            .collect();
+        let Some(last) = own.last().copied() else {
+            continue;
+        };
+        let sum = |value: fn(&Part<K>) -> Decimal| {
+            own.iter()
+                .filter_map(|index| parts.get(*index))
+                .try_fold(Decimal::ZERO, |sum, part| plus(sum, value(part)))
+        };
+        let (base, taxed) = (sum(|p| p.document_base)?, sum(|p| p.document_tax)?);
+        let (price, amount) = (sum(|p| p.price)?, sum(|p| p.amount)?);
+        let whole = left.document_tax == -sign * taxed;
+        let part = parts
+            .get_mut(last)
+            .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
+        if whole && !taxed.is_zero() {
+            part.amount = plus(part.amount, -sign * left.tax_amount - amount)?;
+        }
+        if whole && left.document_base == -sign * base {
+            part.price = plus(part.price, -sign * left.converted_price - price)?;
+        }
+    }
+    Ok(())
+}
+
+/// The amounts to store per tax and credited document.
+#[derive(Default)]
+pub(super) struct Amounts(BTreeMap<(i64, Option<i64>), Stored>);
+
+/// Adds up `parts` per tax. `statutory` holds the rate on the tax invoice of a tax with a reduced
+/// base, and `defs` the rate it is calculated with.
+pub(super) fn amounts<K>(
+    rates: &Rates,
+    parts: &[Part<K>],
+    statutory: &BTreeMap<i64, Option<Decimal>>,
+    defs: impl Fn(i64) -> Option<Decimal>,
+    increment: &Increment,
+) -> Result<Amounts> {
+    let sign = if rates.document.refund {
+        -Decimal::ONE
+    } else {
+        Decimal::ONE
+    };
+    let mut rows: BTreeMap<(i64, Option<i64>), Stored> = BTreeMap::new();
+    for part in parts {
+        let row = match rows.entry((part.tax, part.rate.origin)) {
+            std::collections::btree_map::Entry::Occupied(row) => row.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Stored {
+                tax_date: part.rate.date,
+                rate: part.rate.tax,
+                document_rate: rates.book_rate(part.rate.kept)?,
+                document_base: Decimal::ZERO,
+                document_tax: Decimal::ZERO,
+                converted_price: Decimal::ZERO,
+                tax_base: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+            }),
+        };
+        row.document_base = plus(row.document_base, sign * part.document_base)?;
+        row.document_tax = plus(row.document_tax, sign * part.document_tax)?;
+        row.converted_price = plus(row.converted_price, sign * part.price)?;
+        row.tax_amount = plus(row.tax_amount, sign * part.amount)?;
+    }
+    for ((tax, _), row) in &mut rows {
+        row.tax_base = match (statutory.get(tax).copied().flatten(), defs(*tax)) {
+            (Some(statutory), Some(effective)) => round(
+                row.converted_price
+                    .checked_mul(effective)
+                    .and_then(|value| value.checked_div(statutory))
+                    .ok_or_else(range)?,
+                increment,
+            )?,
+            _ => row.converted_price,
+        };
+    }
+    Ok(Amounts(rows))
+}
+
+/// What the tax items lack to the value of the books, as the balance of one more item. `places`
+/// holds, per tax item, its amount in the document currency by rate, and its company amount.
+/// `direction` is the sign of the product and tax items of the document.
+pub(super) fn difference<'a>(
+    rates: &Rates,
+    places: impl Iterator<Item = (&'a BTreeMap<Option<Decimal>, Decimal>, Decimal)>,
+    direction: Decimal,
+    increment: &Increment,
+) -> Result<Decimal> {
+    let mut lacking = Decimal::ZERO;
+    for (documents, amount) in places {
+        for (kept, document) in documents {
+            lacking = plus(lacking, rates.booked(*document, *kept, increment)?)?;
+        }
+        lacking = plus(lacking, -amount)?;
+    }
+    Ok(direction * lacking)
+}
+
+/// The exchange loss (`difference` positive) or gain account of `company` or its nearest parent
+/// that sets it.
+pub(super) async fn exchange_account(
+    tx: &mut Transaction,
+    company: i64,
+    difference: Decimal,
+) -> Result<std::result::Result<i64, String>> {
+    let (column, label) = if difference > Decimal::ZERO {
+        (
+            "expense_currency_exchange_account_id",
+            "exchange loss account",
+        )
+    } else {
+        (
+            "income_currency_exchange_account_id",
+            "exchange gain account",
+        )
+    };
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT a.{column}::int8 FROM res_company c JOIN res_company a \
+                     ON starts_with(c.parent_path, a.parent_path) \
+                 WHERE c.id = $1 AND a.{column} IS NOT NULL \
+                 ORDER BY length(a.parent_path) DESC LIMIT 1"
+            ),
+            &[&company],
+        )
+        .await?;
+    match rows.first() {
+        Some(row) => Ok(Ok(row.try_get(0).map_err(db)?)),
+        None => Ok(Err(format!(
+            "The tax rate and the rate of the books differ. Set the {label} of the company in the \
+             accounting settings."
+        ))),
+    }
+}
+
+/// Replaces the stored amounts of `document` when they changed.
+pub(super) async fn store(
+    tx: &mut Transaction,
+    env: &Env,
+    document: Document,
+    wanted: &Amounts,
+) -> Result<()> {
+    let mut stored = BTreeMap::new();
+    let mut ids = Vec::new();
+    for row in &tx
+        .query(
+            "SELECT id::int8, tax_id::int8, origin_move_id::int8, tax_date, rate, document_rate, \
+                    document_base, document_tax, converted_price, tax_base, tax_amount \
+             FROM account_move_tax_amount WHERE move_id = $1",
+            &[&document.id],
+        )
+        .await?
+    {
+        ids.push(row.try_get::<_, i64>(0).map_err(db)?);
+        stored.insert(
+            (row.try_get(1).map_err(db)?, row.try_get(2).map_err(db)?),
+            Stored {
+                tax_date: row.try_get(3).map_err(db)?,
+                rate: row.try_get(4).map_err(db)?,
+                document_rate: row.try_get(5).map_err(db)?,
+                document_base: row.try_get(6).map_err(db)?,
+                document_tax: row.try_get(7).map_err(db)?,
+                converted_price: row.try_get(8).map_err(db)?,
+                tax_base: row.try_get(9).map_err(db)?,
+                tax_amount: row.try_get(10).map_err(db)?,
+            },
+        );
+    }
+    if stored == wanted.0 {
+        return Ok(());
+    }
+    let model = crate::moves::post::strip_default_context(env)
+        .sudo(true)
+        .records("account.move.tax.amount")?;
+    if !ids.is_empty() {
+        model.browse(ids)?.unlink(tx).await?;
+    }
+    let rows: Vec<RawVals> = wanted
+        .0
+        .iter()
+        .map(|((tax, origin), row)| {
+            RawVals::new()
+                .set_cell("move_id", Cell::Id(document.id))
+                .set_cell("company_id", Cell::Id(document.company))
+                .set_cell("tax_id", Cell::Id(*tax))
+                .set_cell("origin_move_id", origin.map_or(Cell::Null, Cell::Id))
+                .set_cell("tax_date", Cell::Date(row.tax_date))
+                .set_cell("currency_id", Cell::Id(document.currency))
+                .set_cell("company_currency_id", Cell::Id(document.company_currency))
+                .set_cell("rate", Cell::Decimal(row.rate))
+                .set_cell("document_rate", Cell::Decimal(row.document_rate))
+                .set_cell("document_base", Cell::Decimal(row.document_base))
+                .set_cell("document_tax", Cell::Decimal(row.document_tax))
+                .set_cell("converted_price", Cell::Decimal(row.converted_price))
+                .set_cell("tax_base", Cell::Decimal(row.tax_base))
+                .set_cell("tax_amount", Cell::Decimal(row.tax_amount))
+        })
+        .collect();
+    if !rows.is_empty() {
+        model.create(tx, rows).await?;
+    }
+    tx.invalidate_records(
+        &env.records("account.move")?.browse([document.id])?,
+        Some(&["tax_amount_ids"]),
+    )
+    .await
+}
+
+/// Checks the documents among `moves` with such a tax before they post, and fixes their tax date.
+///
+/// # Errors
+///
+/// `UserError` without a valid rate, when the tax date is in a period that is locked for tax, or
+/// when the vendor's tax invoice shows another amount that nobody confirmed.
+pub(crate) async fn before_post(tx: &mut Transaction, env: &Env, moves: &[i64]) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT m.id::int8, m.company_id::int8, m.tax_rate_note, \
+                    COALESCE(m.tax_date, m.invoice_date, m.date), \
+                    COALESCE(m.tax_invoice_amount, 0), COALESCE(m.tax_difference_confirmed, false), \
+                    COALESCE((SELECT SUM(a.tax_amount) FROM account_move_tax_amount a \
+                              WHERE a.move_id = m.id), 0), m.tax_date IS NULL \
+             FROM account_move m WHERE m.id = ANY($1::int8[]) AND m.own_tax_rate \
+             ORDER BY m.id",
+            &[&moves],
+        )
+        .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut dates = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(note) = row.try_get::<_, Option<String>>(2).map_err(db)?
+            && !note.is_empty()
+        {
+            return Err(Error::user(note));
+        }
+        dates.push((
+            row.try_get::<_, i64>(1).map_err(db)?,
+            row.try_get::<_, Date>(3).map_err(db)?,
+        ));
+        let (entered, booked): (Decimal, Decimal) =
+            (row.try_get(4).map_err(db)?, row.try_get(6).map_err(db)?);
+        if !entered.is_zero()
+            && entered.abs() != booked.abs()
+            && !row.try_get::<_, bool>(5).map_err(db)?
+        {
+            return Err(Error::user(format!(
+                "The vendor's tax invoice shows a tax of {}, and the tax date gives {}. Correct \
+                 the tax date, or confirm the difference.",
+                entered.abs().normalize(),
+                booked.abs().normalize()
+            )));
+        }
+    }
+    crate::moves::post::refuse_locked_tax_dates(tx, env, &dates).await?;
+    let records = env.records("account.move")?;
+    for row in &rows {
+        if row.try_get(7).map_err(db)? {
+            records
+                .browse([row.try_get::<_, i64>(0).map_err(db)?])?
+                .write_base(
+                    tx,
+                    RawVals::new().set_cell("tax_date", Cell::Date(row.try_get(3).map_err(db)?)),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}

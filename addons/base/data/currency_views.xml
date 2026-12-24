@@ -6,12 +6,12 @@
   <record id="settings_currency_rates_list" model="ir.ui.view">
     <field name="name">res.currency.rate.settings.list</field>
     <field name="model">res.currency.rate</field>
-    <field name="arch" type="xml"><list><field name="name"/><field name="rate"/><field name="company_id"/></list></field>
+    <field name="arch" type="xml"><list><field name="name"/><field name="rate_type_id"/><field name="inverse_rate"/><field name="rate"/><field name="valid_until"/><field name="company_id"/></list></field>
   </record>
   <record id="settings_currency_rates_form" model="ir.ui.view">
     <field name="name">res.currency.rate.settings.form</field>
     <field name="model">res.currency.rate</field>
-    <field name="arch" type="xml"><form record_mode="record"><field name="name"/><field name="rate"/><field name="currency_id"/><field name="company_id"/></form></field>
+    <field name="arch" type="xml"><form record_mode="record"><field name="name"/><field name="rate_type_id"/><field name="inverse_rate"/><field name="rate"/><field name="valid_until"/><field name="currency_id"/><field name="company_id"/></form></field>
   </record>
   <record id="settings_currencies_list" model="ir.ui.view">
     <field name="name">res.currency.settings.list</field>

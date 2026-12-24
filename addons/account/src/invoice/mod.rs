@@ -17,6 +17,7 @@ mod onchange;
 pub mod post;
 mod settings;
 mod sync;
+pub mod tax_rate;
 
 pub(crate) use header::{clear_salesperson_on_type_change, fill_create_salesperson};
 pub(crate) use sync::{ancestor_path, company_with_parents, fallback_account as partner_account};
@@ -38,7 +39,7 @@ pub const INVOICE_TYPES: [&str; 6] = [
 ];
 
 /// Fields whose change on a draft invoice rebuilds its tax, receivable/payable and total values.
-const SYNC_FIELDS: [&str; 9] = [
+const SYNC_FIELDS: [&str; 10] = [
     "partner_id",
     "currency_id",
     "move_type",
@@ -47,6 +48,7 @@ const SYNC_FIELDS: [&str; 9] = [
     "invoice_date_due",
     "invoice_payment_term_id",
     "date",
+    "tax_date",
     "company_id",
 ];
 

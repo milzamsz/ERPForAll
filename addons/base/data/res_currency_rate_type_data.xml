@@ -39,6 +39,7 @@
   <record id="rate_type_tax" model="res.currency.rate.type">
     <field name="code">tax</field>
     <field name="name">Tax</field>
+    <field name="validity_days">7</field>
     <field name="date_rule">on_or_before</field>
     <field name="later_fallback" eval="False"/>
     <field name="sequence">60</field>

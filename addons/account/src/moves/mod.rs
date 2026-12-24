@@ -258,6 +258,54 @@ pub struct AccountMove {
     /// Invoice or bill date; a customer document confirmed without one takes today.
     #[field(date, copy = false, string = "Invoice/Bill Date")]
     pub invoice_date: Option<Date>,
+    /// The day that gives the exchange rate of the taxes with a rate of their own; the invoice
+    /// date when it is empty. Posting stores it.
+    #[field(
+        date,
+        copy = false,
+        string = "Tax Date",
+        help = "The day the tax invoice has to be made. It gives the tax rate. Leave empty for the invoice date."
+    )]
+    pub tax_date: Option<Date>,
+    /// Whether a tax of the document has an exchange rate of its own (`crate::invoice::tax_rate`).
+    #[field(
+        boolean,
+        default = false,
+        readonly = true,
+        copy = false,
+        string = "Own Tax Rate"
+    )]
+    pub own_tax_rate: bool,
+    /// Why the taxes have no rate of their own yet. The document cannot be posted with it.
+    #[field(text, readonly = true, copy = false, string = "Tax Rate Missing")]
+    pub tax_rate_note: Option<Arc<str>>,
+    /// The tax on the vendor's tax invoice, to compare with the calculated one.
+    #[field(
+        monetary,
+        currency_field = "company_currency_id",
+        copy = false,
+        string = "Tax on Tax Invoice",
+        help = "The tax the vendor's tax invoice shows, in company currency. Posting stops when it differs from the calculated tax and nobody confirmed the difference."
+    )]
+    pub tax_invoice_amount: Decimal,
+    /// An accountant accepted that the vendor's tax invoice shows another amount.
+    #[field(
+        boolean,
+        default = false,
+        copy = false,
+        string = "Difference Confirmed"
+    )]
+    pub tax_difference_confirmed: bool,
+    /// The taxes with a rate of their own, in company currency.
+    #[field(
+        one2many,
+        comodel = "account.move.tax.amount",
+        inverse_name = "move_id",
+        readonly = true,
+        copy = false,
+        string = "Taxes in Company Currency"
+    )]
+    pub tax_amount_ids: Vec<RecId>,
     /// Due date: the last instalment of the payment terms; without terms the one set by hand,
     /// else the invoice date.
     #[field(
@@ -719,12 +767,14 @@ impl AccountMove {
 /// base write): the totals, the amount due and the payment status. A caller value for one of them
 /// is refused on create and on write, drafts included: posting does not recompute them, so a
 /// draft written with a paid status or another total would keep it once posted.
-pub(crate) const SYNC_OWNED_FIELDS: [&str; 5] = [
+pub(crate) const SYNC_OWNED_FIELDS: [&str; 7] = [
     "amount_untaxed",
     "amount_tax",
     "amount_total",
     "amount_residual",
     "payment_state",
+    "own_tax_rate",
+    "tax_rate_note",
 ];
 
 /// Refuses a caller value for one of [`SYNC_OWNED_FIELDS`], naming the field.

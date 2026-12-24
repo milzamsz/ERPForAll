@@ -155,6 +155,11 @@
               <field name="invoice_date" string="Bill Date" readonly="state != 'draft'" invisible="move_type not in ('in_invoice', 'in_refund')"/>
               <field name="invoice_date" string="Receipt Date" readonly="state != 'draft'" invisible="move_type not in ('out_receipt', 'in_receipt')"/>
               <field name="date" string="Accounting Date" readonly="state != 'draft'" invisible="move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
+              <field name="own_tax_rate" invisible="1"/>
+              <field name="tax_date" readonly="state != 'draft'" invisible="not own_tax_rate"/>
+              <field name="tax_rate_note" readonly="1" invisible="not tax_rate_note"/>
+              <field name="tax_invoice_amount" readonly="state != 'draft'" invisible="not own_tax_rate or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
+              <field name="tax_difference_confirmed" readonly="state != 'draft'" invisible="not own_tax_rate or not tax_invoice_amount"/>
               <field name="invoice_date_due" readonly="state != 'draft'"/>
               <field name="invoice_payment_term_id" readonly="state != 'draft'"/>
               <field name="issued_installments" groups="account.group_account_manager" invisible="not issued_installments" readonly="1"/>
@@ -175,6 +180,9 @@
                   <field name="amount_residual"/>
                 </group>
               </group>
+            </page>
+            <page string="Taxes in Company Currency" name="tax_amounts" invisible="not own_tax_rate">
+              <field name="tax_amount_ids" readonly="1"/>
             </page>
             <page string="Journal Items" name="journal_items">
               <field name="line_ids" readonly="1" invisible="state != 'draft'"/>

@@ -132,6 +132,8 @@ access_account_consolidation_adjustment_line_readonly,account.consolidation.adju
 access_account_consolidation_adjustment_line_user,account.consolidation.adjustment.line.user,model_account_consolidation_adjustment_line,account.group_account_user,crud,
 access_account_consolidation_line_readonly,account.consolidation.line.readonly,model_account_consolidation_line,account.group_account_readonly,r,
 access_account_consolidation_line_user,account.consolidation.line.user,model_account_consolidation_line,account.group_account_user,r,
+access_account_move_tax_amount_readonly,account.move.tax.amount.readonly,model_account_move_tax_amount,account.group_account_readonly,r,
+access_account_move_tax_amount_move,Only the taxes of readable documents,model_account_move_tax_amount,,crud,"[('move_id', 'access', 'read')]"
 access_account_consolidation_acquisition_readonly,account.consolidation.acquisition.readonly,model_account_consolidation_acquisition,account.group_account_readonly,r,
 access_account_consolidation_acquisition_user,account.consolidation.acquisition.user,model_account_consolidation_acquisition,account.group_account_user,r,
 access_account_consolidation_group_companies,Only groups of which the user may use every company,model_account_consolidation_group,,crud,"[('unit_ids', 'not any', [('company_id', 'not in', user.company_ids.ids)])]"

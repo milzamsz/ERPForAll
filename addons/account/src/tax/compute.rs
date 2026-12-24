@@ -306,6 +306,19 @@ fn raw_amount(
     }
 }
 
+/// The price of `line` after its discount, rounded on the document currency, as the taxes see it.
+///
+/// # Errors
+///
+/// A validation error for an amount out of range.
+pub fn line_price(line: &BaseLine<'_>) -> Result<Decimal> {
+    let hundred = Decimal::ONE_HUNDRED;
+    let price = div(mul(line.price_unit, sub(hundred, line.discount)?)?, hundred)?;
+    Ok(line
+        .increment
+        .quantize(mul(line.quantity, price)?, CURRENCY_ROUNDING_MODE)?)
+}
+
 /// The taxes and totals of `line`.
 ///
 /// # Errors
@@ -317,7 +330,7 @@ pub fn compute(line: &BaseLine<'_>) -> Result<LineTaxes> {
     };
     let hundred = Decimal::ONE_HUNDRED;
     let price = div(mul(line.price_unit, sub(hundred, line.discount)?)?, hundred)?;
-    let raw_base = round(mul(line.quantity, price)?)?;
+    let raw_base = line_price(line)?;
     let flat = flatten(line.taxes)?;
     let batch_of = batches(&flat);
     let mut slots = vec![Slot::default(); flat.len()];
