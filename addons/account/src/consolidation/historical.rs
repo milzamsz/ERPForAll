@@ -257,6 +257,95 @@ pub(super) async fn read(
     })
 }
 
+/// The entries from `from` to `to` that only move an amount between the `equity` accounts, on the
+/// `capital` ones among them, such as retained earnings turned into share capital. Nobody paid for
+/// them.
+pub(super) async fn capitalised(
+    tx: &mut Transaction,
+    company: i64,
+    bought: &Bought,
+    (capital, equity): (&[i64], &[i64]),
+    (from, to): (Date, Date),
+) -> Result<BTreeMap<Holder, Vec<(Date, Decimal)>>> {
+    let mut found: BTreeMap<Holder, Vec<(Date, Decimal)>> = BTreeMap::new();
+    for row in &tx
+        .query(
+            &format!(
+                "SELECT l.account_id::int8, tp.company, l.date, SUM(l.balance) {SCOPE} \
+                   AND l.account_id = ANY($4::int8[]) AND l.date BETWEEN $6 AND $7 \
+                   AND l.move_id IN (SELECT e.move_id FROM account_move_line e \
+                       WHERE e.company_id = $1 AND e.account_id = ANY($5::int8[]) \
+                         AND e.date BETWEEN $6 AND $7 \
+                       GROUP BY 1 HAVING SUM(e.balance) = 0) \
+                 GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3"
+            ),
+            &[
+                &company,
+                &bought.companies,
+                &bought.days,
+                &capital,
+                &equity,
+                &from,
+                &to,
+            ],
+        )
+        .await?
+    {
+        found
+            .entry((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?))
+            .or_default()
+            .push((row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?));
+    }
+    Ok(found)
+}
+
+/// Refuses an entry of `company` from `day` to `to` that closes its result into equity, when
+/// the period from `from` also holds a result from before `day`: the entry takes back both and
+/// does not say how much of each.
+pub(super) async fn refuse_closing(
+    tx: &mut Transaction,
+    company: i64,
+    company_name: &str,
+    (from, day, to): (Date, Date, Date),
+) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT m.name::text, m.date FROM account_move m \
+             JOIN account_journal j ON j.id = m.journal_id \
+             CROSS JOIN LATERAL ( \
+                 SELECT bool_and(k.result OR a.account_type IN ('equity', 'equity_unaffected')) \
+                            AND bool_or(k.result) AND bool_or(NOT k.result) \
+                            AND bool_and(NOT k.result OR ( \
+                                SELECT COALESCE(SUM(o.balance), 0) = 0 OR COALESCE( \
+                                    SUM(o.balance) FILTER (WHERE o.date >= $2), 0) = 0 \
+                                FROM account_move_line o \
+                                WHERE o.company_id = m.company_id AND o.account_id = l.account_id \
+                                  AND o.parent_state = 'posted' AND o.date <= m.date)) \
+                        AS closes \
+                 FROM account_move_line l JOIN account_account a ON a.id = l.account_id \
+                 CROSS JOIN LATERAL (SELECT NOT COALESCE(a.include_initial_balance, true) \
+                     AND a.account_type <> 'equity_unaffected' AS result) k \
+                 WHERE l.move_id = m.id AND l.balance <> 0) c \
+             WHERE m.company_id = $1 AND m.state = 'posted' AND j.journal_group_id IS NULL \
+               AND m.move_type = 'entry' AND m.date BETWEEN $3 AND $4 AND c.closes \
+             ORDER BY m.date, m.id LIMIT 1",
+            &[&company, &from, &day, &to],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let name: Option<String> = row.try_get(0).map_err(db)?;
+    let date: Date = row.try_get(1).map_err(db)?;
+    Err(Error::user(format!(
+        "{company_name} was bought on {day} and closed its result of the year with the entry {} of \
+         {date}. The entry does not tell the result before the acquisition from the later one. \
+         Reverse it on the same day: a consolidation carries earlier results forward without a \
+         closing entry.",
+        name.unwrap_or_default()
+    )))
+}
+
 /// A balance the group carries at an amount of its own: the last day it covers, the balance in the
 /// group currency and what set it.
 #[derive(Debug, Clone, Copy, PartialEq)]

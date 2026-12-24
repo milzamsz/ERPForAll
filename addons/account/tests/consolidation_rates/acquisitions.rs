@@ -632,3 +632,198 @@ async fn an_undecided_or_incomplete_acquisition_is_refused() {
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
+
+/// Retained earnings turned into share capital are no price paid and leave the goodwill alone.
+#[tokio::test]
+async fn capitalised_reserves_do_not_change_the_goodwill() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let g = group_with(&mut tx, "full", "80", false, false).await;
+    example(&mut tx, &g, "1000").await;
+    entry(&mut tx, &g, (g.sub, "3200", "3000"), d(2024, 8, 1), "150").await;
+    buy(&mut tx, &g, day()).await;
+    let (_, whole) = executed(&mut tx, &g, 2024).await;
+    assert_eq!(
+        whole,
+        amounts([
+            ("asset_current", "2000"),
+            ("goodwill", "280"),
+            ("equity_capital", "-2000"),
+            ("equity_retained", "-80"),
+            ("equity_nci", "-200"),
+        ])
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A closing entry within the year of the acquisition takes back the result of both parts.
+#[tokio::test]
+async fn a_closing_entry_in_the_year_of_the_acquisition_is_refused() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let g = group_with(&mut tx, "full", "80", false, false).await;
+    let bought = d(2024, 7, 1);
+    entry(
+        &mut tx,
+        &g,
+        (g.parent, "1000", "3000"),
+        d(2023, 1, 2),
+        "2000",
+    )
+    .await;
+    entry(&mut tx, &g, (g.parent, "1500", "1000"), bought, "1000").await;
+    entry(&mut tx, &g, (g.sub, "1000", "3000"), d(2023, 1, 10), "500").await;
+    entry(&mut tx, &g, (g.sub, "1000", "4000"), d(2024, 3, 1), "100").await;
+    entry(&mut tx, &g, (g.sub, "1000", "4000"), d(2024, 9, 1), "60").await;
+    buy(&mut tx, &g, bought).await;
+    // the owner pays an expense: this closes nothing
+    entry(&mut tx, &g, (g.sub, "5000", "3200"), d(2024, 10, 1), "5").await;
+    let (run, whole) = executed(&mut tx, &g, 2024).await;
+    assert_eq!(whole["nci_profit"], dec("11"));
+    entry(&mut tx, &g, (g.sub, "4000", "3200"), d(2024, 12, 31), "160").await;
+    let refused = execute(&mut tx, &run).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("2024-12-31") && refused.contains("closed its result"),
+        "{refused}"
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A changed date does not lock a run that was executed with another one, and an adjustment for a
+/// company that is not in the group yet is refused.
+#[tokio::test]
+async fn a_changed_date_needs_a_new_execution() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let g = group_with(&mut tx, "full", "80", false, false).await;
+    example(&mut tx, &g, "1000").await;
+    let (plain, _) = executed(&mut tx, &g, 2024).await;
+    buy(&mut tx, &g, day()).await;
+    let (run, _) = executed(&mut tx, &g, 2024).await;
+    buy(&mut tx, &g, d(2024, 2, 1)).await;
+    for run in [&plain, &run] {
+        let refused = tx
+            .savepoint(async |tx| run.call::<(), ()>(tx, "action_lock_run", ()).await)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("changed since"), "{refused}");
+    }
+
+    let before = draft(&mut tx, &g, 2023).await;
+    let item: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_consolidation_account \
+             WHERE group_id = $1 AND code = '3200'",
+            &[&g.id],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let line = |amount: &str| {
+        Command::create(
+            RawVals::new()
+                .set_cell("consolidation_account_id", Cell::Id(item))
+                .set_cell("company_id", Cell::Id(g.sub))
+                .set_cell("amount", Cell::Decimal(dec(amount))),
+        )
+    };
+    let adjustment = everywhere(&tx, g.parent, g.sub)
+        .records("account.consolidation.adjustment")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Too early"))
+                    .set_cell("run_id", Cell::Id(before.ids()[0]))
+                    .set_cell("date", Cell::Date(d(2023, 12, 31)))
+                    .set_commands("line_ids", vec![line("1"), line("-1")]),
+            ],
+        )
+        .await
+        .unwrap();
+    adjustment
+        .call::<(), ()>(&mut tx, "action_post_adjustment", ())
+        .await
+        .unwrap();
+    let refused = execute(&mut tx, &before).await.unwrap_err().to_string();
+    assert!(refused.contains("Too early"), "{refused}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Only equity takes the rate of the acquisition date. Another item with historical rates keeps
+/// the rate of its entry, and an amount of the user stands for equity on one account only.
+#[tokio::test]
+async fn other_historical_items_keep_the_rate_of_their_entry() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let g = group(&mut tx, "full", "100", false).await;
+    for (kind, date, value) in [
+        ("historical", d(2023, 1, 1), "10000"),
+        ("historical", day(), "20000"),
+        ("closing", d(2024, 12, 31), "20000"),
+        ("monthly_average", d(2024, 12, 1), "20000"),
+    ] {
+        rate(&mut tx, &g, kind, date, value).await;
+    }
+    tx.execute(
+        "UPDATE account_consolidation_account SET rate_method = 'historical' \
+         WHERE group_id = $1 AND code = '1500'",
+        &[&g.id],
+    )
+    .await
+    .unwrap();
+    entry(
+        &mut tx,
+        &g,
+        (g.parent, "1000", "3000"),
+        d(2023, 1, 2),
+        "2000",
+    )
+    .await;
+    entry(&mut tx, &g, (g.parent, "1500", "1000"), day(), "1000").await;
+    entry(
+        &mut tx,
+        &g,
+        (g.sub, "1000", "3000"),
+        d(2023, 1, 10),
+        "10000000",
+    )
+    .await;
+    entry(
+        &mut tx,
+        &g,
+        (g.sub, "1000", "3200"),
+        d(2023, 1, 10),
+        "4000000",
+    )
+    .await;
+    entry(
+        &mut tx,
+        &g,
+        (g.sub, "1500", "1000"),
+        d(2023, 1, 10),
+        "2000000",
+    )
+    .await;
+    buy(&mut tx, &g, day()).await;
+    let (run, _) = executed(&mut tx, &g, 2024).await;
+    assert_eq!(
+        translated(&mut tx, &g, &run).await,
+        amounts([
+            ("asset_current", "600"),
+            ("asset_non_current", "200"),
+            ("equity_capital", "-500"),
+            ("equity_retained", "-200"),
+            ("equity_cta", "-100"),
+        ])
+    );
+    fixed(&mut tx, &g, "3200", d(2023, 12, 31), "-1").await;
+    let refused = execute(&mut tx, &run).await.unwrap_err().to_string();
+    assert!(refused.contains("Leave its account empty"), "{refused}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}

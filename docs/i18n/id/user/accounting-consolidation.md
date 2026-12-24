@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "d28419ad418762ce28b0cf4e5a5e55c198d25e6b4e56e453efcea651476c7713"
+source_hash: "083aed16cd84ae46e534bedd9f43baa71e12cbba16834c71db949ff1a9bc362d"
 models: []
 rpc: []
 spec_ids: []
@@ -74,10 +74,11 @@ Contoh: induk membayar 1.000 untuk 80% perusahaan dengan modal saham 500 dan lab
 
 * Laba dari sebelum tanggal akuisisi pindah dari laba grup ke ekuitas saat akuisisi. Penjualan ke perusahaan itu sebelum tanggal tersebut dihitung sebagai penjualan ke pihak ketiga. Periode yang berakhir sebelum tanggal itu tidak memuat perusahaan tersebut.
 * Untuk perusahaan dengan mata uang lain, ekuitas saat akuisisi memakai kurs **Historical** pada tanggal akuisisi, juga untuk entri yang lebih lama. Goodwill disimpan dalam mata uang perusahaan itu dan memakai kurs penutupan setiap periode; perubahannya masuk ke **CTA**.
-* Jika pembukuan lama tidak ada di ERPForAll, masukkan ekuitasnya pada tab **Fixed Group Amounts**, satu baris untuk setiap akun ekuitas, dengan hari sebelum akuisisi sebagai hari terakhir yang dicakup.
+* Jika pembukuan lama tidak ada di ERPForAll, masukkan ekuitasnya pada tab **Fixed Group Amounts**, satu baris untuk setiap akun ekuitas, dengan hari sebelum akuisisi sebagai hari terakhir yang dicakup. Entri pada akun laba tahun berjalan dihitung sebagai laba, jadi kosongkan akunnya untuk itu.
 * Run pertama yang **dikunci** menetapkan goodwill. Perubahan investasi sesudahnya yang bukan setoran modal masuk ke laba ditahan, disertai peringatan pada run.
 * Harga di bawah bagian grup atas aset neto tetap menjadi cadangan, disertai peringatan. Akuntan memutuskan apakah itu penghasilan.
 * Pembelian **Under Common Control** (entitas sepengendali) tidak menghasilkan goodwill. Run menolaknya sampai akun untuk selisihnya diputuskan.
+* Jangan memposting jurnal penutup akhir tahun pada tahun akuisisi: run menolaknya, karena jurnal itu mencampur laba sebelum dan sesudah tanggal akuisisi. ERPForAll membawa laba tahun lalu ke tahun berikutnya tanpa jurnal penutup.
 * Penyesuaian nilai wajar, pembelian bertahap, penurunan nilai, dan penjualan perusahaan tidak dihitung. Masukkan sebagai penyesuaian manual. Jika sebelumnya Anda mengoreksi cadangan perusahaan yang dibeli dengan penyesuaian manual, hapus penyesuaian itu saat mengisi tanggalnya.
 * **Compare without Acquisition Dates** mengulangi run yang sudah dieksekusi seolah-olah grup mendirikan semua perusahaan, lalu menampilkan ekuitas, goodwill, dan laba berdampingan. Gunakan untuk memutuskan apakah angka yang sudah terbit perlu dikoreksi. Run yang dikunci tidak pernah berubah.
 

@@ -164,19 +164,22 @@ pub(super) struct Equity {
     pub entered: Vec<Option<i64>>,
 }
 
-/// Values the entries of `read` up to `last` with `rates`, the rates of the acquisition date, or
-/// with the amounts the user entered. An entered amount of an account without entries up to that
-/// day stands for a part of its first later entry, such as an opening balance.
+/// Values the entries of `read` up to `last` on the accounts of `is_equity` with `rates`, the
+/// rates of the acquisition date, or with the amounts the user entered. An entered amount of an
+/// account without entries up to that day stands for a part of its first later entry, such as an
+/// opening balance.
 ///
 /// # Errors
 ///
-/// `UserError` when an entered amount belongs to several trading partners.
+/// `UserError` when an entered amount belongs to several trading partners, or is on an account
+/// whose entries up to that day are earlier results.
 pub(super) fn equity(
     scope: &Scope<'_>,
     read: &mut Dated,
     last: Date,
     rates: Option<&RateBook>,
     entered: &BTreeMap<(i64, Option<i64>), Fixed>,
+    is_equity: impl Fn(&Holder) -> bool,
 ) -> Result<Equity> {
     let value = |local: Decimal| -> Result<Fixed> {
         let amount = match rates {
@@ -207,7 +210,9 @@ pub(super) fn equity(
         entered: Vec::new(),
     };
     for (holder, entries) in &read.accounts {
-        if let Some(local) = covered(entries) {
+        if is_equity(holder)
+            && let Some(local) = covered(entries)
+        {
             out.accounts.insert(*holder, value(local)?);
         }
     }
@@ -216,7 +221,23 @@ pub(super) fn equity(
             continue;
         };
         let of_account = |holder: &Holder| holder.0 == account;
-        let mut holders: Vec<Holder> = out.accounts.keys().copied().filter(of_account).collect();
+        if read
+            .earlier
+            .iter()
+            .any(|(holder, entries)| of_account(holder) && covered(entries).is_some())
+        {
+            return Err(Error::user(format!(
+                "{}: a fixed group amount up to {last} is on an account of current-year earnings, \
+                 whose entries count as results. Leave its account empty.",
+                scope.company_name
+            )));
+        }
+        let mut holders: Vec<Holder> = read
+            .accounts
+            .iter()
+            .filter(|(holder, entries)| of_account(holder) && covered(entries).is_some())
+            .map(|(holder, _)| *holder)
+            .collect();
         let earlier = !holders.is_empty();
         if !earlier {
             holders = read.accounts.keys().copied().filter(of_account).collect();
@@ -265,46 +286,49 @@ fn round(value: Decimal, increment: &Increment) -> Result<Decimal> {
 /// Goodwill in the currency of the company and in the group currency at the acquisition.
 pub(super) type Goodwill = (Decimal, Decimal);
 
-/// The goodwill each company has in the locked runs of `group` with its present acquisition date.
+/// The goodwill the locked runs of `group` fixed, by company and acquisition date.
 pub(super) async fn locked_goodwill(
     tx: &mut Transaction,
     group: i64,
-) -> Result<BTreeMap<i64, Goodwill>> {
+) -> Result<BTreeMap<(i64, Date), Goodwill>> {
     tx.query(
-        "SELECT DISTINCT ON (a.company_id) a.company_id::int8, a.goodwill_basis, \
-                a.goodwill_acquired \
+        "SELECT DISTINCT ON (a.company_id, a.acquisition_date) a.company_id::int8, \
+                a.acquisition_date, a.goodwill_basis, a.goodwill_acquired \
          FROM account_consolidation_acquisition a \
          JOIN account_consolidation_run r ON r.id = a.run_id \
-         JOIN account_consolidation_unit u \
-           ON u.group_id = r.group_id AND u.company_id = a.company_id \
-          AND u.acquisition_date = a.acquisition_date \
          WHERE r.group_id = $1 AND r.state = 'locked' \
-         ORDER BY a.company_id, r.date_to, r.id",
+         ORDER BY a.company_id, a.acquisition_date, r.date_to, r.id",
         &[&group],
     )
     .await?
     .iter()
     .map(|row| {
         Ok((
-            row.try_get(0).map_err(db)?,
-            (row.try_get(1).map_err(db)?, row.try_get(2).map_err(db)?),
+            (row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?),
+            (row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?),
         ))
     })
     .collect()
 }
 
-/// Refuses to lock `run` when another locked run of its group fixed another goodwill since it was
-/// executed.
+/// Refuses to lock `run` when the acquisition dates of its group changed since it was executed,
+/// or another locked run fixed another goodwill.
 pub(super) async fn check_lock(tx: &mut Transaction, run: i64, group: i64) -> Result<()> {
-    let acquisitions = tx
+    let rows = tx
         .query(
-            "SELECT a.company_id::int8, a.goodwill_basis, a.goodwill_acquired, c.name::text \
-             FROM account_consolidation_acquisition a \
-             JOIN res_company c ON c.id = a.company_id WHERE a.run_id = $1 ORDER BY a.id",
-            &[&run],
+            "SELECT c.name::text, u.acquisition_date IS NOT DISTINCT FROM a.acquisition_date, \
+                    a.company_id::int8, a.acquisition_date, a.goodwill_basis, a.goodwill_acquired \
+             FROM (SELECT * FROM account_consolidation_acquisition WHERE run_id = $1) a \
+             FULL JOIN (SELECT n.company_id, n.acquisition_date \
+                 FROM account_consolidation_unit n JOIN account_consolidation_run r ON r.id = $1 \
+                 WHERE n.group_id = $2 AND n.acquisition_date <= r.date_to) u \
+               ON u.company_id = a.company_id \
+             JOIN res_company c ON c.id = COALESCE(a.company_id, u.company_id) \
+             ORDER BY c.id",
+            &[&run, &group],
         )
         .await?;
-    if acquisitions.is_empty() {
+    if rows.is_empty() {
         return Ok(());
     }
     // a new version of the group, so of two runs locked at the same time the later one fails
@@ -314,16 +338,20 @@ pub(super) async fn check_lock(tx: &mut Transaction, run: i64, group: i64) -> Re
     )
     .await?;
     let locked = locked_goodwill(tx, group).await?;
-    for row in &acquisitions {
-        let goodwill: Goodwill = (row.try_get(1).map_err(db)?, row.try_get(2).map_err(db)?);
-        if locked
-            .get(&row.try_get(0).map_err(db)?)
-            .is_some_and(|known| *known != goodwill)
-        {
+    for row in &rows {
+        let company: String = row.try_get(0).map_err(db)?;
+        if !row.try_get::<_, bool>(1).map_err(db)? {
             return Err(Error::user(format!(
-                "Another locked run fixed the goodwill of {} since this run was executed. Execute \
-                 it again before locking it.",
-                row.try_get::<_, String>(3).map_err(db)?
+                "The acquisition date of {company} changed since this run was executed. Execute \
+                 it again before locking it."
+            )));
+        }
+        let key: (i64, Date) = (row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?);
+        let goodwill: Goodwill = (row.try_get(4).map_err(db)?, row.try_get(5).map_err(db)?);
+        if locked.get(&key).is_some_and(|known| *known != goodwill) {
+            return Err(Error::user(format!(
+                "Another locked run fixed the goodwill of {company} since this run was executed. \
+                 Execute it again before locking it."
             )));
         }
     }

@@ -73,10 +73,11 @@ Example: the parent pays 1,000 for 80% of a company with share capital of 500 an
 
 * The result from before the acquisition date moves from the profit of the group to equity at acquisition. A sale to the company before that day counts as a sale to a third party. A period that ends before the date leaves the company out.
 * For a company with another currency, equity at acquisition takes the **Historical** rate of the acquisition date, also for older entries. Goodwill is kept in the currency of the company and takes the closing rate of each period; the change goes to **CTA**.
-* If the older books are not in ERPForAll, enter the equity on the **Fixed Group Amounts** tab, one line for each equity account, with the day before the acquisition as the last day covered.
+* If the older books are not in ERPForAll, enter the equity on the **Fixed Group Amounts** tab, one line for each equity account, with the day before the acquisition as the last day covered. Entries on the current-year earnings account count as results, so leave the account empty for them.
 * The first **locked** run fixes the goodwill. A later change of the investment that is not share capital goes to retained earnings, with a warning on the run.
 * A price below the share of the net assets stays a reserve, with a warning. An accountant decides whether it is income.
 * A purchase **Under Common Control** has no goodwill. A run refuses it until the accounts for the difference are decided.
+* Do not post a year-end closing entry in the year of the acquisition: a run refuses it, because the entry mixes the result before and after the date. ERPForAll carries earlier results forward without one.
 * Fair value adjustments, buying in steps, impairment and the sale of a company are not calculated. Enter them as manual adjustments. If you corrected the reserves of a bought company with a manual adjustment before, remove it when you set the date.
 * **Compare without Acquisition Dates** repeats an executed run as if the group had founded every company, and shows equity, goodwill and result side by side. Use it to decide whether published figures need a correction. Locked runs never change.
 
