@@ -247,6 +247,13 @@ pub(super) fn equity(
             [holder] => holder,
             _ => return Err(several_partners(scope.company_name, last)),
         };
+        if !is_equity(&holder) {
+            return Err(Error::user(format!(
+                "{} was bought by the group, so its fixed group amounts up to {last} are its \
+                 equity. One of them is on an account that is not equity.",
+                scope.company_name
+            )));
+        }
         if !earlier
             && let Some(rates) = rates
             && let Some(entries) = read.accounts.get_mut(&holder)

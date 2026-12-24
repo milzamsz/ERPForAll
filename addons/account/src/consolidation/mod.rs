@@ -725,6 +725,31 @@ pub struct AccountConsolidationUnit {
 
 #[methods(AccountConsolidationUnit, addon = "account")]
 impl AccountConsolidationUnit {
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<AccountConsolidationUnit>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        let acquired = vals.contains("acquisition_date") || vals.contains("acquisition_kind");
+        let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
+        if !acquired {
+            return Ok(());
+        }
+        // the results on record belong to the earlier dates: they are executed again before a lock
+        tx.flush().await?;
+        tx.execute(
+            "UPDATE account_consolidation_run SET state = 'draft' \
+             WHERE state = 'executed' AND group_id IN ( \
+                 SELECT group_id FROM account_consolidation_unit WHERE id = ANY($1::int8[]))",
+            &[&this.as_records().ids()],
+        )
+        .await?;
+        tx.invalidate_model("account.consolidation.run", Some(&["state"]))
+            .await
+    }
+
     #[constrains(
         "ownership_pct",
         "is_parent",

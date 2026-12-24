@@ -257,9 +257,9 @@ pub(super) async fn read(
     })
 }
 
-/// The entries from `from` to `to` that only move an amount between the `equity` accounts, on the
-/// `capital` ones among them, such as retained earnings turned into share capital. Nobody paid for
-/// them.
+/// The part of the entries from `from` to `to` on the `capital` accounts that came from the other
+/// `equity` accounts, such as retained earnings turned into share capital. Nobody paid for it. An
+/// entry that also takes in money or withholds a tax has only its smaller side as that part.
 pub(super) async fn capitalised(
     tx: &mut Transaction,
     company: i64,
@@ -271,13 +271,22 @@ pub(super) async fn capitalised(
     for row in &tx
         .query(
             &format!(
-                "SELECT l.account_id::int8, tp.company, l.date, SUM(l.balance) {SCOPE} \
-                   AND l.account_id = ANY($4::int8[]) AND l.date BETWEEN $6 AND $7 \
-                   AND l.move_id IN (SELECT e.move_id FROM account_move_line e \
-                       WHERE e.company_id = $1 AND e.account_id = ANY($5::int8[]) \
-                         AND e.date BETWEEN $6 AND $7 \
-                       GROUP BY 1 HAVING SUM(e.balance) = 0) \
-                 GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3"
+                "WITH moved AS ( \
+                     SELECT e.move_id, \
+                            SUM(e.balance) FILTER (WHERE e.account_id = ANY($4::int8[])) AS paid, \
+                            SUM(e.balance) FILTER (WHERE e.account_id <> ALL($4::int8[])) AS other \
+                     FROM account_move_line e \
+                     WHERE e.company_id = $1 AND e.account_id = ANY($5::int8[]) \
+                       AND e.date BETWEEN $6 AND $7 GROUP BY 1) \
+                 SELECT l.account_id::int8, tp.company, l.date, \
+                        SUM(l.balance * LEAST(1, abs(moved.other) / abs(moved.paid))) \
+                 {} AND l.account_id = ANY($4::int8[]) AND l.date BETWEEN $6 AND $7 \
+                 GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3",
+                SCOPE.replace(
+                    "WHERE l.company_id",
+                    "JOIN moved ON moved.move_id = l.move_id AND moved.paid * moved.other < 0 \
+                     WHERE l.company_id"
+                )
             ),
             &[
                 &company,
@@ -299,50 +308,65 @@ pub(super) async fn capitalised(
     Ok(found)
 }
 
-/// Refuses an entry of `company` from `day` to `to` that closes its result into equity, when
-/// the period from `from` also holds a result from before `day`: the entry takes back both and
-/// does not say how much of each.
+/// Refuses a closing of the result of `company` in the fiscal year it was bought in, when the run
+/// from `from` to `to` holds it: it takes back the result from before `day` too, and does not say
+/// how much. That is an entry that brings accounts of the result to zero against equity, or, in
+/// any number of entries, no result left at the end although there was one before `day`.
 pub(super) async fn refuse_closing(
     tx: &mut Transaction,
     company: i64,
     company_name: &str,
-    (from, day, to): (Date, Date, Date),
+    day: Date,
+    (from, to): (Date, Date),
 ) -> Result<()> {
+    let (first, last) = year_of(year_end(tx, company).await?, day)?;
+    let (from, to) = (from.max(day), to.min(last));
+    if day == first || from > to {
+        return Ok(());
+    }
     let rows = tx
         .query(
-            "SELECT m.name::text, m.date FROM account_move m \
-             JOIN account_journal j ON j.id = m.journal_id \
-             CROSS JOIN LATERAL ( \
-                 SELECT bool_and(k.result OR a.account_type IN ('equity', 'equity_unaffected')) \
-                            AND bool_or(k.result) AND bool_or(NOT k.result) \
-                            AND bool_and(NOT k.result OR ( \
-                                SELECT COALESCE(SUM(o.balance), 0) = 0 OR COALESCE( \
-                                    SUM(o.balance) FILTER (WHERE o.date >= $2), 0) = 0 \
-                                FROM account_move_line o \
-                                WHERE o.company_id = m.company_id AND o.account_id = l.account_id \
-                                  AND o.parent_state = 'posted' AND o.date <= m.date)) \
-                        AS closes \
-                 FROM account_move_line l JOIN account_account a ON a.id = l.account_id \
-                 CROSS JOIN LATERAL (SELECT NOT COALESCE(a.include_initial_balance, true) \
-                     AND a.account_type <> 'equity_unaffected' AS result) k \
-                 WHERE l.move_id = m.id AND l.balance <> 0) c \
-             WHERE m.company_id = $1 AND m.state = 'posted' AND j.journal_group_id IS NULL \
-               AND m.move_type = 'entry' AND m.date BETWEEN $3 AND $4 AND c.closes \
-             ORDER BY m.date, m.id LIMIT 1",
-            &[&company, &from, &day, &to],
+            "WITH result AS ( \
+                 SELECT l.move_id, l.account_id, l.date, l.balance FROM account_move_line l \
+                 JOIN account_move m ON m.id = l.move_id \
+                 JOIN account_journal j ON j.id = m.journal_id \
+                 JOIN account_account a ON a.id = l.account_id \
+                 WHERE l.company_id = $1 AND l.parent_state = 'posted' AND j.journal_group_id IS NULL \
+                   AND NOT COALESCE(a.include_initial_balance, true) \
+                   AND a.account_type NOT IN ('off_balance', 'equity_unaffected') \
+                   AND l.balance <> 0 AND l.date <= $5), \
+             closing AS ( \
+                 SELECT r.move_id, r.date FROM result r \
+                 WHERE r.date >= $4 AND NOT EXISTS ( \
+                     SELECT 1 FROM account_move_line l JOIN account_account a ON a.id = l.account_id \
+                     WHERE l.move_id = r.move_id AND l.balance <> 0 \
+                       AND COALESCE(a.include_initial_balance, true) AND a.account_type <> 'equity') \
+                 GROUP BY 1, 2 HAVING SUM(r.balance) <> 0 \
+                     AND bool_and((SELECT SUM(o.balance) = 0 \
+                             OR SUM(o.balance) FILTER (WHERE o.date >= $2) = 0 \
+                         FROM result o WHERE o.account_id = r.account_id AND o.date <= r.date)) \
+                     AND bool_or((SELECT SUM(o.balance) <> 0 FROM result o \
+                         WHERE o.account_id = r.account_id AND o.date BETWEEN $2 AND $3::date - 1))) \
+             (SELECT c.date FROM closing c ORDER BY c.date LIMIT 1) \
+             UNION ALL \
+             (SELECT $5::date WHERE EXISTS (SELECT 1 FROM result WHERE date >= $4) \
+                 AND EXISTS (SELECT 1 FROM result WHERE date BETWEEN $2 AND $3::date - 1 \
+                             GROUP BY account_id HAVING SUM(balance) <> 0) \
+                 AND NOT EXISTS (SELECT 1 FROM result GROUP BY account_id \
+                     HAVING SUM(balance) <> 0 \
+                        AND SUM(balance) FILTER (WHERE date >= $2) <> 0)) \
+             LIMIT 1",
+            &[&company, &first, &day, &from, &to],
         )
         .await?;
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let name: Option<String> = row.try_get(0).map_err(db)?;
-    let date: Date = row.try_get(1).map_err(db)?;
+    let date: Date = row.try_get(0).map_err(db)?;
     Err(Error::user(format!(
-        "{company_name} was bought on {day} and closed its result of the year with the entry {} of \
-         {date}. The entry does not tell the result before the acquisition from the later one. \
-         Reverse it on the same day: a consolidation carries earlier results forward without a \
-         closing entry.",
-        name.unwrap_or_default()
+        "{company_name} was bought on {day} and closed its result of that year by {date}. The \
+         closing does not tell the result before the acquisition from the later one. Reverse it \
+         on the same day: a consolidation carries earlier results forward without a closing entry."
     )))
 }
 

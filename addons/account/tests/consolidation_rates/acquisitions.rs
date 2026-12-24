@@ -642,7 +642,7 @@ async fn capitalised_reserves_do_not_change_the_goodwill() {
     example(&mut tx, &g, "1000").await;
     entry(&mut tx, &g, (g.sub, "3200", "3000"), d(2024, 8, 1), "150").await;
     buy(&mut tx, &g, day()).await;
-    let (_, whole) = executed(&mut tx, &g, 2024).await;
+    let (run, whole) = executed(&mut tx, &g, 2024).await;
     assert_eq!(
         whole,
         amounts([
@@ -651,6 +651,57 @@ async fn capitalised_reserves_do_not_change_the_goodwill() {
             ("equity_capital", "-2000"),
             ("equity_retained", "-80"),
             ("equity_nci", "-200"),
+        ])
+    );
+
+    // both owners pay in 100 by their share in the same entry that capitalises 50 more
+    entry(&mut tx, &g, (g.parent, "1500", "1000"), d(2024, 9, 1), "80").await;
+    let line = |code: &'static str, amount: &str| {
+        Command::create(
+            RawVals::new()
+                .set_cell("account_id", Cell::Id(g.accounts[&(g.sub, code)]))
+                .set_cell("name", text("Mixed"))
+                .set_cell("balance", Cell::Decimal(dec(amount))),
+        )
+    };
+    let mixed = tx
+        .env()
+        .with_company(g.sub)
+        .unwrap()
+        .records("account.move")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("move_type", text("entry"))
+                    .set_cell("journal_id", Cell::Id(g.journals[&g.sub]))
+                    .set_cell("date", Cell::Date(d(2024, 9, 1)))
+                    .set_commands(
+                        "line_ids",
+                        vec![
+                            line("1000", "100"),
+                            line("3200", "50"),
+                            line("3000", "-150"),
+                        ],
+                    ),
+            ],
+        )
+        .await
+        .unwrap();
+    mixed
+        .call::<(), ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    execute(&mut tx, &run).await.unwrap();
+    assert_eq!(
+        consolidated(&mut tx, &run).await,
+        amounts([
+            ("asset_current", "2020"),
+            ("goodwill", "280"),
+            ("equity_capital", "-2000"),
+            ("equity_retained", "-80"),
+            ("equity_nci", "-220"),
         ])
     );
     tx.rollback().await.unwrap();
@@ -681,12 +732,49 @@ async fn a_closing_entry_in_the_year_of_the_acquisition_is_refused() {
     entry(&mut tx, &g, (g.sub, "5000", "3200"), d(2024, 10, 1), "5").await;
     let (run, whole) = executed(&mut tx, &g, 2024).await;
     assert_eq!(whole["nci_profit"], dec("11"));
-    entry(&mut tx, &g, (g.sub, "4000", "3200"), d(2024, 12, 31), "160").await;
-    let refused = execute(&mut tx, &run).await.unwrap_err().to_string();
-    assert!(
-        refused.contains("2024-12-31") && refused.contains("closed its result"),
-        "{refused}"
-    );
+    let later = everywhere(&tx, g.parent, g.sub)
+        .records("account.consolidation.run")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Second half"))
+                    .set_cell("group_id", Cell::Id(g.id))
+                    .set_cell("date_from", Cell::Date(bought))
+                    .set_cell("date_to", Cell::Date(d(2024, 12, 31))),
+            ],
+        )
+        .await
+        .unwrap();
+    execute(&mut tx, &later).await.unwrap();
+    // against equity, or through another account and in two entries
+    for steps in [
+        &[("4000", "3200", "160")][..],
+        &[
+            ("4000", "1000", "160"),
+            ("1000", "5000", "5"),
+            ("1000", "3200", "155"),
+        ],
+    ] {
+        let undone = tx
+            .savepoint(async |tx| {
+                for (debit, credit, amount) in steps {
+                    entry(tx, &g, (g.sub, debit, credit), d(2024, 12, 31), amount).await;
+                }
+                for run in [&run, &later] {
+                    let refused = execute(tx, run).await.unwrap_err().to_string();
+                    assert!(
+                        refused.contains("2024-12-31") && refused.contains("closed its result"),
+                        "{refused}"
+                    );
+                }
+                Err::<(), _>(Error::user("undo"))
+            })
+            .await
+            .unwrap_err();
+        assert!(undone.to_string().contains("undo"), "{undone}");
+    }
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
@@ -708,7 +796,7 @@ async fn a_changed_date_needs_a_new_execution() {
             .savepoint(async |tx| run.call::<(), ()>(tx, "action_lock_run", ()).await)
             .await
             .unwrap_err();
-        assert!(refused.to_string().contains("changed since"), "{refused}");
+        assert!(refused.to_string().contains("Execute the"), "{refused}");
     }
 
     let before = draft(&mut tx, &g, 2023).await;
@@ -821,9 +909,18 @@ async fn other_historical_items_keep_the_rate_of_their_entry() {
             ("equity_cta", "-100"),
         ])
     );
-    fixed(&mut tx, &g, "3200", d(2023, 12, 31), "-1").await;
-    let refused = execute(&mut tx, &run).await.unwrap_err().to_string();
-    assert!(refused.contains("Leave its account empty"), "{refused}");
+    for (code, reason) in [("1500", "not equity"), ("3200", "Leave its account empty")] {
+        let undone = tx
+            .savepoint(async |tx| {
+                fixed(tx, &g, code, d(2023, 12, 31), "-1").await;
+                let refused = execute(tx, &run).await.unwrap_err().to_string();
+                assert!(refused.contains(reason), "{refused}");
+                Err::<(), _>(Error::user("undo"))
+            })
+            .await
+            .unwrap_err();
+        assert!(undone.to_string().contains("undo"), "{undone}");
+    }
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

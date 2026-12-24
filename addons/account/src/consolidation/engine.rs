@@ -1188,15 +1188,14 @@ impl AccountConsolidationRun {
                     historical::read(tx, unit.company_id, &bought, &holders, (unit_from, date_to))
                         .await?;
                 let (amounts, results) = if let Some(day) = unit.bought {
-                    if day > date_from {
-                        historical::refuse_closing(
-                            tx,
-                            unit.company_id,
-                            &unit.company_name,
-                            (date_from, day, date_to),
-                        )
-                        .await?;
-                    }
+                    historical::refuse_closing(
+                        tx,
+                        unit.company_id,
+                        &unit.company_name,
+                        day,
+                        (date_from, date_to),
+                    )
+                    .await?;
                     let accounts_of = |wanted: &dyn Fn(i64) -> bool| -> Vec<i64> {
                         balances
                             .iter()
