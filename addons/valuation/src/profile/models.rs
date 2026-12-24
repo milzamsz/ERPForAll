@@ -2,7 +2,7 @@
 use crate::accounting_evidence::EngineRow;
 use erp_sdk::prelude::*;
 
-/// Common version fields. An approved configuration is frozen except for its inclusive end date.
+/// Common version fields. Dated account changes are resolved from immutable snapshots.
 #[model(
     name = "stock.posting.version",
     kind = "abstract",
@@ -57,6 +57,18 @@ pub(super) struct PostingVersion {
         string = "Cost of goods sold"
     )]
     pub cogs_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        string = "Stock Interim (Delivered)"
+    )]
+    pub delivered_interim_id: Option<RecId>,
+    #[field(date, copy = false, string = "Account changes from")]
+    pub change_from: Option<Date>,
+    #[field(text, copy = false, string = "Reason for published change")]
+    pub change_reason: Option<Arc<str>>,
     #[field(
         many2one,
         comodel = "account.account",
@@ -135,6 +147,31 @@ pub(super) struct PostingVersion {
 pub(super) struct PostingBook {
     #[field(selection, selection = [("primary", "Primary general ledger"), ("shadow", "Parallel management ledger"), ("simulation", "What-if simulation")], default = "primary", required = true)]
     pub purpose: Option<Arc<str>>,
+    #[field(date, string = "Recognise sales costs on invoices from")]
+    pub delivered_interim_from: Option<Date>,
+    #[field(
+        one2many,
+        comodel = "stock.posting.revision",
+        inverse_name = "book_id",
+        readonly = true,
+        copy = false,
+        string = "Configuration history"
+    )]
+    pub revision_ids: Vec<RecId>,
+    #[field(
+        text,
+        compute = "_account_guidance",
+        string = "Optional accounts and operations"
+    )]
+    pub account_guidance: Option<Arc<str>>,
+    #[field(
+        text,
+        compute = "_delivered_balance",
+        compute_sudo = false,
+        groups = "account.group_account_readonly",
+        string = "Stock Interim (Delivered) by sales order line in book currency"
+    )]
+    pub delivered_balance: Option<Arc<str>>,
     #[field(selection, selection = [("company", "Company and product"), ("site", "Company, warehouse and product")], default = "company", required = true, string = "Cost pool")]
     pub cost_scope: Option<Arc<str>>,
     #[field(boolean, default = false, string = "Opening stock has been reconciled")]
@@ -173,7 +210,7 @@ pub(super) struct PostingClass {
         ("_journal_scope", "CHECK(journal_id IS NULL OR num_nonnulls(variant_id,template_id,category_id,class_id)=0)", "Override the journal by site or event. Set accounts on product rules."),
         ("_method_scope", "CHECK(method IS NULL OR (site_id IS NULL AND event IS NULL))", "The costing method must apply consistently to all movements of the product."),
         ("_valid_dates", "CHECK(effective_to IS NULL OR effective_to >= effective_from)", "The end date must follow the start date."),
-        ("_has_effect", "CHECK(NOT published OR num_nonnulls(assign_class_id, journal_id, asset_id, grni_id, cogs_id, adjustment_id, variance_id, nrv_expense_id, nrv_allowance_id, opening_id, wip_id, landed_cost_id, analytic_account_id, method)>0)", "Set at least one override before publishing.")
+        ("_has_effect", "CHECK(NOT published OR num_nonnulls(assign_class_id, journal_id, asset_id, grni_id, cogs_id, adjustment_id, variance_id, nrv_expense_id, nrv_allowance_id, opening_id, wip_id, landed_cost_id, delivered_interim_id, analytic_account_id, method)>0)", "Set at least one override before publishing.")
     ], indexes = [("_effective", "(book_id,effective_from) WHERE published")])]
 pub(super) struct PostingRule {
     #[field(
@@ -233,7 +270,32 @@ pub(super) struct PostingRule {
         string = "Warehouse"
     )]
     pub site_id: Option<RecId>,
-    #[field(selection, selection = [("receipt","Supplier receipt"),("delivery","Customer delivery"),("customer_return","Customer return"),("vendor_return","Vendor return"),("inventory_gain","Inventory gain"),("inventory_loss","Inventory loss"),("vendor_bill","Vendor bill"),("opening","Opening balance"),("standard_revaluation","Standard revaluation"),("period_close","Period close"),("transit","Transfer"),("nrv","Net realisable value"),("landed_cost","Landed cost"),("production_receipt","Production receipt"),("production_issue","Production issue")], string="Operation")]
+    #[field(
+        many2one,
+        comodel = "stock.location",
+        ondelete = "restrict",
+        check_company = true,
+        string = "Inventory loss location"
+    )]
+    pub loss_location_id: Option<RecId>,
+    #[field(
+        one2many,
+        comodel = "stock.posting.revision",
+        inverse_name = "rule_id",
+        readonly = true,
+        copy = false,
+        string = "Configuration history"
+    )]
+    pub revision_ids: Vec<RecId>,
+    #[field(
+        boolean,
+        readonly = true,
+        copy = false,
+        default = false,
+        string = "Retired vendor bill rule — use the receipt accounts"
+    )]
+    pub retired_vendor_bill: bool,
+    #[field(selection, selection = [("receipt","Supplier receipt"),("delivery","Customer delivery"),("customer_return","Customer return"),("vendor_return","Vendor return"),("inventory_gain","Inventory gain"),("inventory_loss","Inventory loss"),("opening","Opening balance"),("standard_revaluation","Standard revaluation"),("period_close","Period close"),("transit","Transfer"),("nrv","Net realisable value"),("landed_cost","Landed cost"),("production_receipt","Production receipt"),("production_issue","Production issue")], string="Operation")]
     pub event: Option<Arc<str>>,
     #[field(text, required = true, string = "Reason for override")]
     pub reason: Option<Arc<str>>,

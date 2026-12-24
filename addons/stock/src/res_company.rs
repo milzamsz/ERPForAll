@@ -177,7 +177,8 @@ impl StockCompany {
         this: &RecordSet<ResCompany>,
         tx: &mut Transaction,
     ) -> Result<()> {
-        crate::warehouse_setup::provision_missing(tx, this.env()).await
+        crate::warehouse_setup::provision_missing(tx, this.env()).await?;
+        crate::reservation_scheduler::provision(tx, this.env()).await
     }
 
     #[method(override)]
@@ -192,7 +193,12 @@ impl StockCompany {
             check_supplied_fields(this, tx, &vals).await?;
             return Err(StockError::CompanyLocationsDerived.into());
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let active = vals.contains("active");
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        if active && !this.is_empty() {
+            crate::reservation_scheduler::sync(tx, this.env()).await?;
+        }
+        Ok(())
     }
 }
 const DERIVED: [&str; 2] = ["scrap_location_id", "default_stock_location_id"];

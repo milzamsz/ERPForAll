@@ -5,6 +5,46 @@
   <record id="menu_posting_config" model="ir.ui.menu">
     <field name="web_icon">lucide:package</field>
   </record>
+  <record id="view_revision_list" model="ir.ui.view">
+    <field name="name">stock.posting.revision.list</field>
+    <field name="model">stock.posting.revision</field>
+    <field name="arch" type="xml">
+      <list create="0" edit="0" delete="0">
+        <field name="changed_at"/>
+        <field name="actor_name"/>
+        <field name="action"/>
+        <field name="rule_id"/>
+        <field name="effective_from"/>
+        <field name="reason"/>
+        <field name="changes"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_revision_form" model="ir.ui.view">
+    <field name="name">stock.posting.revision.form</field>
+    <field name="model">stock.posting.revision</field>
+    <field name="arch" type="xml">
+      <form string="Posting configuration change" record_mode="record" create="0" edit="0" delete="0">
+        <sheet>
+          <group>
+            <group>
+              <field name="action"/>
+              <field name="rule_id"/>
+              <field name="effective_from"/>
+            </group>
+            <group>
+              <field name="changed_at"/>
+              <field name="actor_name"/>
+            </group>
+          </group>
+          <group>
+            <field name="reason"/>
+            <field name="changes"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
   <record id="view_posting_book_list" model="ir.ui.view">
     <field name="name">view_posting_book_list</field>
     <field name="model">stock.posting.book</field>
@@ -26,52 +66,63 @@
     <field name="arch" type="xml">
       <form string="Inventory Posting Book">
         <header>
-          <button type="object" name="action_publish" string="Publish book" class="btn-primary" groups="account.group_account_manager" invisible="published" confirm="Publish this book for its effective dates and freeze its accounting configuration?"/>
+          <button type="object" name="action_publish" string="Publish book" class="btn-primary" groups="account.group_account_manager" invisible="published" confirm="Publish this book? Review the optional accounts first. Published account changes require a reason and effective date."/>
         </header>
         <sheet>
           <group string="Book">
-            <field name="name" readonly="published"/>
+            <field name="name"/>
             <field name="company_id" readonly="published"/>
             <field name="purpose" readonly="published"/>
             <field name="cost_scope" readonly="published"/>
             <field name="opening_reviewed" readonly="published" invisible="purpose == 'simulation'"/>
             <field name="post_async" readonly="published" invisible="purpose != 'primary'"/>
             <field name="method" readonly="published"/>
+            <field name="delivered_interim_from" invisible="purpose != 'primary'"/>
+            <field name="account_guidance" readonly="1"/>
           </group>
           <group string="Effective dates">
             <field name="effective_from" readonly="published"/>
             <field name="effective_to"/>
-            <field name="published" readonly="1"/>
+            <field name="published" readonly="not published" string="Published (clear only if unused)"/>
+            <field name="change_from" invisible="not published"/>
+            <field name="change_reason"/>
           </group>
           <notebook>
             <page name="accounts" string="Default accounts">
               <group>
                 <group string="Purchase and sale">
-                  <field name="journal_id" readonly="published"/>
-                  <field name="asset_id" readonly="published"/>
-                  <field name="grni_id" readonly="published"/>
-                  <field name="cogs_id" readonly="published"/>
-                  <field name="analytic_account_id" readonly="published"/>
+                  <field name="journal_id"/>
+                  <field name="asset_id"/>
+                  <field name="grni_id"/>
+                  <field name="cogs_id"/>
+                  <field name="delivered_interim_id"/>
+                  <field name="analytic_account_id"/>
                 </group>
                 <group string="Adjustments">
-                  <field name="adjustment_id" readonly="published"/>
-                  <field name="variance_id" readonly="published"/>
-                  <field name="opening_id" readonly="published"/>
+                  <field name="adjustment_id"/>
+                  <field name="variance_id"/>
+                  <field name="opening_id"/>
                 </group>
               </group>
               <group>
                 <group string="Write-downs">
-                  <field name="nrv_expense_id" readonly="published"/>
-                  <field name="nrv_allowance_id" readonly="published"/>
+                  <field name="nrv_expense_id"/>
+                  <field name="nrv_allowance_id"/>
                 </group>
                 <group string="Operations">
-                  <field name="wip_id" readonly="published"/>
-                  <field name="landed_cost_id" readonly="published"/>
+                  <field name="wip_id"/>
+                  <field name="landed_cost_id"/>
                 </group>
               </group>
             </page>
             <page name="rules" string="Posting rules">
               <field name="rule_ids"/>
+            </page>
+            <page name="interim" string="Delivered reconciliation" invisible="not delivered_interim_from" groups="account.group_account_readonly">
+              <field name="delivered_balance" readonly="1"/>
+            </page>
+            <page name="changes" string="Change log">
+              <field name="revision_ids" readonly="1"/>
             </page>
           </notebook>
         </sheet>
@@ -141,7 +192,9 @@
         <field name="book_id"/>
         <field name="company_id"/>
         <field name="site_id"/>
+        <field name="loss_location_id" domain="[('usage','=','inventory'),('active','=',True)]"/>
         <field name="event"/>
+        <field name="retired_vendor_bill"/>
         <field name="effective_from"/>
         <field name="effective_to"/>
         <field name="published"/>
@@ -158,12 +211,14 @@
         </header>
         <sheet>
           <group string="Version">
-            <field name="name" readonly="published"/>
+            <field name="name"/>
             <field name="book_id" readonly="published"/>
             <field name="company_id" readonly="published"/>
             <field name="effective_from" readonly="published"/>
             <field name="effective_to"/>
-            <field name="published" readonly="1"/>
+            <field name="published" readonly="not published" string="Published (clear only if unused)"/>
+            <field name="change_from" invisible="not published"/>
+            <field name="change_reason"/>
             <field name="reason" readonly="published"/>
           </group>
           <notebook>
@@ -178,6 +233,8 @@
                 <group string="Warehouse and operation">
                   <field name="site_id" readonly="published"/>
                   <field name="event" readonly="published"/>
+                  <field name="loss_location_id" domain="[('usage','=','inventory'),('active','=',True)]" readonly="published"/>
+                  <field name="retired_vendor_bill" readonly="1" invisible="not retired_vendor_bill"/>
                 </group>
               </group>
               <group string="Cost policy">
@@ -188,28 +245,32 @@
             <page name="overrides" string="Account overrides">
               <group>
                 <group string="Purchase and sale">
-                  <field name="journal_id" readonly="published"/>
-                  <field name="asset_id" readonly="published"/>
-                  <field name="grni_id" readonly="published"/>
-                  <field name="cogs_id" readonly="published"/>
-                  <field name="analytic_account_id" readonly="published"/>
+                  <field name="journal_id"/>
+                  <field name="asset_id"/>
+                  <field name="grni_id"/>
+                  <field name="cogs_id"/>
+                  <field name="delivered_interim_id"/>
+                  <field name="analytic_account_id"/>
                 </group>
                 <group string="Adjustments">
-                  <field name="adjustment_id" readonly="published"/>
-                  <field name="variance_id" readonly="published"/>
-                  <field name="opening_id" readonly="published"/>
+                  <field name="adjustment_id"/>
+                  <field name="variance_id"/>
+                  <field name="opening_id"/>
                 </group>
               </group>
               <group>
                 <group string="Write-downs">
-                  <field name="nrv_expense_id" readonly="published"/>
-                  <field name="nrv_allowance_id" readonly="published"/>
+                  <field name="nrv_expense_id"/>
+                  <field name="nrv_allowance_id"/>
                 </group>
                 <group string="Operations">
-                  <field name="wip_id" readonly="published"/>
-                  <field name="landed_cost_id" readonly="published"/>
+                  <field name="wip_id"/>
+                  <field name="landed_cost_id"/>
                 </group>
               </group>
+            </page>
+            <page name="changes" string="Change log">
+              <field name="revision_ids" readonly="1"/>
             </page>
           </notebook>
         </sheet>
@@ -237,6 +298,7 @@
             <field name="site_id"/>
             <field name="accounting_date"/>
             <field name="event"/>
+            <field name="loss_location_id" domain="[('usage','=','inventory'),('active','=',True)]" invisible="event not in ('inventory_gain','inventory_loss')"/>
             <field name="sample_value"/>
           </group>
           <group>

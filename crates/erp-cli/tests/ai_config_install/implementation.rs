@@ -23,7 +23,7 @@ fn implementation_views_render_with_the_native_framework() -> Result<(), Box<dyn
         (
             "implementation.xml",
             include_str!("../../../../addons/ai_base/views/implementation.xml"),
-            6,
+            7,
         ),
         (
             "workflows.xml",

@@ -46,12 +46,17 @@ impl SaleOrder {
         let order = this.as_records();
         let order_id = order.ensure_one()?.int()?;
         order.check_access(tx, Operation::Write).await?;
-        tx.savepoint(async |tx| create_draft(tx, order, order_id).await)
+        tx.savepoint(async |tx| create_draft(tx, order, order_id, None).await)
             .await
     }
 }
 
-async fn create_draft(tx: &mut Transaction, order: &Records, order_id: i64) -> Result<Value> {
+pub(super) async fn create_draft(
+    tx: &mut Transaction,
+    order: &Records,
+    order_id: i64,
+    requested: Option<Decimal>,
+) -> Result<Value> {
     tx.flush().await?;
     order.lock_for_update(tx, true).await?;
     if order.cell(tx, "state").await? != Cell::Str("sale".into()) {
@@ -111,6 +116,11 @@ async fn create_draft(tx: &mut Transaction, order: &Records, order_id: i64) -> R
     }
     let invoice = invoices.create(tx, vec![vals]).await?;
     invoice.check_access(tx, Operation::Read).await?;
+    if !is_refund {
+        crate::downpayment::POLICY
+            .deduct(tx, order, &invoice, requested)
+            .await?;
+    }
     let views = tx.query(
         "SELECT res_id::int8 FROM ir_model_data WHERE module='account' AND name='view_invoice_form' AND model='ir.ui.view'",
         &[],
@@ -232,9 +242,8 @@ async fn invoice_items(
             continue;
         }
         if advances[index] == Cell::Bool(true) {
-            if qty < Decimal::ZERO {
-                eligible.push((id, qty));
-            }
+            // A deposit is a monetary balance. A partial application does not
+            // consume a whole tracking-line quantity.
             continue;
         }
         eligible.push((id, qty));

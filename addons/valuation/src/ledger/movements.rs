@@ -74,7 +74,7 @@ SELECT z.company_id,z.product_id,z.line,z.move_id,z.day,z.serial,z.lot,z.qty,
        (a.usage IN ('internal','transit') AND (a.company_id=z.company_id OR a.company_id IS NULL)),
        (b.usage IN ('internal','transit') AND (b.company_id=z.company_id OR b.company_id IS NULL)),
        a.warehouse_id,b.warehouse_id,
-       m.origin_returned_move_id,m.picking_id
+       m.origin_returned_move_id,m.picking_id,z.src,z.dst
 FROM pieces z JOIN res_company c ON c.id=z.company_id JOIN stock_move m ON m.id=z.move_id
 JOIN product_product v ON v.id=z.product_id JOIN product_template t ON t.id=v.product_tmpl_id
 JOIN stock_location a ON a.id=z.src JOIN stock_location b ON b.id=z.dst
@@ -94,6 +94,7 @@ struct Movement {
     to_site: Option<i64>,
     origin_move: Option<i64>,
     picking: Option<i64>,
+    loss_location: Option<i64>,
     flow: Flow,
 }
 impl Movement {
@@ -169,6 +170,11 @@ pub(crate) async fn complete(records: &Records, tx: &mut Transaction) -> Result<
             to_site,
             origin_move: row.try_get(14).map_err(decode)?,
             picking: row.try_get(15).map_err(decode)?,
+            loss_location: match flow {
+                Flow::Gain => Some(row.try_get(16).map_err(decode)?),
+                Flow::Loss => Some(row.try_get(17).map_err(decode)?),
+                _ => None,
+            },
             flow,
         });
     }
@@ -194,14 +200,35 @@ async fn process(
     );
     let site = if inbound { m.to_site } else { m.from_site };
     let event = m.flow.name();
-    let p = crate::profile::resolve(env, tx, m.company, m.product, site, m.date, event)
-        .await?
-        .ok_or_else(|| {
-            Error::validation("The inventory posting book changed during valuation. Retry.")
-        })?;
+    crate::profile::lock_posting_policy(env, tx, m.company).await?;
+    let p = crate::profile::select_at(
+        env,
+        tx,
+        m.company,
+        m.product,
+        site,
+        m.date,
+        event,
+        None,
+        m.loss_location,
+    )
+    .await?
+    .ok_or_else(|| {
+        Error::validation("The inventory posting book changed during valuation. Retry.")
+    })?;
     let mut books = vec![p];
     books.extend(
-        crate::profile::shadow_profiles(env, tx, m.company, m.product, site, m.date, event).await?,
+        crate::profile::shadows_at(
+            env,
+            tx,
+            m.company,
+            m.product,
+            site,
+            m.date,
+            event,
+            m.loss_location,
+        )
+        .await?,
     );
     for p in books {
         let u = Unit::new(m.company, m.product, site, &p)?;
@@ -293,6 +320,13 @@ async fn process_book(
     if m.flow == Flow::Transfer {
         return transfer(env, tx, m, &p, u, balance, method, cur, inc, &label).await;
     }
+    // Only an order-backed dispatch can be matched to a customer invoice. Unlinked
+    // deliveries (including POS and free issues) keep their normal expense treatment.
+    let sale = if m.flow == Flow::Delivery && !p.management {
+        sales::delivery_source(env, tx, u, m.movement, p.delivered_interim_id.is_some()).await?
+    } else {
+        None
+    };
     let mut layers = Vec::new();
     let (qty, value, source_value, counterpart, entries) = if inbound {
         let mut counterpart = match m.flow {
@@ -373,6 +407,9 @@ async fn process_book(
         }
         let issue = deplete(tx, m, method, u, balance, inc).await?;
         let counterpart = match m.flow {
+            Flow::Delivery if sale.is_some() => p.delivered_interim_id.ok_or_else(|| {
+                Error::invariant("A deferred delivery requires its interim account.")
+            })?,
             Flow::Delivery => p.cogs_id,
             Flow::ProductionOut => p
                 .wip_id
@@ -414,6 +451,9 @@ async fn process_book(
     let id = posting
         .publish(env, tx, balance, &p, &label, &entries)
         .await?;
+    if let Some(source) = sale {
+        sales::match_delivery(env, tx, source, id, p.cogs_id, inc).await?;
+    }
     if inbound && layered(method) {
         posting.open_layer(tx, id).await?;
     }
@@ -439,7 +479,12 @@ async fn process_book(
     Ok(())
 }
 
-async fn item_cost(env: &Env, tx: &mut Transaction, company: i64, product: i64) -> Result<Decimal> {
+pub(super) async fn item_cost(
+    env: &Env,
+    tx: &mut Transaction,
+    company: i64,
+    product: i64,
+) -> Result<Decimal> {
     let item = env
         .with_company(company)?
         .sudo(true)

@@ -112,6 +112,7 @@ import { bindScreenActions, screenActions } from "./screen-actions.js";
 import { renderSystray, type SystrayEnvironment } from "./systray.js";
 import { composeUserMenuItems, renderUserMenuItems, type UserMenuEnvironment } from "./user-menu.js";
 import { renderDebugMenu, createDebugCommandProvider, type DebugEnvironment, type DebugItemProvider } from "./debug-menu.js";
+import { fieldTooltip } from "./field-shell.js";
 import { describeTechnicalScreen, technicalInspectorItems, type TechnicalScreen } from "./technical-inspector.js";
 import { createChoiceDropdown } from "./choice-dropdown.js";
 import { attachMenuDropdown } from "./menu-dropdown.js";
@@ -716,6 +717,32 @@ export class HumanApp {
     if (menu) { menu.classList.remove("open"); menu.parentElement?.querySelector<HTMLElement>(".nav-dropdown-toggle")?.focus(); }
   }
 
+  /** Resolve the group-restricted action and its authorized menu before offering the shortcut. */
+  private viewFieldsProvider(screen: TechnicalScreen | undefined): DebugItemProvider {
+    return async () => {
+      if (!screen || screen !== this.technicalScreen) return [];
+      const context = this.context, options = { signal: this.lifetime.signal };
+      try {
+        if (await this.rpc.call("ir.model.fields", "has_access", { ids: [], operation: "read", context }, options) !== true) return [];
+        const action = object(await this.rpc.call("ir.actions.act_window", "erp_load_web_action_ref",
+          { xml_id: "base.technical_fields_action", context }, options));
+        if (action["wire_major"] !== 1 || action["target"] !== "current" || action["model"] !== "ir.model.fields" ||
+          !actionViews(action).some(([, type]) => type === "list")) return [];
+        const id = integer(action["id"], "Fields action");
+        const menu = [...this.menus.values()].find(entry => entry.kind === "window" && entry.action === id);
+        if (!menu || screen !== this.technicalScreen || this.expired) return [];
+        return [{ id: "erp.view-fields", section: "ui", sequence: 10, description: "View Fields", callback: async () => {
+          if (screen !== this.technicalScreen || this.expired) return;
+          await this.navigate({ action: String(id), menu: String(menu.id), view_type: "list",
+            search_filters: JSON.stringify([{ field: "model", operator: "=", value: screen.model }]) });
+        } }];
+      } catch (error) {
+        if (error instanceof ClientError && error.kind === "permission") return [];
+        throw error;
+      }
+    };
+  }
+
   private debugProviders(): DebugItemProvider[] {
     // Snapshot the displayed view, not an uncommitted navigation or URL-provided model.
     const screen = this.technicalScreen;
@@ -724,7 +751,7 @@ export class HumanApp {
       if (!navigator.clipboard?.writeText) throw new ClientError("unsupported", "Clipboard access is unavailable. Select the technical context in the inspector instead.");
       await navigator.clipboard.writeText(value);
       this.notice("Technical context copied.");
-    }), ...[...debugItemProviders.entries()].map(([, provider]) => provider)];
+    }), this.viewFieldsProvider(screen), ...[...debugItemProviders.entries()].map(([, provider]) => provider)];
   }
 
   public openCommandPalette(options?: { namespace?: string; initialSearch?: string }): void {
@@ -2040,6 +2067,7 @@ export class HumanApp {
         return { key: "hr", label: "HR & People" };
       case "mail":
       case "ai_base":
+      case "reporting":
       case "survey":
       case "documents":
       case "sign":
@@ -3252,6 +3280,7 @@ export class HumanApp {
       breadcrumbs.replaceChildren(title);
     }
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model, fields: description.fields, viewFields: view.fields,
       nameSearch: async (relation, name) => array(await this.rpc.call(relation, "web_name_search", { name, specification: { display_name: {} }, limit: 8, context }), "relation search").map(readRelationChoice),
       userId: this.userId, companyId: this.companyId, initialDomain: baseDomain,
@@ -3405,6 +3434,7 @@ export class HumanApp {
       breadcrumbs.replaceChildren(title);
     }
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model, fields: description.fields, viewFields: view.fields,
       nameSearch: async (relation, name) => array(await this.rpc.call(relation, "web_name_search", { name, specification: { display_name: {} }, limit: 8, context }), "relation search").map(readRelationChoice),
       userId: this.userId, companyId: this.companyId, initialDomain: baseDomain
@@ -3554,6 +3584,7 @@ export class HumanApp {
       breadcrumbs.replaceChildren(title);
     }
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model, fields: description.fields, viewFields: view.fields,
       nameSearch: async (relation, name) => array(await this.rpc.call(relation, "web_name_search", { name, specification: { display_name: {} }, limit: 8, context }), "relation search").map(readRelationChoice),
       userId: this.userId, companyId: this.companyId, initialDomain: baseDomain,
@@ -3709,6 +3740,7 @@ export class HumanApp {
       breadcrumbs.replaceChildren(title);
     }
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model, fields: description.fields, viewFields: view.fields,
       nameSearch: async (relation, name) => array(await this.rpc.call(relation, "web_name_search", { name, specification: { display_name: {} }, limit: 8, context }), "relation search").map(readRelationChoice),
       userId: this.userId, companyId: this.companyId, initialDomain: scopedDomain,
@@ -4362,6 +4394,7 @@ export class HumanApp {
       breadcrumbs.replaceChildren(title);
     }
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model, fields: description.fields, viewFields: view.fields,
       nameSearch: async (relation, name) => array(await this.rpc.call(relation, "web_name_search", { name, specification: { display_name: {} }, limit: 8, context }), "relation search").map(readRelationChoice),
       userId: this.userId, companyId: this.companyId, initialDomain: baseDomain,
@@ -4514,6 +4547,7 @@ export class HumanApp {
       breadcrumbs.replaceChildren(title);
     }
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model, fields: description.fields, viewFields: view.fields,
       nameSearch: async (relation, name) => array(await this.rpc.call(relation, "web_name_search", { name, specification: { display_name: {} }, limit: 8, context }), "relation search").map(readRelationChoice),
       userId: this.userId, companyId: this.companyId, initialDomain: baseDomain,
@@ -4860,6 +4894,7 @@ export class HumanApp {
     }
 
     const searchModel = new SearchModel({
+      debug: this.debug, editorLocale: this.editorLocale,
       model: description.model,
       layout: () => ({ columns: choices.visible().map(field => field.name), sort: order }),
       fields: description.fields,
@@ -5414,7 +5449,8 @@ export class HumanApp {
             await load();
           }), "sort-button");
           sortBtn.append(el("span", field.label, "sort-label"));
-          sortBtn.title = field.label;
+          sortBtn.title = this.debug ? fieldTooltip(field, field.widget ?? field.kind, true) : field.label;
+          if (this.debug) th.title = sortBtn.title;
           choices.moveButtons(field, sortBtn, announcement);
           if (isSorted) {
             const arrow = icon("chevron-down"); // ascending rotates it in CSS; aria-sort carries the meaning
@@ -6933,6 +6969,7 @@ export class HumanApp {
     });
 
     surface = new RecordForm({
+      debug: this.debug,
       composeEmail: () => runFormAction(() => clickButton({ kind: "button", name: "action_open_external_email", label: "Email", variant: "secondary", confirm: null, invisible: null })),
       numericLocale: this.numericLocale, signal: this.lifetime.signal, form, state, view, headerHost, smartHost, asideHost, chatterHost, rpc: this.rpc, context: context,
       canEdit, recordEvents: true,

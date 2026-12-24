@@ -542,6 +542,22 @@ async fn check_effectiveness(tx: &mut Transaction, center: i64, workorder: i64) 
     )
     .await
     .unwrap();
+    let reviews = tx.env().records("mrp.performance.review").unwrap();
+    let draft = tx
+        .new_record(&reviews, RawVals::new(), None, None)
+        .await
+        .unwrap();
+    for field in ["availability", "performance", "quality", "oee"] {
+        assert_eq!(
+            draft.cell(tx, field).await.unwrap(),
+            Cell::Str("Insufficient data".into()),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        draft.cell(tx, "basis").await.unwrap(),
+        Cell::Str("Choose a work center and a period.".into())
+    );
     let review = create(
         tx,
         "mrp.performance.review",
@@ -563,6 +579,19 @@ async fn check_effectiveness(tx: &mut Transaction, center: i64, workorder: i64) 
             "{field}"
         );
     }
+    let revised = tx
+        .new_record(
+            &reviews,
+            RawVals::new().set_cell("end_at", Cell::DateTime(at(180))),
+            Some(review.rec_ids()[0]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        revised.cell(tx, "oee").await.unwrap(),
+        Cell::Str("Insufficient data".into())
+    );
     for method in ["action_timers", "action_output"] {
         let action = match action(&review, tx, method).await {
             Value::Json(value) => Some(value),

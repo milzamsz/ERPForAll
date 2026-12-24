@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Bounded reservation policy and the dates changed when its method switches.
+//! Bounded reservation policy and maintenance of open moves' local reservation dates.
 use erp_sdk::prelude::*;
 
 pub(crate) fn validate(vals: &RawVals) -> Result<()> {
@@ -34,9 +34,6 @@ pub(crate) async fn transition(
     old: &Cell,
 ) -> Result<()> {
     let method = operation.cell(tx, "reservation_method").await?;
-    if method == *old {
-        return Ok(());
-    }
     let entering = method == Cell::Str("by_date".into());
     let leaving = *old == Cell::Str("by_date".into());
     if !entering && !leaving {
@@ -79,44 +76,88 @@ pub(crate) async fn transition(
             .write(tx, RawVals::new().set_cell("reservation_date", Cell::Null))
             .await;
     }
-    let Cell::Int(normal) = operation.cell(tx, "reservation_days_before").await? else {
-        return Err(Error::internal(
-            "Operation type has no normal reservation lead time.",
-        ));
+    reschedule(moves.env(), tx, &moves.ids(), &[]).await
+}
+
+// A transfer controls its schedule. Unlinked moves carry their own schedule and priority.
+// Datetimes are UTC timestamps without time zone. Subtract calendar days after conversion,
+// so a DST boundary never adds or removes a day. Shared with confirmation and the upgrade.
+macro_rules! due_date {
+    () => {
+        "((COALESCE(p.scheduled_date, s.date) AT TIME ZONE 'UTC') AT TIME ZONE c.tz)::date
+         - CASE WHEN COALESCE(p.priority, s.priority) = '1'
+                THEN t.reservation_days_before_priority ELSE t.reservation_days_before END"
     };
-    let Cell::Int(priority) = operation
-        .cell(tx, "reservation_days_before_priority")
-        .await?
-    else {
-        return Err(Error::internal(
-            "Operation type has no priority reservation lead time.",
-        ));
-    };
-    let dates = moves.cells(tx, "date").await?;
-    let priorities = moves.cells(tx, "priority").await?;
-    // Group equal dates so all moves with that date are written through one ORM call. The ORM
-    // owns row/field access, invalidation and addon hooks; there is no SQL write bypass.
-    let mut groups = std::collections::BTreeMap::<i32, Vec<i64>>::new();
-    for ((id, date), p) in moves.ids().into_iter().zip(dates).zip(priorities) {
-        let Cell::DateTime(date) = date else {
-            return Err(Error::internal("Stock move has no scheduled date."));
-        };
-        let days = match p {
-            Cell::Str(p) if p.as_ref() == "1" => priority,
-            Cell::Str(p) if p.as_ref() == "0" => normal,
-            _ => {
-                return Err(Error::validation(
-                    "Stock move priority must be 0 or 1 when scheduling reservation.",
-                ));
-            }
-        };
-        let date = date.date().days().checked_sub(days).ok_or_else(|| {
-            Error::validation("Reservation date is outside the supported date range.")
-        })?;
-        groups.entry(date).or_default().push(id);
+}
+pub(crate) use due_date;
+
+pub(crate) async fn reschedule(
+    env: &Env,
+    tx: &mut Transaction,
+    moves: &[i64],
+    transfers: &[i64],
+) -> Result<()> {
+    if moves.is_empty() && transfers.is_empty() {
+        return Ok(());
     }
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            concat!(
+                "SELECT s.id, ",
+                due_date!(),
+                " FROM stock_move s
+                  JOIN res_company c ON c.id = s.company_id
+                  LEFT JOIN stock_picking p ON p.id = s.picking_id
+                  JOIN stock_picking_type t ON t.id = COALESCE(s.picking_type_id, p.picking_type_id)
+                  WHERE (s.id = ANY($1) OR s.picking_id = ANY($2))
+                    AND t.reservation_method = 'by_date'
+                    AND s.state IN ('draft','confirmed','waiting','partially_available')
+                  ORDER BY s.id"
+            ),
+            &[&moves, &transfers],
+        )
+        .await?;
+    let mut groups = std::collections::BTreeMap::<i32, Vec<i64>>::new();
+    let mut ids = Vec::new();
+    for row in rows {
+        let id: i64 = row
+            .try_get(0)
+            .map_err(|e| Error::db("Invalid reservation move.").with_source(e))?;
+        let date: Date = row
+            .try_get(1)
+            .map_err(|e| Error::db("Invalid reservation date.").with_source(e))?;
+        ids.push(id);
+        groups.entry(date.days()).or_default().push(id);
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // Preserve the original field and record access checks for all derived writes.
+    for (model, field) in [
+        ("stock.move", "date"),
+        ("stock.move", "priority"),
+        ("stock.picking.type", "reservation_days_before"),
+        ("stock.picking.type", "reservation_days_before_priority"),
+        ("res.company", "tz"),
+    ] {
+        if !tx
+            .has_field_access(env, model, field, FieldOp::Read)
+            .await?
+        {
+            return Err(Error::access(format!(
+                "Reading {model}.{field} is required to reschedule stock moves."
+            )));
+        }
+    }
+    let model = env.records("stock.move")?;
+    model
+        .browse(ids.iter().copied())?
+        .check_access(tx, erp_sdk::Operation::Write)
+        .await?;
+    crate::move_counters::lock_move_roots(tx, &ids, &[]).await?;
     for (date, ids) in groups {
-        moves
+        model
             .browse(ids)?
             .write(
                 tx,

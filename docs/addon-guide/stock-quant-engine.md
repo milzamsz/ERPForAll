@@ -251,9 +251,12 @@ move's `state` and `quantity`: a `create` or `write` naming either, for any call
 `move_ids` commands, is refused with `StockError::DerivedFromLines`, as is a `default_state` or `default_quantity`
 context key on a move `create`; a new or copied move starts `draft` with no quantity. A source location that
 bypasses reservation (vendor, customer, inventory, production) and a product that does not track inventory store
-no reservation. Lots on lines and lines without a move are refused by name until their slices exist, also when the
-lot comes as a `default_lot_id`, `default_lot_name` or `default_child_mode` context key; done lines are fixed (see
-[Validation](#validation)). A `create` checks that the caller may read the moves it names before it locks them.
+no reservation. Done lines are fixed (see [Validation](#validation)).
+
+In Detailed Operations, a new line can omit `move_id` when its `picking_id` and `product_id` identify one
+open, non-scrap move the caller can read. Several lines can share that move to split the quantity across lots.
+If several moves match, choose **Stock Operation** on the line or pass `move_id` explicitly. If none matches,
+the save fails without creating a move. A `create` checks that the caller may read the moves it names before it locks them.
 The lines that Check Availability and validation create themselves never take the caller's `default_*` context.
 
 <a id="reservation"></a>
@@ -278,7 +281,14 @@ changed after the probe fails the unit with a retryable `40001` (from the lock, 
 `QuantError::ChangedSinceProbe` from the floor), and the retry probes again, so a reservation is short only when
 the probe found less, never because of a lock. At a location whose policy forbids negative stock, every growing
 reservation, an explicit line edit included, is refused with `QuantError::ReservationExceedsFree` when it would
-take more than is free; elsewhere an explicit line may over-reserve, as in the reference.
+take more than is free. Serial-tracked withdrawals have an additional check even where negative stock is allowed.
+An existing serial must be on hand at the source for the selected package and owner. Another open line
+cannot reserve it. Validation checks again after resolving typed serials and locking their lot records.
+Receipts and customer returns do not require prior stock at the external source.
+
+Send all changes to Detailed Operations in one `stock.picking.write` with `move_line_ids` commands. The save
+applies the net reservation changes in key order, so two lines can exchange serials without releasing stock
+to another transfer. If a line fails, the whole save rolls back.
 
 <a id="confirmation"></a>
 ## Confirmation

@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable, convert};
+use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook, RoundingTable};
 use erp_addon_sales_team::CrmTeam;
+use erp_sdk::ErrorKind;
+use erp_sdk::money::RateDateRule;
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{Value as Json, json};
 
@@ -69,6 +71,14 @@ impl CrmTeamSaleDashboard {
 enum Period {
     ThisMonth,
     All,
+}
+
+/// Counts are independent of conversion. Never publish a partial currency total.
+#[derive(Clone, Copy, Default)]
+struct Metric {
+    count: i64,
+    total: Decimal,
+    missing_rate: bool,
 }
 
 async fn compute_dashboard_cards(
@@ -175,7 +185,7 @@ async fn compute_dashboard_cards(
 
     // Aggregate only visible sales orders per team and currency, converting foreign currencies
     // into each team's target currency so mixed currencies are never blindly summed.
-    let mut metrics: BTreeMap<i64, (i64, Decimal, i64, Decimal, i64, Decimal)> = BTreeMap::new();
+    let mut metrics: BTreeMap<i64, [Metric; 3]> = BTreeMap::new();
     if !visible_ids.is_empty() {
         let rows = tx
                 .query(
@@ -210,19 +220,23 @@ async fn compute_dashboard_cards(
             let tid: i64 = row.try_get(0).map_err(db)?;
             let src_cur: Option<i64> = row.try_get(1).map_err(db)?;
             let q_cnt: i64 = row.try_get(2).map_err(db)?;
-            let mut q_amt: Decimal = row.try_get(3).map_err(db)?;
+            let q_amt: Decimal = row.try_get(3).map_err(db)?;
             let s_cnt: i64 = row.try_get(4).map_err(db)?;
-            let mut s_amt: Decimal = row.try_get(5).map_err(db)?;
+            let s_amt: Decimal = row.try_get(5).map_err(db)?;
             let inv_cnt: i64 = row.try_get(6).map_err(db)?;
             let orders: Option<Vec<i64>> = row.try_get(7).map_err(db)?;
-            let mut inv_amt = orders
+            let inv_amt = orders
                 .into_iter()
                 .flatten()
                 .filter_map(|id| remaining.get(&id))
                 .sum::<Decimal>();
+            let values = [(q_cnt, q_amt), (s_cnt, s_amt), (inv_cnt, inv_amt)];
+            let totals = metrics.entry(tid).or_default();
+            let mut converted = [q_amt, s_amt, inv_amt].map(Some);
             if let Some(&(Some(comp_id), Some(dst_cur))) = team_target.get(&tid)
                 && let Some(sc) = src_cur
                 && sc != dst_cur
+                && values.iter().any(|(_, amount)| !amount.is_zero())
             {
                 let from = RecId::from_real(sc)
                     .ok_or_else(|| Error::invariant("Invalid source currency id."))?;
@@ -230,30 +244,47 @@ async fn compute_dashboard_cards(
                     .ok_or_else(|| Error::invariant("Invalid target currency id."))?;
                 let comp = RecId::from_real(comp_id)
                     .ok_or_else(|| Error::invariant("Invalid company id."))?;
-                if !q_amt.is_zero() {
-                    q_amt = convert(&env, tx, q_amt, from, to, comp, today).await?;
-                }
-                if !s_amt.is_zero() {
-                    s_amt = convert(&env, tx, s_amt, from, to, comp, today).await?;
-                }
-                if !inv_amt.is_zero() {
-                    inv_amt = convert(&env, tx, inv_amt, from, to, comp, today).await?;
+                // Use a single snapshot for all three amounts, with the same date rule as convert.
+                let rates = RateBook::load(
+                    &env,
+                    tx,
+                    comp,
+                    today,
+                    RateDateRule::StrictlyBefore,
+                    &[from, to],
+                )
+                .await?;
+                let rate = match rates.snapshot(from, to) {
+                    Ok(snapshot) => Some(snapshot),
+                    // snapshot reports UserError only for an absent rate. Propagate all other errors.
+                    Err(error) if error.kind() == ErrorKind::UserError => None,
+                    Err(error) => return Err(error),
+                };
+                let increment = rounding
+                    .as_ref()
+                    .ok_or_else(|| Error::invariant("Missing team currency precision."))?
+                    .get(to)?
+                    .increment();
+                for (value, (_, amount)) in converted.iter_mut().zip(values) {
+                    if !amount.is_zero() {
+                        *value = match &rate {
+                            Some(fx) => Some(
+                                fx.convert_exact(amount)?
+                                    .quantize(increment, CURRENCY_ROUNDING_MODE)?,
+                            ),
+                            None => None,
+                        };
+                    }
                 }
             }
-            let entry = metrics.entry(tid).or_insert((
-                0,
-                Decimal::ZERO,
-                0,
-                Decimal::ZERO,
-                0,
-                Decimal::ZERO,
-            ));
-            entry.0 += q_cnt;
-            entry.1 += q_amt;
-            entry.2 += s_cnt;
-            entry.3 += s_amt;
-            entry.4 += inv_cnt;
-            entry.5 += inv_amt;
+            for ((metric, (count, _)), amount) in totals.iter_mut().zip(values).zip(converted) {
+                metric.count += count;
+                if let Some(value) = amount {
+                    metric.total += value;
+                } else {
+                    metric.missing_rate = true;
+                }
+            }
         }
     }
 
@@ -269,12 +300,20 @@ async fn compute_dashboard_cards(
     for (index, ((&tid, &target), &currency)) in
         ids.iter().zip(&targets).zip(&team_currencies).enumerate()
     {
-        let (q_cnt, q_amt, s_cnt, s_amt, inv_cnt, inv_amt) = metrics
-            .get(&tid)
-            .copied()
-            .unwrap_or((0, Decimal::ZERO, 0, Decimal::ZERO, 0, Decimal::ZERO));
-        let pct = compute_target_achievement(s_amt, target);
-
+        let [quotes, sales, invoices] = metrics.get(&tid).copied().unwrap_or_default();
+        let display = |metric: Metric, label: &str| -> Result<_> {
+            if metric.missing_rate {
+                return Ok((format!("{label} · Missing rate"), None, None));
+            }
+            Ok((
+                label.to_owned(),
+                Some(fmt_amt(metric.total, currency)?),
+                currency,
+            ))
+        };
+        let (q_label, q_amt, q_cur) = display(quotes, "Quotations")?;
+        let (s_label, s_amt, s_cur) = display(sales, "Sales Orders")?;
+        let (inv_label, inv_amt, inv_cur) = display(invoices, "To Invoice")?;
         let buttons = vec![json!({
             "label": "New Quotation",
             "action": "sale.action_quotations",
@@ -284,42 +323,45 @@ async fn compute_dashboard_cards(
         })];
         let stats = vec![
             json!({
-                "label": "Quotations",
-                "count": q_cnt,
-                "amount": fmt_amt(q_amt, currency)?,
-                "currency_id": currency,
+                "label": q_label,
+                "count": quotes.count,
+                "amount": q_amt,
+                "currency_id": q_cur,
                 "action": "sale.action_quotations",
                 "domain": domain_with_dates(vec![json!(["team_id", "=", tid]), json!(["state", "in", ["draft", "sent"]])]),
                 "context": {"default_team_id": tid},
-                "tone": "neutral",
+                "tone": if quotes.missing_rate { "warning" } else { "neutral" },
             }),
             json!({
-                "label": "Sales Orders",
-                "count": s_cnt,
-                "amount": fmt_amt(s_amt, currency)?,
-                "currency_id": currency,
+                "label": s_label,
+                "count": sales.count,
+                "amount": s_amt,
+                "currency_id": s_cur,
                 "action": "sale.action_orders",
                 "domain": domain_with_dates(vec![json!(["team_id", "=", tid]), json!(["state", "=", "sale"])]),
                 "context": {"default_team_id": tid},
-                "tone": "neutral",
+                "tone": if sales.missing_rate { "warning" } else { "neutral" },
             }),
             json!({
-                "label": "To Invoice",
-                "count": inv_cnt,
-                "amount": fmt_amt(inv_amt, currency)?,
-                "currency_id": currency,
+                "label": inv_label,
+                "count": invoices.count,
+                "amount": inv_amt,
+                "currency_id": inv_cur,
                 "action": "sale.action_orders",
                 "domain": domain_with_dates(vec![json!(["team_id", "=", tid]), json!(["state", "=", "sale"]), json!(["invoice_status", "=", "to invoice"])]),
                 "context": {"default_team_id": tid},
-                "tone": if inv_cnt > 0 { "warning" } else { "neutral" },
+                "tone": if invoices.count > 0 || invoices.missing_rate { "warning" } else { "neutral" },
             }),
         ];
-        let chart = if target > Decimal::ZERO || s_amt > Decimal::ZERO {
+        let chart = if !sales.missing_rate
+            && (target > Decimal::ZERO || sales.total > Decimal::ZERO)
+        {
+            let pct = compute_target_achievement(sales.total, target);
             json!({
                 "type": "bar",
                 "label": format!("{label} · Target ({pct}%)"),
                 "points": [
-                    {"label": "Sales", "value": fmt_amt(s_amt, currency)?, "tone": "warning"},
+                    {"label": "Sales", "value": fmt_amt(sales.total, currency)?, "tone": "warning"},
                     {"label": "Target", "value": fmt_amt(target, currency)?, "tone": "neutral"},
                 ],
             })

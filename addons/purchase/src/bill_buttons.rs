@@ -12,12 +12,14 @@ use erp_sdk::{Operation, ValueMap};
 use crate::order::PurchaseOrder;
 
 /// Order id, bill id.
-const ORDER_BILLS: &str = "SELECT DISTINCT k.order_id::int8, m.id::int8 FROM purchase_direct_bill_line k \
+const ORDER_BILLS: &str = "SELECT DISTINCT k.order_id::int8, m.id::int8 FROM (SELECT order_id,bill_id FROM purchase_direct_bill_line
+          UNION SELECT order_id,bill_id FROM purchase_deposit_item) k \
     JOIN account_move m ON m.id = k.bill_id \
     WHERE k.order_id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund')";
 /// Bill id, order id.
 const BILL_ORDERS: &str = "SELECT DISTINCT m.id::int8, k.order_id::int8 FROM account_move m \
-    JOIN purchase_direct_bill_line k ON k.bill_id = m.id \
+    JOIN (SELECT order_id,bill_id FROM purchase_direct_bill_line
+          UNION SELECT order_id,bill_id FROM purchase_deposit_item) k ON k.bill_id = m.id \
     WHERE m.id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund')";
 
 fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -164,7 +166,7 @@ pub fn flat(found: BTreeMap<i64, Vec<i64>>) -> Vec<i64> {
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
     /// Follows the bill links of the order's lines.
-    #[compute(depends = ["order_line.direct_bill_line_ids"], depends_context = ["uid", "allowed_company_ids"])]
+    #[compute(depends = ["order_line.direct_bill_line_ids", "deposit_item_ids"], depends_context = ["uid", "allowed_company_ids"])]
     async fn _compute_invoice_count(
         this: &RecordSet<PurchaseOrder>,
         tx: &mut Transaction,

@@ -15,6 +15,56 @@ function setup(call: (...args: unknown[]) => Promise<unknown>, company = 7) {
 
 afterEach(() => { document.body.replaceChildren(); sessionStorage.clear(); });
 
+test("an unlinked account can refresh after HR links it without requesting history or punching early", async () => {
+  let linked = false;
+  const call = vi.fn(async (...args: unknown[]) => {
+    if (args[1] === "my_status") return { employee_id: linked ? 1 : null, checked_in: null };
+    if (args[1] === "my_history") return { rows: [{ check_in: "2026-05-01 09:00:00", check_out: null }], next: "more" };
+    throw new Error("Unexpected attendance command.");
+  });
+  const a = setup(call);
+  const view = await attendance(a.env);
+  const refresh = a.env.controls.querySelector("button")!;
+  expect(a.host.textContent).toContain("Ask HR to link");
+  expect(a.host.querySelector("[role=alert]")?.textContent).toBe("");
+  expect(a.action("Check in").disabled).toBe(true);
+  a.action("Check in").click(); await a.flush();
+  expect(call).toHaveBeenCalledTimes(1);
+  linked = true;
+  refresh.click(); await a.flush();
+  expect(a.action("Check in").disabled).toBe(false);
+  expect(a.action("Next").disabled).toBe(false);
+  expect(a.host.textContent).toContain("May 1");
+  linked = false;
+  refresh.click(); await a.flush();
+  expect(a.host.textContent).not.toContain("May 1");
+  expect(a.action("Next").disabled).toBe(true);
+  expect(call.mock.calls.map(args => args[1])).toEqual(["my_status", "my_status", "my_history", "my_status"]);
+  view.dispose();
+});
+
+test("an unlinked employee cannot retry an interrupted punch and keeps the receipt key", async () => {
+  const storage = "erp.hr.attendance.3.7";
+  const saved = JSON.stringify({ key: crypto.randomUUID(), direction: "out" });
+  sessionStorage.setItem(storage, saved);
+  const call = vi.fn(async () => ({ employee_id: null, checked_in: null }));
+  const a = setup(call);
+  const view = await attendance(a.env);
+  expect(a.action("Retry check-out").disabled).toBe(true);
+  a.action("Retry check-out").click(); await a.flush();
+  expect(call).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.getItem(storage)).toBe(saved);
+  view.dispose();
+});
+
+test("an invalid status is an error, not a missing employee", async () => {
+  const a = setup(async () => ({ checked_in: null }));
+  const view = await attendance(a.env);
+  expect(a.host.querySelector("[role=alert]")?.textContent).toContain("Invalid attendance status");
+  expect(a.action("Check in").disabled).toBe(true);
+  view.dispose();
+});
+
 test("keeps the exact command across lost acknowledgement, remount and double-click", async () => {
   let sent = 0;
   const requests: unknown[][] = [];

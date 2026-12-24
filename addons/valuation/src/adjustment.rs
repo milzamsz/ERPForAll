@@ -5,6 +5,7 @@ use erp_sdk::{Operation, prelude::*};
 mod allowance;
 mod attribution;
 mod downstream;
+mod estimate;
 mod landed;
 mod opening;
 mod posting;
@@ -84,6 +85,14 @@ pub(crate) struct Adjustment {
         string = "Original Receipt"
     )]
     receipt_id: Option<RecId>,
+    #[field(
+        text,
+        compute = "_compute_estimate",
+        compute_sudo = false,
+        groups = "account.group_account_readonly",
+        string = "Current estimate in book currency"
+    )]
+    current_estimate: Option<Arc<str>>,
     #[field(
         many2one,
         comodel = "stock.lot",
@@ -308,6 +317,34 @@ impl Adjustment {
             return Ok(());
         }
         posting::approve(rec, tx).await
+    }
+    #[compute(depends=["state","amount","receipt_id"],depends_context=["uid","allowed_company_ids"])]
+    async fn _compute_estimate(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Adjustment>,
+    ) -> Result<()> {
+        for (i, id) in this.as_records().rec_ids().iter().enumerate() {
+            let estimate = match id.as_real() {
+                Some(real) => estimate::request(tx, real.get()).await?,
+                None => None,
+            };
+            out.set(i, Adjustment::CURRENT_ESTIMATE, estimate.map(Into::into))?;
+        }
+        Ok(())
+    }
+    #[method]
+    async fn _estimate_landed_document(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+        id: i64,
+    ) -> Result<Option<String>> {
+        this.env()
+            .records("stock.landed.cost")?
+            .browse([id])?
+            .check_access(tx, Operation::Write)
+            .await?;
+        estimate::document(tx, id).await
     }
     #[method]
     async fn _prepare_landed_document(

@@ -14,8 +14,7 @@ pub fn run<F: Future<Output = ()> + 'static>(test: impl FnOnce() -> F + Send + '
         .unwrap();
 }
 
-pub async fn installed(modules: &[&str], demo: bool) -> (TestDb, Orm) {
-    let db = TestDb::create().await.unwrap();
+pub fn module_system(db: &TestDb) -> ModuleSystem {
     let pool = db.pool().clone();
     let linked = native::linked().unwrap();
     let addons = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -40,7 +39,7 @@ pub async fn installed(modules: &[&str], demo: bool) -> (TestDb, Orm) {
             (name, snapshot.digest().to_owned())
         })
         .collect();
-    let system = ModuleSystem::builder(pool, index)
+    ModuleSystem::builder(pool, index)
         .native_artifact_identities(identities)
         .view_types(erp_addon_web::view_type_contributions())
         .view_types(erp_addon_web_gantt::view_type_contributions())
@@ -59,7 +58,12 @@ pub async fn installed(modules: &[&str], demo: bool) -> (TestDb, Orm) {
         ])
         .code(linked)
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+pub async fn installed(modules: &[&str], demo: bool) -> (TestDb, Orm) {
+    let db = TestDb::create().await.unwrap();
+    let system = module_system(&db);
     let init = Box::pin(
         system.initialize(
             InitOptions::new()
@@ -156,6 +160,13 @@ pub async fn policy_orm(db: &TestDb, installed: &Orm) -> Orm {
     .await
     .unwrap();
     Orm::builder(Arc::clone(installed.registry()), db.pool().clone())
+        .generation_attachment(erp_orm::GenerationAttachment::new(
+            Arc::clone(installed.registry()),
+            installed
+                .env(SUPERUSER_ID, Context::new())
+                .generation_attachment::<erp_views::PublishedViewTypes>()
+                .unwrap(),
+        ))
         .require_core_tables(erp_security::auth::core_tables())
         .require_core_tables(erp_addon_base::partner_hierarchy::core_tables())
         .resolver(erp_security::resolver::Resolver::for_registry(installed.registry()).unwrap())

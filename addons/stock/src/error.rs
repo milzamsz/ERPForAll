@@ -141,8 +141,12 @@ pub enum StockError {
     /// assert_eq!(error.kind(), erp_sdk::ErrorKind::UserError);
     /// ```
     LotsNotAvailable,
-    /// A move line was created without a move; a line that creates its move comes with.
+    /// A line identified neither a move nor a transfer and product.
     LineNeedsMove,
+    /// No open operation of the transfer matches the requested product.
+    LineMoveMissing,
+    /// More than one open operation of the transfer matches the requested product.
+    LineMoveAmbiguous,
     /// A move line was added to a done or cancelled move.
     LineMoveClosed,
     /// A done move line was written or deleted; corrections of done work come with a later slice.
@@ -254,7 +258,7 @@ impl fmt::Display for StockError {
                 f,
                 "Negative stock cannot be forbidden at location {location_id}: {negative} stock \
                  balances there are below zero and {over} other balances have more reserved than \
-                 on hand. Correct them first."
+                 on hand. Open “Review negative or over-reserved stock” on the location to correct them first."
             ),
             Self::TrackingChangeBlocked { product, count } => write!(
                 f,
@@ -339,8 +343,13 @@ impl fmt::Display for StockError {
                 "Lots and serial numbers on operation lines are not available yet (a later release); leave them empty."
             ),
             Self::LineNeedsMove => f.write_str(
-                "An operation line belongs to a stock move; add the product to the transfer's \
-                 operations first. Lines that create their own move are not available yet."
+                "Choose a stock operation or add the product to the transfer's operations first."
+            ),
+            Self::LineMoveMissing => f.write_str(
+                "This transfer has no open operation for the selected product. Check the Operations tab."
+            ),
+            Self::LineMoveAmbiguous => f.write_str(
+                "Several open operations on this transfer match the product. Choose the Stock Operation for this line."
             ),
             Self::LineMoveClosed => {
                 f.write_str("Operation lines cannot be added to a done or cancelled move.")
@@ -423,6 +432,8 @@ impl From<StockError> for erp_sdk::Error {
             | StockError::GeneratedIdentity { .. }
             | StockError::LotsNotAvailable
             | StockError::LineNeedsMove
+            | StockError::LineMoveMissing
+            | StockError::LineMoveAmbiguous
             | StockError::LineMoveClosed
             | StockError::DoneLineChange
             | StockError::DoneRecordFixed { .. }

@@ -12,6 +12,9 @@
           <field name="advance_payment_method" widget="radio"/>
           <field name="amount" invisible="advance_payment_method != 'percentage'"/>
           <field name="fixed_amount" invisible="advance_payment_method != 'fixed'"/>
+          <field name="confirm_excess" invisible="advance_payment_method == 'delivered'"/>
+          <field name="override_deduction" invisible="advance_payment_method != 'delivered'"/>
+          <field name="deduction" invisible="advance_payment_method != 'delivered' or not override_deduction"/>
           <field name="currency_id" invisible="1"/>
           <field name="company_id" invisible="1"/>
         </group>

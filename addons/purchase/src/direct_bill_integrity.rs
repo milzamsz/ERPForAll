@@ -11,6 +11,36 @@ struct DirectBill {}
 #[methods(AccountMove, addon = "purchase")]
 impl DirectBill {
     #[method(override)]
+    async fn _prepare_order_advances(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        reset: bool,
+        sup: Super,
+    ) -> Result<()> {
+        sup.call(tx, this.as_records(), (reset,)).await?;
+        crate::deposit::POLICY
+            .check_post(tx, this.as_records(), reset)
+            .await
+    }
+
+    #[method(override)]
+    async fn _advance_covers_bill(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<bool> {
+        if !tx.query(
+            "SELECT 1 FROM purchase_deposit_item k JOIN account_move_line i ON i.id=k.bill_line_id
+             JOIN purchase_direct_bill_line g ON g.bill_id=k.bill_id AND g.order_id=k.order_id
+             WHERE k.bill_id=$1 AND i.price_total<0 LIMIT 1",
+            &[&this.as_records().ensure_one()?.int()?],
+        ).await?.is_empty() {
+            return Ok(true);
+        }
+        sup.call(tx, this.as_records(), ()).await
+    }
+
+    #[method(override)]
     async fn write(
         this: &RecordSet<AccountMove>,
         tx: &mut Transaction,
@@ -19,7 +49,8 @@ impl DirectBill {
     ) -> Result<()> {
         preserve_source(tx, this.as_records(), vals, sup,
             &["company_id","currency_id","partner_id","move_type","journal_id"],
-            "SELECT 1 FROM purchase_direct_bill_line s
+            "SELECT 1 FROM (SELECT bill_id, order_id, company_id FROM purchase_direct_bill_line
+                            UNION SELECT bill_id, order_id, company_id FROM purchase_deposit_item) s
              JOIN account_move m ON m.id=s.bill_id JOIN purchase_order p ON p.id=s.order_id
              WHERE m.id=ANY($1) AND (m.move_type NOT IN ('in_invoice', 'in_refund')
              OR m.company_id IS DISTINCT FROM s.company_id OR m.currency_id IS DISTINCT FROM p.currency_id
@@ -55,6 +86,7 @@ impl DirectBill {
         if pairs.is_empty() {
             return Ok(());
         }
+        crate::deposit::reverse(tx, source_move_id, rev_id, &pairs).await?;
         let src_ids: Vec<i64> = pairs.iter().map(|(s, _)| *s).collect();
         let rows = tx
             .query(
@@ -178,7 +210,10 @@ impl DirectBillItem {
              WHERE l.id=ANY($1) AND (l.move_id IS DISTINCT FROM s.bill_id OR l.display_type IS DISTINCT FROM COALESCE(p.display_type,'product')
              OR (p.display_type IS NOT NULL AND (l.quantity<>0 OR l.price_unit<>0 OR l.discount<>0
                OR EXISTS (SELECT 1 FROM account_move_line_account_tax_rel t WHERE t.account_move_line_id=l.id)))
-             OR l.product_id IS DISTINCT FROM p.product_id OR l.product_uom_id IS DISTINCT FROM p.uom_id) LIMIT 1").await
+             OR l.product_id IS DISTINCT FROM p.product_id OR l.product_uom_id IS DISTINCT FROM p.uom_id)
+             UNION ALL SELECT 1 FROM purchase_deposit_item k JOIN account_move_line l ON l.id=k.bill_line_id
+             WHERE l.id=ANY($1) AND (l.move_id IS DISTINCT FROM k.bill_id OR l.product_id IS NOT NULL
+                 OR l.display_type IS DISTINCT FROM 'product') LIMIT 1").await
     }
 }
 

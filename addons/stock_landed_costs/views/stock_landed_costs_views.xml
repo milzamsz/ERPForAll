@@ -51,6 +51,58 @@
     </field>
   </record>
 
+  <record id="view_stock_landed_receipt_list" model="ir.ui.view">
+    <field name="name">stock.landed.receipt.list</field>
+    <field name="model">stock.landed.receipt</field>
+    <field name="arch" type="xml">
+      <list create="0" edit="0" delete="0">
+        <field name="picking_id"/>
+        <field name="product_id"/>
+        <field name="quantity"/>
+        <field name="uom_id"/>
+        <field name="before_cost"/>
+        <field name="landed"/>
+        <field name="after_cost"/>
+        <field name="before_unit"/>
+        <field name="after_unit"/>
+        <field name="change_pct"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="view_stock_landed_receipt_form" model="ir.ui.view">
+    <field name="name">stock.landed.receipt.form</field>
+    <field name="model">stock.landed.receipt</field>
+    <field name="arch" type="xml">
+      <form string="Receipt Cost" record_mode="record" create="0" edit="0" delete="0">
+        <sheet>
+          <group>
+            <group>
+              <field name="picking_id"/>
+              <field name="product_id"/>
+            </group>
+            <group>
+              <field name="quantity"/>
+              <field name="uom_id"/>
+            </group>
+          </group>
+          <group>
+            <group string="Receipt Cost">
+              <field name="before_cost"/>
+              <field name="landed"/>
+              <field name="after_cost"/>
+            </group>
+            <group string="Unit Cost">
+              <field name="before_unit"/>
+              <field name="after_unit"/>
+              <field name="change_pct"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
   <record id="view_stock_valuation_adjustment_line_list" model="ir.ui.view">
     <field name="name">stock.valuation.adjustment.lines.list</field>
     <field name="model">stock.valuation.adjustment.lines</field>
@@ -152,6 +204,13 @@
               <field name="cost_lines" readonly="state != 'draft'"/>
               <group>
                 <field name="description" placeholder="Notes on freight, customs duty or insurance allocation..."/>
+              </group>
+            </page>
+            <page name="receipt_costs" string="Cost of this receipt">
+              <group>
+                <field name="summary_stale" readonly="1" invisible="not summary_stale"/>
+                <field name="receipt_summary_ids" readonly="1" string="Receipt costs (product averages also include earlier stock)"/>
+                <field name="allocation_estimate" readonly="1" groups="account.group_account_readonly" invisible="not allocation_estimate"/>
               </group>
             </page>
             <page name="valuation_adjustments" string="Valuation Adjustments">

@@ -11,3 +11,4 @@ intercompany_match_scope,Match participants in active companies,model_stock_inte
 access_intercompany_wizard,Match intercompany stock,model_stock_intercompany_match_wizard,account.group_account_manager,crud,
 access_accounting_valued_stock_moves,Read stock moves behind visible posted valuation journals,stock.model_stock_move,account.group_account_readonly,r,"[('valuation_distribution_ids','any',[('company_id','in',company_ids),('account_move_id.state','=','posted'),('account_move_id','access','read')])]"
 access_accounting_valued_transfers,Read transfers behind visible posted valuation journals,stock.model_stock_picking,account.group_account_readonly,r,"[('move_ids','any',[('valuation_distribution_ids','any',[('company_id','in',company_ids),('account_move_id.state','=','posted'),('account_move_id','access','read')])])]"
+access_stock_cost_sale_clearing_read,Delivered interim evidence,model_stock_cost_sale_clearing,account.group_account_readonly,r,

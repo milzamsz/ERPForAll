@@ -10,6 +10,18 @@ source action's id. Copy Technical Context copies this whitelist to the clipboar
 it makes no request, does not send data to AI and never includes record values,
 action context, cookies or CSRF tokens. All existing access rules remain in force.
 
+Hover over a form label or a list header to see the field name, type, widget
+and relation. **View Fields** opens the authorized Fields list with an exact
+model filter. It requires read access and the system administrator menu.
+
+**Add Custom Filter** offers operators and inputs for each field type. In
+developer mode its Domain box accepts literal conditions and prefix connectors
+such as `["|", ("name", "ilike", "azure"), ("email", "=", False)]`. Changing
+the visual condition regenerates the preview. Applying a hand-edited domain
+creates a single removable chip. Each field must be available in the current
+search metadata, apart from the implicit `id`. The address limit of 2,048
+characters per search parameter still applies.
+
 ## Follow-up plan
 
 - Resolve XML IDs and inherited view origins only through checked metadata RPCs.
@@ -17,7 +29,7 @@ action context, cookies or CSRF tokens. All existing access rules remain in forc
   group/ACL and record-rule diagnostics only for authorized technical users.
 - Inspect nested dialogs/subviews and effective field modifiers. The first slice
   reports the mounted main screen, not a popup or each individual field occurrence.
-- Add field hover inspection and a redacted reproducibility bundle for QA. Do not
+- Add a redacted reproducibility bundle for QA. Do not
   export raw business records or scripts automatically.
 
 ## Acceptance gates

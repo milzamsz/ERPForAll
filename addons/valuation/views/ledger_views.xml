@@ -221,6 +221,13 @@
     <field name="model">stock.picking</field>
     <field name="inherit_id" ref="stock.view_picking_form"/>
     <field name="arch" type="xml">
+      <xpath expr="//field[@name='return_id']" position="after">
+        <field name="return_unbilled_first" invisible="not return_id or state in ('done','cancel')"/>
+        <field name="can_credit_return" invisible="1"/>
+      </xpath>
+      <xpath expr="//header" position="inside">
+        <button type="object" name="action_credit_return" string="Create Credit Note" groups="account.group_account_user" invisible="not can_credit_return or state != 'done'"/>
+      </xpath>
       <xpath expr="//div[@name='button_box']" position="inside">
         <button type="object" name="action_open_valuation_journals" class="oe_stat_button" icon="lucide:book-open" groups="account.group_account_readonly" invisible="valuation_journal_count == 0"><field name="valuation_journal_count" widget="statinfo" string="Jurnal Valuasi"/></button>
       </xpath>

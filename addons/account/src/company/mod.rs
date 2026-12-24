@@ -18,6 +18,28 @@ struct AccountingCompany {
         check_company = true,
         copy = false,
         index = "btree_not_null",
+        string = "Customer deposits"
+    )]
+    pub customer_deposit_account_id: Option<RecId>,
+    /// Company-owned configuration; unset until its chart or an administrator supplies it.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Vendor advances"
+    )]
+    pub vendor_advance_account_id: Option<RecId>,
+    /// Company-owned configuration; unset until its chart or an administrator supplies it.
+    #[field(
+        many2one,
+        comodel = "account.account",
+        ondelete = "restrict",
+        check_company = true,
+        copy = false,
+        index = "btree_not_null",
         string = "Transfer account"
     )]
     pub transfer_account_id: Option<RecId>,

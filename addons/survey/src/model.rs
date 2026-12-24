@@ -251,12 +251,10 @@ pub struct InputLine {
         readonly
     )]
     pub question_id: Option<RecId>,
-    #[field(
-        selection,
-        related = "question_id.kind",
-        readonly,
-        string = "Answer type"
-    )]
+    #[field(selection, selection = [
+        ("text", "Text"), ("number", "Number"), ("single", "Single choice"),
+        ("multiple", "Multiple choice"), ("matrix", "Matrix"), ("file", "File upload")
+    ], related = "question_id.kind", readonly, string = "Answer type")]
     pub kind: Option<Arc<str>>,
     #[field(text, readonly, string = "Text answer")]
     pub text_value: Option<Arc<str>>,

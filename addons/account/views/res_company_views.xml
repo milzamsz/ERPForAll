@@ -31,6 +31,8 @@
             </group>
           </group>
           <group string="Default Product Accounts" groups="account.group_account_manager">
+            <field name="customer_deposit_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', '=', 'liability_current')]"/>
+            <field name="vendor_advance_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', 'in', ['asset_current', 'asset_prepayments'])]"/>
             <field name="income_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', 'not in', ['asset_receivable','liability_payable','asset_cash','liability_credit_card','off_balance'])]"/>
             <field name="expense_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', 'not in', ['asset_receivable','liability_payable','asset_cash','liability_credit_card','off_balance'])]"/>
           </group>

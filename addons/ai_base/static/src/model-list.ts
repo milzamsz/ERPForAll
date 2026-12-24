@@ -72,7 +72,7 @@ function picker(env: WidgetEnvironment, multiple: boolean): WidgetHandle {
   editor.append(actions, selectedList, status, note);
   node.append(caption, editor);
 
-  let busy = false, invalid = false, dead = false, failure = "";
+  let busy = false, invalid = false, dead = false, failure = "", inactive = false;
   let key: string | undefined, request: AbortController | undefined, catalog: Catalog | undefined;
   const isOriginal = () => initialProvider === key && choice.length === initialChoice.length && choice.every((id, i) => id === initialChoice[i]);
   const offered = (id: string) => Boolean(catalog?.models.includes(id) && (multiple || catalog.allowed_models.includes(id)));
@@ -129,12 +129,14 @@ function picker(env: WidgetEnvironment, multiple: boolean): WidgetHandle {
       }
       selectedList.append(item);
     }
+    const deferred = inactive && !request;
     const message = !key ? (multiple ? "Enter the provider name and endpoint to load its models." : "Select a provider to load its models.")
+      : deferred ? "This provider is inactive. Saved models are shown without contacting it."
       : failure || (!catalog ? "Loading models…" : !catalog.models.length ? "This provider returned no models."
       : !multiple && !permitted.length ? "Allow an available model in AI Providers first." : "");
     status.textContent = message; status.hidden = !message;
-    retry.textContent = failure ? "Retry" : "Refresh models";
-    retry.hidden = !key || (!catalog && !failure); retry.disabled = !edit;
+    retry.textContent = deferred ? "Load models" : failure ? "Retry" : "Refresh models";
+    retry.hidden = !key || (!deferred && !catalog && !failure); retry.disabled = !edit;
     if (focusIndex >= 0 && edit) {
       const buttons = Array.from(selectedList.querySelectorAll("button"));
       const same = buttons.find(button => button.dataset["modelId"] === previousButtons[focusIndex]!.dataset["modelId"]);
@@ -146,9 +148,10 @@ function picker(env: WidgetEnvironment, multiple: boolean): WidgetHandle {
 
   function load(force = false) {
     const provider = providerOf(values, multiple), next = JSON.stringify(provider);
-    if (!force && next === key) { draw(); return; }
-    request?.abort(); key = next; catalog = undefined; failure = "";
-    if (provider) {
+    const disabled = multiple && values["active"] === false;
+    if (!force && next === key && disabled === inactive) { draw(); return; }
+    request?.abort(); request = undefined; key = next; inactive = disabled; catalog = undefined; failure = "";
+    if (provider && (!inactive || force)) {
       const controller = new AbortController(); request = controller;
       void fetchCatalog(provider, env.rpc.csrfToken, controller.signal).then(result => {
         if (!dead && !controller.signal.aborted) { catalog = result; draw(); }

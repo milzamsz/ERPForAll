@@ -2242,3 +2242,72 @@ async fn setting_prefixes_in_a_batch_does_not_adopt_another_applications_numberi
     tx.rollback().await.unwrap();
     f.h.cleanup().await.unwrap();
 }
+
+#[test]
+fn overview_defaults_to_a_removable_warehouse_group_without_allowing_card_moves() {
+    let overview = include_str!("../views/stock_picking_type_kanban.xml");
+    let search = include_str!("../views/stock_operation_type_views.xml");
+    assert!(overview.contains(r#"name="search_view_id" ref="view_stock_picking_type_search""#));
+    assert!(overview.contains("{'search_default_group_warehouse': 1}"));
+    assert!(search.contains(
+        r#"name="group_warehouse" string="Warehouse" context="{'group_by': 'warehouse_id'}""#
+    ));
+    assert!(overview.contains(r#"records_draggable="0""#));
+    assert!(overview.contains(r#"widget="dashboard_card""#));
+    assert!(!overview.contains(r#"name="domain""#));
+    assert!(!overview.contains("default_group_by="));
+}
+
+#[tokio::test]
+async fn overview_keeps_cards_and_counts_for_two_warehouses_and_unlinked_types() {
+    let f = fixture().await;
+    let mut tx = f.h.begin().await.unwrap();
+    let first = wh(&mut tx, &f).await;
+    let second = create(
+        &mut tx,
+        "stock.warehouse",
+        RawVals::new()
+            .set_cell("name", text("Warehouse Beta"))
+            .set_cell("code", text("WHB"))
+            .set_cell("company_id", Cell::Id(f.company))
+            .set_cell("view_location_id", Cell::Id(f.other_location))
+            .set_cell("lot_stock_id", Cell::Id(f.other_location)),
+    )
+    .await;
+    let mut ids = vec![f.picking_type];
+    for (name, warehouse) in [("Alpha", first), ("Beta", second)] {
+        ids.push(
+            create(
+                &mut tx,
+                "stock.picking.type",
+                RawVals::new()
+                    .set_cell("name", text(name))
+                    .set_cell("warehouse_id", Cell::Id(warehouse))
+                    .set_cell("company_id", Cell::Id(f.company))
+                    .set_cell("default_location_src_id", Cell::Id(f.location))
+                    .set_cell("default_location_dest_id", Cell::Id(f.other_location)),
+            )
+            .await,
+        );
+    }
+    let model = tx.env().records("stock.picking.type").unwrap();
+    let records = model.browse(ids.clone()).unwrap();
+    let cards = overview_cards(&mut tx, &records).await;
+    assert_eq!(cards.len(), 3);
+    let result = model
+        ._read_group(
+            &mut tx,
+            ReadGroup::new(Domain::field("id").unwrap().in_(ids))
+                .groupby(["warehouse_id"])
+                .aggregates(["__count"]),
+        )
+        .await
+        .unwrap();
+    let mut groups = Vec::new();
+    for row in result.rows() {
+        assert!(matches!(row.last(), Some(GroupValue::Int(1))));
+        groups.push(row[0].record_id().map(|id| id.get()));
+    }
+    groups.sort();
+    assert_eq!(groups, [None, Some(first), Some(second)]);
+}

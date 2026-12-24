@@ -8,6 +8,7 @@
       <list>
         <field name="complete_name"/>
         <field name="usage"/>
+        <field name="forbid_negative" readonly="1" optional="hide"/>
         <field name="storage_category_id" groups="stock.group_stock_multi_locations" feature_group="stock.group_stock_multi_locations"/>
         <field name="company_id"/>
       </list>
@@ -18,6 +19,9 @@
     <field name="model">stock.location</field>
     <field name="arch" type="xml">
       <form record_mode="record">
+        <header>
+          <button name="action_view_stock_shortages" type="object" string="Review negative or over-reserved stock" groups="stock.group_stock_manager"/>
+        </header>
         <sheet>
           <div class="oe_button_box" name="button_box">
             <button name="action_view_quants" type="object" class="oe_stat_button" icon="lucide:boxes" invisible="usage != 'internal'">
@@ -33,12 +37,14 @@
             <group>
               <field name="location_id"/>
               <field name="usage"/>
+              <field name="is_count_location" invisible="usage != 'inventory'"/>
               <field name="company_id"/>
               <field name="active"/>
             </group>
             <group>
               <field name="barcode"/>
               <field name="replenish_location"/>
+              <field name="forbid_negative" string="Forbid Negative Stock (this location only)" groups="stock.group_stock_manager"/>
               <field name="storage_category_id" groups="stock.group_stock_multi_locations" feature_group="stock.group_stock_multi_locations"/>
               <field name="removal_strategy_id" groups="stock.group_adv_location" feature_group="stock.group_adv_location"/>
             </group>

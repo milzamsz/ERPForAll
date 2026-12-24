@@ -37,9 +37,8 @@ pub(crate) fn service(env: &Env, c: i64) -> Result<Env> {
         .sudo(true)
         .with_company(c)
 }
-pub(crate) async fn employee(env: &Env, tx: &mut Transaction, c: i64) -> Result<Records> {
-    let rows = env
-        .records("hr.employee")?
+async fn linked_employee(env: &Env, tx: &mut Transaction, c: i64) -> Result<Records> {
+    env.records("hr.employee")?
         .search_with(
             tx,
             &Domain::from_json(&json!([
@@ -49,7 +48,10 @@ pub(crate) async fn employee(env: &Env, tx: &mut Transaction, c: i64) -> Result<
             ]))?,
             &SearchOptions::new().limit(1),
         )
-        .await?;
+        .await
+}
+pub(crate) async fn employee(env: &Env, tx: &mut Transaction, c: i64) -> Result<Records> {
+    let rows = linked_employee(env, tx, c).await?;
     if rows.is_empty() {
         return Err(Error::user(
             "Ask HR to link your user to an active employee in this company.",
@@ -233,7 +235,13 @@ impl Week {
             };
             (w.related(tx, "employee_id").await?, w, start)
         } else {
-            let e = employee(env, tx, c).await?;
+            // Internal users can open My Timesheet before HR links their account.
+            let e = linked_employee(env, tx, c).await?;
+            if e.is_empty() {
+                return Ok(result(
+                    json!({"state":"employee_required","employee_id":null}),
+                ));
+            }
             let start = monday(if date.is_empty() {
                 Date::context_today_at(
                     &employee_zone(tx, &e).await?,

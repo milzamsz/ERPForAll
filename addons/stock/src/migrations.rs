@@ -232,3 +232,23 @@ async fn repair_stale_step_defaults(tx: &mut Transaction, _from: &SemverVersion)
         })?;
     crate::procurement::sync_warehouse_step_rules(&tx.env(), tx, &ids, true).await
 }
+
+/// Existing transfers confirmed before date-based scheduling could have no reservation date.
+#[erp_sdk::migration(addon = "stock", version = "1.21", stage = post)]
+async fn schedule_open_reservations(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.execute(
+        concat!(
+            "UPDATE stock_move m SET reservation_date = ",
+            crate::operation_type_reservation::due_date!(),
+            " FROM stock_move s
+              JOIN res_company c ON c.id = s.company_id
+              LEFT JOIN stock_picking p ON p.id = s.picking_id
+              JOIN stock_picking_type t ON t.id = COALESCE(s.picking_type_id, p.picking_type_id)
+              WHERE m.id = s.id AND t.reservation_method = 'by_date'
+                AND m.state IN ('draft','confirmed','waiting','partially_available')"
+        ),
+        &[],
+    )
+    .await?;
+    Ok(())
+}

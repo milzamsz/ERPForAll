@@ -12,15 +12,16 @@ function xml(file: string) {
 }
 
 test.each([
-  ["hr_recruitment", "menus"],
-  ["report_designer", "designer"],
-  ["view_editor", "designer"],
-  ["mass_mailing", "mailing"],
-  ["link_tracker", "links"],
-  ["survey", "results"],
-  ["erx", "execution"],
+  ["hr_recruitment", "views/menus"],
+  ["report_designer", "views/designer"],
+  ["reporting", "data/reporting_menus"],
+  ["view_editor", "views/designer"],
+  ["mass_mailing", "views/mailing"],
+  ["link_tracker", "views/links"],
+  ["survey", "views/results"],
+  ["erx", "views/execution"],
 ])("%s has its own app tile in the base asset bundle", (addon, file) => {
-  const view = xml(`${addon}/views/${file}.xml`);
+  const view = xml(`${addon}/${file}.xml`);
   const value = view.querySelector("menuitem:not([parent])")!.getAttribute("web_icon");
   const path = `static/description/icons/${addon}.svg`;
   expect(value).toBe("base," + path);

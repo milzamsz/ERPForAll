@@ -8,7 +8,9 @@ const PREFIXES: [&str; 3] = [
     "cash_account_code_prefix",
     "transfer_account_code_prefix",
 ];
-const ACCOUNT_FIELDS: [&str; 16] = [
+const ACCOUNT_FIELDS: [&str; 18] = [
+    "customer_deposit_account_id",
+    "vendor_advance_account_id",
     "transfer_account_id",
     "default_cash_difference_income_account_id",
     "default_cash_difference_expense_account_id",
@@ -124,6 +126,17 @@ async fn targets_readable(records: &Records, tx: &mut Transaction, vals: &RawVal
                 return Err(Error::access(format!(
                     "The account or journal selected for {field} is unavailable."
                 )));
+            }
+            if matches!(
+                *field,
+                "customer_deposit_account_id" | "vendor_advance_account_id"
+            ) {
+                crate::invoice::advance::validate_account(
+                    tx,
+                    &target,
+                    *field == "customer_deposit_account_id",
+                )
+                .await?;
             }
         }
     }

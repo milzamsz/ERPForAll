@@ -21,5 +21,19 @@
     <xpath expr="//field[@name='reset_blocked']" position="after"><field name="payroll_posting_ids" invisible="1" groups="hr_payroll_account.group_payroll_finance"/><field name="payroll_reversal_ids" invisible="1" groups="hr_payroll_account.group_payroll_finance"/></xpath>
     <xpath expr="//header" position="inside"><button type="object" name="action_open_payroll_batch" string="Payroll Batch" groups="hr_payroll_account.group_payroll_finance" invisible="not payroll_posting_ids and not payroll_reversal_ids"/></xpath>
   </field></record>
-  <record id="posting_ids_sublist" model="ir.ui.view"><field name="name">hr.payroll.posting.posting_ids.list</field><field name="model">hr.payroll.posting</field><field name="priority">32</field><field name="arch" type="xml"><list><field name="move_id"/><field name="reversal_id"/></list></field></record>
+  <record id="posting_ids_sublist" model="ir.ui.view"><field name="name">hr.payroll.posting.posting_ids.list</field><field name="model">hr.payroll.posting</field><field name="priority">32</field><field name="arch" type="xml"><list create="0" edit="0" delete="0"><field name="move_id"/><field name="reversal_id"/></list></field></record>
+  <record id="posting_form" model="ir.ui.view">
+    <field name="name">hr.payroll.posting.form</field>
+    <field name="model">hr.payroll.posting</field>
+    <field name="arch" type="xml">
+      <form string="Payroll journal" record_mode="record" create="0" edit="0" delete="0">
+        <sheet>
+          <group>
+            <field name="move_id" string="Journal entry"/>
+            <field name="reversal_id" string="Reversal"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
 </erp>

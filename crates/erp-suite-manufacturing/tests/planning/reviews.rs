@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #[path = "landed_reviews.rs"]
 mod landed_reviews;
+#[path = "posting_configuration.rs"]
+mod posting_configuration;
 use super::*;
 use erp_addon_base::ir_config_setting::{read_values, write_values};
 use erp_fields::RecId;

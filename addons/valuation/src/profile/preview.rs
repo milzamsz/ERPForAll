@@ -22,9 +22,15 @@ struct PostingPreview {
     product_id: Option<RecId>,
     #[field(many2one, comodel = "stock.warehouse", string = "Warehouse")]
     site_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "stock.location",
+        string = "Inventory loss location"
+    )]
+    loss_location_id: Option<RecId>,
     #[field(date, required = true, string = "Accounting date")]
     accounting_date: Option<Date>,
-    #[field(selection,selection=[("receipt","Receipt"),("delivery","Delivery"),("customer_return","Customer return"),("vendor_return","Vendor return"),("inventory_gain","Inventory gain"),("inventory_loss","Inventory loss"),("vendor_bill","Vendor bill"),("opening","Opening balance"),("standard_revaluation","Standard revaluation"),("period_close","Period close"),("transit","Transfer"),("nrv","NRV"),("landed_cost","Landed cost"),("production_receipt","Production receipt"),("production_issue","Production issue")],default="receipt",required=true)]
+    #[field(selection,selection=[("receipt","Receipt"),("delivery","Delivery"),("customer_return","Customer return"),("vendor_return","Vendor return"),("inventory_gain","Inventory gain"),("inventory_loss","Inventory loss"),("opening","Opening balance"),("standard_revaluation","Standard revaluation"),("period_close","Period close"),("transit","Transfer"),("nrv","NRV"),("landed_cost","Landed cost"),("production_receipt","Production receipt"),("production_issue","Production issue")],default="receipt",required=true)]
     event: Option<Arc<str>>,
     #[field(
         float,
@@ -39,7 +45,7 @@ struct PostingPreview {
 
 #[methods(PostingPreview, addon = "valuation")]
 impl PostingPreview {
-    #[compute(depends=["book_id","product_id","site_id","accounting_date","event","sample_value"])]
+    #[compute(depends=["book_id","product_id","site_id","loss_location_id","accounting_date","event","sample_value"])]
     async fn _compute_result(
         this: &RecordSet<PostingPreview>,
         tx: &mut Transaction,
@@ -47,6 +53,7 @@ impl PostingPreview {
     ) -> Result<()> {
         let books = this.mapped(tx, PostingPreview::BOOK_ID).await?;
         let products = this.mapped(tx, PostingPreview::PRODUCT_ID).await?;
+        let locations = this.mapped(tx, PostingPreview::LOSS_LOCATION_ID).await?;
         let sites = this.mapped(tx, PostingPreview::SITE_ID).await?;
         let dates = this.mapped(tx, PostingPreview::ACCOUNTING_DATE).await?;
         let events = this.mapped(tx, PostingPreview::EVENT).await?;
@@ -70,6 +77,14 @@ impl PostingPreview {
                 .browse([product])?
                 .check_access(tx, Operation::Read)
                 .await?;
+            let location = locations[i].map(RecId::get);
+            if let Some(id) = location {
+                this.env()
+                    .records("stock.location")?
+                    .browse([id])?
+                    .check_access(tx, Operation::Read)
+                    .await?;
+            }
             let site = sites[i].map(RecId::get);
             if let Some(site) = site {
                 this.env()
@@ -92,6 +107,7 @@ impl PostingPreview {
                     site,
                     date,
                     event,
+                    location,
                 )
                 .await?;
                 describe(
@@ -123,6 +139,7 @@ async fn describe(
         ("asset", Some(p.asset_id)),
         ("grni", Some(p.grni_id)),
         ("cogs", Some(p.cogs_id)),
+        ("delivered_interim", p.delivered_interim_id),
         ("adjustment", Some(p.adjustment_id)),
         ("variance", p.variance_id),
         ("nrv_expense", p.nrv_expense_id),
@@ -162,7 +179,16 @@ async fn describe(
         }
     }
     let mut lines = vec![format!("Cost method: {}", p.method)];
-    if let Some((debit, credit)) = example_roles(event) {
+    let roles = match (event, p.delivered_interim_id) {
+        ("delivery", Some(_)) => {
+            lines.push(
+                "For sales order deliveries. Unlinked deliveries use cost of goods sold.".into(),
+            );
+            Some(("delivered_interim", "asset"))
+        }
+        _ => example_roles(event),
+    };
+    if let Some((debit, credit)) = roles {
         if sample <= Decimal::ZERO {
             return Err(Error::validation(
                 "Enter a positive amount for the illustrative posting.",
@@ -230,7 +256,6 @@ async fn describe(
 fn example_roles(event: &str) -> Option<(&'static str, &'static str)> {
     Some(match event {
         "receipt" => ("asset", "grni"),
-        "vendor_bill" => ("grni", "payable"),
         "delivery" => ("cogs", "asset"),
         "customer_return" => ("asset", "cogs"),
         "vendor_return" => ("grni", "asset"),
@@ -256,7 +281,7 @@ mod tests {
             let (debit, credit) = example_roles(sale).unwrap();
             assert_eq!(example_roles(ret), Some((credit, debit)));
         }
-        assert_eq!(example_roles("vendor_bill"), Some(("grni", "payable")));
+        assert_eq!(example_roles("vendor_bill"), None);
         assert_eq!(example_roles("transit"), None);
     }
 }

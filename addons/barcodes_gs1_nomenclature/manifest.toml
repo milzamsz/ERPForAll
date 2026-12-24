@@ -3,7 +3,7 @@ summary = "Parse barcodes according to GS1-128 specifications"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.2.0"
+version = "1.2.1"
 depends = ["base", "barcodes"]
 data = [
     "data/barcodes_gs1_nomenclature_data.xml",

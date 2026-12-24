@@ -1,13 +1,65 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Down-payment and invoicing wizard (`sale.advance.payment.inv`) for confirmed sales orders.
 
-use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
+use erp_addon_account::invoice::advance;
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
 use erp_sdk::{Command, Operation, ValueMap};
 
 use crate::discount::default_unit_uom_id;
 use crate::order::{SaleOrder, strip_default_context};
+
+pub(super) const POLICY: advance::Policy = advance::Policy {
+    customer: true,
+    lines: "SELECT l.id, l.price_total::text,
+                   ARRAY(SELECT r.account_tax_id::bigint FROM account_tax_sale_order_line_rel r
+                         WHERE r.sale_order_line_id=l.id ORDER BY 1)
+            FROM sale_order_line l
+            WHERE l.order_id=$1 AND l.display_type IS NULL AND NOT COALESCE(l.is_downpayment,false)
+            ORDER BY l.id",
+    links: "SELECT s.order_id, k.invoice_item_id AS item_id, s.id AS source_id,
+                   s.product_uom_id AS unit_id
+            FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
+            WHERE s.is_downpayment",
+    billed: "SELECT COALESCE(SUM(CASE WHEN m.move_type='out_refund' THEN -i.price_total
+                                      ELSE i.price_total END),0)::text
+             FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
+             JOIN account_move_line i ON i.id=k.invoice_item_id
+             JOIN account_move m ON m.id=i.move_id
+             WHERE s.order_id=$1 AND NOT COALESCE(s.is_downpayment,false)
+             AND m.id<>$2 AND m.state IN ('draft','posted') AND i.display_type='product'",
+};
+
+#[methods(SaleOrder, addon = "sale")]
+impl SaleOrder {
+    #[compute(
+        depends = [
+            "order_line.invoice_item_link_ids",
+            "order_line.invoice_item_link_ids.invoice_item_id.price_total",
+            "order_line.invoice_item_link_ids.invoice_item_id.move_id.state",
+            "order_line.invoice_item_link_ids.invoice_item_id.move_id.amount_residual",
+            "state"
+        ],
+        depends_context = ["uid", "allowed_company_ids"]
+    )]
+    async fn _compute_advance_amounts(
+        this: &RecordSet<SaleOrder>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, SaleOrder>,
+    ) -> Result<()> {
+        for (index, id) in this.as_records().rec_ids().iter().enumerate() {
+            let balance = match id.as_real().or(id.origin()) {
+                Some(order) => POLICY.balance(tx, this.env(), order.get(), false).await?,
+                None => advance::Balance::default(),
+            };
+            out.set(index, SaleOrder::ADVANCE_INVOICED, balance.invoiced)?;
+            out.set(index, SaleOrder::ADVANCE_PAID, balance.paid)?;
+            out.set(index, SaleOrder::ADVANCE_DEDUCTED, balance.deducted)?;
+            out.set(index, SaleOrder::ADVANCE_OPEN, balance.open())?;
+        }
+        Ok(())
+    }
+}
 
 /// Pure exact-decimal helper computing a down-payment amount from the order total.
 pub fn compute_down_payment_amount(
@@ -106,9 +158,27 @@ pub struct SaleAdvancePaymentInv {
         monetary,
         currency_field = "currency_id",
         default = 0,
-        string = "Down Payment Amount"
+        string = "Down Payment (including tax)"
     )]
     pub fixed_amount: Decimal,
+    /// Explicit confirmation applies only to this request.
+    #[field(
+        boolean,
+        default = false,
+        string = "Allow total advances above the order total"
+    )]
+    pub confirm_excess: bool,
+    /// Optional, including an explicit zero to leave the whole advance open.
+    #[field(boolean, default = false, string = "Change proportional deduction")]
+    pub override_deduction: bool,
+    /// Gross amount to use on the regular document.
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        default = 0,
+        string = "Deduct (including tax)"
+    )]
+    pub deduction: Decimal,
 }
 
 #[methods(SaleAdvancePaymentInv, addon = "sale")]
@@ -125,6 +195,13 @@ impl SaleAdvancePaymentInv {
             .as_records()
             .check_access(tx, Operation::Write)
             .await?;
+        tx.flush().await?;
+        wizard.as_records().lock_for_update(tx, true).await?;
+        if wizard.as_records().exists(tx).await?.is_empty() {
+            return Err(Error::user(
+                "This down payment request has already been used.",
+            ));
+        }
         let order_id = wizard
             .get(tx, SaleAdvancePaymentInv::SALE_ORDER_ID)
             .await?
@@ -137,15 +214,31 @@ impl SaleAdvancePaymentInv {
         let pct = wizard.get(tx, SaleAdvancePaymentInv::AMOUNT).await?;
         let fixed = wizard.get(tx, SaleAdvancePaymentInv::FIXED_AMOUNT).await?;
 
+        let confirmed = wizard
+            .get(tx, SaleAdvancePaymentInv::CONFIRM_EXCESS)
+            .await?;
         let clean_env = strip_default_context(wizard.env());
         let order_raw = clean_env.records("sale.order")?.browse([order_id])?;
         order_raw.check_access(tx, Operation::Write).await?;
 
         if method.as_ref() == "delivered" {
+            let requested = if wizard
+                .get(tx, SaleAdvancePaymentInv::OVERRIDE_DEDUCTION)
+                .await?
+            {
+                Some(wizard.get(tx, SaleAdvancePaymentInv::DEDUCTION).await?)
+            } else {
+                None
+            };
             return tx
                 .savepoint(async |tx| {
                     wizard.as_records().unlink(tx).await?;
-                    order_raw.call(tx, "action_create_draft_invoice", ()).await
+                    if requested.is_some() {
+                        crate::create_invoice::create_draft(tx, &order_raw, order_id, requested)
+                            .await
+                    } else {
+                        order_raw.call(tx, "action_create_draft_invoice", ()).await
+                    }
                 })
                 .await;
         }
@@ -203,7 +296,7 @@ impl SaleAdvancePaymentInv {
                     }
                 };
                 let currency_cell = order_raw.cell(tx, "currency_id").await?;
-                let Cell::Id(currency_id) = currency_cell else {
+                let Cell::Id(_) = currency_cell else {
                     return Err(Error::invariant("The sales order requires a currency."));
                 };
                 let was_locked = match order_raw.cell(tx, "locked").await? {
@@ -215,51 +308,26 @@ impl SaleAdvancePaymentInv {
                     }
                 };
 
-                let cur_rec = RecId::from_real(currency_id)
-                    .ok_or_else(|| Error::invariant("Invalid order currency id."))?;
-                let rounding = RoundingTable::load(&clean_env, tx, &[cur_rec]).await?;
-                let inc = rounding.get(cur_rec)?.increment();
-                let raw_dp = compute_down_payment_amount(order_total, method.as_ref(), pct, fixed)?;
-                let dp_amount = inc.quantize(raw_dp, CURRENCY_ROUNDING_MODE)?;
-
                 let env = clean_env.with_company(company_id)?;
                 let invoices = env.records("account.move")?;
                 invoices.check_access(tx, Operation::Create).await?;
-
-                // Align down-payment tax_ids between the tracking SO line and the DP invoice line
-                // so final regular invoice deduction cancels out taxes cleanly.
-                let tax_rows = tx
-                    .query(
-                        "SELECT l.id::int8, r.account_tax_id::int8 \
-                         FROM sale_order_line l \
-                         LEFT JOIN account_tax_sale_order_line_rel r ON r.sale_order_line_id = l.id \
-                         WHERE l.order_id = $1 AND l.display_type IS NULL \
-                           AND NOT COALESCE(l.is_downpayment, false) \
-                         ORDER BY l.id, r.account_tax_id",
-                        &[&order_id],
-                    )
-                    .await?;
-                let mut line_taxes = std::collections::BTreeMap::<i64, Vec<i64>>::new();
-                for row in tax_rows {
-                    let lid: i64 = row
-                        .try_get(0)
-                        .map_err(|e| Error::db(format!("down payment tax lookup: {e}")))?;
-                    let tid: Option<i64> = row
-                        .try_get(1)
-                        .map_err(|e| Error::db(format!("down payment tax lookup: {e}")))?;
-                    let entry = line_taxes.entry(lid).or_default();
-                    if let Some(t) = tid {
-                        entry.push(t);
-                    }
-                }
-                let distinct_sets: std::collections::BTreeSet<Vec<i64>> =
-                    line_taxes.into_values().collect();
-                let dp_taxes: Vec<i64> = if distinct_sets.len() == 1 {
-                    distinct_sets.into_iter().next().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-
+                // Make an overlapping request retry against the new advance balance.
+                tx.execute(
+                    "UPDATE sale_order SET write_date=write_date WHERE id=$1",
+                    &[&order_id],
+                )
+                .await?;
+                let account = POLICY.account(tx, &env, company_id).await?;
+                let inc = advance::rounding(tx, &order_raw).await?;
+                let balance = POLICY.balance(tx, &env, order_id, false).await?;
+                let dp_amount = balance.request(
+                    &inc,
+                    order_total,
+                    (method.as_ref() == "percentage").then_some(pct),
+                    fixed,
+                    confirmed,
+                )?;
+                let portions = POLICY.deposit(tx, &env, order_id, account, &inc, dp_amount).await?;
                 let uom_id = default_unit_uom_id(tx).await?;
                 let desc = if method.as_ref() == "percentage" {
                     format!("Down payment of {pct}% ({order_name})")
@@ -274,47 +342,31 @@ impl SaleAdvancePaymentInv {
                         .write_base(tx, RawVals::new().set_cell("locked", Cell::Bool(false)))
                         .await?;
                 }
-                let mut sol_vals = RawVals::new();
-                sol_vals.insert("order_id".into(), Cell::Id(order_id));
-                sol_vals.insert("name".into(), Cell::Str(desc.clone().into()));
-                sol_vals.insert("product_uom_qty".into(), Cell::Decimal(Decimal::ZERO));
-                sol_vals.insert("product_uom_id".into(), Cell::Id(uom_id));
-                sol_vals.insert("price_unit".into(), Cell::Decimal(dp_amount));
-                sol_vals.insert_commands(
-                    "tax_ids".into(),
-                    vec![Command::set(
-                        dp_taxes.iter().copied().filter_map(RecId::from_real),
-                    )],
-                );
-                let dp_line = env
-                    .records("sale.order.line")?
-                    .create(tx, vec![sol_vals])
-                    .await?;
-                dp_line
-                    .write_base(
+                let mut items = Vec::new();
+                for portion in portions {
+                    let vals = portion.priced(
+                        RawVals::new()
+                            .set_cell("order_id", Cell::Id(order_id))
+                            .set_cell("name", Cell::Str(desc.clone().into()))
+                            .set_cell("product_uom_qty", Cell::Decimal(Decimal::ZERO))
+                            .set_cell("product_uom_id", Cell::Id(uom_id)),
+                    );
+                    let line = env.records("sale.order.line")?.create(tx, vec![vals]).await?;
+                    line.write_base(
                         tx,
                         RawVals::new().set_cell("is_downpayment", Cell::Bool(true)),
                     )
                     .await?;
+                    let item = portion.item(&desc, false)
+                        .set_cell("sale_line_id", Cell::Id(line.ensure_one()?.int()?))
+                        .set_cell("product_uom_id", Cell::Id(uom_id));
+                    items.push(Command::create(item));
+                }
                 if was_locked {
                     order_raw
                         .write_base(tx, RawVals::new().set_cell("locked", Cell::Bool(true)))
                         .await?;
                 }
-                let dp_line_id = dp_line.ensure_one()?.int()?;
-
-                let inv_line = RawVals::new()
-                    .set_cell("sale_line_id", Cell::Id(dp_line_id))
-                    .set_cell("product_uom_id", Cell::Id(uom_id))
-                    .set_cell("name", Cell::Str(desc.into()))
-                    .set_cell("quantity", Cell::Decimal(Decimal::ONE))
-                    .set_cell("price_unit", Cell::Decimal(dp_amount))
-                    .set_commands(
-                        "tax_ids",
-                        [Command::set(
-                            dp_taxes.iter().copied().filter_map(RecId::from_real),
-                        )],
-                    );
 
                 let mut inv_vals = RawVals::new()
                     .set_cell("move_type", Cell::Str("out_invoice".into()))
@@ -326,7 +378,7 @@ impl SaleAdvancePaymentInv {
                         order_raw.cell(tx, "partner_invoice_id").await?,
                     )
                     .set_cell("currency_id", currency_cell)
-                    .set_commands("invoice_line_ids", [Command::create(inv_line)]);
+                    .set_commands("invoice_line_ids", items);
                 if let term @ Cell::Id(_) = order_raw.cell(tx, "payment_term_id").await? {
                     inv_vals.insert("invoice_payment_term_id".into(), term);
                 }
@@ -337,7 +389,9 @@ impl SaleAdvancePaymentInv {
 
                 let invoice = invoices.create(tx, vec![inv_vals]).await?;
                 invoice.check_access(tx, Operation::Read).await?;
+                advance::check_total(tx, &invoice, dp_amount).await?;
                 let inv_id = invoice.ensure_one()?.int()?;
+                POLICY.reserve(tx, &order_raw, inv_id, dp_amount).await?;
                 wizard.as_records().unlink(tx).await?;
                 Ok(inv_id)
             })

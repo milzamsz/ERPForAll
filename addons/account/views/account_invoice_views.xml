@@ -45,6 +45,7 @@
         <field name="bill_dimension_allocation" string="Bill Dimensions" widget="account.bill_dimension_allocation" invisible="not bill_dimension_eligible and not bill_dimension_clear_only"/>
         <field name="quantity"/>
         <field name="product_uom_id"/>
+        <field name="delivery_lot_details" readonly="1" optional="hide"/>
         <field name="price_unit"/>
         <field name="discount" string="Disc. %"/>
         <field name="tax_ids" widget="many2many_tags"/>
@@ -72,6 +73,9 @@
             <group>
               <field name="product_id" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="name"/>
+              <field name="delivery_lot_details" readonly="1" invisible="not delivery_lot_details"/>
+              <field name="delivery_lot_choice" invisible="parent_state != 'draft' or (not delivery_lot_details and not delivery_lot_choice)"/>
+              <field name="hide_delivery_lots" invisible="not delivery_lot_details" readonly="parent_state != 'draft'"/>
               <field name="account_id" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="analytic_account_id" invisible="bill_dimension_eligible or bill_dimension_clear_only" feature_group="account.group_cost_center_controlling" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="bill_dimension_allocation" string="Bill Dimensions" widget="account.bill_dimension_allocation" invisible="not bill_dimension_eligible and not bill_dimension_clear_only" readonly="parent_state in ('posted', 'cancel')"/>

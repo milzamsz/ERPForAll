@@ -15,7 +15,7 @@ SELECT 1
            AND (plan.company_id IS NULL OR plan.company_id=c.id) AND plan.default_applicability<>'unavailable'))
     OR EXISTS (
        SELECT 1 FROM (VALUES
-             (v.asset_id,'asset'),(v.grni_id,'grni'),(v.cogs_id,'expense'),
+             (v.delivered_interim_id,'asset'),(v.asset_id,'asset'),(v.grni_id,'grni'),(v.cogs_id,'expense'),
              (v.adjustment_id,'expense'),(v.variance_id,'expense'),(v.nrv_expense_id,'expense'),
              (v.nrv_allowance_id,'asset'),(v.opening_id,'opening'),(v.wip_id,'asset'),(v.landed_cost_id,'clearing')
        ) role(id,kind) JOIN account_account a ON a.id=role.id

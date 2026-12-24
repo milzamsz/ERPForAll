@@ -114,8 +114,8 @@ export async function attendance(env: ClientActionEnvironment): Promise<ClientAc
 
   function controls() {
     punch.textContent = pending ? `Retry check-${pending.direction}` : open ? "Check out" : "Check in";
-    punch.disabled = busy || (!pending && !ready);
-    clock.dataset["state"] = pending ? "retry" : open ? "in" : "out";
+    punch.disabled = busy || !ready;
+    clock.dataset["state"] = !ready ? "unavailable" : pending ? "retry" : open ? "in" : "out";
     back.disabled = busy || !previous.length;
     more.disabled = busy || !next;
     refresh.disabled = busy;
@@ -174,10 +174,24 @@ export async function attendance(env: ClientActionEnvironment): Promise<ClientAc
     } finally { busy = false; controls(); }
   }
   async function read() {
+    ready = false;
     const reply = object(await env.rpc.call("hr.attendance", "my_status", { context }, { signal: abort.signal }));
     if (disposed) return;
-    const stamp = reply["checked_in"];
-    if (stamp !== null && typeof stamp !== "string") throw new Error("Invalid attendance status.");
+    const employee = reply["employee_id"], stamp = reply["checked_in"];
+    if (employee === null && stamp === null) {
+      open = false; openSince = null;
+      status.textContent = "Employee not linked";
+      tickClock();
+      page = next = ""; previous.length = 0;
+      historyCount.textContent = "";
+      statSessionsVal.textContent = statHoursVal.textContent = "—";
+      const empty = el("div", undefined, "hr-attendance-empty");
+      empty.append(icon("users"), el("p", "Ask HR to link your account to an active employee in this company. Then choose Refresh."));
+      body.replaceChildren(empty);
+      return;
+    }
+    if (typeof employee !== "number" || !Number.isSafeInteger(employee) || employee < 1 ||
+      (stamp !== null && typeof stamp !== "string")) throw new Error("Invalid attendance status.");
     open = stamp !== null;
     openSince = stamp !== null ? parseStamp(stamp) : null;
     ready = true;
@@ -193,7 +207,7 @@ export async function attendance(env: ClientActionEnvironment): Promise<ClientAc
     finally { busy = false; controls(); }
   }
   async function submit() {
-    if (busy || (!pending && !ready)) return;
+    if (busy || !ready) return;
     const intent = pending ?? { key: newRequestId(), direction: open ? "out" : "in" };
     sessionStorage.setItem(storageKey, JSON.stringify(intent));
     pending = intent; busy = true; controls(); alert.textContent = "";

@@ -82,7 +82,7 @@ impl PurchaseOrder {
         tx: &mut Transaction,
     ) -> Result<Value> {
         let order = this.as_records().ensure_one()?;
-        tx.savepoint(async |tx| draft_or_open(tx, order, BillRequest::First).await)
+        tx.savepoint(async |tx| draft_or_open(tx, order, BillRequest::First, None).await)
             .await
     }
 
@@ -99,7 +99,7 @@ impl PurchaseOrder {
         tx: &mut Transaction,
     ) -> Result<Value> {
         let order = this.as_records().ensure_one()?;
-        tx.savepoint(async |tx| draft_or_open(tx, order, BillRequest::Remaining).await)
+        tx.savepoint(async |tx| draft_or_open(tx, order, BillRequest::Remaining, None).await)
             .await
     }
 }
@@ -108,7 +108,7 @@ pub(super) fn decode(error: impl std::error::Error + Send + Sync + 'static) -> E
     Error::db("The order's vendor bill sources could not be read.").with_source(error)
 }
 
-async fn document_action(tx: &mut Transaction, id: i64) -> Result<Value> {
+pub(super) async fn document_action(tx: &mut Transaction, id: i64) -> Result<Value> {
     let rows = tx.query("SELECT res_id FROM ir_model_data WHERE module='account' AND name='view_invoice_form' AND model='ir.ui.view'", &[]).await?;
     let [view] = rows.as_slice() else {
         return Err(Error::invariant(
@@ -142,15 +142,16 @@ pub(super) async fn authorize_fields(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BillRequest {
+pub(super) enum BillRequest {
     First,
     Remaining,
 }
 
-async fn draft_or_open(
+pub(super) async fn draft_or_open(
     tx: &mut Transaction,
     order: &Records,
     request: BillRequest,
+    requested: Option<Decimal>,
 ) -> Result<Value> {
     order.check_access(tx, Operation::Write).await?;
     authorize_fields(
@@ -265,6 +266,12 @@ async fn draft_or_open(
     }
     link_items(tx, company, order_id, bill, &sources).await?;
     created.check_access(tx, Operation::Read).await?;
+    let count = crate::deposit::POLICY
+        .deduct(tx, order, &created, requested)
+        .await?;
+    if count > 0 {
+        crate::deposit::link(tx, company, order_id, bill, count).await?;
+    }
     document_action(tx, bill).await
 }
 

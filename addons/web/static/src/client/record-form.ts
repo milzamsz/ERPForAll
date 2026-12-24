@@ -76,6 +76,7 @@ export class RecordForm {
     signal?: AbortSignal;
     notify?(message: string): void;
     messages?: MessageServices;
+    debug?: boolean;
     editorLocale?: EditorLocale;
     numericLocale?: import("./numeric-values.js").NumericLocale;
     canEdit?: boolean;
@@ -435,13 +436,15 @@ export class RecordForm {
         if (widget.isEmpty && node.field.required && !node.field.readonly && !node.field.invisible && currentEmpty) return "missing";
         return result ? "ok" : "invalid";
       } });
-      const tooltip = fieldTooltip(node.field, node.widget, this.env.context["debug"] === true);
+      const debug = this.env.debug ?? (this.env.context["debug"] === true);
+      const tooltip = fieldTooltip(node.field, node.widget, debug);
       if (tooltip && this.env.messages) {
         if (new TextEncoder().encode(tooltip).length > 16384) throw new ClientError("validation", "Field tooltip metadata exceeds 16384 bytes.");
         // The handle host survives asynchronous child replacement (e.g. currency metadata).
         const anchor = handle.node;
         pendingTips.push({ anchor, text: tooltip });
-        if (this.env.context["debug"] === true) {
+        if (debug) {
+          anchor.querySelector("label")?.removeAttribute("title");
           const detail = el("span", tooltip, "visually-hidden"); detail.id = `field-info-${++nextFieldInfo}`; handle.node.after(detail);
           if (!anchor.matches("input,select,textarea,button,a[href],[role]")) { anchor.setAttribute("role", "group"); anchor.setAttribute("aria-label", node.field.label); }
           anchor.setAttribute("aria-describedby", [anchor.getAttribute("aria-describedby"), detail.id].filter(Boolean).join(" "));

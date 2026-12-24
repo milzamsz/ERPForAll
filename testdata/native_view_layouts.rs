@@ -2,12 +2,35 @@
 //! Exercise shipped XML with the installer, view inheritance, and native web renderer, offline.
 use erp_data::{DataOperation, FieldValue, parse_xml_str};
 use erp_sdk::Registry;
-use erp_views::{OwnerBoundViewTypes, ViewCatalogue, ViewDescriptor};
+use erp_views::{
+    GuardLookup, GuardedArch, OwnerBoundViewTypes, ViewCatalogue, ViewDescriptor, ViewLimits,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     sync::Arc,
 };
+
+/// A clean registry has no administrator overrides of field groups.
+struct ShippedFields<'a>(&'a Registry);
+
+impl GuardLookup for ShippedFields<'_> {
+    fn registry_generation(&self) -> u64 {
+        self.0.generation()
+    }
+
+    fn field_groups(&self, model: &str, field: &str) -> Option<&str> {
+        self.0.model(model)?.field(field)?.groups
+    }
+
+    fn comodel(&self, model: &str, field: &str) -> Option<&str> {
+        self.0.model(model)?.field(field)?.ty.comodel()
+    }
+
+    fn has_field(&self, model: &str, field: &str) -> bool {
+        self.0.model(model).and_then(|m| m.field(field)).is_some()
+    }
+}
 
 pub fn check(
     registry: Registry,
@@ -22,6 +45,23 @@ pub fn check_matching(
     sources: &[(&str, &str, &str)],
     expected_views: usize,
     include_view: impl Fn(&str) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    check_layouts(
+        registry,
+        sources,
+        Some(expected_views),
+        include_view,
+        |_| true,
+    )
+}
+
+/// Filter by kind only after inheritance, so extensions need no root tag of their own.
+pub fn check_layouts(
+    registry: Registry,
+    sources: &[(&str, &str, &str)],
+    expected_views: Option<usize>,
+    include_view: impl Fn(&str) -> bool,
+    render_kind: impl Fn(&str) -> bool,
 ) -> Result<(), Box<dyn Error>> {
     let registry = Arc::new(registry);
     let renderers = OwnerBoundViewTypes::bind(
@@ -61,6 +101,14 @@ pub fn check_matching(
             };
             let id = i64::try_from(views.len())? + 1;
             let mut view = ViewDescriptor::new(id, &name, model, arch);
+            if let Some(priority) = field("priority") {
+                view = view.with_priority(match priority {
+                    FieldValue::Eval { expr, .. } => expr.as_str().parse()?,
+                    FieldValue::Text(value) => value.parse()?,
+                    FieldValue::Int(Some(value)) => i32::try_from(*value)?,
+                    _ => return Err(format!("Invalid view priority on {name}").into()),
+                });
+            }
             if let Some(FieldValue::Ref(parent)) = field("inherit_id") {
                 let parent = parent.complete_name(addon);
                 view = view.extension_of(
@@ -75,11 +123,13 @@ pub fn check_matching(
         }
     }
 
+    let expected_views = expected_views.unwrap_or(views.len());
     assert_eq!(views.len(), expected_views, "Expected all shipped views");
     assert_eq!(ids.len(), expected_views, "Expected distinct view XML IDs");
     let catalogue = ViewCatalogue::new(views)?;
     let mut applied = BTreeSet::new();
     let mut errors = Vec::new();
+    let mut checked = 0;
     for (id, name, model) in roots {
         let mut combined = catalogue.combine(id).map_err(|e| format!("{name}: {e}"))?;
         applied.extend(combined.applied_view_ids().iter().copied());
@@ -87,11 +137,26 @@ pub fn check_matching(
         // so every optional control is checked against its native renderer.
         combined.take_feature_attributes();
         let arch = combined.arch();
+        if !render_kind(arch.root().tag()) {
+            continue;
+        }
+        checked += 1;
         for group in erp_views::validate::group_refs(arch)? {
             if !groups.contains(group) {
                 return Err(format!("{name} references unknown group {group}").into());
             }
         }
+        // As during a real open, capture access guards before lowering. The renderer
+        // receives the guarded tree without raw groups attributes.
+        let guarded = GuardedArch::capture(
+            combined,
+            &model,
+            &[],
+            &ShippedFields(&registry),
+            &ViewLimits::default(),
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+        let arch = guarded.arch();
         let kind = arch.root().tag();
         let spec = registry
             .model(&model)
@@ -108,6 +173,7 @@ pub fn check_matching(
         }
     }
     assert_eq!(applied.len(), expected_views, "Unapplied inherited view");
+    assert!(checked > 0, "Expected at least one rendered view");
     assert!(errors.is_empty(), "{}", errors.join("\n"));
     Ok(())
 }

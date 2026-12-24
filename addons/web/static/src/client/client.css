@@ -8136,7 +8136,7 @@ select.styled-select::picker-icon { display: none; }
 
 /* Reduced transparency fallback: restore solid opaque surfaces without backdrop blur */
 @media (prefers-reduced-transparency: reduce) {
-  :root {
+  :root, :root:not([data-theme="light"]) {
     --glass-bg: var(--surface);
     --glass-bg-elevated: var(--surface);
     --glass-bg-subtle: var(--surface-subtle);
@@ -8144,6 +8144,8 @@ select.styled-select::picker-icon { display: none; }
     --glass-specular: none;
     --glass-rim: none;
     --canvas-ambient: var(--canvas);
+    --wallpaper-drawer-bg: var(--surface);
+    --wallpaper-sheet-bg: var(--surface);
   }
   :root:not([data-office-theme]) .app-bar::before,
   :root:not([data-office-theme]) .control-panel::before,
@@ -9639,7 +9641,10 @@ select.styled-select::picker-icon { display: none; }
   :root[data-theme="dark"][data-wallpaper] body::after {
     background: var(--wallpaper-veil-dark, rgb(8 14 22 / 36%)); /* ui-lint: allow raw-colour (dark wallpaper readability veil) */
   }
+}
 
+/* Keep the wallpaper itself in both modes. Its presets must not override the user's solid surfaces. */
+@media screen and (not (prefers-reduced-transparency: reduce)) {
   /* Glass intensity presets on Default (Apple Liquid Glass) */
   :root[data-wallpaper][data-glass-intensity="subtle"]:not([data-office-theme]) {
     --wallpaper-veil: rgb(255 255 255 / 26%); /* ui-lint: allow raw-colour (subtle veil) */
@@ -9689,7 +9694,9 @@ select.styled-select::picker-icon { display: none; }
     --wallpaper-drawer-bg: rgb(28 28 30 / 72%); /* ui-lint: allow raw-colour (iOS 26 dark drawer frost) */
     --wallpaper-sheet-bg: rgb(28 28 30 / 86%); /* ui-lint: allow raw-colour (iOS 26 dark sheet frost) */
   }
+}
 
+@media screen {
   /* Let wallpaper refract cleanly through Default theme Liquid Glass chrome & EVERY view container */
   :root[data-wallpaper]:not([data-office-theme]) .home-menu-overlay {
     background: rgb(255 255 255 / 10%); /* ui-lint: allow raw-colour (clear frosted overlay letting wallpaper breathe) */

@@ -232,3 +232,100 @@ fn sales_dashboard_keeps_selected_companies_and_personal_rules_in_the_drilldown(
         f.db.cleanup().await.unwrap();
     });
 }
+
+#[test]
+fn missing_rates_keep_counts_without_partial_amounts_and_recover_after_rate_entry() {
+    run(async {
+        let f = setup().await;
+        let mut tx = f.installed.begin(SUPERUSER_ID).await.unwrap();
+        let env = env_of(&tx, f.company);
+        let home = env
+            .records("res.company")
+            .unwrap()
+            .browse([f.company])
+            .unwrap()
+            .related(&mut tx, "currency_id")
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let eur = xmlid(&mut tx, "base", "EUR").await;
+        let foreign = if home == eur {
+            xmlid(&mut tx, "base", "USD").await
+        } else {
+            eur
+        };
+        env.records("res.currency")
+            .unwrap()
+            .browse([foreign])
+            .unwrap()
+            .write(&mut tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+            .await
+            .unwrap();
+        let team_id = create(
+            &mut tx,
+            f.company,
+            "crm.team",
+            RawVals::new()
+                .set_cell("name", text("Mixed currency"))
+                .set_cell("company_id", Cell::Id(f.company))
+                .set_cell("invoiced_target", Cell::Decimal(Decimal::from(400))),
+        )
+        .await;
+        let team = env.records("crm.team").unwrap().browse([team_id]).unwrap();
+        let a = confirmed_sale(&mut tx, f.company, f.customer, f.seller, f.desk).await;
+        let b = confirmed_sale(&mut tx, f.company, f.customer, f.seller, f.desk).await;
+        tx.flush().await.unwrap();
+        // Simulate historical orders that predate a rate import.
+        tx.execute("UPDATE sale_order SET team_id=$1, currency_id=CASE WHEN id=$2 THEN $3 ELSE currency_id END WHERE id IN ($2,$4)",
+            &[&team_id,&a.ids()[0],&foreign,&b.ids()[0]]).await.unwrap();
+        tx.invalidate_all().await.unwrap();
+        let field = "sale_dashboard_all_periods_card";
+        let incomplete = card(&mut tx, &team, field).await;
+        for stat in &incomplete["stats"].as_array().unwrap()[1..] {
+            assert_eq!(stat["count"], 2);
+            assert_eq!(stat["amount"], Json::Null);
+            assert_eq!(stat["currency_id"], Json::Null);
+            assert!(stat["label"].as_str().unwrap().contains("Missing rate"));
+            assert_eq!(stat["tone"], "warning");
+            let domain = erp_sdk::Domain::from_json(&stat["domain"]).unwrap();
+            assert_eq!(
+                env.records("sale.order")
+                    .unwrap()
+                    .search(&mut tx, &domain)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        assert_eq!(amount(&incomplete["stats"][0]["amount"]), Decimal::ZERO);
+        assert!(incomplete["chart"].is_null());
+        let yesterday = erp_fields::Date::from_days(env.context_today().unwrap().days() - 1);
+        for (currency, rate) in [(home, 1), (foreign, 2)] {
+            create(
+                &mut tx,
+                f.company,
+                "res.currency.rate",
+                RawVals::new()
+                    .set_cell("name", Cell::Date(yesterday))
+                    .set_cell("currency_id", Cell::Id(currency))
+                    .set_cell("rate", Cell::Decimal(Decimal::from(rate)))
+                    .set_cell("company_id", Cell::Id(f.company)),
+            )
+            .await;
+        }
+        tx.flush().await.unwrap();
+        tx.invalidate_all().await.unwrap();
+        let complete = card(&mut tx, &team, field).await;
+        assert_eq!(amount(&complete["stats"][1]["amount"]), Decimal::from(300));
+        assert_eq!(complete["stats"][1]["currency_id"], home);
+        assert_eq!(
+            amount(&complete["chart"]["points"][0]["value"]),
+            Decimal::from(300)
+        );
+        tx.rollback().await.unwrap();
+        drop(tx);
+        f.db.cleanup().await.unwrap();
+    });
+}

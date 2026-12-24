@@ -51,6 +51,7 @@
               <field name="receipt_id" readonly="state != 'draft'" invisible="kind not in ('landed_cost','downstream_cost','production_settlement')"/>
               <field name="receipt_id" string="Finished Production Receipt" readonly="state != 'draft'" invisible="kind != 'conversion_cost'"/>
               <field name="amount" string="Actual Conversion Cost to Allocate" readonly="state != 'draft'" invisible="kind != 'conversion_cost'"/>
+              <field name="current_estimate" groups="account.group_account_readonly" readonly="1" invisible="not current_estimate"/>
               <field name="reason" readonly="state != 'draft'"/>
             </group>
           </group>

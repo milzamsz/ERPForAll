@@ -398,6 +398,16 @@ fn guarded() -> Vec<Guarded> {
                 ("purchase_source_line_id", no()),
                 ("bill_dimension_eligible", ExprValue::Bool(eligible)),
                 ("bill_dimension_clear_only", no()),
+                // A sales invoice with delivered lots exposes the draft lot controls.
+                (
+                    "delivery_lot_details",
+                    if eligible {
+                        no()
+                    } else {
+                        ExprValue::str("LOT-01")
+                    },
+                ),
+                ("delivery_lot_choice", no()),
             ],
             states: vec![("posted", item), ("cancel", item)],
         });
@@ -668,6 +678,82 @@ fn new_invoices_and_bills_have_no_stock_evidence() {
 }
 
 #[test]
+fn order_advance_cancellation_choices_survive_form_compilation() {
+    use erp_sdk::Value;
+    use erp_sdk::expr::{EvalContext, eval_ast, wire::ValidatedAst};
+
+    run(async {
+        let (_db, orm, reader) = installed().await;
+        let mut tx = orm.begin(reader).await.unwrap();
+        for (model, method, confirmed) in [
+            ("purchase.order", "button_cancel", "purchase"),
+            ("sale.order", "action_cancel", "sale"),
+        ] {
+            let form = erp_addon_web::metadata_test_support::test_get_views(
+                &tx.env(),
+                &mut tx,
+                model,
+                vec![Value::list([Value::False, Value::str("form")])],
+                32 * 1024 * 1024,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{model}: {error}"));
+            let nodes = serde_json::to_value(&form.views[0].nodes).unwrap();
+            let nodes = nodes.as_array().unwrap();
+            let ast = |node| ValidatedAst::from_json(&serde_json::to_vec(node).unwrap()).unwrap();
+            let page = nodes
+                .iter()
+                .find(|n| n["kind"] == "page" && n["name"] == "advances")
+                .unwrap_or_else(|| panic!("{model}: missing advances page"));
+            let hidden = ast(&page["invisible"]);
+            for state in ["draft", "sent", confirmed, "cancel"] {
+                let ctx = EvalContext::standard().with_var("state", ExprValue::str(state));
+                assert_eq!(
+                    eval_ast(hidden.as_expr(), &ctx).unwrap().is_truthy(),
+                    matches!(state, "draft" | "sent"),
+                    "{model}: advances page in {state}"
+                );
+            }
+            for (label, disposition) in [
+                ("Cancel and refund", "refund"),
+                ("Cancel and keep advance", "keep"),
+            ] {
+                let button = nodes
+                    .iter()
+                    .find(|n| n["name"] == method && n["label"] == label)
+                    .unwrap_or_else(|| panic!("{model}: missing {label}"));
+                assert!(button["confirm"].is_string());
+                let context = ast(&button["details"]["context"]);
+                assert_eq!(
+                    eval_ast(context.as_expr(), &EvalContext::standard()).unwrap(),
+                    ExprValue::dict_str([("advance_disposition", ExprValue::str(disposition))])
+                );
+                let hidden = ast(&button["modifiers"]["invisible"]);
+                for (state, locked, blocked, amount, expected) in [
+                    (confirmed, false, false, 100, false),
+                    (confirmed, false, false, 0, true),
+                    (confirmed, true, false, 100, true),
+                    (confirmed, false, true, 100, true),
+                    ("draft", false, false, 100, true),
+                    ("cancel", false, false, 100, true),
+                ] {
+                    let ctx = EvalContext::standard()
+                        .with_var("state", ExprValue::str(state))
+                        .with_var("locked", ExprValue::Bool(locked))
+                        .with_var("cancel_blocked", ExprValue::Bool(blocked))
+                        .with_var("advance_invoiced", ExprValue::Int(amount));
+                    assert_eq!(
+                        eval_ast(hidden.as_expr(), &ctx).unwrap().is_truthy(),
+                        expected,
+                        "{model}: {label} in {state}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn picking_details_precede_demand_and_only_open_transfers_allow_done_quantities() {
     use erp_sdk::Value;
     use erp_sdk::expr::{EvalContext, eval_ast, wire::ValidatedAst};
@@ -718,6 +804,95 @@ fn picking_details_precede_demand_and_only_open_transfers_allow_done_quantities(
                 matches!(state, "draft" | "done" | "cancel")
             );
             assert_eq!(form["move_ids"], state != "draft");
+        }
+    });
+}
+
+#[test]
+fn detailed_operation_pickers_follow_the_transfer_product_and_source() {
+    use erp_sdk::Value;
+    use erp_sdk::expr::{EvalContext, eval_ast, parse, wire::ValidatedAst};
+
+    let evaluate = |node: &serde_json::Value, context: &EvalContext| {
+        let ast = ValidatedAst::from_json(&serde_json::to_vec(node).unwrap()).unwrap();
+        eval_ast(ast.as_expr(), context).unwrap()
+    };
+    run(async move {
+        let (_db, orm, reader) = installed().await;
+        let mut settings = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        erp_addon_base::ir_config_setting::toggle_group(
+            &settings.env(),
+            &mut settings,
+            "stock.group_stock_production_lot",
+            true,
+        )
+        .await
+        .unwrap();
+        settings.commit().await.unwrap();
+        drop(settings);
+        let mut tx = orm.begin(reader).await.unwrap();
+        let picking = erp_addon_web::metadata_test_support::test_get_views(
+            &tx.env(),
+            &mut tx,
+            "stock.picking",
+            vec![Value::list([Value::False, Value::str("form")])],
+            32 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let picking = serde_json::to_value(picking).unwrap();
+        let details = picking["views"][0]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["field"]["name"] == "move_line_ids")
+            .unwrap();
+        let header = EvalContext::standard()
+            .with_var("id", ExprValue::Int(42))
+            .with_var("location_id", ExprValue::Int(1))
+            .with_var("location_dest_id", ExprValue::Int(2))
+            .with_var("company_id", ExprValue::Int(3));
+        let line = EvalContext::standard()
+            .with_var("context", evaluate(&details["options"]["context"], &header))
+            .with_var("product_id", ExprValue::Int(7))
+            .with_var("location_id", ExprValue::Int(4));
+        let views = erp_addon_web::metadata_test_support::test_get_views(
+            &tx.env(),
+            &mut tx,
+            "stock.move.line",
+            ["list", "form"]
+                .map(|kind| Value::list([Value::False, Value::str(kind)]))
+                .to_vec(),
+            32 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let views = serde_json::to_value(views).unwrap();
+        let views = views["views"].as_array().unwrap();
+        assert_eq!(views.len(), 2);
+        for view in views {
+            let nodes = view["nodes"].as_array().unwrap();
+            let picker = |name: &str| nodes.iter().find(|n| n["field"]["name"] == name).unwrap();
+            let operation = picker("move_id");
+            assert!(!evaluate(&operation["modifiers"]["required"], &line).is_truthy());
+            let expected = |source| eval_ast(&parse(source).unwrap(), &line).unwrap();
+            assert_eq!(
+                evaluate(&operation["options"]["domain"], &line),
+                expected(
+                    "[('picking_id', '=', 42), ('product_id', '=', 7), ('state', 'not in', ['done', 'cancel']), ('is_scrap', '=', False)]"
+                )
+            );
+            let lot = picker("lot_id");
+            assert_eq!(
+                evaluate(&lot["options"]["domain"], &line),
+                expected("[('product_id', '=', 7)]")
+            );
+            assert_eq!(
+                evaluate(&lot["options"]["context"], &line),
+                expected("{'lot_source_id': 4}")
+            );
         }
     });
 }

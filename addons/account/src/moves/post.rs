@@ -118,13 +118,38 @@ impl AccountMove {
         Ok(())
     }
 
+    /// Customer subledgers receive locked, authorized drafts on their final accounting date.
+    #[method]
+    pub async fn _prepare_customer_posting(
+        _this: &RecordSet<AccountMove>,
+        _tx: &mut Transaction,
+        _date: Date,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Retire the corresponding subledger postings only after all reset checks have passed.
+    #[method]
+    pub async fn _reset_customer_posting(
+        _this: &RecordSet<AccountMove>,
+        _tx: &mut Transaction,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Let source subledgers protect posted vouchers that must be reversed at source.
     #[method]
     pub async fn _check_subledger_change(
         this: &RecordSet<AccountMove>,
         tx: &mut Transaction,
-        _reverse: bool,
+        reverse: bool,
     ) -> Result<()> {
+        if !reverse {
+            let () = this
+                .as_records()
+                .call(tx, "_prepare_order_advances", (true,))
+                .await?;
+        }
         crate::asset::history::protect_original_moves(tx, &this.ids()).await
     }
 
@@ -554,16 +579,26 @@ async fn post_authorized(
             }
         }
         if headers.iter().any(|h| crate::invoice::is_invoice(&h.move_type)) {
+            let () = moves.call(tx, "_prepare_order_advances", (false,)).await?;
             super::credit::check_posting(tx, ids).await?;
         }
         let mut vendor_dates = BTreeMap::<Date, Vec<i64>>::new();
+        let mut customer_dates = BTreeMap::<Date, Vec<i64>>::new();
         for (header, date) in headers.iter().zip(&dates) {
             if matches!(
                 header.move_type.as_str(),
                 "in_invoice" | "in_refund" | "in_receipt"
             ) {
                 vendor_dates.entry(*date).or_default().push(header.id);
+            } else if header.is_sale_document() {
+                customer_dates.entry(*date).or_default().push(header.id);
             }
+        }
+        for (date, invoices) in customer_dates {
+            let (): () = moves
+                .browse(invoices)?
+                .call(tx, "_prepare_customer_posting", (date,))
+                .await?;
         }
         for (date, bills) in vendor_dates {
             let (): () = moves
@@ -888,6 +923,15 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             ));
         }
         if posted.len() < ids.len() {
+            if !tx.query(
+                "SELECT 1 FROM account_advance_request r JOIN account_move m ON m.id=r.move_id
+                 WHERE m.id=ANY($1) AND m.state='cancel' LIMIT 1",
+                &[&ids],
+            ).await?.is_empty() {
+                return Err(Error::user(
+                    "A cancelled advance has released its order limit. Create a new advance from the order.",
+                ));
+            }
             super::credit::check_restore(tx, &ids).await?;
         }
         refuse_consequences(tx, &ids, "reset to draft").await?;
@@ -898,6 +942,10 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
                 .await?;
             crate::budget::refresh_matching_budget_lines_for_moves(tx, &posted).await?;
             super::bill_ledger::reset(tx, &posted).await?;
+            let (): () = moves
+                .browse(posted.iter().copied())?
+                .call(tx, "_reset_customer_posting", ())
+                .await?;
         }
         tx.track_external(
             moves,
@@ -1647,7 +1695,7 @@ pub(super) async fn reverse_with_method(
             return Err(Error::user("A price-only credit requires an invoice, bill or receipt."));
         }
         let price_only = correction || hrow.try_get::<_, bool>(11).map_err(db)?;
-        let remaining = if crate::invoice::is_invoice(rev_type) {
+        let mut remaining = if crate::invoice::is_invoice(rev_type) {
             super::credit::remaining(tx, source_id, method).await?
         } else {
             BTreeMap::new()
@@ -1662,6 +1710,41 @@ pub(super) async fn reverse_with_method(
             None => erp_addon_base::company_calendar::business_date(tx, company_id).await?,
         };
 
+        // Inventory may cap quantities to those returned from a billed delivery or still
+        // awaiting dispatch. Price adjustments never return units. Check again at posting.
+        let mut delivery_return = None;
+        if rev_type == "out_refund" && !price_only
+            && tx.exposure().get(moves.model_id(), "_creditable_sales_items").is_some()
+        {
+            let limits: erp_sdk::ValueMap = moves.call(tx, "_creditable_sales_items", (rev_date,)).await?;
+            if let Some(Value::Int(id)) = limits.get("return") {
+                delivery_return = Some(*id);
+            }
+            let mut partial = false;
+            remaining.retain(|id, (qty, _)| {
+                if let Some(Value::Decimal(ceiling)) = limits.get(id.to_string().as_str()) {
+                    partial |= *ceiling < *qty;
+                    *qty = (*qty).min(*ceiling);
+                    *qty > Decimal::ZERO
+                } else {
+                    partial |= delivery_return.is_some();
+                    delivery_return.is_none()
+                }
+            });
+            if (remaining.is_empty() || (method == "cancel" && partial))
+                && let Some(Value::Int(root)) = limits.get("blocked_delivery")
+            {
+                return Err(Error::user(format!(
+                    "Validate the return of sales delivery move #{root} and create the credit from that transfer. Use a price-only credit for a price adjustment."
+                )));
+            }
+            if method == "cancel" && partial {
+                return Err(Error::user("A full cancellation requires all billed goods to be returned."));
+            }
+            if remaining.is_empty() {
+                return Err(Error::user("No returned goods remain to credit on this document."));
+            }
+        }
         let mut mvals = RawVals::new();
         mvals.insert("move_type".into(), Cell::Str(rev_type.into()));
         mvals.insert("journal_id".into(), Cell::Id(journal_id));
@@ -1773,6 +1856,11 @@ pub(super) async fn reverse_with_method(
 
             let mut lvals = RawVals::new();
             lvals.insert("move_id".into(), Cell::Id(rev_id));
+            if let Some(transfer) = delivery_return
+                && display_type == "product"
+            {
+                lvals.insert("delivery_return_id".into(), Cell::BigInt(erp_sdk::BigInt::from_i64(transfer)));
+            }
             if let Some(aid) = account_id {
                 lvals.insert("account_id".into(), Cell::Id(aid));
             }

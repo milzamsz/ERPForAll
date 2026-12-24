@@ -1,0 +1,1258 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Gross order advances. Keep tax, currency and payment arithmetic here. The order
+//! addons supply their own source relations and create the ordinary invoice or bill.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
+use erp_sdk::money::Increment;
+use erp_sdk::prelude::*;
+use erp_sdk::{BigInt, Command, FieldOp, Operation};
+
+use crate::moves::AccountMove;
+use crate::tax::compute::{self, AmountType, BaseLine, TaxDef, TaxKind};
+
+fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::db("Reading order advances failed.").with_source(error)
+}
+
+fn range() -> Error {
+    Error::validation("The advance amount exceeds the supported range.")
+}
+
+fn ratio(value: Decimal, weight: Decimal, total: Decimal) -> Result<Decimal> {
+    value
+        .checked_mul(weight)
+        .and_then(|v| v.checked_div(total))
+        .ok_or_else(range)
+}
+
+fn round(inc: &Increment, value: Decimal) -> Result<Decimal> {
+    Ok(inc.quantize(value, CURRENCY_ROUNDING_MODE)?)
+}
+
+/// Read a gross amount in the document's own currency.
+pub async fn total(tx: &mut Transaction, document: &Records) -> Result<Decimal> {
+    match document.cell(tx, "amount_total").await? {
+        Cell::Decimal(value) => Ok(value),
+        _ => Err(Error::validation("The document requires a total.")),
+    }
+}
+
+/// Currency rounding belongs to the order, even when the company currency differs.
+pub async fn rounding(tx: &mut Transaction, order: &Records) -> Result<Increment> {
+    let Cell::Id(id) = order.cell(tx, "currency_id").await? else {
+        return Err(Error::validation("The order requires a currency."));
+    };
+    let id = RecId::from_real(id).ok_or_else(|| Error::invariant("Missing order currency."))?;
+    let table = RoundingTable::load(order.env(), tx, &[id]).await?;
+    Ok(table.get(id)?.increment().clone())
+}
+
+/// Check the configured account both when setting it and at use.
+pub async fn validate_account(
+    tx: &mut Transaction,
+    account: &Records,
+    customer: bool,
+) -> Result<()> {
+    account.check_access(tx, Operation::Read).await?;
+    let kind = account.cell(tx, "account_type").await?;
+    let valid = if customer {
+        kind == Cell::Str("liability_current".into())
+    } else {
+        matches!(kind, Cell::Str(k) if matches!(k.as_ref(), "asset_current" | "asset_prepayments"))
+    };
+    if !valid || account.cell(tx, "active").await? != Cell::Bool(true) {
+        return Err(Error::validation(if customer {
+            "Choose an active current liability account for customer deposits."
+        } else {
+            "Choose an active current asset or prepayment account for vendor advances."
+        }));
+    }
+    Ok(())
+}
+
+/// A private receipt for the exact gross amount admitted under the order lock.
+/// Editing a draft cannot increase a deposit or move it to a different order.
+#[model(
+    name = "account.advance.request",
+    description = "Authorized Order Advance",
+    rec_name = "move_id",
+    company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
+    constraints = [
+        ("_document", "UNIQUE (move_id)", "A document can reserve only one advance.")
+    ],
+)]
+struct AdvanceRequest {
+    #[field(
+        many2one,
+        comodel = "account.move",
+        required = true,
+        ondelete = "cascade"
+    )]
+    move_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.company",
+        required = true,
+        ondelete = "restrict"
+    )]
+    company_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.currency",
+        required = true,
+        ondelete = "restrict"
+    )]
+    currency_id: Option<RecId>,
+    #[field(bigint, required = true)]
+    source_order: Option<BigInt>,
+    #[field(boolean, default = false)]
+    customer: bool,
+    #[field(monetary, currency_field = "currency_id", required = true)]
+    gross: Decimal,
+}
+
+impl Policy {
+    /// Record only the internal association. No financial document or user data
+    /// is ever created under elevated rights.
+    pub async fn reserve(
+        &self,
+        tx: &mut Transaction,
+        order: &Records,
+        document: i64,
+        gross: Decimal,
+    ) -> Result<()> {
+        // The order is locked. A temporarily reduced or unlinked draft must not free
+        // any part of its original authorization for a second request.
+        let changed = tx
+            .query(
+                &format!(
+                    "SELECT 1 FROM account_advance_request r JOIN account_move m ON m.id=r.move_id
+                     WHERE r.source_order=$1 AND r.customer=$2 AND m.state='draft'
+                       AND r.gross IS DISTINCT FROM (
+                         SELECT SUM(l.price_total) FROM ({}) k
+                         JOIN account_move_line l ON l.id=k.item_id
+                         WHERE l.move_id=r.move_id AND k.order_id=r.source_order)
+                     LIMIT 1",
+                    self.links
+                ),
+                &[&order.int()?, &self.customer],
+            )
+            .await?;
+        if !changed.is_empty() {
+            return Err(Error::user(
+                "Restore or cancel the edited advance before requesting another one.",
+            ));
+        }
+        let vals = RawVals::new()
+            .set_cell("move_id", Cell::Id(document))
+            .set_cell("company_id", order.cell(tx, "company_id").await?)
+            .set_cell("currency_id", order.cell(tx, "currency_id").await?)
+            .set_cell("customer", Cell::Bool(self.customer))
+            .set_cell("source_order", Cell::BigInt(BigInt::from_i64(order.int()?)))
+            .set_cell("gross", Cell::Decimal(gross));
+        tx.env()
+            .sudo(true)
+            .without_default_overrides()
+            .records("account.advance.request")?
+            .create(tx, vec![vals])
+            .await?;
+        tx.flush().await?;
+        Ok(())
+    }
+}
+
+/// Order-specific SQL projections, supplied by the owning addon. No user text is SQL.
+pub struct Policy {
+    /// Selects customer versus vendor account and document type.
+    pub customer: bool,
+    /// Rows (id, price_total, tax_ids) of regular lines for order $1.
+    pub lines: &'static str,
+    /// Rows (order_id, item_id, source_id, unit_id) of advance items only.
+    pub links: &'static str,
+    /// Regular gross already invoiced on the order, excluding advance items.
+    pub billed: &'static str,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    source: Option<i64>,
+    unit: Option<i64>,
+    account: i64,
+    taxes: Vec<i64>,
+}
+
+/// A single commercial line with a price in its taxes' native inclusion convention.
+pub struct Portion {
+    key: Key,
+    price: Decimal,
+}
+
+impl Portion {
+    /// Build a tracking order line or an accounting item with exactly the same tax set.
+    pub fn priced(&self, vals: RawVals) -> RawVals {
+        vals.set_cell("price_unit", Cell::Decimal(self.price))
+            .set_commands(
+                "tax_ids",
+                [Command::set(
+                    self.key.taxes.iter().copied().filter_map(RecId::from_real),
+                )],
+            )
+    }
+
+    /// Positive for the deposit or credit note, negative on a regular document.
+    pub fn item(&self, description: &str, deduct: bool) -> RawVals {
+        let quantity = if deduct { -Decimal::ONE } else { Decimal::ONE };
+        let mut item = self
+            .priced(RawVals::new())
+            .set_cell("name", Cell::Str(description.into()))
+            .set_cell("account_id", Cell::Id(self.key.account))
+            .set_cell("quantity", Cell::Decimal(quantity));
+        if let Some(source) = self.key.source {
+            item.insert("sale_line_id".into(), Cell::Id(source));
+        }
+        if let Some(unit) = self.key.unit {
+            item.insert("product_uom_id".into(), Cell::Id(unit));
+        }
+        item
+    }
+}
+
+/// Advance balances in the original currency. Active draft deductions reserve the
+/// amounts they use. Only posted, reconciled documents contribute to paid.
+#[derive(Default)]
+pub struct Balance {
+    /// Invoices less credit notes.
+    pub invoiced: Decimal,
+    // A cancellable refund reserves funds for deductions but cannot free the order limit.
+    pending_refunds: Decimal,
+    /// Settled amounts, counting a document only once across all tax groups.
+    pub paid: Decimal,
+    /// Gross deductions less reversed deductions.
+    pub deducted: Decimal,
+    remaining: BTreeMap<Key, Decimal>,
+}
+
+impl Balance {
+    /// Gross available for further deductions.
+    pub fn open(&self) -> Decimal {
+        self.invoiced - self.deducted
+    }
+
+    /// Compute the amount once at order-currency precision. Confirming excess is
+    /// independent of the sign and zero checks.
+    pub fn request(
+        &self,
+        inc: &Increment,
+        order: Decimal,
+        percentage: Option<Decimal>,
+        fixed: Decimal,
+        confirmed: bool,
+    ) -> Result<Decimal> {
+        if order <= Decimal::ZERO {
+            return Err(Error::user("An advance requires a positive order total."));
+        }
+        let amount = match percentage {
+            Some(rate) => ratio(order, rate, Decimal::from(100))?,
+            None => fixed,
+        };
+        let amount = round(inc, amount)?;
+        if amount <= Decimal::ZERO {
+            return Err(Error::user("Enter an advance greater than zero."));
+        }
+        let committed = self
+            .invoiced
+            .checked_add(self.pending_refunds)
+            .ok_or_else(range)?;
+        if !confirmed && committed.checked_add(amount).ok_or_else(range)? > order {
+            return Err(Error::user(
+                "Total advances exceed the order. Confirm the excess or reduce the amount.",
+            ));
+        }
+        Ok(amount)
+    }
+
+    fn deduction(
+        &self,
+        inc: &Increment,
+        order: Decimal,
+        prior: Decimal,
+        gross: Decimal,
+        requested: Option<Decimal>,
+    ) -> Result<Decimal> {
+        let limit = self.open().min(gross).max(Decimal::ZERO);
+        if let Some(value) = requested {
+            if value < Decimal::ZERO || value > limit || round(inc, value)? != value {
+                return Err(Error::user(
+                    "Use a deduction between zero and the smaller of the open advance and the bill or invoice total, in the order currency.",
+                ));
+            }
+            return Ok(value);
+        }
+        if limit.is_zero() || order <= prior.checked_add(gross).ok_or_else(range)? {
+            return Ok(limit);
+        }
+        let share = ratio(
+            self.open(),
+            gross,
+            order.checked_sub(prior).ok_or_else(range)?,
+        )?;
+        Ok(round(inc, share)?.min(limit))
+    }
+}
+
+async fn readable(tx: &mut Transaction, records: &Records, fields: &[&str]) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    records.check_access(tx, Operation::Read).await?;
+    for field in fields {
+        if !tx
+            .has_field_access(records.env(), records.spec().name, field, FieldOp::Read)
+            .await?
+        {
+            return Err(Error::access(
+                "Reading the advance requires its source fields.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Policy {
+    /// New advances always use an explicit company default.
+    pub async fn account(&self, tx: &mut Transaction, env: &Env, company: i64) -> Result<i64> {
+        let company = env.records("res.company")?.browse([company])?;
+        let field = if self.customer {
+            "customer_deposit_account_id"
+        } else {
+            "vendor_advance_account_id"
+        };
+        let Cell::Id(id) = company.cell(tx, field).await? else {
+            return Err(Error::user(
+                "Configure the company's advance account in Accounting before registering a deposit.",
+            ));
+        };
+        let account = env.records("account.account")?.browse([id])?;
+        validate_account(tx, &account, self.customer).await?;
+        Ok(id)
+    }
+
+    /// Compute the live balance from linked commercial items, never from quantities
+    /// or company-currency ledger balances. A reversal reverses the original role.
+    pub async fn balance(
+        &self,
+        tx: &mut Transaction,
+        env: &Env,
+        order: i64,
+        posted_only: bool,
+    ) -> Result<Balance> {
+        tx.flush().await?;
+        let sql = format!(
+            "SELECT m.id, l.id, k.source_id, k.unit_id, l.account_id,
+                    ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
+                          WHERE r.account_move_line_id=l.id ORDER BY 1),
+                    l.price_total, m.move_type IN ('out_refund','in_refund'),
+                    CASE WHEN m.state='posted' THEN m.amount_total-m.amount_residual END,
+                    m.state='draft'
+             FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
+             JOIN account_move m ON m.id=l.move_id
+             WHERE k.order_id=$1 AND (m.state='posted' OR (NOT $2 AND m.state='draft'))
+             ORDER BY m.id, l.id",
+            self.links
+        );
+        let rows = tx.query(&sql, &[&order, &posted_only]).await?;
+        let mut balance = Balance::default();
+        let mut moves = BTreeSet::new();
+        let mut items = Vec::new();
+        let mut counted = BTreeSet::new();
+        for row in rows {
+            let document: i64 = row.try_get(0).map_err(decode)?;
+            moves.insert(document);
+            items.push(row.try_get::<_, i64>(1).map_err(decode)?);
+            let key = Key {
+                source: row.try_get(2).map_err(decode)?,
+                unit: row.try_get(3).map_err(decode)?,
+                account: row.try_get(4).map_err(decode)?,
+                taxes: row.try_get(5).map_err(decode)?,
+            };
+            let gross: Decimal = row.try_get(6).map_err(decode)?;
+            let refund: bool = row.try_get(7).map_err(decode)?;
+            let signed = if refund { -gross } else { gross };
+            if gross > Decimal::ZERO {
+                balance.invoiced = balance.invoiced.checked_add(signed).ok_or_else(range)?;
+                if refund && row.try_get::<_, bool>(9).map_err(decode)? {
+                    balance.pending_refunds = balance
+                        .pending_refunds
+                        .checked_add(gross)
+                        .ok_or_else(range)?;
+                }
+                if counted.insert(document)
+                    && let Some(paid) = row.try_get::<_, Option<Decimal>>(8).map_err(decode)?
+                {
+                    balance.paid = balance
+                        .paid
+                        .checked_add(if refund { -paid } else { paid })
+                        .ok_or_else(range)?;
+                }
+            } else {
+                balance.deducted = balance.deducted.checked_sub(signed).ok_or_else(range)?;
+            }
+            let entry = balance.remaining.entry(key).or_default();
+            *entry = entry.checked_add(signed).ok_or_else(range)?;
+        }
+        readable(
+            tx,
+            &env.records("account.move")?.browse(moves)?,
+            &["amount_total", "amount_residual", "state", "move_type"],
+        )
+        .await?;
+        readable(
+            tx,
+            &env.records("account.move.line")?.browse(items)?,
+            &["price_total", "account_id", "tax_ids"],
+        )
+        .await?;
+        Ok(balance)
+    }
+
+    /// One share per distinct tax combination, weighted by gross order value.
+    pub async fn deposit(
+        &self,
+        tx: &mut Transaction,
+        env: &Env,
+        order: i64,
+        account: i64,
+        inc: &Increment,
+        gross: Decimal,
+    ) -> Result<Vec<Portion>> {
+        let mut weights = BTreeMap::<Key, Decimal>::new();
+        let mut ids = Vec::new();
+        for row in tx.query(self.lines, &[&order]).await? {
+            ids.push(row.try_get::<_, i64>(0).map_err(decode)?);
+            let amount: Decimal = row
+                .try_get::<_, String>(1)
+                .map_err(decode)?
+                .parse()
+                .map_err(decode)?;
+            let key = Key {
+                account,
+                taxes: row.try_get(2).map_err(decode)?,
+                ..Key::default()
+            };
+            let entry = weights.entry(key).or_default();
+            *entry = entry.checked_add(amount).ok_or_else(range)?;
+        }
+        let model = if self.customer {
+            "sale.order.line"
+        } else {
+            "purchase.order.line"
+        };
+        readable(
+            tx,
+            &env.records(model)?.browse(ids)?,
+            &["price_total", "tax_ids"],
+        )
+        .await?;
+        portions(tx, env, inc, gross, weights).await
+    }
+
+    /// Apply available amounts to a regular invoice, or return the whole open
+    /// balance for a cancellation credit note.
+    async fn apply(
+        &self,
+        tx: &mut Transaction,
+        order: &Records,
+        invoice: Option<&Records>,
+        requested: Option<Decimal>,
+    ) -> Result<(Decimal, Vec<Command>)> {
+        let id = order.ensure_one()?.int()?;
+        let env = order.env();
+        let balance = self.balance(tx, env, id, false).await?;
+        if balance.remaining.values().any(|v| *v < Decimal::ZERO) {
+            return Err(Error::user(
+                "Correct the over-applied advance before continuing.",
+            ));
+        }
+        if balance.open().is_zero() && requested.unwrap_or_default().is_zero() {
+            return Ok((Decimal::ZERO, Vec::new()));
+        }
+        let inc = rounding(tx, order).await?;
+        let gross = if let Some(document) = invoice {
+            let rows = tx
+                .query(self.billed, &[&id, &document.ensure_one()?.int()?])
+                .await?;
+            let prior = rows
+                .first()
+                .ok_or_else(|| Error::invariant("Missing invoice history."))?
+                .try_get::<_, String>(0)
+                .map_err(decode)?
+                .parse()
+                .map_err(decode)?;
+            balance.deduction(
+                &inc,
+                total(tx, order).await?,
+                prior,
+                total(tx, document).await?,
+                requested,
+            )?
+        } else {
+            balance.open()
+        };
+        if gross.is_zero() {
+            return Ok((gross, Vec::new()));
+        }
+        let parts = portions(tx, env, &inc, gross, balance.remaining).await?;
+        let commands = parts
+            .into_iter()
+            .map(|part| Command::create(part.item("Advance applied", invoice.is_some())))
+            .collect();
+        Ok((gross, commands))
+    }
+
+    /// Append only after ordinary source lines and their native totals exist.
+    pub async fn deduct(
+        &self,
+        tx: &mut Transaction,
+        order: &Records,
+        document: &Records,
+        requested: Option<Decimal>,
+    ) -> Result<usize> {
+        let (gross, items) = self.apply(tx, order, Some(document), requested).await?;
+        let count = items.len();
+        if count > 0 {
+            let expected = total(tx, document)
+                .await?
+                .checked_sub(gross)
+                .ok_or_else(range)?;
+            document
+                .write(tx, RawVals::new().set_commands("invoice_line_ids", items))
+                .await?;
+            check_total(tx, document, expected).await?;
+        }
+        Ok(count)
+    }
+}
+
+/// Tax repartition, precision and document synchronization must agree with
+/// the requested gross amount. The caller rolls back the entire wizard on error.
+pub async fn check_total(
+    tx: &mut Transaction,
+    document: &Records,
+    expected: Decimal,
+) -> Result<()> {
+    tx.flush().await?;
+    if total(tx, document).await? != expected {
+        return Err(Error::validation(
+            "The accounting tax split does not produce the requested gross advance. Review the taxes and currency rounding.",
+        ));
+    }
+    Ok(())
+}
+
+/// Allocate cumulative rounded boundaries so the last share absorbs only the
+/// rounding residual. A zero-weight group never receives a residual.
+fn allocate(weights: &[Decimal], gross: Decimal, inc: &Increment) -> Result<Vec<Decimal>> {
+    let sum = weights.iter().try_fold(Decimal::ZERO, |sum, &value| {
+        sum.checked_add(value).ok_or_else(range)
+    })?;
+    if sum <= Decimal::ZERO || weights.iter().any(|v| *v < Decimal::ZERO) {
+        return Err(Error::user(
+            "An advance needs positive order value and no negative tax group.",
+        ));
+    }
+    let mut boundary = Decimal::ZERO;
+    let mut previous = Decimal::ZERO;
+    let mut shares = Vec::new();
+    for weight in weights {
+        boundary = boundary.checked_add(*weight).ok_or_else(range)?;
+        let next = if boundary == sum {
+            gross
+        } else {
+            round(inc, ratio(gross, boundary, sum)?)?
+        };
+        shares.push(next.checked_sub(previous).ok_or_else(range)?);
+        previous = next;
+    }
+    Ok(shares)
+}
+
+async fn portions(
+    tx: &mut Transaction,
+    env: &Env,
+    inc: &Increment,
+    gross: Decimal,
+    weights: BTreeMap<Key, Decimal>,
+) -> Result<Vec<Portion>> {
+    let ids: BTreeSet<_> = weights
+        .keys()
+        .flat_map(|k| k.taxes.iter().copied())
+        .collect();
+    readable(
+        tx,
+        &env.records("account.tax")?.browse(ids.iter().copied())?,
+        &["amount", "amount_type", "price_include"],
+    )
+    .await?;
+    let (taxes, _, _) = super::sync::load_taxes(tx, env, &ids).await?;
+    let shares = allocate(&weights.values().copied().collect::<Vec<_>>(), gross, inc)?;
+    let mut output = Vec::new();
+    for (key, share) in weights.into_keys().zip(shares) {
+        if share.is_zero() {
+            continue;
+        }
+        let defs = key
+            .taxes
+            .iter()
+            .map(|id| {
+                taxes
+                    .get(id)
+                    .map(|(def, _)| def.clone())
+                    .ok_or_else(|| Error::validation("A source tax is missing."))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for price in prices(share, &defs, inc)? {
+            output.push(Portion {
+                key: key.clone(),
+                price,
+            });
+        }
+    }
+    Ok(output)
+}
+
+fn line(price: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<compute::LineTaxes> {
+    compute::compute(&BaseLine {
+        price_unit: price,
+        quantity: Decimal::ONE,
+        discount: Decimal::ZERO,
+        taxes,
+        increment: inc,
+    })
+}
+
+/// Invert the same rounded computation used by invoice synchronization. With
+/// excluded tax the gross sometimes skips a cent. In that case split off a
+/// small second item with the same taxes, never an untaxed adjustment.
+fn prices(gross: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<Vec<Decimal>> {
+    if taxes
+        .iter()
+        .any(|t| matches!(t.kind, TaxKind::Simple(AmountType::Fixed)))
+    {
+        return Err(Error::user(
+            "A fixed tax per unit cannot be apportioned to a monetary advance.",
+        ));
+    }
+    let solve = |target: Decimal| -> Result<Option<Decimal>> {
+        let mut price = target;
+        for _ in 0..8 {
+            let result = line(price, taxes, inc)?.total_included;
+            if result == target {
+                return Ok(Some(price));
+            }
+            if result <= Decimal::ZERO {
+                break;
+            }
+            let candidate = round(inc, ratio(price, target, result)?)?;
+            if candidate == price {
+                break;
+            }
+            price = candidate;
+        }
+        Ok(None)
+    };
+    if let Some(price) = solve(gross)? {
+        return Ok(vec![price]);
+    }
+    for n in 1..=16 {
+        let small = inc
+            .as_decimal()
+            .checked_mul(Decimal::from(n))
+            .ok_or_else(range)?;
+        if small >= gross {
+            break;
+        }
+        if let Some(a) = solve(small)?
+            && let Some(b) = solve(gross - small)?
+        {
+            return Ok(vec![b, a]);
+        }
+    }
+    Err(Error::validation(
+        "This advance cannot be represented with these taxes at the order currency precision.",
+    ))
+}
+
+/// Create through the native document model. Posting, approvals, reconciliation
+/// and conversion at the document date remain Accounting's responsibility.
+pub async fn document(
+    tx: &mut Transaction,
+    order: &Records,
+    kind: &str,
+    items: Vec<Command>,
+    expected: Decimal,
+) -> Result<i64> {
+    let Cell::Id(company) = order.cell(tx, "company_id").await? else {
+        return Err(Error::validation("The order requires a company."));
+    };
+    let env = order
+        .env()
+        .with_context_replaced(erp_sdk::Context::new().with_company_id(company));
+    let customer = kind.starts_with("out_");
+    let partner = if customer {
+        "partner_invoice_id"
+    } else {
+        "partner_id"
+    };
+    for field in [partner, "currency_id", "payment_term_id"] {
+        order
+            .related(tx, field)
+            .await?
+            .check_access(tx, Operation::Read)
+            .await?;
+    }
+    let name = order.cell(tx, "name").await?;
+    let mut vals = RawVals::new()
+        .set_cell("company_id", Cell::Id(company))
+        .set_cell("move_type", Cell::Str(kind.into()))
+        .set_cell("partner_id", order.cell(tx, partner).await?)
+        .set_cell("currency_id", order.cell(tx, "currency_id").await?)
+        .set_cell("ref", name.clone())
+        .set_cell("invoice_origin", name)
+        .set_cell(
+            "invoice_date",
+            Cell::Date(erp_addon_base::company_calendar::business_date(tx, company).await?),
+        )
+        .set_commands("invoice_line_ids", items);
+    if let term @ Cell::Id(_) = order.cell(tx, "payment_term_id").await? {
+        vals.insert("invoice_payment_term_id".into(), term);
+    }
+    if customer && let user @ Cell::Id(_) = order.cell(tx, "user_id").await? {
+        vals.insert("invoice_user_id".into(), user);
+    }
+    let created = env.records("account.move")?.create(tx, vec![vals]).await?;
+    created.check_access(tx, Operation::Read).await?;
+    check_total(tx, &created, expected).await?;
+    created.ensure_one()?.int()
+}
+
+impl Policy {
+    /// Called after cancelling pending drafts, within the order cancellation
+    /// savepoint. The explicit disposition never authorizes another operation.
+    pub async fn cancel(
+        &self,
+        tx: &mut Transaction,
+        order: &Records,
+    ) -> Result<Option<(i64, usize)>> {
+        let disposition = order.env().context().get("advance_disposition");
+        let id = order.ensure_one()?.int()?;
+        let balance = self.balance(tx, order.env(), id, true).await?;
+        if balance.open().is_zero() {
+            return Ok(None);
+        }
+        match disposition {
+            Some(Value::Str(choice)) if choice.as_ref() == "keep" => Ok(None),
+            Some(Value::Str(choice)) if choice.as_ref() == "refund" => {
+                let (gross, items) = self.apply(tx, order, None, None).await?;
+                let count = items.len();
+                let kind = if self.customer {
+                    "out_refund"
+                } else {
+                    "in_refund"
+                };
+                let id = document(tx, order, kind, items, gross).await?;
+                Ok(Some((id, count)))
+            }
+            _ => Err(Error::user(
+                "This order has an open advance. Choose Cancel and refund or Cancel and keep advance.",
+            )),
+        }
+    }
+
+    /// Synchronize the order version before reading posted balances. Deductions
+    /// and credit notes may use only funding already posted or in this batch.
+    pub async fn check_post(
+        &self,
+        tx: &mut Transaction,
+        moves: &Records,
+        reset: bool,
+    ) -> Result<()> {
+        let ids = moves.ids();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (table, order_state, invoice, refund, partner) = if self.customer {
+            (
+                "sale_order",
+                "sale",
+                "out_invoice",
+                "out_refund",
+                "partner_invoice_id",
+            )
+        } else {
+            (
+                "purchase_order",
+                "purchase",
+                "in_invoice",
+                "in_refund",
+                "partner_id",
+            )
+        };
+        let links = self.links;
+        let invalid = tx
+            .query(
+                &format!(
+                    "SELECT 1 FROM account_advance_request r JOIN account_move m ON m.id=r.move_id
+             WHERE m.id=ANY($1) AND r.customer=$2
+               AND (r.gross IS DISTINCT FROM m.amount_total OR m.move_type<>'{invoice}'
+                    OR m.company_id IS DISTINCT FROM r.company_id
+                    OR m.currency_id IS DISTINCT FROM r.currency_id
+                    OR EXISTS (SELECT 1 FROM account_move_line i
+                               WHERE i.move_id=m.id AND i.display_type='product'
+                               AND (i.price_total<=0 OR NOT EXISTS (
+                                   SELECT 1 FROM ({links}) k
+                                   WHERE k.item_id=i.id AND k.order_id=r.source_order))))
+             LIMIT 1"
+                ),
+                &[&ids, &self.customer],
+            )
+            .await?;
+        if !invalid.is_empty() {
+            return Err(Error::user(
+                "Recreate the advance from its order to change the authorized amount.",
+            ));
+        }
+        let locked = tx
+            .query(
+                &format!(
+                    "UPDATE {table} SET write_date=write_date
+             WHERE id IN (SELECT k.order_id FROM ({links}) k
+                          JOIN account_move_line l ON l.id=k.item_id WHERE l.move_id=ANY($1))
+             RETURNING id"
+                ),
+                &[&ids],
+            )
+            .await?;
+        if locked.is_empty() {
+            return Ok(());
+        }
+        if reset {
+            return Err(Error::user(
+                "Correct a posted order advance with a credit note.",
+            ));
+        }
+        let orders = locked
+            .iter()
+            .map(|r| r.try_get::<_, i64>(0).map_err(decode))
+            .collect::<Result<Vec<_>>>()?;
+        let query = format!(
+            "WITH items AS (
+                SELECT k.order_id, k.source_id, i.id, i.move_id, i.account_id, i.price_total, i.price_subtotal,
+                       ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
+                             WHERE r.account_move_line_id=i.id ORDER BY 1) AS taxes,
+                       m.move_type='{refund}' AS refund,
+                       (m.move_type NOT IN ('{invoice}', '{refund}')
+                        OR m.company_id IS DISTINCT FROM o.company_id
+                        OR m.currency_id IS DISTINCT FROM o.currency_id
+                        OR m.partner_id IS DISTINCT FROM o.{partner}
+                        OR (o.state <> '{order_state}' AND NOT
+                            (o.state='cancel' AND m.move_type='{refund}' AND i.price_total>0))
+                        OR i.product_id IS NOT NULL OR i.display_type IS DISTINCT FROM 'product'
+                        OR i.price_unit<=0 OR i.quantity NOT IN (-1,1) OR COALESCE(i.discount,0)<>0
+                        OR m.amount_total<0
+                        OR (i.price_total>0 AND m.move_type='{invoice}'
+                            AND i.analytic_reversal_line_id IS NULL AND NOT EXISTS (
+                              SELECT 1 FROM account_advance_request req
+                              WHERE req.move_id=m.id AND req.source_order=o.id))
+                        OR (i.price_total>0 AND EXISTS (
+                            SELECT 1 FROM account_move_line sibling
+                            WHERE sibling.move_id=m.id AND sibling.display_type='product'
+                            AND NOT EXISTS (SELECT 1 FROM ({links}) same
+                                            WHERE same.item_id=sibling.id AND same.order_id=o.id)
+                        ))) AS invalid
+                FROM ({links}) k JOIN account_move_line i ON i.id=k.item_id
+                JOIN account_move m ON m.id=i.move_id JOIN {table} o ON o.id=k.order_id
+                WHERE k.order_id=ANY($2) AND (m.state='posted' OR m.id=ANY($1))
+             )
+             SELECT 1 FROM items GROUP BY order_id, source_id, account_id, taxes
+             HAVING BOOL_OR(invalid AND move_id=ANY($1))
+                OR SUM(CASE WHEN refund THEN -price_total ELSE price_total END)<0
+                OR (SUM(CASE WHEN refund THEN -price_total ELSE price_total END)=0
+                    AND SUM(CASE WHEN refund THEN -price_subtotal ELSE price_subtotal END)<>0)
+                OR SUM(CASE WHEN refund THEN -LEAST(price_total,0) ELSE LEAST(price_total,0) END)>0
+             LIMIT 1"
+        );
+        if !tx.query(&query, &[&ids, &orders]).await?.is_empty() {
+            return Err(Error::validation(
+                "An advance must match its order. Check the posted balance and tax rounding on partial deductions or refunds.",
+            ));
+        }
+        let accounts = tx
+            .query(
+                &format!(
+            "SELECT DISTINCT i.account_id, m.company_id, m.move_type='{invoice}' AND i.price_total>0
+             FROM ({links}) k JOIN account_move_line i ON i.id=k.item_id
+             JOIN account_move m ON m.id=i.move_id WHERE m.id=ANY($1)"
+        ),
+                &[&ids],
+            )
+            .await?;
+        for row in accounts {
+            let id: i64 = row.try_get(0).map_err(decode)?;
+            let company: i64 = row.try_get(1).map_err(decode)?;
+            let original: bool = row.try_get(2).map_err(decode)?;
+            if original && self.account(tx, moves.env(), company).await? != id {
+                return Err(Error::validation("Use the configured advance account."));
+            }
+            let account = moves.env().records("account.account")?.browse([id])?;
+            validate_account(tx, &account, self.customer).await?;
+        }
+        tx.execute(
+            &format!(
+                "UPDATE account_move_line SET order_advance=true
+                 WHERE move_id=ANY($1) AND id IN (SELECT k.item_id FROM ({links}) k)"
+            ),
+            &[&ids],
+        )
+        .await?;
+        tx.invalidate_model("account.move.line", Some(&["order_advance"]))
+            .await?;
+        check_tax_accounts(tx, &ids).await?;
+        self.exchange(tx, moves.env(), &ids, &orders).await
+    }
+}
+
+#[methods(AccountMove, addon = "account")]
+impl AccountMove {
+    /// Order addons may validate and prepare their linked items on the locked batch.
+    #[method]
+    async fn _prepare_order_advances(
+        _this: &RecordSet<AccountMove>,
+        _tx: &mut Transaction,
+        _reset: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Only an installed source can identify a bill paid entirely by its deposits.
+    #[method]
+    async fn _advance_covers_bill(
+        _this: &RecordSet<AccountMove>,
+        _tx: &mut Transaction,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// Refuse a tax that shares the account of the advance in a foreign currency. A tax without an
+/// account of its own is booked there, and its rate difference would never be cleared.
+async fn check_tax_accounts(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+    let shared = tx
+        .query(
+            "SELECT 1 FROM account_move_line x JOIN account_move m ON m.id=x.move_id
+             JOIN res_company c ON c.id=m.company_id
+             WHERE x.move_id=ANY($1) AND x.display_type='tax' AND m.currency_id<>c.currency_id
+               AND EXISTS (SELECT 1 FROM account_move_line l WHERE l.move_id=x.move_id
+                           AND l.account_id=x.account_id AND l.order_advance) LIMIT 1",
+            &[&moves],
+        )
+        .await?;
+    if !shared.is_empty() {
+        return Err(Error::user(
+            "A tax of this advance has no account of its own, so a rate difference would stay on the advance account. Set the account of the tax first.",
+        ));
+    }
+    Ok(())
+}
+
+/// Carry the outstanding amount and its historical company-currency value together.
+/// The last application consumes the exact residual, including earlier rounding.
+fn variance(
+    open: Decimal,
+    carrying: Decimal,
+    applied: Decimal,
+    current: Decimal,
+    inc: &Increment,
+) -> Result<Decimal> {
+    if open.is_zero() || applied.abs() > open.abs() {
+        return Err(Error::validation(
+            "The foreign advance exceeds the available balance.",
+        ));
+    }
+    let historical = if applied == -open {
+        -carrying
+    } else {
+        round(inc, ratio(carrying, applied, open)?)?
+    };
+    historical.checked_sub(current).ok_or_else(range)
+}
+
+impl Policy {
+    /// Add a balanced company-currency pair on the same document. No purchase
+    /// source, goods value, invoice tax, payment term or foreign amount changes.
+    async fn exchange(
+        &self,
+        tx: &mut Transaction,
+        env: &Env,
+        ids: &[i64],
+        orders: &[i64],
+    ) -> Result<()> {
+        let query = format!(
+            "SELECT k.order_id, l.account_id, l.id, l.amount_currency, l.balance,
+                    COALESCE((SELECT SUM(a.balance) FROM account_move_line a
+                              WHERE a.advance_exchange_source_id=l.id
+                                AND a.account_id=l.account_id),0),
+                    m.state='posted',
+                    (m.move_type IN ('out_invoice','in_invoice'))=(l.price_total>0),
+                    cur.rounding, c.income_currency_exchange_account_id,
+                    c.expense_currency_exchange_account_id
+             FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
+             JOIN account_move m ON m.id=l.move_id
+             JOIN res_company c ON c.id=m.company_id
+             JOIN res_currency cur ON cur.id=c.currency_id
+             WHERE k.order_id=ANY($2) AND m.currency_id<>c.currency_id
+               AND (m.state='posted' OR m.id=ANY($1))
+             ORDER BY 1, 2, 7 DESC, 8 DESC, l.id",
+            self.links
+        );
+        let mut running = BTreeMap::<(i64, i64), (Decimal, Decimal)>::new();
+        let mut changed = false;
+        for row in tx.query(&query, &[&ids, &orders]).await? {
+            let order: i64 = row.try_get(0).map_err(decode)?;
+            let account: i64 = row.try_get(1).map_err(decode)?;
+            let source: i64 = row.try_get(2).map_err(decode)?;
+            let amount: Decimal = row.try_get(3).map_err(decode)?;
+            let balance: Decimal = row.try_get(4).map_err(decode)?;
+            let prior: Decimal = row.try_get(5).map_err(decode)?;
+            let posted: bool = row.try_get(6).map_err(decode)?;
+            let funding: bool = row.try_get(7).map_err(decode)?;
+            let (open, carrying) = running.entry((order, account)).or_default();
+            let adjustment = if posted || funding {
+                prior
+            } else {
+                let inc = Increment::new(row.try_get(8).map_err(decode)?)?;
+                variance(*open, *carrying, amount, balance, &inc)?
+            };
+            *open = open.checked_add(amount).ok_or_else(range)?;
+            *carrying = carrying
+                .checked_add(balance)
+                .and_then(|v| v.checked_add(adjustment))
+                .ok_or_else(range)?;
+            if posted || adjustment.is_zero() {
+                continue;
+            }
+            let gain = adjustment > Decimal::ZERO;
+            let other = row
+                .try_get::<_, Option<i64>>(if gain { 9 } else { 10 })
+                .map_err(decode)?
+                .ok_or_else(|| {
+                    Error::user("Configure the company's exchange gain and loss accounts.")
+                })?;
+            let target = env.records("account.account")?.browse([other])?;
+            target.check_access(tx, Operation::Read).await?;
+            let group = if gain { "income" } else { "expense" };
+            if target.cell(tx, "internal_group").await? != Cell::Str(group.into())
+                || target.cell(tx, "active").await? != Cell::Bool(true)
+            {
+                return Err(Error::validation(
+                    "Choose an active exchange gain or loss account.",
+                ));
+            }
+            let uid = env.uid();
+            let written = tx.execute(
+                "INSERT INTO account_move_line (move_id,company_id,journal_id,date,parent_state,
+                    account_id,partner_id,name,sequence,display_type,currency_id,amount_currency,
+                    balance,is_storno,quantity,advance_exchange_source_id,order_advance,
+                    create_uid,write_uid,create_date,write_date)
+                 SELECT l.move_id,l.company_id,l.journal_id,l.date,l.parent_state,
+                    x.account,l.partner_id,'Advance exchange difference',l.sequence,
+                    'advance_exchange',l.currency_id,0,x.value,false,0,l.id,x.account=l.account_id,$4,$4,
+                    now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
+                 FROM account_move_line l
+                 CROSS JOIN LATERAL (VALUES (l.account_id,$2::numeric),
+                                             ($3::bigint,-$2::numeric)) x(account,value)
+                 WHERE l.id=$1 AND l.parent_state='draft'",
+                &[&source, &adjustment, &other, &uid],
+            ).await?;
+            if written != 2 {
+                return Err(Error::conflict("The advance changed while posting."));
+            }
+            changed = true;
+        }
+        if changed {
+            tx.invalidate_model("account.move.line", None).await?;
+            tx.invalidate_model("account.move", Some(&["line_ids", "posting_line_ids"]))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchange_adjustments_clear_the_historical_cost_in_both_directions() {
+        let inc = Increment::unit();
+        for sign in [Decimal::ONE, -Decimal::ONE] {
+            let open = sign * Decimal::from(100);
+            let carrying = sign * Decimal::from(1500);
+            let applied = -sign * Decimal::from(25);
+            let current = -sign * Decimal::from(400);
+            let adjustment = variance(open, carrying, applied, current, &inc).unwrap();
+            assert_eq!(adjustment, sign * Decimal::from(25));
+            let remaining = carrying + current + adjustment;
+            let final_value = -sign * Decimal::from(1200);
+            let last = variance(
+                open + applied,
+                remaining,
+                -(open + applied),
+                final_value,
+                &inc,
+            )
+            .unwrap();
+            assert_eq!(remaining + final_value + last, Decimal::ZERO);
+        }
+    }
+
+    fn vat(included: bool) -> TaxDef {
+        TaxDef {
+            id: 1,
+            sequence: 1,
+            amount: Decimal::from(11),
+            kind: TaxKind::Simple(AmountType::Percent),
+            price_include: included,
+            include_base_amount: false,
+            is_base_affected: true,
+        }
+    }
+
+    #[test]
+    fn thirty_percent_and_fixed_are_gross_in_both_price_conventions() {
+        let inc = Increment::unit();
+        let order = Decimal::from(111_000_000);
+        let amount = Decimal::from(33_300_000);
+        for rate in [None, Some(Decimal::from(30))] {
+            let gross = Balance::default()
+                .request(&inc, order, rate, amount, false)
+                .unwrap();
+            for included in [false, true] {
+                let tax = [vat(included)];
+                let parts = prices(gross, &tax, &inc).unwrap();
+                assert_eq!(parts.len(), 1);
+                let advance = line(parts[0], &tax, &inc).unwrap();
+                assert_eq!(advance.total_excluded, Decimal::from(30_000_000));
+                assert_eq!(advance.total_included, amount);
+                let deduction = line(-parts[0], &tax, &inc).unwrap();
+                let goods = line(
+                    if included {
+                        order
+                    } else {
+                        Decimal::from(100_000_000)
+                    },
+                    &tax,
+                    &inc,
+                )
+                .unwrap();
+                assert_eq!(
+                    goods.total_included + deduction.total_included,
+                    Decimal::from(77_700_000)
+                );
+                assert_eq!(
+                    advance.total_included + goods.total_included + deduction.total_included,
+                    order
+                );
+                assert_eq!(advance.taxes[0].amount, Decimal::from(3_300_000));
+                assert_eq!(
+                    goods.taxes[0].amount + deduction.taxes[0].amount,
+                    Decimal::from(7_700_000)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_exempt_and_taxed_shares_conserve_every_cent() {
+        let inc = Increment::from_places(2).unwrap();
+        let gross = Decimal::new(10001, 2);
+        let split = allocate(&[Decimal::ONE, Decimal::ONE], gross, &inc).unwrap();
+        assert_eq!(split, vec![Decimal::new(5001, 2), Decimal::from(50)]);
+        assert_eq!(prices(split[0], &[], &inc).unwrap(), [split[0]]);
+        let tax = [vat(false)];
+        for cents in 1..=250 {
+            let target = Decimal::new(cents, 2);
+            let sum: Decimal = prices(target, &tax, &inc)
+                .unwrap()
+                .into_iter()
+                .map(|price| line(price, &tax, &inc).unwrap().total_included)
+                .sum();
+            assert_eq!(sum, target);
+        }
+    }
+
+    #[test]
+    fn draft_refunds_do_not_release_the_advance_limit() {
+        let inc = Increment::unit();
+        let order = Decimal::from(100);
+        let balance = Balance {
+            pending_refunds: order,
+            ..Balance::default()
+        };
+        assert!(balance.request(&inc, order, None, order, false).is_err());
+        assert!(balance.request(&inc, order, None, order, true).is_ok());
+        assert_eq!(balance.open(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn two_advances_partial_billing_and_explicit_limits() {
+        let inc = Increment::unit();
+        let order = Decimal::from(200);
+        let mut b = Balance {
+            invoiced: Balance::default()
+                .request(&inc, order, None, Decimal::from(60), false)
+                .unwrap(),
+            ..Balance::default()
+        };
+        let second = b
+            .request(&inc, order, Some(Decimal::from(30)), Decimal::ZERO, false)
+            .unwrap();
+        b.invoiced += second;
+        assert!(
+            b.request(&inc, order, None, Decimal::from(81), false)
+                .is_err()
+        );
+        assert!(
+            b.request(&inc, order, None, Decimal::from(81), true)
+                .is_ok()
+        );
+        let first = Decimal::from(50);
+        assert!(
+            b.deduction(
+                &inc,
+                order,
+                Decimal::ZERO,
+                first,
+                Some(first + Decimal::ONE)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            b.deduction(&inc, order, Decimal::ZERO, first, Some(Decimal::ZERO))
+                .unwrap(),
+            Decimal::ZERO
+        );
+        b.deducted = b
+            .deduction(&inc, order, Decimal::ZERO, first, None)
+            .unwrap();
+        assert_eq!(b.deducted, Decimal::from(30));
+        assert_eq!(
+            b.deduction(&inc, order, first, order - first, None)
+                .unwrap(),
+            Decimal::from(90)
+        );
+        b.invoiced -= Decimal::from(20);
+        assert_eq!(b.open(), Decimal::from(70));
+    }
+}

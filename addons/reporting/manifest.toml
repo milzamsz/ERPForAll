@@ -2,10 +2,10 @@
 name = "Dynamic Reports"
 summary = "Reports as a tree of lines with dates, comparison, unfolding and drill-down"
 category = "Technical"
-icon = "lucide:chart-column"
+icon = "lucide:chart-pie"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.4.0"
+version = "1.4.1"
 depends = ["base", "web"]
 data = [
     "security/ir.access.csv",

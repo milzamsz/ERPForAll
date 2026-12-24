@@ -9,6 +9,9 @@
     reason = "integration assertions"
 )]
 
+#[path = "stock_card/scheduler.rs"]
+mod scheduler;
+
 use std::path::Path;
 use std::str::FromStr;
 

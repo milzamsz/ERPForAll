@@ -5,10 +5,10 @@ import { modelList } from "../src/model-list.js";
 
 afterEach(() => vi.unstubAllGlobals());
 const field = { name: "allowed_models", label: "Allowed models", required: true, readonly: false };
-function setup(value: unknown, readonly = false, limit = 5) {
+function setup(value: unknown, readonly = false, limit = 5, active = true) {
   const stage = vi.fn();
   const widget = modelList({ value, field: { ...field, readonly }, values: { name: "example", family: "anthropic",
-    base_url: "https://example.test", model_limit: limit }, rpc: { csrfToken: "session" }, draft: { stage, commit: () => {} },
+    base_url: "https://example.test", model_limit: limit, active }, rpc: { csrfToken: "session" }, draft: { stage, commit: () => {} },
   } as unknown as WidgetEnvironment);
   const select = widget.node.querySelector("select")!;
   return { widget, stage, select };
@@ -16,6 +16,38 @@ function setup(value: unknown, readonly = false, limit = 5) {
 
 test.each([["a","a"],["two words"],["é"],["x".repeat(1025)]])("rejects malformed stored identifiers", (...ids) => {
   expect(() => setup(ids)).toThrow("invalid model list");
+});
+test("inactive providers show saved models and only contact the catalog on request", async () => {
+  const fetch = vi.fn().mockResolvedValue(Response.json({ models: ["new"], allowed_models: [] }));
+  vi.stubGlobal("fetch", fetch);
+  const { widget, select, stage } = setup(["saved"], false, 5, false);
+  const load = widget.node.querySelector<HTMLButtonElement>(".ai-model-actions button")!;
+  expect(fetch).not.toHaveBeenCalled();
+  expect(widget.node.textContent).toContain("saved");
+  expect(select.disabled).toBe(true);
+  expect(load.hidden).toBe(false);
+  expect(load.textContent).toBe("Load models");
+  load.click();
+  await vi.waitFor(() => expect(select.disabled).toBe(false));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(select.options[1]!.value).toBe("new");
+  expect(stage).not.toHaveBeenCalled();
+  widget.dispose();
+});
+test("disabling a provider cancels discovery and enabling it starts a fresh request", async () => {
+  const fetch = vi.fn().mockReturnValueOnce(new Promise(() => {}))
+    .mockResolvedValueOnce(Response.json({ models: ["available"], allowed_models: [] }));
+  vi.stubGlobal("fetch", fetch);
+  const { widget, select } = setup(["saved"]);
+  const update = (active: boolean) => widget.draft!.update(["saved"], field as WidgetEnvironment["field"],
+    { name: "example", family: "anthropic", base_url: "https://example.test", active });
+  update(false);
+  expect(fetch.mock.calls[0]![1].signal.aborted).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  update(true);
+  await vi.waitFor(() => expect(select.disabled).toBe(false));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  widget.dispose();
 });
 test("a malformed upstream list cannot overwrite the saved allowance", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ models: ["two words"], allowed_models: [] })));

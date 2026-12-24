@@ -1,6 +1,6 @@
 name = "Leave"
 summary = "Leave balances, requests, team availability and holiday calendars"
-version = "1.3.0"
+version = "1.3.1"
 required_migrations = ["migrations/1.1/post-restore_pending_approvals.sql", "migrations/1.3/pre-protect_leave_summary.sql"]
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 mod analysis;
 mod models;
 mod movements;
+pub(crate) mod sales;
 mod store;
 
 pub(crate) use movements::complete;
@@ -310,6 +311,9 @@ pub(crate) async fn post_adjustment(
         voucher,
     };
     let id = posting.append(tx, snapshot).await?;
+    if !profile.management && !opening {
+        sales::restate(env, tx, adjustment, company, date).await?;
+    }
     if qty > Decimal::ZERO && store::layered(method) {
         posting.open_layer(tx, id).await?;
     }

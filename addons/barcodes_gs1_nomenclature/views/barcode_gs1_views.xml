@@ -18,6 +18,7 @@
     <field name="inherit_id" ref="barcodes.rule_form"/>
     <field name="arch" type="xml">
       <xpath expr="//field[@name='pattern']" position="after">
+        <field name="is_gs1_nomenclature" invisible="1" readonly="1"/>
         <field name="gs1_content_type" invisible="not is_gs1_nomenclature"/>
         <field name="gs1_decimal_usage" invisible="not is_gs1_nomenclature"/>
       </xpath>

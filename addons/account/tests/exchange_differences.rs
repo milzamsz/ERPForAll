@@ -352,7 +352,7 @@ async fn the_upgrade_flags_earlier_matches_at_two_rates() {
     .unwrap();
     for _ in 0..2 {
         tx.execute(
-            include_str!("../migrations/1.48/post-flag_unposted_exchange_differences.sql"),
+            include_str!("../migrations/1.49/post-flag_unposted_exchange_differences.sql"),
             &[],
         )
         .await
