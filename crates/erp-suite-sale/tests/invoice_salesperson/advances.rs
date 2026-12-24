@@ -213,8 +213,7 @@ fn foreign_vendor_advance_clears_at_its_original_value_when_the_rate_changes() {
         let amounts = tx
             .query(
                 "SELECT sum(l.balance) FILTER (WHERE l.account_id=c.vendor_advance_account_id),
-                count(*) FILTER (WHERE l.display_type='advance_exchange'),
-                sum(l.balance) FILTER (WHERE l.display_type='advance_exchange')
+                count(*) FILTER (WHERE l.display_type='advance_exchange')
                 FROM account_move_line l JOIN res_company c ON c.id=l.company_id
                 WHERE l.move_id IN ($1,$2)",
                 &[&advance.ids()[0], &bill.ids()[0]],
@@ -222,8 +221,11 @@ fn foreign_vendor_advance_clears_at_its_original_value_when_the_rate_changes() {
             .await
             .unwrap();
         assert_eq!(amounts[0].get::<_, Decimal>(0), Decimal::ZERO);
-        assert_eq!(amounts[0].get::<_, i64>(1), 2);
-        assert_eq!(amounts[0].get::<_, Decimal>(2), Decimal::ZERO);
+        assert_eq!(
+            amounts[0].get::<_, i64>(1),
+            0,
+            "the cost takes the difference, no exchange account does"
+        );
         tx.rollback().await.unwrap();
     });
 }

@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The rate of an advance: the revenue or cost it covers takes the value the advance was booked at.
+
+use erp_fields::Date;
+
+use super::*;
+
+const ADVANCE_DAY: (i32, u32, u32) = (2024, 1, 10);
+const FINAL_DAY: (i32, u32, u32) = (2024, 2, 10);
+
+fn day((y, m, d): (i32, u32, u32)) -> Date {
+    Date::from_ymd(y, m, d).unwrap()
+}
+
+fn dec(value: &str) -> Decimal {
+    value.parse().unwrap()
+}
+
+struct Trade {
+    f: Fixture,
+    pricelist: i64,
+    revenue: i64,
+    /// Realised exchange differences, gains and losses.
+    exchange: i64,
+}
+
+/// A company that sells at 16,000 of its currency per foreign unit in January and 16,500 in
+/// February.
+async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
+    let company = f.company;
+    let home: i64 = tx
+        .query(
+            "SELECT currency_id::int8 FROM res_company WHERE id = $1",
+            &[&company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let foreign: i64 = tx
+        .query(
+            "SELECT id::int8 FROM res_currency WHERE id <> $1 AND rounding = 0.01 \
+             ORDER BY active DESC, id LIMIT 1",
+            &[&home],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.execute(
+        "UPDATE res_currency SET active = true WHERE id = $1",
+        &[&foreign],
+    )
+    .await
+    .unwrap();
+    let spot = xmlid(tx, "base", "rate_type_spot").await;
+    for (date, rate) in [
+        ((2024, 1, 1), "16000"),
+        ((2024, 2, 1), "16500"),
+        ((2024, 3, 1), "16300"),
+    ] {
+        for (currency, value) in [(home, dec(rate)), (foreign, Decimal::ONE)] {
+            tx.execute(
+                "INSERT INTO res_currency_rate (name, currency_id, company_id, rate, rate_type_id) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&day(date), &currency, &company, &value, &spot],
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let pricelist = create(
+        tx,
+        company,
+        "product.pricelist",
+        RawVals::new()
+            .set_cell("name", text("Export"))
+            .set_cell("currency_id", Cell::Id(foreign))
+            .set_cell("company_id", Cell::Id(company)),
+    )
+    .await;
+    let revenue: i64 = tx
+        .query(
+            "SELECT default_account_id::int8 FROM account_journal WHERE code = 'ISPS'",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let exchange = create(
+        tx,
+        company,
+        "account.account",
+        RawVals::new()
+            .set_cell("code", text("ISP710"))
+            .set_cell("name", text("Exchange differences"))
+            .set_cell("account_type", text("income_other")),
+    )
+    .await;
+    let journal = create(
+        tx,
+        company,
+        "account.journal",
+        RawVals::new()
+            .set_cell("name", text("Exchange"))
+            .set_cell("code", text("ISPX"))
+            .set_cell("type", text("general"))
+            .set_cell("company_id", Cell::Id(company)),
+    )
+    .await;
+    env_of(tx, company)
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new()
+                .set_cell("currency_exchange_journal_id", Cell::Id(journal))
+                .set_cell("income_currency_exchange_account_id", Cell::Id(exchange))
+                .set_cell("expense_currency_exchange_account_id", Cell::Id(exchange)),
+        )
+        .await
+        .unwrap();
+    Trade {
+        f,
+        pricelist,
+        revenue,
+        exchange,
+    }
+}
+
+/// A confirmed order of one unit per price.
+async fn order(tx: &mut Transaction, t: &Trade, foreign: bool, prices: &[&str]) -> Records {
+    taxed_order(tx, t, foreign, prices, &[]).await
+}
+
+async fn taxed_order(
+    tx: &mut Transaction,
+    t: &Trade,
+    foreign: bool,
+    prices: &[&str],
+    taxes: &[i64],
+) -> Records {
+    let lines = prices.iter().map(|price| {
+        Command::create(
+            RawVals::new()
+                .set_cell("product_id", Cell::Id(t.f.desk))
+                .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE))
+                .set_cell("price_unit", Cell::Decimal(dec(price)))
+                .set_commands("tax_ids", [Command::set(taxes.iter().map(|tax| id(*tax)))]),
+        )
+    });
+    let mut vals = RawVals::new()
+        .set_cell("partner_id", Cell::Id(t.f.customer))
+        .set_cell("company_id", Cell::Id(t.f.company))
+        .set_cell("user_id", Cell::Id(t.f.seller))
+        .set_commands("order_line", lines.collect::<Vec<_>>());
+    if foreign {
+        vals.insert("pricelist_id".into(), Cell::Id(t.pricelist));
+    }
+    let id = create(tx, t.f.company, "sale.order", vals).await;
+    let order = env_of(tx, t.f.company)
+        .records("sale.order")
+        .unwrap()
+        .browse([id])
+        .unwrap();
+    order
+        .call::<(), ()>(tx, "action_confirm", ())
+        .await
+        .unwrap();
+    order
+}
+
+/// The draft invoice of the wizard.
+async fn invoice(
+    tx: &mut Transaction,
+    t: &Trade,
+    order: &Records,
+    method: &str,
+    amount: &str,
+) -> erp_fields::Result<Records> {
+    let field = if method == "fixed" {
+        "fixed_amount"
+    } else {
+        "amount"
+    };
+    let env = env_of(tx, t.f.company);
+    let wizard = env
+        .records("sale.advance.payment.inv")?
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("sale_order_id", Cell::Id(order.ids()[0]))
+                    .set_cell("advance_payment_method", text(method))
+                    .set_cell(field, Cell::Decimal(dec(amount))),
+            ],
+        )
+        .await?;
+    let action: Value = tx
+        .savepoint(async |tx| wizard.call(tx, "action_create_invoices", ()).await)
+        .await?;
+    Ok(opened(&env, action, "account.move"))
+}
+
+async fn post(
+    tx: &mut Transaction,
+    invoice: &Records,
+    date: (i32, u32, u32),
+) -> erp_fields::Result<()> {
+    let invoice = invoice.clone();
+    tx.savepoint(async |tx| {
+        invoice
+            .write(
+                tx,
+                RawVals::new()
+                    .set_cell("invoice_date", Cell::Date(day(date)))
+                    .set_cell("date", Cell::Date(day(date))),
+            )
+            .await?;
+        invoice.call::<(), ()>(tx, "action_post", ()).await
+    })
+    .await
+}
+
+/// The posted balance of `account`.
+async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
+    tx.query(
+        "SELECT COALESCE(SUM(balance), 0) FROM account_move_line \
+         WHERE account_id = $1 AND parent_state = 'posted'",
+        &[&account],
+    )
+    .await
+    .unwrap()[0]
+        .get::<_, Decimal>(0)
+        .normalize()
+}
+
+/// Starts a body with its trade on one audited transaction.
+fn traded(body: impl AsyncFnOnce(&mut Transaction, &Trade) + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let f = setup().await;
+                    let installed = f.installed.clone();
+                    let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+                        .await
+                        .unwrap();
+                    let t = trade(&mut tx, f).await;
+                    body(&mut tx, &t).await;
+                    tx.rollback().await.unwrap();
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The account that holds the advances of the company.
+async fn holder(tx: &mut Transaction, t: &Trade, field: &str) -> i64 {
+    tx.query(
+        &format!("SELECT {field}::int8 FROM res_company WHERE id = $1"),
+        &[&t.f.company],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+/// The company value of the receivable or payable of `invoice`.
+async fn settlement(tx: &mut Transaction, invoice: &Records) -> Decimal {
+    tx.query(
+        "SELECT SUM(balance) FROM account_move_line \
+         WHERE move_id = $1 AND display_type = 'payment_term'",
+        &[&invoice.ids()[0]],
+    )
+    .await
+    .unwrap()[0]
+        .get::<_, Decimal>(0)
+        .normalize()
+}
+
+/// A full credit note, posted on `date`.
+async fn credit(tx: &mut Transaction, t: &Trade, invoice: &Records, date: (i32, u32, u32)) {
+    let wizard = env_of(tx, t.f.company)
+        .records("account.move.reversal")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("move_id", Cell::Id(invoice.ids()[0]))
+                    .set_cell("refund_method", text("cancel"))
+                    .set_cell("date", Cell::Date(day(date))),
+            ],
+        )
+        .await
+        .unwrap();
+    let _: Value = wizard.call(tx, "reverse_moves", ()).await.unwrap();
+}
+
+/// The table of the RFC: the covered part at the rate of the advance, and nothing as exchange.
+#[test]
+fn a_foreign_customer_advance_is_released_at_its_own_value() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let order = order(tx, t, true, &["60", "40"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-480000"));
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        let sold: Vec<Decimal> = tx
+            .query(
+                "SELECT balance FROM account_move_line WHERE move_id = $1 AND account_id = $2 \
+                 ORDER BY balance",
+                &[&last.ids()[0], &t.revenue],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Decimal>(0).normalize())
+            .collect();
+        assert_eq!(sold, [dec("-981000"), dec("-654000")], "by untaxed amount");
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, t.exchange).await, Decimal::ZERO);
+        assert_eq!(settlement(tx, &last).await, dec("1155000"));
+        // the credit note gives the advance back at its own value; only the other 70 follow its rate
+        credit(tx, t, &last, (2024, 3, 5)).await;
+        assert_eq!(balance(tx, account).await, dec("-480000"));
+        assert_eq!(balance(tx, t.revenue).await, dec("-14000"));
+        assert_eq!(
+            balance(tx, t.exchange).await,
+            dec("14000"),
+            "the difference of the receivable is realised"
+        );
+        // and a new invoice releases it again
+        let again = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &again, (2024, 3, 6)).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+    });
+}
+
+/// 30 at 16,000 and 30 at 16,500: each deduction releases the average, and the last one the rest.
+#[test]
+fn several_advances_are_released_at_their_average() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let order = order(tx, t, true, &["100"]).await;
+        for date in [ADVANCE_DAY, (2024, 2, 5)] {
+            let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+            post(tx, &advance, date).await.unwrap();
+        }
+        assert_eq!(balance(tx, account).await, dec("-975000"));
+        let env = env_of(tx, t.f.company);
+        let wizard = env
+            .records("sale.advance.payment.inv")
+            .unwrap()
+            .create(
+                tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("sale_order_id", Cell::Id(order.ids()[0]))
+                        .set_cell("advance_payment_method", text("delivered"))
+                        .set_cell("override_deduction", Cell::Bool(true))
+                        .set_cell("deduction", Cell::Decimal(dec("30"))),
+                ],
+            )
+            .await
+            .unwrap();
+        let action: Value = wizard.call(tx, "action_create_invoices", ()).await.unwrap();
+        let part = opened(&env, action, "account.move");
+        post(tx, &part, (2024, 3, 5)).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-487500"));
+        // 30 at the average of 16,250 and 70 at 16,300
+        assert_eq!(balance(tx, t.revenue).await, dec("-1628500"));
+        assert_eq!(balance(tx, t.exchange).await, Decimal::ZERO);
+    });
+}
+
+/// Nothing is delivered for an advance that is paid back, so its difference is realised.
+#[test]
+fn a_refunded_advance_realises_its_difference() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        credit(tx, t, &advance, (2024, 3, 5)).await;
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, t.revenue).await, Decimal::ZERO);
+    });
+}
+
+#[test]
+fn an_advance_in_the_company_currency_changes_no_value() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let order = order(tx, t, false, &["100"]).await;
+        let advance = invoice(tx, t, &order, "percentage", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-30"));
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, t.revenue).await, dec("-100"));
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(settlement(tx, &last).await, dec("70"));
+    });
+}
+
+/// Taxes keep the rule of the invoice: the tax of the part already invoiced is taken back at the
+/// rate of the last invoice, and the net amounts follow the down payment.
+#[test]
+fn a_taxed_down_payment_changes_no_tax() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let country: i64 = tx
+            .query("SELECT min(id)::int8 FROM res_country", &[])
+            .await
+            .unwrap()[0]
+            .get(0);
+        let kind = create(
+            tx,
+            t.f.company,
+            "account.tax.group",
+            RawVals::new()
+                .set_cell("name", text("ISP taxes"))
+                .set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        let tax = create(
+            tx,
+            t.f.company,
+            "account.tax",
+            RawVals::new()
+                .set_cell("name", text("ISP 10%"))
+                .set_cell("type_tax_use", text("sale"))
+                .set_cell("country_id", Cell::Id(country))
+                .set_cell("tax_group_id", Cell::Id(kind))
+                .set_cell("amount_type", text("percent"))
+                .set_cell("amount", Cell::Decimal(Decimal::TEN))
+                .set_cell("company_id", Cell::Id(t.f.company)),
+        )
+        .await;
+        let owed = create(
+            tx,
+            t.f.company,
+            "account.account",
+            RawVals::new()
+                .set_cell("code", text("ISP240"))
+                .set_cell("name", text("Tax payable"))
+                .set_cell("account_type", text("liability_current")),
+        )
+        .await;
+        tx.flush().await.unwrap();
+        tx.execute(
+            "UPDATE account_tax_repartition_line SET account_id = $2 \
+             WHERE tax_id = $1 AND repartition_type = 'tax'",
+            &[&tax, &owed],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax.repartition.line", None)
+            .await
+            .unwrap();
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let advance = invoice(tx, t, &order, "fixed", "33").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-480000"));
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        let taxes: Vec<Decimal> = tx
+            .query(
+                "SELECT balance FROM account_move_line WHERE display_type = 'tax' \
+                 AND move_id = ANY($1) ORDER BY move_id",
+                &[&vec![advance.ids()[0], last.ids()[0]]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Decimal>(0).normalize())
+            .collect();
+        assert_eq!(taxes, [dec("-48000"), dec("-115500")]);
+        assert_eq!(settlement(tx, &last).await, dec("1270500"));
+    });
+}

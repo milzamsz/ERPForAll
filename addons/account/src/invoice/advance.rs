@@ -988,9 +988,105 @@ fn variance(
     historical.checked_sub(current).ok_or_else(range)
 }
 
+/// The part of a document that takes the rate difference of the advance it deducts.
+struct Carrier {
+    id: i64,
+    weight: Decimal,
+}
+
+/// Spread `delta` over `carriers` by weight. The last one takes the rounding remainder.
+fn spread(delta: Decimal, carriers: &[Carrier], inc: &Increment) -> Result<Vec<(i64, Decimal)>> {
+    let total = carriers.iter().try_fold(Decimal::ZERO, |sum, c| {
+        sum.checked_add(c.weight).ok_or_else(range)
+    })?;
+    let mut parts = Vec::with_capacity(carriers.len());
+    let (mut seen, mut given) = (Decimal::ZERO, Decimal::ZERO);
+    for (index, carrier) in carriers.iter().enumerate() {
+        seen = seen.checked_add(carrier.weight).ok_or_else(range)?;
+        let boundary = if index + 1 == carriers.len() {
+            delta
+        } else {
+            round(inc, ratio(delta, seen, total)?)?
+        };
+        parts.push((carrier.id, boundary.checked_sub(given).ok_or_else(range)?));
+        given = boundary;
+    }
+    Ok(parts)
+}
+
+/// The items of `document` that take a rate difference: what it delivers, by untaxed amount. An
+/// unedited reversal keeps the original value of its items (`bill_ledger`), so there the payable
+/// or receivable takes it. Empty when the document has neither.
+async fn carriers(tx: &mut Transaction, document: i64) -> Result<Vec<Carrier>> {
+    let kept = crate::moves::bill_ledger::original_amounts(tx, &[document]).await?;
+    let rows = tx
+        .query(
+            "SELECT id, display_type='product', amount_currency, balance FROM account_move_line
+             WHERE move_id=$1 AND order_advance IS NOT TRUE AND amount_currency<>0
+               AND display_type IN ('product','payment_term') ORDER BY id",
+            &[&document],
+        )
+        .await?;
+    let (mut goods, mut terms) = (Vec::new(), Vec::new());
+    for row in rows {
+        let id: i64 = row.try_get(0).map_err(decode)?;
+        let weight: Decimal = row.try_get(2).map_err(decode)?;
+        let balance: Decimal = row.try_get(3).map_err(decode)?;
+        let carrier = Carrier { id, weight };
+        if !row.try_get::<_, bool>(1).map_err(decode)? {
+            terms.push(carrier);
+        } else if !kept
+            .get(&id)
+            .is_some_and(|k| k.same_item && k.document == weight && k.balance == balance)
+        {
+            goods.push(carrier);
+        }
+    }
+    for carriers in [goods, terms] {
+        let total = carriers.iter().try_fold(Decimal::ZERO, |sum, c| {
+            sum.checked_add(c.weight).ok_or_else(range)
+        })?;
+        if !total.is_zero() {
+            return Ok(carriers);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// What the reversal `line` must be booked at: the value the reversed deduction released, in
+/// proportion. The reversal of the last part takes the remainder. `None` when it reverses nothing.
+async fn restored(tx: &mut Transaction, line: i64, inc: &Increment) -> Result<Option<Decimal>> {
+    let rows = tx
+        .query(
+            "SELECT o.amount_currency, o.balance, l.amount_currency,
+                    COALESCE((SELECT SUM(r.amount_currency) FROM account_move_line r
+                              WHERE r.analytic_reversal_line_id=o.id AND r.parent_state='posted'),0),
+                    COALESCE((SELECT SUM(r.balance) FROM account_move_line r
+                              WHERE r.analytic_reversal_line_id=o.id AND r.parent_state='posted'),0)
+             FROM account_move_line l JOIN account_move_line o ON o.id=l.analytic_reversal_line_id
+             WHERE l.id=$1 AND o.parent_state='posted' AND o.order_advance
+               AND o.currency_id=l.currency_id AND o.account_id=l.account_id AND o.amount_currency<>0",
+            &[&line],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let value = |index| row.try_get::<_, Decimal>(index).map_err(decode);
+    let (document, booked, amount) = (value(0)?, value(1)?, value(2)?);
+    let (earlier, given) = (value(3)?, value(4)?);
+    let left = document.checked_add(earlier).ok_or_else(range)?;
+    if amount == -left {
+        return Ok(Some(-booked.checked_add(given).ok_or_else(range)?));
+    }
+    Ok(Some(round(inc, ratio(booked, amount, document)?)?))
+}
+
 impl Policy {
-    /// Add a balanced company-currency pair on the same document. No purchase
-    /// source, goods value, invoice tax, payment term or foreign amount changes.
+    /// Keep the advance at the rate it was booked at. An invoice or bill releases it at that value,
+    /// and the goods or services it covers take the same value. A credit note gives both back. No
+    /// foreign amount or tax changes, and the document stays balanced. Only a refund of the advance
+    /// itself has nothing to cover: its difference is realised, as an exchange gain or loss.
     async fn exchange(
         &self,
         tx: &mut Transaction,
@@ -1006,7 +1102,7 @@ impl Policy {
                     m.state='posted',
                     (m.move_type IN ('out_invoice','in_invoice'))=(l.price_total>0),
                     cur.rounding, c.income_currency_exchange_account_id,
-                    c.expense_currency_exchange_account_id
+                    c.expense_currency_exchange_account_id, l.price_total<0, l.move_id
              FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
              JOIN account_move m ON m.id=l.move_id
              JOIN res_company c ON c.id=m.company_id
@@ -1027,12 +1123,20 @@ impl Policy {
             let prior: Decimal = row.try_get(5).map_err(decode)?;
             let posted: bool = row.try_get(6).map_err(decode)?;
             let funding: bool = row.try_get(7).map_err(decode)?;
+            let delivery: bool = row.try_get(11).map_err(decode)?;
+            let inc = Increment::new(row.try_get(8).map_err(decode)?)?;
             let (open, carrying) = running.entry((order, account)).or_default();
-            let adjustment = if posted || funding {
+            let adjustment = if posted {
                 prior
-            } else {
-                let inc = Increment::new(row.try_get(8).map_err(decode)?)?;
+            } else if !funding {
                 variance(*open, *carrying, amount, balance, &inc)?
+            } else if delivery {
+                match restored(tx, source, &inc).await? {
+                    Some(value) => value.checked_sub(balance).ok_or_else(range)?,
+                    None => Decimal::ZERO,
+                }
+            } else {
+                Decimal::ZERO
             };
             *open = open.checked_add(amount).ok_or_else(range)?;
             *carrying = carrying
@@ -1042,6 +1146,17 @@ impl Policy {
             if posted || adjustment.is_zero() {
                 continue;
             }
+            changed = true;
+            if delivery {
+                let document: i64 = row.try_get(12).map_err(decode)?;
+                let carriers = carriers(tx, document).await?;
+                if !carriers.is_empty() {
+                    let mut parts = spread(-adjustment, &carriers, &inc)?;
+                    parts.push((source, adjustment));
+                    revalue(tx, &parts).await?;
+                    continue;
+                }
+            }
             let gain = adjustment > Decimal::ZERO;
             let other = row
                 .try_get::<_, Option<i64>>(if gain { 9 } else { 10 })
@@ -1049,36 +1164,7 @@ impl Policy {
                 .ok_or_else(|| {
                     Error::user("Configure the company's exchange gain and loss accounts.")
                 })?;
-            let target = env.records("account.account")?.browse([other])?;
-            target.check_access(tx, Operation::Read).await?;
-            let group = if gain { "income" } else { "expense" };
-            if target.cell(tx, "internal_group").await? != Cell::Str(group.into())
-                || target.cell(tx, "active").await? != Cell::Bool(true)
-            {
-                return Err(Error::validation(
-                    "Choose an active exchange gain or loss account.",
-                ));
-            }
-            let uid = env.uid();
-            let written = tx.execute(
-                "INSERT INTO account_move_line (move_id,company_id,journal_id,date,parent_state,
-                    account_id,partner_id,name,sequence,display_type,currency_id,amount_currency,
-                    balance,is_storno,quantity,advance_exchange_source_id,order_advance,
-                    create_uid,write_uid,create_date,write_date)
-                 SELECT l.move_id,l.company_id,l.journal_id,l.date,l.parent_state,
-                    x.account,l.partner_id,'Advance exchange difference',l.sequence,
-                    'advance_exchange',l.currency_id,0,x.value,false,0,l.id,x.account=l.account_id,$4,$4,
-                    now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
-                 FROM account_move_line l
-                 CROSS JOIN LATERAL (VALUES (l.account_id,$2::numeric),
-                                             ($3::bigint,-$2::numeric)) x(account,value)
-                 WHERE l.id=$1 AND l.parent_state='draft'",
-                &[&source, &adjustment, &other, &uid],
-            ).await?;
-            if written != 2 {
-                return Err(Error::conflict("The advance changed while posting."));
-            }
-            changed = true;
+            realise(tx, env, source, adjustment, other).await?;
         }
         if changed {
             tx.invalidate_model("account.move.line", None).await?;
@@ -1087,6 +1173,69 @@ impl Policy {
         }
         Ok(())
     }
+}
+
+/// Change the company value of draft items. Their foreign amounts stay.
+async fn revalue(tx: &mut Transaction, parts: &[(i64, Decimal)]) -> Result<()> {
+    let (items, deltas): (Vec<i64>, Vec<Decimal>) = parts.iter().copied().unzip();
+    let written = tx
+        .execute(
+            "UPDATE account_move_line l SET balance=l.balance+v.delta
+             FROM unnest($1::bigint[],$2::numeric[]) v(id,delta)
+             WHERE l.id=v.id AND l.parent_state='draft'",
+            &[&items, &deltas],
+        )
+        .await?;
+    if usize::try_from(written).ok() != Some(parts.len()) {
+        return Err(Error::conflict("The advance changed while posting."));
+    }
+    Ok(())
+}
+
+/// Book the difference of a refunded advance as a balanced pair on the refund.
+async fn realise(
+    tx: &mut Transaction,
+    env: &Env,
+    source: i64,
+    adjustment: Decimal,
+    other: i64,
+) -> Result<()> {
+    let target = env.records("account.account")?.browse([other])?;
+    target.check_access(tx, Operation::Read).await?;
+    let group = if adjustment > Decimal::ZERO {
+        "income"
+    } else {
+        "expense"
+    };
+    if target.cell(tx, "internal_group").await? != Cell::Str(group.into())
+        || target.cell(tx, "active").await? != Cell::Bool(true)
+    {
+        return Err(Error::validation(
+            "Choose an active exchange gain or loss account.",
+        ));
+    }
+    let uid = env.uid();
+    let written = tx
+        .execute(
+            "INSERT INTO account_move_line (move_id,company_id,journal_id,date,parent_state,
+                account_id,partner_id,name,sequence,display_type,currency_id,amount_currency,
+                balance,is_storno,quantity,advance_exchange_source_id,order_advance,
+                create_uid,write_uid,create_date,write_date)
+             SELECT l.move_id,l.company_id,l.journal_id,l.date,l.parent_state,
+                x.account,l.partner_id,'Advance exchange difference',l.sequence,
+                'advance_exchange',l.currency_id,0,x.value,false,0,l.id,x.account=l.account_id,$4,$4,
+                now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
+             FROM account_move_line l
+             CROSS JOIN LATERAL (VALUES (l.account_id,$2::numeric),
+                                         ($3::bigint,-$2::numeric)) x(account,value)
+             WHERE l.id=$1 AND l.parent_state='draft'",
+            &[&source, &adjustment, &other, &uid],
+        )
+        .await?;
+    if written != 2 {
+        return Err(Error::conflict("The advance changed while posting."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1115,6 +1264,26 @@ mod tests {
             .unwrap();
             assert_eq!(remaining + final_value + last, Decimal::ZERO);
         }
+    }
+
+    #[test]
+    fn a_rate_difference_is_spread_without_losing_a_unit() {
+        let inc = Increment::unit();
+        let parts = |weights: &[i64], delta: i64| -> Vec<Decimal> {
+            let carriers: Vec<_> = weights
+                .iter()
+                .map(|weight| Carrier {
+                    id: *weight,
+                    weight: Decimal::from(*weight),
+                })
+                .collect();
+            let parts = spread(Decimal::from(delta), &carriers, &inc).unwrap();
+            parts.into_iter().map(|(_, part)| part).collect()
+        };
+        assert_eq!(parts(&[60, 40], -15000), [-9000, -6000].map(Decimal::from));
+        assert_eq!(parts(&[1, 1, 1], 100), [33, 34, 33].map(Decimal::from));
+        // a discount line takes its negative share
+        assert_eq!(parts(&[110, -10], 100), [110, -10].map(Decimal::from));
     }
 
     fn vat(included: bool) -> TaxDef {
