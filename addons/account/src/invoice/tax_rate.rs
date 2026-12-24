@@ -80,7 +80,8 @@ pub struct AccountMoveTaxAmount {
         string = "Credited Document"
     )]
     pub origin_move_id: Option<RecId>,
-    /// The day that gave the rate.
+    /// The day that counts for the tax return, also of a credit note. It gives the rate as well,
+    /// but a credit note takes the rate of the document it credits.
     #[field(date, required = true, index = true, string = "Tax Date")]
     pub tax_date: Option<Date>,
     /// Currency of the document.
@@ -138,9 +139,9 @@ pub struct AccountMoveTaxAmount {
         string = "Tax Amount"
     )]
     pub tax_amount: Decimal,
-    /// The document also gives back a part of this tax at the rate of the books. Which line had
-    /// which rate is not stored, so it cannot be credited.
-    #[field(boolean, default = false, string = "Partly at the Rate of the Books")]
+    /// A part of this tax, or of the price below it, has another exchange rate. Which line had which
+    /// rate is not stored, so the document cannot be credited.
+    #[field(boolean, default = false, string = "Several Exchange Rates")]
     pub mixed: bool,
 }
 
@@ -301,7 +302,6 @@ struct Credited {
     id: i64,
     rate: Decimal,
     document_rate: Decimal,
-    tax_date: Date,
     document_base: Decimal,
     document_tax: Decimal,
     converted_price: Decimal,
@@ -319,7 +319,6 @@ pub(super) struct Rate {
     /// The rate the other items of the line keep, when it is not the one of today's books.
     pub kept: Option<Decimal>,
     pub origin: Option<i64>,
-    date: Date,
 }
 
 /// The rates of one document.
@@ -329,7 +328,7 @@ pub(super) struct Rates {
     /// that document with a rate of their own.
     origins: BTreeMap<i64, (i64, Vec<i64>)>,
     credited: BTreeMap<(i64, i64), Credited>,
-    /// The taxes a credited document has at two rates: which line had which is not stored.
+    /// The taxes a credited document has at two exchange rates: which line had which is not stored.
     ambiguous: BTreeSet<(i64, i64)>,
     /// The rate of the tax date, or why there is none.
     tax: std::result::Result<Decimal, String>,
@@ -353,7 +352,7 @@ impl Rates {
         for row in &tx
             .query(
                 "SELECT l.id::int8, o.move_id::int8, r.tax_id::int8, r.rate, r.document_rate, \
-                        r.tax_date, r.document_tax + COALESCE(c.document_tax, 0), \
+                        r.document_tax + COALESCE(c.document_tax, 0), \
                         r.document_base + COALESCE(c.document_base, 0), \
                         r.converted_price + COALESCE(c.converted_price, 0), \
                         r.tax_amount + COALESCE(c.tax_amount, 0), \
@@ -379,26 +378,25 @@ impl Rates {
             let origin: i64 = row.try_get(1).map_err(db)?;
             origins.insert(
                 row.try_get(0).map_err(db)?,
-                (origin, row.try_get(10).map_err(db)?),
+                (origin, row.try_get(9).map_err(db)?),
             );
             if let Some(tax) = row.try_get::<_, Option<i64>>(2).map_err(db)? {
                 let batch = given.get(&(origin, tax)).copied().unwrap_or_default();
                 let left = |index: usize, batch: Decimal| -> Result<Decimal> {
                     plus(row.try_get(index).map_err(db)?, batch)
                 };
-                let id: i64 = row.try_get(11).map_err(db)?;
+                let id: i64 = row.try_get(10).map_err(db)?;
                 let found = Credited {
                     id,
                     rate: row.try_get(3).map_err(db)?,
                     document_rate: row.try_get(4).map_err(db)?,
-                    tax_date: row.try_get(5).map_err(db)?,
-                    document_base: left(7, batch[0])?,
-                    document_tax: left(6, batch[1])?,
-                    converted_price: left(8, batch[2])?,
-                    tax_amount: left(9, batch[3])?,
+                    document_base: left(6, batch[0])?,
+                    document_tax: left(5, batch[1])?,
+                    converted_price: left(7, batch[2])?,
+                    tax_amount: left(8, batch[3])?,
                 };
                 let known = credited.insert((origin, tax), found);
-                if row.try_get::<_, Option<bool>>(12).map_err(db)? == Some(true)
+                if row.try_get::<_, Option<bool>>(11).map_err(db)? == Some(true)
                     || known.is_some_and(|known: Credited| known.id != id)
                 {
                     ambiguous.insert((origin, tax));
@@ -465,7 +463,7 @@ impl Rates {
             // in the company currency every rate is one
             if self.books.is_some() && self.ambiguous.contains(&(*origin, tax)) {
                 return Some(Err(
-                    "The document this one credits has a tax at two tax rates, so the rate of each \
+                    "The document this one credits has a tax at two exchange rates, so the rate of each \
                      line is not known. Enter a new document instead of a credit note."
                         .to_owned(),
                 ));
@@ -474,14 +472,12 @@ impl Rates {
                 tax: credited.rate,
                 kept: kept.then_some(credited.document_rate),
                 origin: Some(*origin),
-                date: credited.tax_date,
             }));
         }
         Some(self.tax.clone().map(|rate| Rate {
             tax: rate,
             kept: None,
             origin: None,
-            date: self.document.tax_date,
         }))
     }
 
@@ -719,12 +715,13 @@ pub(super) fn amounts<K>(
     };
     let mut rows: BTreeMap<(i64, Option<i64>), Stored> = BTreeMap::new();
     for part in parts {
+        let book_rate = rates.book_rate(part.rate.kept)?;
         let row = match rows.entry((part.tax, part.rate.origin)) {
             std::collections::btree_map::Entry::Occupied(row) => row.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Stored {
-                tax_date: part.rate.date,
+                tax_date: rates.document.tax_date,
                 rate: part.rate.tax,
-                document_rate: rates.book_rate(part.rate.kept)?,
+                document_rate: book_rate,
                 document_base: Decimal::ZERO,
                 document_tax: Decimal::ZERO,
                 converted_price: Decimal::ZERO,
@@ -733,6 +730,7 @@ pub(super) fn amounts<K>(
                 mixed: rates.books.is_some() && at_books.contains(&part.tax),
             }),
         };
+        row.mixed |= row.document_rate != book_rate;
         row.document_base = plus(row.document_base, sign * part.document_base)?;
         row.document_tax = plus(row.document_tax, sign * part.document_tax)?;
         row.converted_price = plus(row.converted_price, sign * part.price)?;

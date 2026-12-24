@@ -1447,6 +1447,144 @@ async fn retax(tx: &mut Transaction, draft: &Records, tax: i64) {
         .unwrap();
 }
 
+/// What the tax return of each month holds, by the tax date of the posted documents.
+async fn returns(tx: &mut Transaction) -> Vec<(u32, Decimal)> {
+    tx.flush().await.unwrap();
+    tx.query(
+        "SELECT date_part('month', t.tax_date)::int4, SUM(t.tax_amount) \
+         FROM account_move_tax_amount t JOIN account_move m ON m.id = t.move_id \
+         WHERE m.state = 'posted' GROUP BY 1 ORDER BY 1",
+        &[],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        let month: i32 = row.get(0);
+        (
+            u32::try_from(month).unwrap(),
+            row.get::<_, Decimal>(1).normalize(),
+        )
+    })
+    .collect()
+}
+
+/// July is reported and locked: a credit note of August takes the rate of July, and belongs on the
+/// return of August.
+#[tokio::test]
+async fn a_credit_note_belongs_to_the_tax_return_of_its_own_month() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![line("Service", "1000", &[b.sale_vat])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 7), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    change_lock_dates(
+        &mut tx,
+        b.company,
+        &LockPatch::default().set(LockField::Tax, Some(on(7, 31))),
+    )
+    .await
+    .unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 20)).await;
+    post(&mut tx, &back).await.unwrap();
+    assert_eq!(
+        returns(&mut tx).await,
+        [(7, dec("1793000")), (8, dec("-1793000"))]
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A vendor credit keeps the cost of a line that goes back whole, and takes the rate of its own day
+/// for a line that goes back in part. That is right once, but nobody can tell afterwards which line
+/// had which rate, so this credit is not credited again.
+#[tokio::test]
+async fn a_vendor_credit_at_two_rates_of_the_books_is_not_credited_again() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    env(&tx, &b)
+        .records("res.company")
+        .unwrap()
+        .browse([b.company])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("native_bill_dimensions", Cell::Bool(true)),
+        )
+        .await
+        .unwrap();
+    let plan = create(
+        &mut tx,
+        b.company,
+        "account.analytic.plan",
+        RawVals::new().set_cell("name", text("Departments")),
+    )
+    .await;
+    let center = create(
+        &mut tx,
+        b.company,
+        "account.analytic.account",
+        RawVals::new()
+            .set_cell("name", text("Workshop"))
+            .set_cell("plan_id", Cell::Id(plan))
+            .set_cell("company_id", Cell::Id(b.company)),
+    )
+    .await;
+    let parts = [("100", b.vat_out)];
+    let own = tax(&mut tx, b.company, ("A", "purchase", "10"), true, &parts).await;
+    for whole in ["One", "Two"] {
+        let lines = vec![line("One", "1000", &[own]), line("Two", "1000", &[own])];
+        let bill = draft(&mut tx, &b, "in_invoice", on(7, 3), lines).await;
+        bill.related(&mut tx, "invoice_line_ids")
+            .await
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("analytic_account_id", Cell::Id(center)),
+            )
+            .await
+            .unwrap();
+        post(&mut tx, &bill).await.unwrap();
+        let back = credit(&mut tx, &b, &bill, on(8, 3)).await;
+        let half: i64 = tx
+            .query(
+                "SELECT id::int8 FROM account_move_line \
+                 WHERE move_id = $1 AND name <> $2 AND display_type = 'product'",
+                &[&back.ids()[0], &whole],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let part = RawVals::new().set_cell("quantity", Cell::Decimal(dec("0.5")));
+        let command = Command::update(RecId::from_real(half).unwrap(), part);
+        back.write(
+            &mut tx,
+            RawVals::new().set_commands("invoice_line_ids", vec![command]),
+        )
+        .await
+        .unwrap();
+        // 1,000 at 16,500 and 500 at 17,000; the tax of 150 at 16,300
+        assert_eq!(
+            items(&mut tx, &back).await,
+            listed([
+                ("payment_term", "1650", "27500000"),
+                ("product", "-1000", "-16500000"),
+                ("product", "-500", "-8500000"),
+                ("tax", "-150", "-2445000"),
+                ("tax_exchange", "0", "-55000"),
+            ])
+        );
+        post(&mut tx, &back).await.unwrap();
+        let again = credit(&mut tx, &b, &back, on(8, 4)).await;
+        let refused = post(&mut tx, &again).await.unwrap_err().to_string();
+        assert!(refused.contains("two exchange rates"), "{whole}: {refused}");
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// The setting of a tax changes after an invoice: its credit note still gives back what was booked.
 #[tokio::test]
 async fn a_credit_note_keeps_the_tax_rate_after_the_setting_changes() {
@@ -1535,7 +1673,7 @@ async fn two_rates_of_one_tax_in_a_credit_note() {
     );
     let again = credit(&mut tx, &b, &back, on(8, 4)).await;
     let refused = post(&mut tx, &again).await.unwrap_err().to_string();
-    assert!(refused.contains("two tax rates"), "{refused}");
+    assert!(refused.contains("two exchange rates"), "{refused}");
 
     let sale = draft(
         &mut tx,
@@ -1555,7 +1693,7 @@ async fn two_rates_of_one_tax_in_a_credit_note() {
     assert_eq!(stored(&mut tx, &back).await.len(), 2);
     let again = credit(&mut tx, &b, &back, on(8, 4)).await;
     let refused = post(&mut tx, &again).await.unwrap_err().to_string();
-    assert!(refused.contains("two tax rates"), "{refused}");
+    assert!(refused.contains("two exchange rates"), "{refused}");
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

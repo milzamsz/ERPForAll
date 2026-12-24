@@ -99,7 +99,7 @@ On an invoice or bill in foreign currency:
 * The receivable or payable and the revenue or cost keep the rate of the books. The difference is an item **Tax exchange difference** on the exchange gain or loss account.
 * Without a valid rate, the draft says what is missing under **Tax Rate Missing**, and it cannot be posted. No other rate stands in for it.
 * On a vendor bill, tick **Tax Invoice Received** when it is here and enter its tax under **Tax on Tax Invoice**. Posting stops when it differs. Correct the tax date, or click **Confirm Tax Difference**. The confirmation holds for that difference only.
-* A credit note gives back the tax at the rate of its original document.
+* A credit note gives back the tax at the rate of its original document, and belongs to the tax return of its own tax date.
 * A tax date in a period that is locked for tax is refused.
 
 **Accounting → More → Accounting → Taxes by Tax Date** lists these taxes per month, also for documents in company currency. Use it to prepare the tax return. The **Tax Report** follows the accounting date.

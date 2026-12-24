@@ -100,7 +100,7 @@ Pada faktur atau tagihan dalam valuta asing:
 * Piutang atau utang serta pendapatan atau biaya tetap memakai kurs pembukuan. Selisihnya menjadi item **Tax exchange difference** pada akun laba atau rugi selisih kurs.
 * Tanpa kurs yang berlaku, draf menjelaskan kekurangannya pada **Tax Rate Missing** dan tidak dapat diposting. Kurs lain tidak dipakai sebagai pengganti.
 * Pada tagihan pemasok, centang **Tax Invoice Received** setelah faktur pajaknya diterima, lalu isi pajaknya pada **Tax on Tax Invoice**. Posting berhenti jika nilainya berbeda. Perbaiki tanggal pajaknya, atau klik **Confirm Tax Difference**. Konfirmasi hanya berlaku untuk selisih itu.
-* Nota kredit mengembalikan pajak dengan kurs dokumen asalnya.
+* Nota kredit mengembalikan pajak dengan kurs dokumen asalnya, dan dilaporkan pada masa pajak menurut tanggal pajaknya sendiri.
 * Tanggal pajak di periode yang sudah dikunci untuk pajak akan ditolak.
 
 **Accounting → More → Accounting → Taxes by Tax Date** menampilkan pajak ini per bulan, termasuk untuk dokumen dalam rupiah. Gunakan untuk menyiapkan SPT Masa. **Tax Report** mengikuti tanggal akuntansi.
