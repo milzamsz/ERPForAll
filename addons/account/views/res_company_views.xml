@@ -48,8 +48,6 @@
               <field name="currency_exchange_journal_id" domain="[('company_id', 'parent_of', id), ('type', '=', 'general')]"/>
               <field name="income_currency_exchange_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="expense_currency_exchange_account_id" domain="[('company_ids', 'parent_of', id)]"/>
-              <field name="customer_advance_account_id" domain="[('company_ids', 'parent_of', id), ('account_type', '=', 'liability_current')]"/>
-              <field name="vendor_advance_account_id" domain="[('company_ids', 'parent_of', id), ('account_type', '=', 'asset_prepayments')]"/>
               <field name="unrealised_exchange_gain_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="unrealised_exchange_loss_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="receivable_revaluation_account_id" domain="[('company_ids', 'parent_of', id)]"/>

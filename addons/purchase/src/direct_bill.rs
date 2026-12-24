@@ -108,7 +108,7 @@ pub(super) fn decode(error: impl std::error::Error + Send + Sync + 'static) -> E
     Error::db("The order's vendor bill sources could not be read.").with_source(error)
 }
 
-pub(super) async fn document_action(tx: &mut Transaction, id: i64) -> Result<Value> {
+async fn document_action(tx: &mut Transaction, id: i64) -> Result<Value> {
     let rows = tx.query("SELECT res_id FROM ir_model_data WHERE module='account' AND name='view_invoice_form' AND model='ir.ui.view'", &[]).await?;
     let [view] = rows.as_slice() else {
         return Err(Error::invariant(
@@ -264,7 +264,6 @@ async fn draft_or_open(
         ));
     }
     link_items(tx, company, order_id, bill, &sources).await?;
-    crate::advance::deduct(tx, &env, order_id, bill).await?;
     created.check_access(tx, Operation::Read).await?;
     document_action(tx, bill).await
 }

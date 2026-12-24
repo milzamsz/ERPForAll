@@ -1823,8 +1823,7 @@ pub(crate) async fn sync_orders(
             )
             .await?;
     }
-    tx.flush().await?;
-    crate::advance::check_room(tx, &ids).await
+    Ok(())
 }
 
 /// `total` in `currency` expressed in the currency of `company` at the deadline's date (today

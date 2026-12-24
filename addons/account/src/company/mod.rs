@@ -98,28 +98,6 @@ struct AccountingCompany {
         string = "Exchange loss account"
     )]
     pub expense_currency_exchange_account_id: Option<RecId>,
-    /// Company-owned configuration; holds customer down payments until the delivery is invoiced.
-    #[field(
-        many2one,
-        comodel = "account.account",
-        ondelete = "restrict",
-        check_company = true,
-        copy = false,
-        index = "btree_not_null",
-        string = "Customer advance account"
-    )]
-    pub customer_advance_account_id: Option<RecId>,
-    /// Company-owned configuration; holds down payments to vendors until their final bill.
-    #[field(
-        many2one,
-        comodel = "account.account",
-        ondelete = "restrict",
-        check_company = true,
-        copy = false,
-        index = "btree_not_null",
-        string = "Vendor advance account"
-    )]
-    pub vendor_advance_account_id: Option<RecId>,
     /// Company-owned configuration; used by the period-end currency revaluation.
     #[field(
         many2one,

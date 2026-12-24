@@ -3,11 +3,10 @@ summary = "Quotations and sales orders"
 category = "Sales/Sales"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.24.0"
+version = "1.22.3"
 required_migrations = [
     "migrations/1.13/post-backfill-line-order-date.sql",
     "migrations/1.17.1/post-reconcile_invoiced_quantities.sql",
-    "migrations/1.23/post-flag_revenue_down_payments.sql",
 ]
 depends = ["base", "web", "reporting", "sales_team", "product", "mail", "account"]
 exact_only = true
@@ -25,7 +24,6 @@ data = [
     "views/sale_analysis_views.xml",
     "views/sale_menus.xml",
     "views/invoice_line_views.xml",
-    "views/down_payment_views.xml",
     "views/sale_reports.xml",
     "security/ir.access.csv",
 ]

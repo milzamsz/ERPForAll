@@ -179,20 +179,6 @@ async fn validate_invoices(
     }
     let mut bank_instructions = BTreeMap::<i64, String>::new();
     let mut snapshots = BTreeMap::new();
-    // a bill that is paid in advance as a whole has nothing left to pay
-    let releasing: BTreeSet<i64> = tx
-        .query(
-            "SELECT DISTINCT move_id::int8 FROM account_move_line \
-             WHERE move_id = ANY($1::int8[]) AND advance_item_id IS NOT NULL",
-            &[&ids],
-        )
-        .await?
-        .iter()
-        .map(|row| {
-            row.try_get(0)
-                .map_err(|e| Error::db(format!("A released down payment could not be read: {e}")))
-        })
-        .collect::<Result<_>>()?;
     let mut problems = Vec::new();
     for (i, id) in ids.iter().enumerate() {
         let Some(kind) = kinds.get(i).and_then(Option::as_ref) else {
@@ -214,7 +200,7 @@ async fn validate_invoices(
             problems.push(format!(
                 "{what} {id}: the total is negative; record a credit note instead."
             ));
-        } else if !sale && total.is_zero() && with_lines.contains(id) && !releasing.contains(id) {
+        } else if !sale && total.is_zero() && with_lines.contains(id) {
             problems.push(format!(
                 "{what} {id}: the total is zero; enter a non-zero quantity and price before confirming."
             ));

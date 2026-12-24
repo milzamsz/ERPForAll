@@ -11,7 +11,6 @@ erp_sdk::monthly_table!("purchase.order", "date_order");
 // Purchase line deadlines can change independently of receipt history.
 erp_sdk::monthly_table!("purchase.order.line", "create_date");
 
-pub mod advance;
 mod assistant_skills;
 mod bill_buttons;
 pub use bill_buttons::{counts, flat, readable_links, window};

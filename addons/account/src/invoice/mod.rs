@@ -8,7 +8,6 @@
 //! live in [`post`] and are called by the posting service.
 //!
 
-pub mod advances;
 pub mod bank;
 mod header;
 mod issued_schedule;

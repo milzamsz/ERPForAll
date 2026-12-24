@@ -16,15 +16,9 @@ use crate::status::{
 
 /// Purchase order id, posted vendor document id: the bills and credit notes an order is billed
 /// through.
-fn order_posted() -> String {
-    format!(
-        "SELECT DISTINCT k.order_id::int8, m.id::int8 FROM {} k \
-         JOIN account_move m ON m.id = k.bill_id \
-         WHERE k.order_id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund') \
-           AND m.state = 'posted'",
-        erp_addon_purchase::advance::ORDER_DOCUMENTS
-    )
-}
+const ORDER_POSTED: &str = "SELECT DISTINCT k.order_id::int8, m.id::int8 FROM purchase_direct_bill_line k \
+    JOIN account_move m ON m.id = k.bill_id \
+    WHERE k.order_id = ANY($1) AND m.move_type IN ('in_invoice', 'in_refund') AND m.state = 'posted'";
 
 // Check only lineage of documents readable by the caller; never return other orders.
 // A document with any unlinked commercial item also needs an allocation policy.
@@ -33,7 +27,6 @@ const SHARED_DOCUMENTS: &str = "SELECT k.bill_id::int8 FROM purchase_direct_bill
     UNION
     SELECT DISTINCT item.move_id::int8 FROM account_move_line item
     WHERE item.move_id = ANY($1) AND item.display_type = 'product'
-      AND item.is_advance IS NOT TRUE AND item.advance_item_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM purchase_direct_bill_line k WHERE k.bill_line_id = item.id)";
 
 /// The payment status and amounts of a purchase order, computed from its readable posted
@@ -175,11 +168,6 @@ impl OrderPaymentStatus {
             "order_line.direct_bill_line_ids.bill_id.amount_residual",
             "order_line.direct_bill_line_ids.bill_id.invoice_date_due",
             "order_line.direct_bill_line_ids.bill_id.line_ids.date_maturity",
-            "advance_ids",
-            "advance_ids.bill_id.state",
-            "advance_ids.bill_id.payment_state",
-            "advance_ids.bill_id.amount_residual",
-            "advance_ids.bill_id.invoice_date_due",
             "currency_id",
             "company_id"
         ],
@@ -193,7 +181,7 @@ impl OrderPaymentStatus {
         let records = this.as_records();
         let order_currency = records.cells(tx, "currency_id").await?;
         let order_company = records.cells(tx, "company_id").await?;
-        let found = readable_links(tx, records, &order_posted(), "account.move").await?;
+        let found = readable_links(tx, records, ORDER_POSTED, "account.move").await?;
 
         let linked: Vec<i64> = found.values().flatten().copied().collect();
         let shared = shared_documents(tx, SHARED_DOCUMENTS, &linked).await?;

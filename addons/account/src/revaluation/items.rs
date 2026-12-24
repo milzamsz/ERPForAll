@@ -19,8 +19,7 @@ const CLOSING_RATE_TYPE: &str = "closing";
 ///
 /// Receivable, payable, bank and credit card accounts are always in scope, other current and
 /// non-current assets and liabilities only with a revaluation account of their own. Prepayments,
-/// fixed assets and equity are not monetary and never in scope, nor are customer down payments and
-/// their deductions, whatever account holds them.
+/// fixed assets and equity are not monetary and never in scope.
 ///
 /// A payment that is open on a receivable or payable account, in or out, may be an advance or the
 /// return of one, which is not a monetary item: it stays apart (`payment`). A payment is the entry of a payment or a bank
@@ -37,7 +36,6 @@ WITH item AS ( \
     JOIN account_move m ON m.id = l.move_id AND m.state = 'posted' \
     JOIN account_account a ON a.id = l.account_id \
     WHERE c.id = $1 AND l.date <= $2 AND m.date <= $2 \
-      AND l.is_advance IS NOT TRUE AND l.advance_item_id IS NULL \
       AND (a.account_type IN ('asset_receivable', 'liability_payable', 'asset_cash', \
                               'liability_credit_card') \
            OR (a.revaluation_account_id IS NOT NULL \

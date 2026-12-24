@@ -23,11 +23,6 @@ impl DirectBill {
              JOIN account_move m ON m.id=s.bill_id JOIN purchase_order p ON p.id=s.order_id
              WHERE m.id=ANY($1) AND (m.move_type NOT IN ('in_invoice', 'in_refund')
              OR m.company_id IS DISTINCT FROM s.company_id OR m.currency_id IS DISTINCT FROM p.currency_id
-             OR m.partner_id IS DISTINCT FROM p.partner_id)
-             UNION ALL SELECT 1 FROM purchase_advance s
-             JOIN account_move m ON m.id=s.bill_id JOIN purchase_order p ON p.id=s.order_id
-             WHERE m.id=ANY($1) AND (m.move_type <> 'in_invoice'
-             OR m.company_id IS DISTINCT FROM s.company_id OR m.currency_id IS DISTINCT FROM p.currency_id
              OR m.partner_id IS DISTINCT FROM p.partner_id) LIMIT 1").await
     }
 
@@ -132,12 +127,10 @@ impl DirectBill {
         if !moves.is_empty() {
             moves.check_access(tx, Operation::Write).await?;
             tx.flush().await?;
-            crate::advance::hold_orders(tx, &moves.ids()).await?;
             let rows = tx
                 .query(
                     "SELECT p.state::text FROM purchase_order p WHERE p.id IN ( \
-                         SELECT s.order_id FROM purchase_direct_bill_line s WHERE s.bill_id = ANY($1) \
-                         UNION SELECT a.order_id FROM purchase_advance a WHERE a.bill_id = ANY($1)) \
+                         SELECT s.order_id FROM purchase_direct_bill_line s WHERE s.bill_id = ANY($1)) \
                      ORDER BY p.id FOR SHARE",
                     &[&moves.ids()],
                 )

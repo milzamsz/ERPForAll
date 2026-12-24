@@ -214,59 +214,6 @@ pub struct AccountMoveLine {
         string = "Reversed Journal Item"
     )]
     pub analytic_reversal_line_id: Option<RecId>,
-    /// A down payment: held on its account at the value of its own date until an invoice releases
-    /// it. Set by the invoicing workflow only, like the four fields below.
-    #[field(
-        boolean,
-        default = false,
-        readonly = true,
-        copy = false,
-        string = "Down Payment"
-    )]
-    pub is_advance: bool,
-    /// The down payment this line releases or pays back, at the value the down payment was booked
-    /// at.
-    #[field(
-        many2one,
-        comodel = "account.move.line",
-        readonly = true,
-        copy = false,
-        ondelete = "restrict",
-        index = "btree_not_null",
-        string = "Released Down Payment"
-    )]
-    pub advance_item_id: Option<RecId>,
-    /// The payment that was made before this down payment had a document. The down payment takes the
-    /// value of the payment, and posting matches the two.
-    #[field(
-        many2one,
-        comodel = "account.move.line",
-        readonly = true,
-        copy = false,
-        ondelete = "restrict",
-        index = "btree_not_null",
-        string = "Paid Before"
-    )]
-    pub advance_payment_item_id: Option<RecId>,
-    /// A down payment of an order that began before down payments were held as a liability: it is
-    /// on revenue, and its order finishes that way.
-    #[field(
-        boolean,
-        default = false,
-        readonly = true,
-        copy = false,
-        string = "Down Payment on Revenue"
-    )]
-    pub revenue_advance: bool,
-    /// What posted invoices have not deducted yet of a down payment on revenue.
-    #[field(
-        monetary,
-        currency_field = "currency_id",
-        readonly = true,
-        copy = false,
-        string = "Not Deducted Yet"
-    )]
-    pub revenue_advance_left: Decimal,
     /// Optional CIP or Fixed Asset receiving construction costs from this line.
     #[field(
         many2one,
@@ -745,20 +692,6 @@ fn refuse_line_inputs(vals: &RawVals) -> Result<()> {
     if let Some(Cell::Json(input)) = vals.get("bill_dimension_allocation") {
         crate::bill_allocation::validate_draft(input)?;
     }
-    if [
-        "is_advance",
-        "advance_item_id",
-        "advance_payment_item_id",
-        "revenue_advance",
-        "revenue_advance_left",
-    ]
-    .iter()
-    .any(|name| vals.contains(name))
-    {
-        return Err(Error::access(
-            "Down payments and their deductions are set by the invoicing workflow.",
-        ));
-    }
     if vals.contains("analytic_reversal_line_id") {
         return Err(Error::access(
             "The reversal source is set by the reversal workflow.",
@@ -1176,11 +1109,6 @@ impl AccountMoveLine {
                 "move_id",
                 "parent_state",
                 "analytic_reversal_line_id",
-                "is_advance",
-                "advance_item_id",
-                "advance_payment_item_id",
-                "revenue_advance",
-                "revenue_advance_left",
                 "dimension_set_id",
                 "bill_source_line_id",
                 "bill_commercial_only",

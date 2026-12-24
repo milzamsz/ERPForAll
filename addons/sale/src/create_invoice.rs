@@ -111,7 +111,6 @@ async fn create_draft(tx: &mut Transaction, order: &Records, order_id: i64) -> R
     }
     let invoice = invoices.create(tx, vec![vals]).await?;
     invoice.check_access(tx, Operation::Read).await?;
-    crate::downpayment::adopt(tx, &env, &invoice.ids()).await?;
     let views = tx.query(
         "SELECT res_id::int8 FROM ir_model_data WHERE module='account' AND name='view_invoice_form' AND model='ir.ui.view'",
         &[],

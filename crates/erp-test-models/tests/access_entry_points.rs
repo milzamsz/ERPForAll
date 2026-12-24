@@ -2408,11 +2408,6 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "for `button_confirm`, after the write check and the row locks on the caller's orders, finds the lines without a product of exactly those orders; only their order ids leave, to name in the refusal orders the caller already holds",
     ),
     (
-        "purchase/advance.rs::create",
-        1,
-        "creates only the private link between a purchase order and the down payment bill this action just created as the caller (write access on the order, create access on the bill and read access on its taxes checked, the order locked); no bill or order is read or written elevated and nothing is returned",
-    ),
-    (
         "purchase/direct_bill.rs::link_items",
         1,
         "creates only the private source links of a vendor bill that this action just created as the caller (create access on the bill and its items checked, the order locked and its source fields authorized), one per bill item, so the billed quantities of the purchase lines follow through the ORM; no bill, order or line is read or written elevated and nothing is returned",
