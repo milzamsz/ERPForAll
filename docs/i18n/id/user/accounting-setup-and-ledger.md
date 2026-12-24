@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "8066b6fb76e69bf8e4d15eab5569bf127bbe05bc66b082cb4cc040b0e29ae665"
+source_hash: "fa0b99fc7e11728f12c65679234e0b61031211f62accd1cd8e037f341304ad55"
 models: []
 rpc: []
 spec_ids: []
