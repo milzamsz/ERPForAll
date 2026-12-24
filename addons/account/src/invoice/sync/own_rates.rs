@@ -119,6 +119,12 @@ impl<'a> OwnRates<'a> {
                 .find(|(known, _)| *known == rate.tax)
                 .and_then(|(_, taxes)| taxes.taxes.iter().find(|t| t.tax_id == tax.tax_id))
                 .ok_or_else(|| Error::invariant("a converted tax was left out"))?;
+            // one currency, one amount: that of the document
+            let (price, amount) = if self.document.currency == self.document.company_currency {
+                (tax.base, tax.amount)
+            } else {
+                (own.base, own.amount)
+            };
             self.parts.push(Part {
                 tax: tax.tax_id,
                 fixed: priced.taxes.iter().any(|def| {
@@ -127,8 +133,8 @@ impl<'a> OwnRates<'a> {
                 rate,
                 document_base: tax.base,
                 document_tax: tax.amount,
-                price: own.base,
-                amount: own.amount,
+                price,
+                amount,
                 place: place.clone(),
             });
         }
@@ -236,6 +242,7 @@ impl<'a> OwnRates<'a> {
                 })
             },
             self.company,
+            given,
         )?;
         tax_rate::store(tx, env, self.document, &amounts).await?;
         mark(tx, env, invoice, true, self.problem).await?;

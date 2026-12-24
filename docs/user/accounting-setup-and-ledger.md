@@ -101,6 +101,7 @@ On an invoice or bill in foreign currency:
 * On a vendor bill, tick **Tax Invoice Received** when it is here and enter its tax under **Tax on Tax Invoice**. Posting stops when it differs. Correct the tax date, or click **Confirm Tax Difference**. The confirmation holds for that difference only.
 * A credit note gives back the tax at the rate of its original document, and belongs to the tax return of its own tax date.
 * A tax date in a period that is locked for tax is refused.
+* Issued invoices from another system keep their own tax items. Leave the tax at the rate of the document while you import them.
 
 **Accounting → More → Accounting → Taxes by Tax Date** lists these taxes per month, also for documents in company currency. Use it to prepare the tax return. The **Tax Report** follows the accounting date.
 

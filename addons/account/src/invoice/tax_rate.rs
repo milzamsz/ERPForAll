@@ -306,11 +306,15 @@ struct Credited {
     document_tax: Decimal,
     converted_price: Decimal,
     tax_amount: Decimal,
+    /// What is left of the base on its tax return.
+    tax_base: Decimal,
+    /// The same base and the converted price, as they were posted.
+    posted: [Decimal; 2],
 }
 
 /// What the documents of one batch give back of each tax of an original: they are posted together,
 /// so none of them sees the others as posted.
-pub(super) type Given = BTreeMap<(i64, i64), [Decimal; 4]>;
+pub(super) type Given = BTreeMap<(i64, i64), [Decimal; 5]>;
 
 /// The rate of a tax on one line.
 #[derive(Clone, Copy)]
@@ -358,7 +362,8 @@ impl Rates {
                         r.tax_amount + COALESCE(c.tax_amount, 0), \
                         ARRAY(SELECT t.account_tax_id::int8 \
                               FROM account_move_line_account_tax_rel t \
-                              WHERE t.account_move_line_id = o.id), r.id::int8, r.mixed \
+                              WHERE t.account_move_line_id = o.id), r.id::int8, r.mixed, \
+                        r.tax_base + COALESCE(c.tax_base, 0), r.tax_base, r.converted_price \
                  FROM account_move_line l \
                  JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
@@ -366,7 +371,8 @@ impl Rates {
                  LEFT JOIN account_move_tax_amount r ON r.move_id = o.move_id \
                  LEFT JOIN LATERAL (SELECT SUM(c.document_tax) AS document_tax, \
                          SUM(c.document_base) AS document_base, \
-                         SUM(c.converted_price) AS converted_price, SUM(c.tax_amount) AS tax_amount \
+                         SUM(c.converted_price) AS converted_price, SUM(c.tax_amount) AS tax_amount, \
+                         SUM(c.tax_base) AS tax_base \
                      FROM account_move_tax_amount c JOIN account_move cm ON cm.id = c.move_id \
                      WHERE c.origin_move_id = o.move_id AND c.tax_id = r.tax_id \
                        AND cm.state = 'posted') c ON true \
@@ -394,6 +400,11 @@ impl Rates {
                     document_tax: left(5, batch[1])?,
                     converted_price: left(7, batch[2])?,
                     tax_amount: left(8, batch[3])?,
+                    tax_base: left(12, batch[4])?,
+                    posted: [
+                        row.try_get(13).map_err(db)?,
+                        row.try_get(14).map_err(db)?,
+                    ],
                 };
                 let known = credited.insert((origin, tax), found);
                 if row.try_get::<_, Option<bool>>(11).map_err(db)? == Some(true)
@@ -646,6 +657,10 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given)
     } else {
         Decimal::ONE
     };
+    // in the company currency the document and the books have one tax amount
+    if rates.books.is_none() {
+        return Ok(());
+    }
     for ((origin, tax), left) in &rates.credited {
         if rates.ambiguous.contains(&(*origin, *tax)) {
             continue;
@@ -707,6 +722,7 @@ pub(super) fn amounts<K>(
     own: &OwnTaxes,
     defs: impl Fn(i64) -> Option<Decimal>,
     increment: &Increment,
+    given: &mut Given,
 ) -> Result<Amounts> {
     let sign = if rates.document.refund {
         -Decimal::ONE
@@ -736,7 +752,33 @@ pub(super) fn amounts<K>(
         row.converted_price = plus(row.converted_price, sign * part.price)?;
         row.tax_amount = plus(row.tax_amount, sign * part.amount)?;
     }
-    for ((tax, _), row) in &mut rows {
+    for ((tax, origin), row) in &mut rows {
+        let credited = origin.and_then(|origin| rates.credited.get(&(origin, *tax)));
+        if let (Some(origin), Some(left)) = (origin, credited)
+            && !rates.ambiguous.contains(&(*origin, *tax))
+        {
+            // the base goes back as it was reported, whatever the tax says by now
+            let batch = given.entry((*origin, *tax)).or_default();
+            if rates.books.is_none() {
+                // `settle` counts the price of a foreign document
+                batch[2] = plus(batch[2], row.converted_price)?;
+            }
+            let [base, price] = left.posted;
+            row.tax_base = if left.converted_price == -row.converted_price {
+                -left.tax_base
+            } else if price.is_zero() {
+                Decimal::ZERO
+            } else {
+                round(
+                    base.checked_mul(row.converted_price)
+                        .and_then(|value| value.checked_div(price))
+                        .ok_or_else(range)?,
+                    increment,
+                )?
+            };
+            batch[4] = plus(batch[4], row.tax_base)?;
+            continue;
+        }
         row.tax_base = match (own.statutory.get(tax).copied(), defs(*tax)) {
             (Some(statutory), Some(effective)) => round(
                 row.converted_price

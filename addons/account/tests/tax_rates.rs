@@ -1588,6 +1588,128 @@ async fn an_invoice_with_stored_taxes_does_not_become_a_journal_entry() {
     h.cleanup().await.unwrap();
 }
 
+/// Credits one half of `sale` on 20 August.
+async fn credit_half(tx: &mut Transaction, b: &Books, sale: &Records) {
+    let back = credit(tx, b, sale, on(8, 20)).await;
+    let item: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND display_type = 'product'",
+            &[&back.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let half = RawVals::new().set_cell("quantity", Cell::Decimal(dec("0.5")));
+    let command = Command::update(RecId::from_real(item).unwrap(), half);
+    back.write(
+        tx,
+        RawVals::new().set_commands("invoice_line_ids", vec![command]),
+    )
+    .await
+    .unwrap();
+    post(tx, &back).await.unwrap();
+}
+
+/// A tax of 110.01 goes back in halves of 55.00. In the company currency the document and the books
+/// have one amount, so the cent stays, as it does for every other tax.
+#[tokio::test]
+async fn halves_of_a_home_invoice_can_be_credited() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![line("Service", "1000.06", &[b.sale_vat])];
+    let sale = draft_in(&mut tx, &b, "out_invoice", b.home, on(8, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    for _ in 0..2 {
+        credit_half(&mut tx, &b, &sale).await;
+    }
+    assert_eq!(balance(&mut tx, b.vat_out).await, dec("-0.01"));
+    assert_eq!(returns(&mut tx).await, [(8, dec("0.01"))]);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The law changes the rate on the tax invoice between an invoice and its credit notes: the base
+/// goes back as it was reported, in dollars and in the company currency.
+#[tokio::test]
+async fn a_credit_note_gives_back_the_reported_base() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let mut sales = Vec::new();
+    for currency in [b.foreign, b.home] {
+        let lines = vec![line("Service", "1000.06", &[b.sale_vat])];
+        let sale = draft_in(&mut tx, &b, "out_invoice", currency, on(7, 3), lines).await;
+        post(&mut tx, &sale).await.unwrap();
+        sales.push(sale);
+    }
+    tx.execute(
+        "UPDATE account_tax SET statutory_rate = 11 WHERE id = $1",
+        &[&b.sale_vat],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    for sale in &sales {
+        for _ in 0..2 {
+            credit_half(&mut tx, &b, sale).await;
+        }
+        let left: Decimal = tx
+            .query(
+                "SELECT SUM(tax_base) FROM account_move_tax_amount \
+                 WHERE move_id = $1 OR origin_move_id = $1",
+                &[&sale.ids()[0]],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_eq!(left, Decimal::ZERO);
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The original items of an issued document leave no room for a calculated exchange difference.
+#[tokio::test]
+async fn issued_taxes_are_not_adopted_with_a_rate_of_their_own() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![line("Service", "1000", &[b.sale_vat])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    tx.execute(
+        "INSERT INTO ir_model_data (module, name, model, res_id) \
+         VALUES ('archive', 'sale', 'account.move', $1)",
+        &[&sale.ids()[0]],
+    )
+    .await
+    .unwrap();
+    let before = items(&mut tx, &sale).await;
+    let item = Value::Map(std::sync::Arc::new(erp_sdk::ValueMap::from([
+        ("line_ref".into(), Value::str("archive.vat")),
+        ("tax_id".into(), Value::Int(b.sale_vat)),
+        ("repartition_id".into(), Value::Int(1)),
+        ("account_id".into(), Value::Int(b.vat_out)),
+        ("currency_id".into(), Value::Int(b.foreign)),
+        ("balance".into(), Value::str("-1793000")),
+        ("amount_currency".into(), Value::str("-110")),
+    ])));
+    let refused = sale
+        .call::<_, ()>(
+            &mut tx,
+            "action_adopt_issued_tax_items",
+            ("archive.sale".to_owned(), vec![item]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("its own exchange rate"), "{refused}");
+    assert_eq!(items(&mut tx, &sale).await, before);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// A vendor credit keeps the cost of a line that goes back whole, and takes the rate of its own day
 /// for a line that goes back in part. That is right once, but nobody can tell afterwards which line
 /// had which rate, so this credit is not credited again.
