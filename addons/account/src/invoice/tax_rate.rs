@@ -651,7 +651,12 @@ struct Stored {
 /// original amounts. The price decides which one is the last: a small tax can round to its whole
 /// in the document currency before the price is credited. A fixed tax follows the units, so there
 /// the tax itself decides. Adds the document to `given`.
-pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given) -> Result<()> {
+pub(super) fn settle<K>(
+    rates: &Rates,
+    parts: &mut [Part<K>],
+    given: &mut Given,
+    foreign: &Increment,
+) -> Result<()> {
     let sign = if rates.document.refund {
         -Decimal::ONE
     } else {
@@ -686,10 +691,13 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given)
         let part = parts
             .get_mut(last)
             .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
+        // Cents of rounding go with the last part. More than that is left when the percentage of the
+        // tax changed since: that tax is not given back in the document currency either.
+        let rest = plus(left.document_tax, sign * taxed)?.abs();
         let last_tax = if part.fixed {
-            !taxed.is_zero() && left.document_tax == -sign * taxed
+            !taxed.is_zero() && rest.is_zero()
         } else {
-            last_price
+            last_price && rest <= foreign.as_decimal() * Decimal::TEN
         };
         if last_price {
             part.price = plus(part.price, -sign * left.converted_price - price)?;
@@ -752,6 +760,17 @@ pub(super) fn amounts<K>(
         row.converted_price = plus(row.converted_price, sign * part.price)?;
         row.tax_amount = plus(row.tax_amount, sign * part.amount)?;
     }
+    // the base on a tax invoice for a converted price
+    let reported = |tax: i64, price: Decimal| match (own.statutory.get(&tax), defs(tax)) {
+        (Some(statutory), Some(effective)) => round(
+            price
+                .checked_mul(effective)
+                .and_then(|value| value.checked_div(*statutory))
+                .ok_or_else(range)?,
+            increment,
+        ),
+        _ => Ok(price),
+    };
     for ((tax, origin), row) in &mut rows {
         let credited = origin.and_then(|origin| rates.credited.get(&(origin, *tax)));
         if let (Some(origin), Some(left)) = (origin, credited)
@@ -767,7 +786,8 @@ pub(super) fn amounts<K>(
             row.tax_base = if left.converted_price == -row.converted_price {
                 -left.tax_base
             } else if price.is_zero() {
-                Decimal::ZERO
+                // lines that cancelled each other say nothing about the base of one of them
+                reported(*tax, row.converted_price)?
             } else {
                 round(
                     base.checked_mul(row.converted_price)
@@ -779,16 +799,7 @@ pub(super) fn amounts<K>(
             batch[4] = plus(batch[4], row.tax_base)?;
             continue;
         }
-        row.tax_base = match (own.statutory.get(tax).copied(), defs(*tax)) {
-            (Some(statutory), Some(effective)) => round(
-                row.converted_price
-                    .checked_mul(effective)
-                    .and_then(|value| value.checked_div(statutory))
-                    .ok_or_else(range)?,
-                increment,
-            )?,
-            _ => row.converted_price,
-        };
+        row.tax_base = reported(*tax, row.converted_price)?;
     }
     Ok(Amounts(rows))
 }

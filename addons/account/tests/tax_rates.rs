@@ -1589,7 +1589,7 @@ async fn an_invoice_with_stored_taxes_does_not_become_a_journal_entry() {
 }
 
 /// Credits one half of `sale` on 20 August.
-async fn credit_half(tx: &mut Transaction, b: &Books, sale: &Records) {
+async fn credit_half(tx: &mut Transaction, b: &Books, sale: &Records) -> Records {
     let back = credit(tx, b, sale, on(8, 20)).await;
     let item: i64 = tx
         .query(
@@ -1609,6 +1609,80 @@ async fn credit_half(tx: &mut Transaction, b: &Books, sale: &Records) {
     .await
     .unwrap();
     post(tx, &back).await.unwrap();
+    back
+}
+
+/// The percentage of a tax changes after an invoice. Its credit notes take the new percentage in
+/// dollars, as for every tax, and the tax in rupiah follows them, equal for equal halves. What was
+/// not given back in dollars stays.
+#[tokio::test]
+async fn halves_after_a_new_percentage_are_equal() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![line("Service", "1000", &[b.sale_vat])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    tx.execute(
+        "UPDATE account_tax SET amount = 10 WHERE id = $1",
+        &[&b.sale_vat],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    for _ in 0..2 {
+        let back = credit_half(&mut tx, &b, &sale).await;
+        assert_eq!(stored(&mut tx, &back).await[0][3], dec("-815000"));
+    }
+    // 10 dollars at 16,300
+    assert_eq!(balance(&mut tx, b.vat_out).await, dec("-163000"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Two services that cancel each other leave no price and no base. One of them can still go back
+/// alone, with its own base.
+#[tokio::test]
+async fn one_of_two_opposite_lines_goes_back_with_its_base() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![
+        line("One", "1200", &[b.sale_vat]),
+        line("Two", "-1200", &[b.sale_vat]),
+        line("Other", "3000", &[]),
+    ];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+    let others: Vec<i64> = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND name <> 'One' AND display_type = 'product'",
+            &[&back.ids()[0]],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let commands = others
+        .into_iter()
+        .map(|id| Command::delete(RecId::from_real(id).unwrap()))
+        .collect::<Vec<_>>();
+    back.write(
+        &mut tx,
+        RawVals::new().set_commands("invoice_line_ids", commands),
+    )
+    .await
+    .unwrap();
+    post(&mut tx, &back).await.unwrap();
+    assert_eq!(
+        stored(&mut tx, &back).await,
+        [["16300", "-19560000", "-17930000", "-2151600"].map(dec)]
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
 }
 
 /// A tax of 110.01 goes back in halves of 55.00. In the company currency the document and the books
@@ -1676,6 +1750,17 @@ async fn issued_taxes_are_not_adopted_with_a_rate_of_their_own() {
     let h = harness().await;
     let mut tx = begin(&h).await;
     let b = books(&mut tx).await;
+    // the draft is older than the setting
+    let setting = async |tx: &mut Transaction, value: &str| {
+        tx.execute(
+            "UPDATE account_tax SET exchange_rate = $2 WHERE id = $1",
+            &[&b.sale_vat, &value],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+    };
+    setting(&mut tx, "document").await;
     let lines = vec![line("Service", "1000", &[b.sale_vat])];
     let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
     tx.execute(
@@ -1685,6 +1770,7 @@ async fn issued_taxes_are_not_adopted_with_a_rate_of_their_own() {
     )
     .await
     .unwrap();
+    setting(&mut tx, "tax").await;
     let before = items(&mut tx, &sale).await;
     let item = Value::Map(std::sync::Arc::new(erp_sdk::ValueMap::from([
         ("line_ref".into(), Value::str("archive.vat")),
@@ -1692,7 +1778,7 @@ async fn issued_taxes_are_not_adopted_with_a_rate_of_their_own() {
         ("repartition_id".into(), Value::Int(1)),
         ("account_id".into(), Value::Int(b.vat_out)),
         ("currency_id".into(), Value::Int(b.foreign)),
-        ("balance".into(), Value::str("-1793000")),
+        ("balance".into(), Value::str("-1815000")),
         ("amount_currency".into(), Value::str("-110")),
     ])));
     let refused = sale

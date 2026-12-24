@@ -151,7 +151,7 @@ impl<'a> OwnRates<'a> {
         sign: Decimal,
         given: &mut Given,
     ) -> Result<Booked> {
-        tax_rate::settle(&self.rates, &mut self.parts, given)?;
+        tax_rate::settle(&self.rates, &mut self.parts, given, self.foreign)?;
         let mut taxes: BTreeMap<InvoiceTaxKey, Decimal> = BTreeMap::new();
         let mut documents: BTreeMap<InvoiceTaxKey, BTreeMap<Option<Decimal>, Decimal>> =
             BTreeMap::new();
