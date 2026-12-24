@@ -249,6 +249,7 @@ fn the_tax_rate_fields_and_the_taxes_by_tax_date_render() -> Result<(), Box<dyn 
         "account.view_invoice_form",
         "account.view_tax_form",
         "account.view_move_tax_amount_list",
+        "account.view_move_tax_amount_invoice_list",
         "account.view_move_tax_amount_form",
         "account.view_move_tax_amount_search",
         "account.view_invoice_line_list",

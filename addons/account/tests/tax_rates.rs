@@ -1987,13 +1987,12 @@ async fn every_stored_number_can_be_shown() {
     let h = harness().await;
     let mut tx = begin(&h).await;
     let b = books(&mut tx).await;
-    // 16,500 and 16,400 for 0.88 of a dollar
-    for (kind, day) in [("spot", on(7, 2)), ("tax", on(7, 2))] {
-        let id = rate(&mut tx, &b, kind, day, "16500").await;
+    // one rupiah is worth 0.0000613 dollar, so a dollar has no finite value
+    for kind in ["spot", "tax"] {
+        let id = rate(&mut tx, &b, kind, on(7, 2), "16500").await;
         tx.execute(
-            "UPDATE res_currency_rate SET rate = 0.88 WHERE currency_id = $1 AND name = $2 \
-             AND rate = 1 AND id <> $3",
-            &[&b.foreign, &day, &id],
+            "UPDATE res_currency_rate SET rate = 0.0000613 WHERE id = $1",
+            &[&id],
         )
         .await
         .unwrap();
@@ -2012,7 +2011,7 @@ async fn every_stored_number_can_be_shown() {
         )
         .await
         .unwrap()[0];
-    assert_eq!(row.get::<_, Decimal>(0), dec("18750"));
+    assert_eq!(row.get::<_, Decimal>(0), dec("16313.213703100"));
     for index in 0..5 {
         let value = row.get::<_, Decimal>(index).normalize();
         let double: f64 = value.to_string().parse().unwrap();
