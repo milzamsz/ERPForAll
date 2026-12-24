@@ -1647,40 +1647,86 @@ async fn one_of_two_opposite_lines_goes_back_with_its_base() {
     let h = harness().await;
     let mut tx = begin(&h).await;
     let b = books(&mut tx).await;
-    let lines = vec![
-        line("One", "1200", &[b.sale_vat]),
-        line("Two", "-1200", &[b.sale_vat]),
-        line("Other", "3000", &[]),
-    ];
-    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
-    post(&mut tx, &sale).await.unwrap();
-    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
-    let others: Vec<i64> = tx
-        .query(
-            "SELECT id::int8 FROM account_move_line \
-             WHERE move_id = $1 AND name <> 'One' AND display_type = 'product'",
-            &[&back.ids()[0]],
+    // the second time a cent is left, whose base says nothing about the percentage
+    for two in ["-1200", "-1199.99"] {
+        tx.execute(
+            "UPDATE account_tax SET statutory_rate = 12 WHERE id = $1",
+            &[&b.sale_vat],
         )
         .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+        let lines = vec![
+            line("One", "1200", &[b.sale_vat]),
+            line("Two", two, &[b.sale_vat]),
+            line("Other", "3000", &[]),
+        ];
+        let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+        post(&mut tx, &sale).await.unwrap();
+        // the law names another rate by now
+        tx.execute(
+            "UPDATE account_tax SET statutory_rate = 11 WHERE id = $1",
+            &[&b.sale_vat],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+        let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+        let others: Vec<i64> = tx
+            .query(
+                "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND name <> 'One' AND display_type = 'product'",
+                &[&back.ids()[0]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let commands = others
+            .into_iter()
+            .map(|id| Command::delete(RecId::from_real(id).unwrap()))
+            .collect::<Vec<_>>();
+        back.write(
+            &mut tx,
+            RawVals::new().set_commands("invoice_line_ids", commands),
+        )
+        .await
+        .unwrap();
+        post(&mut tx, &back).await.unwrap();
+        assert_eq!(
+            stored(&mut tx, &back).await,
+            [["16300", "-19560000", "-17930000", "-2151600"].map(dec)]
+        );
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Taxes that round to nothing in dollars hide a new percentage there. The company amount follows it
+/// all the same.
+#[tokio::test]
+async fn a_new_percentage_is_not_taken_for_rounding() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = (0..20)
+        .map(|_| line("Click", "0.04", &[b.sale_vat]))
         .collect();
-    let commands = others
-        .into_iter()
-        .map(|id| Command::delete(RecId::from_real(id).unwrap()))
-        .collect::<Vec<_>>();
-    back.write(
-        &mut tx,
-        RawVals::new().set_commands("invoice_line_ids", commands),
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    // 20 times 11% of 652 rupiah
+    assert_eq!(stored(&mut tx, &sale).await[0][3], dec("1434.4"));
+    tx.execute(
+        "UPDATE account_tax SET amount = 0 WHERE id = $1",
+        &[&b.sale_vat],
     )
     .await
     .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
     post(&mut tx, &back).await.unwrap();
-    assert_eq!(
-        stored(&mut tx, &back).await,
-        [["16300", "-19560000", "-17930000", "-2151600"].map(dec)]
-    );
+    assert_eq!(stored(&mut tx, &back).await[0][3], Decimal::ZERO);
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

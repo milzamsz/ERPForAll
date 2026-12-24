@@ -139,6 +139,16 @@ pub struct AccountMoveTaxAmount {
         string = "Tax Amount"
     )]
     pub tax_amount: Decimal,
+    /// The percentage of the tax when the document was calculated.
+    #[field(float, digits = 0, string = "Percentage")]
+    pub percentage: Decimal,
+    /// The tax base is the price times this percentage, divided by the statutory one. A credit note
+    /// takes both from the document it credits.
+    #[field(float, digits = 0, string = "Percentage of the Tax Base")]
+    pub base_percentage: Decimal,
+    /// The percentage the tax invoice names. Zero when the price is the base.
+    #[field(float, digits = 0, string = "Statutory Percentage")]
+    pub statutory_percentage: Decimal,
     /// A part of this tax, or of the price below it, has another exchange rate. Which line had which
     /// rate is not stored, so the document cannot be credited.
     #[field(boolean, default = false, string = "Several Exchange Rates")]
@@ -308,8 +318,9 @@ struct Credited {
     tax_amount: Decimal,
     /// What is left of the base on its tax return.
     tax_base: Decimal,
-    /// The same base and the converted price, as they were posted.
-    posted: [Decimal; 2],
+    percentage: Decimal,
+    /// The percentages that give the base.
+    base: [Decimal; 2],
 }
 
 /// What the documents of one batch give back of each tax of an original: they are posted together,
@@ -363,7 +374,8 @@ impl Rates {
                         ARRAY(SELECT t.account_tax_id::int8 \
                               FROM account_move_line_account_tax_rel t \
                               WHERE t.account_move_line_id = o.id), r.id::int8, r.mixed, \
-                        r.tax_base + COALESCE(c.tax_base, 0), r.tax_base, r.converted_price \
+                        r.tax_base + COALESCE(c.tax_base, 0), r.percentage, \
+                        r.base_percentage, r.statutory_percentage \
                  FROM account_move_line l \
                  JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
@@ -401,9 +413,10 @@ impl Rates {
                     converted_price: left(7, batch[2])?,
                     tax_amount: left(8, batch[3])?,
                     tax_base: left(12, batch[4])?,
-                    posted: [
-                        row.try_get(13).map_err(db)?,
+                    percentage: row.try_get(13).map_err(db)?,
+                    base: [
                         row.try_get(14).map_err(db)?,
+                        row.try_get(15).map_err(db)?,
                     ],
                 };
                 let known = credited.insert((origin, tax), found);
@@ -625,6 +638,8 @@ pub(super) struct Part<K> {
     pub tax: i64,
     /// A fixed amount per unit does not follow the price.
     pub fixed: bool,
+    /// Zero for a tax that is no percentage.
+    pub percentage: Decimal,
     pub rate: Rate,
     pub document_base: Decimal,
     pub document_tax: Decimal,
@@ -644,6 +659,8 @@ struct Stored {
     converted_price: Decimal,
     tax_base: Decimal,
     tax_amount: Decimal,
+    percentage: Decimal,
+    base: [Decimal; 2],
     mixed: bool,
 }
 
@@ -651,12 +668,7 @@ struct Stored {
 /// original amounts. The price decides which one is the last: a small tax can round to its whole
 /// in the document currency before the price is credited. A fixed tax follows the units, so there
 /// the tax itself decides. Adds the document to `given`.
-pub(super) fn settle<K>(
-    rates: &Rates,
-    parts: &mut [Part<K>],
-    given: &mut Given,
-    foreign: &Increment,
-) -> Result<()> {
+pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given) -> Result<()> {
     let sign = if rates.document.refund {
         -Decimal::ONE
     } else {
@@ -691,13 +703,12 @@ pub(super) fn settle<K>(
         let part = parts
             .get_mut(last)
             .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
-        // Cents of rounding go with the last part. More than that is left when the percentage of the
-        // tax changed since: that tax is not given back in the document currency either.
-        let rest = plus(left.document_tax, sign * taxed)?.abs();
+        // The last part takes the cents of rounding. After a new percentage, what is left is a tax
+        // that is not given back in the document currency either.
         let last_tax = if part.fixed {
-            !taxed.is_zero() && rest.is_zero()
+            !taxed.is_zero() && left.document_tax == -sign * taxed
         } else {
-            last_price && rest <= foreign.as_decimal() * Decimal::TEN
+            last_price && left.percentage == part.percentage
         };
         if last_price {
             part.price = plus(part.price, -sign * left.converted_price - price)?;
@@ -723,12 +734,11 @@ pub(super) fn settle<K>(
 pub(super) struct Amounts(BTreeMap<(i64, Option<i64>), Stored>);
 
 /// Adds up `parts` per tax. `at_books` holds the taxes the document also has at the rate of the
-/// books, and `defs` the rate a tax is calculated with.
+/// books.
 pub(super) fn amounts<K>(
     rates: &Rates,
     (parts, at_books): (&[Part<K>], &BTreeSet<i64>),
     own: &OwnTaxes,
-    defs: impl Fn(i64) -> Option<Decimal>,
     increment: &Increment,
     given: &mut Given,
 ) -> Result<Amounts> {
@@ -751,6 +761,8 @@ pub(super) fn amounts<K>(
                 converted_price: Decimal::ZERO,
                 tax_base: Decimal::ZERO,
                 tax_amount: Decimal::ZERO,
+                percentage: part.percentage,
+                base: [part.percentage, Decimal::ZERO],
                 mixed: rates.books.is_some() && at_books.contains(&part.tax),
             }),
         };
@@ -760,46 +772,41 @@ pub(super) fn amounts<K>(
         row.converted_price = plus(row.converted_price, sign * part.price)?;
         row.tax_amount = plus(row.tax_amount, sign * part.amount)?;
     }
-    // the base on a tax invoice for a converted price
-    let reported = |tax: i64, price: Decimal| match (own.statutory.get(&tax), defs(tax)) {
-        (Some(statutory), Some(effective)) => round(
-            price
-                .checked_mul(effective)
-                .and_then(|value| value.checked_div(*statutory))
-                .ok_or_else(range)?,
-            increment,
-        ),
-        _ => Ok(price),
-    };
     for ((tax, origin), row) in &mut rows {
-        let credited = origin.and_then(|origin| rates.credited.get(&(origin, *tax)));
-        if let (Some(origin), Some(left)) = (origin, credited)
-            && !rates.ambiguous.contains(&(*origin, *tax))
-        {
+        let credited = origin
+            .filter(|origin| !rates.ambiguous.contains(&(*origin, *tax)))
+            .and_then(|origin| Some((origin, rates.credited.get(&(origin, *tax))?)));
+        row.base = match credited {
             // the base goes back as it was reported, whatever the tax says by now
-            let batch = given.entry((*origin, *tax)).or_default();
+            Some((_, left)) => left.base,
+            None => [
+                row.percentage,
+                own.statutory.get(tax).copied().unwrap_or_default(),
+            ],
+        };
+        let [percentage, statutory] = row.base;
+        row.tax_base = if percentage.is_zero() || statutory.is_zero() {
+            row.converted_price
+        } else {
+            round(
+                row.converted_price
+                    .checked_mul(percentage)
+                    .and_then(|value| value.checked_div(statutory))
+                    .ok_or_else(range)?,
+                increment,
+            )?
+        };
+        if let Some((origin, left)) = credited {
+            if left.converted_price == -row.converted_price {
+                row.tax_base = -left.tax_base;
+            }
+            let batch = given.entry((origin, *tax)).or_default();
             if rates.books.is_none() {
                 // `settle` counts the price of a foreign document
                 batch[2] = plus(batch[2], row.converted_price)?;
             }
-            let [base, price] = left.posted;
-            row.tax_base = if left.converted_price == -row.converted_price {
-                -left.tax_base
-            } else if price.is_zero() {
-                // lines that cancelled each other say nothing about the base of one of them
-                reported(*tax, row.converted_price)?
-            } else {
-                round(
-                    base.checked_mul(row.converted_price)
-                        .and_then(|value| value.checked_div(price))
-                        .ok_or_else(range)?,
-                    increment,
-                )?
-            };
             batch[4] = plus(batch[4], row.tax_base)?;
-            continue;
         }
-        row.tax_base = reported(*tax, row.converted_price)?;
     }
     Ok(Amounts(rows))
 }
@@ -876,7 +883,8 @@ pub(super) async fn store(
         .query(
             "SELECT id::int8, tax_id::int8, origin_move_id::int8, tax_date, rate, document_rate, \
                     document_base, document_tax, converted_price, tax_base, tax_amount, \
-                    company_id = $2 AND currency_id = $3 AND company_currency_id = $4, mixed \
+                    company_id = $2 AND currency_id = $3 AND company_currency_id = $4, mixed, \
+                    percentage, base_percentage, statutory_percentage \
              FROM account_move_tax_amount WHERE move_id = $1",
             &[
                 &document.id,
@@ -901,6 +909,8 @@ pub(super) async fn store(
                 tax_base: row.try_get(9).map_err(db)?,
                 tax_amount: row.try_get(10).map_err(db)?,
                 mixed: row.try_get(12).map_err(db)?,
+                percentage: row.try_get(13).map_err(db)?,
+                base: [row.try_get(14).map_err(db)?, row.try_get(15).map_err(db)?],
             },
         );
     }
@@ -933,6 +943,9 @@ pub(super) async fn store(
                 .set_cell("tax_base", Cell::Decimal(row.tax_base))
                 .set_cell("tax_amount", Cell::Decimal(row.tax_amount))
                 .set_cell("mixed", Cell::Bool(row.mixed))
+                .set_cell("percentage", Cell::Decimal(row.percentage))
+                .set_cell("base_percentage", Cell::Decimal(row.base[0]))
+                .set_cell("statutory_percentage", Cell::Decimal(row.base[1]))
         })
         .collect();
     if !rows.is_empty() {

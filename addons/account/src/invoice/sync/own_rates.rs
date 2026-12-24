@@ -2,7 +2,7 @@
 //! The tax items of one invoice whose taxes have an exchange rate of their own.
 use super::{Allocation, Invoice, InvoiceTaxKey, Line, Repartition, distribute, total};
 use crate::invoice::tax_rate::{self, Document, Given, OwnTaxes, Part, Rates};
-use crate::tax::compute::{AmountType, BaseLine, LineTaxes, TaxDef, TaxKind};
+use crate::tax::compute::{AmountType, BaseLine, LineTaxes, TaxKind};
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +21,6 @@ pub(super) struct Booked {
 
 /// The tax definitions of a batch, as the sync loaded them.
 pub(super) struct Setup<'a> {
-    pub taxes: &'a BTreeMap<i64, (TaxDef, Arc<str>)>,
     pub repartitions: &'a [Repartition],
     pub analytic: &'a BTreeSet<i64>,
 }
@@ -125,11 +124,18 @@ impl<'a> OwnRates<'a> {
             } else {
                 (own.base, own.amount)
             };
+            let kind = priced
+                .taxes
+                .iter()
+                .find(|def| def.id == tax.tax_id)
+                .map(|def| (&def.kind, def.amount));
             self.parts.push(Part {
                 tax: tax.tax_id,
-                fixed: priced.taxes.iter().any(|def| {
-                    def.id == tax.tax_id && matches!(def.kind, TaxKind::Simple(AmountType::Fixed))
-                }),
+                fixed: matches!(kind, Some((TaxKind::Simple(AmountType::Fixed), _))),
+                percentage: match kind {
+                    Some((TaxKind::Simple(AmountType::Percent), amount)) => amount,
+                    _ => Decimal::ZERO,
+                },
                 rate,
                 document_base: tax.base,
                 document_tax: tax.amount,
@@ -151,7 +157,7 @@ impl<'a> OwnRates<'a> {
         sign: Decimal,
         given: &mut Given,
     ) -> Result<Booked> {
-        tax_rate::settle(&self.rates, &mut self.parts, given, self.foreign)?;
+        tax_rate::settle(&self.rates, &mut self.parts, given)?;
         let mut taxes: BTreeMap<InvoiceTaxKey, Decimal> = BTreeMap::new();
         let mut documents: BTreeMap<InvoiceTaxKey, BTreeMap<Option<Decimal>, Decimal>> =
             BTreeMap::new();
@@ -236,11 +242,6 @@ impl<'a> OwnRates<'a> {
             &self.rates,
             (&parts, &at_books),
             self.own,
-            |tax| {
-                setup.taxes.get(&tax).and_then(|(def, _)| {
-                    matches!(def.kind, TaxKind::Simple(AmountType::Percent)).then_some(def.amount)
-                })
-            },
             self.company,
             given,
         )?;

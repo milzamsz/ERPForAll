@@ -913,7 +913,6 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
             continue;
         }
         let setup = own_rates::Setup {
-            taxes: &taxes,
             repartitions: &repartitions,
             analytic: &analytic_taxes,
         };
