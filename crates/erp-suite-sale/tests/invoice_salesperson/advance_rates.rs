@@ -457,15 +457,24 @@ async fn half(tx: &mut Transaction, t: &Trade, last: &Records) -> Records {
 }
 
 /// Two credit notes of one half each give the advance back in two halves, one after the other or
-/// posted together.
+/// posted together. The advance is worth an odd cent, which only one of the halves can take.
 #[test]
 fn partial_credit_notes_restore_the_advance_in_proportion() {
     for together in [false, true] {
         traded(async move |tx, t| {
             let account = holder(tx, t, "customer_deposit_account_id").await;
+            let spot = xmlid(tx, "base", "rate_type_spot").await;
+            tx.execute(
+                "INSERT INTO res_currency_rate (name, currency_id, company_id, rate, rate_type_id) \
+                 SELECT $2, currency_id, id, 16000.000333, $3 FROM res_company WHERE id = $1",
+                &[&t.f.company, &day((2024, 1, 5)), &spot],
+            )
+            .await
+            .unwrap();
             let order = order(tx, t, true, &["100"]).await;
             let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
             post(tx, &advance, ADVANCE_DAY).await.unwrap();
+            assert_eq!(balance(tx, account).await, dec("-480000.01"));
             let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
             post(tx, &last, FINAL_DAY).await.unwrap();
             let first = half(tx, t, &last).await;
@@ -479,11 +488,11 @@ fn partial_credit_notes_restore_the_advance_in_proportion() {
                     .unwrap();
             } else {
                 post(tx, &first, (2024, 3, 5)).await.unwrap();
-                assert_eq!(balance(tx, account).await, dec("-240000"));
+                assert_eq!(balance(tx, account).await, dec("-240000.01"));
                 let second = half(tx, t, &last).await;
                 post(tx, &second, (2024, 3, 5)).await.unwrap();
             }
-            assert_eq!(balance(tx, account).await, dec("-480000"));
+            assert_eq!(balance(tx, account).await, dec("-480000.01"));
         });
     }
 }
