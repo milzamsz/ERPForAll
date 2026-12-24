@@ -780,7 +780,13 @@ async fn with_center(tx: &mut Transaction, i: &Import) -> Records {
             .set_cell("company_id", Cell::Id(company)),
     )
     .await;
-    let bill = document(tx, &i.order, "action_create_vendor_bill", "account.move").await;
+    let bill = document(
+        tx,
+        &i.order.with_env(su.clone()),
+        "action_create_vendor_bill",
+        "account.move",
+    )
+    .await;
     bill.write(
         tx,
         RawVals::new()

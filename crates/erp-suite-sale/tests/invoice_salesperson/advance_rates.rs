@@ -20,8 +20,8 @@ struct Trade {
     f: Fixture,
     pricelist: i64,
     revenue: i64,
-    /// Realised exchange differences, gains and losses.
-    exchange: i64,
+    /// Realised exchange gains and losses.
+    exchange: [i64; 2],
 }
 
 /// A company that sells at 16,000 of its currency per foreign unit in January and 16,500 in
@@ -85,16 +85,22 @@ async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
         .await
         .unwrap()[0]
         .get(0);
-    let exchange = create(
-        tx,
-        company,
-        "account.account",
-        RawVals::new()
-            .set_cell("code", text("ISP710"))
-            .set_cell("name", text("Exchange differences"))
-            .set_cell("account_type", text("income_other")),
-    )
-    .await;
+    let mut exchange = [0; 2];
+    for (slot, (code, kind)) in exchange
+        .iter_mut()
+        .zip([("ISP710", "income_other"), ("ISP720", "expense")])
+    {
+        *slot = create(
+            tx,
+            company,
+            "account.account",
+            RawVals::new()
+                .set_cell("code", text(code))
+                .set_cell("name", text("Exchange differences"))
+                .set_cell("account_type", text(kind)),
+        )
+        .await;
+    }
     let journal = create(
         tx,
         company,
@@ -115,8 +121,11 @@ async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
             tx,
             RawVals::new()
                 .set_cell("currency_exchange_journal_id", Cell::Id(journal))
-                .set_cell("income_currency_exchange_account_id", Cell::Id(exchange))
-                .set_cell("expense_currency_exchange_account_id", Cell::Id(exchange)),
+                .set_cell("income_currency_exchange_account_id", Cell::Id(exchange[0]))
+                .set_cell(
+                    "expense_currency_exchange_account_id",
+                    Cell::Id(exchange[1]),
+                ),
         )
         .await
         .unwrap();
@@ -235,6 +244,11 @@ async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
         .normalize()
 }
 
+/// The realised exchange result; a loss is positive.
+async fn realised(tx: &mut Transaction, t: &Trade) -> Decimal {
+    balance(tx, t.exchange[0]).await + balance(tx, t.exchange[1]).await
+}
+
 /// Starts a body with its trade on one audited transaction.
 fn traded(body: impl AsyncFnOnce(&mut Transaction, &Trade) + Send + 'static) {
     std::thread::Builder::new()
@@ -327,14 +341,14 @@ fn a_foreign_customer_advance_is_released_at_its_own_value() {
             .collect();
         assert_eq!(sold, [dec("-981000"), dec("-654000")], "by untaxed amount");
         assert_eq!(balance(tx, account).await, Decimal::ZERO);
-        assert_eq!(balance(tx, t.exchange).await, Decimal::ZERO);
+        assert_eq!(realised(tx, t).await, Decimal::ZERO);
         assert_eq!(settlement(tx, &last).await, dec("1155000"));
         // the credit note gives the advance back at its own value; only the other 70 follow its rate
         credit(tx, t, &last, (2024, 3, 5)).await;
         assert_eq!(balance(tx, account).await, dec("-480000"));
         assert_eq!(balance(tx, t.revenue).await, dec("-14000"));
         assert_eq!(
-            balance(tx, t.exchange).await,
+            realised(tx, t).await,
             dec("14000"),
             "the difference of the receivable is realised"
         );
@@ -378,7 +392,7 @@ fn several_advances_are_released_at_their_average() {
         assert_eq!(balance(tx, account).await, dec("-487500"));
         // 30 at the average of 16,250 and 70 at 16,300
         assert_eq!(balance(tx, t.revenue).await, dec("-1628500"));
-        assert_eq!(balance(tx, t.exchange).await, Decimal::ZERO);
+        assert_eq!(realised(tx, t).await, Decimal::ZERO);
     });
 }
 
