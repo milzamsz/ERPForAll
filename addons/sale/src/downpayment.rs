@@ -21,6 +21,9 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
                    s.product_uom_id AS unit_id
             FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
             WHERE s.is_downpayment",
+    goods: "SELECT s.order_id, k.invoice_item_id AS item_id
+            FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
+            WHERE NOT COALESCE(s.is_downpayment,false)",
     billed: "SELECT COALESCE(SUM(CASE WHEN m.move_type='out_refund' THEN -i.price_total
                                       ELSE i.price_total END),0)::text
              FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id

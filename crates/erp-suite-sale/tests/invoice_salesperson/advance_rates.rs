@@ -382,51 +382,110 @@ fn several_advances_are_released_at_their_average() {
     });
 }
 
-/// Two credit notes of one half each give the advance back in two halves, and nothing is left over.
+/// An item that was added to the invoice by hand belongs to no order, so no advance covers it.
 #[test]
-fn partial_credit_notes_restore_the_advance_in_proportion() {
+fn an_item_outside_the_order_keeps_the_rate_of_the_invoice() {
     traded(async |tx, t| {
-        let account = holder(tx, t, "customer_deposit_account_id").await;
         let order = order(tx, t, true, &["100"]).await;
         let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
         post(tx, &advance, ADVANCE_DAY).await.unwrap();
         let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        last.write(
+            tx,
+            RawVals::new().set_commands(
+                "invoice_line_ids",
+                [Command::create(
+                    RawVals::new()
+                        .set_cell("name", text("Freight"))
+                        .set_cell("account_id", Cell::Id(t.revenue))
+                        .set_cell("quantity", Cell::Decimal(Decimal::ONE))
+                        .set_cell("price_unit", Cell::Decimal(dec("100"))),
+                )],
+            ),
+        )
+        .await
+        .unwrap();
         post(tx, &last, FINAL_DAY).await.unwrap();
-        for left in ["-240000", "-480000"] {
-            let env = env_of(tx, t.f.company);
-            let wizard = env
-                .records("account.move.reversal")
-                .unwrap()
-                .create(
-                    tx,
-                    vec![
-                        RawVals::new()
-                            .set_cell("move_id", Cell::Id(last.ids()[0]))
-                            .set_cell("refund_method", text("refund"))
-                            .set_cell("date", Cell::Date(day((2024, 3, 5)))),
-                    ],
-                )
-                .await
-                .unwrap();
-            let action: Value = wizard.call(tx, "reverse_moves", ()).await.unwrap();
-            let note = opened(&env, action, "account.move");
-            let lines = note.related(tx, "invoice_line_ids").await.unwrap();
-            for line in lines.iter() {
-                let half = match line.cell(tx, "price_total").await.unwrap() {
-                    Cell::Decimal(total) if total.is_sign_negative() => "-0.5",
-                    _ => "0.5",
-                };
-                line.write(
-                    tx,
-                    RawVals::new().set_cell("quantity", Cell::Decimal(dec(half))),
-                )
-                .await
-                .unwrap();
-            }
-            post(tx, &note, (2024, 3, 5)).await.unwrap();
-            assert_eq!(balance(tx, account).await, dec(left));
-        }
+        let sold: Vec<Decimal> = tx
+            .query(
+                "SELECT balance FROM account_move_line WHERE move_id = $1 AND account_id = $2 \
+                 ORDER BY balance",
+                &[&last.ids()[0], &t.revenue],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Decimal>(0).normalize())
+            .collect();
+        assert_eq!(sold, [dec("-1650000"), dec("-1635000")]);
     });
+}
+
+/// A draft credit note for one half of `last`.
+async fn half(tx: &mut Transaction, t: &Trade, last: &Records) -> Records {
+    let env = env_of(tx, t.f.company);
+    let wizard = env
+        .records("account.move.reversal")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("move_id", Cell::Id(last.ids()[0]))
+                    .set_cell("refund_method", text("refund"))
+                    .set_cell("date", Cell::Date(day((2024, 3, 5)))),
+            ],
+        )
+        .await
+        .unwrap();
+    let action: Value = wizard.call(tx, "reverse_moves", ()).await.unwrap();
+    let note = opened(&env, action, "account.move");
+    let lines = note.related(tx, "invoice_line_ids").await.unwrap();
+    for line in lines.iter() {
+        let part = match line.cell(tx, "price_total").await.unwrap() {
+            Cell::Decimal(total) if total.is_sign_negative() => "-0.5",
+            _ => "0.5",
+        };
+        line.write(
+            tx,
+            RawVals::new().set_cell("quantity", Cell::Decimal(dec(part))),
+        )
+        .await
+        .unwrap();
+    }
+    note
+}
+
+/// Two credit notes of one half each give the advance back in two halves, one after the other or
+/// posted together.
+#[test]
+fn partial_credit_notes_restore_the_advance_in_proportion() {
+    for together in [false, true] {
+        traded(async move |tx, t| {
+            let account = holder(tx, t, "customer_deposit_account_id").await;
+            let order = order(tx, t, true, &["100"]).await;
+            let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+            post(tx, &advance, ADVANCE_DAY).await.unwrap();
+            let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+            post(tx, &last, FINAL_DAY).await.unwrap();
+            let first = half(tx, t, &last).await;
+            if together {
+                let second = half(tx, t, &last).await;
+                first
+                    .browse([first.ids()[0], second.ids()[0]])
+                    .unwrap()
+                    .call::<(), ()>(tx, "action_post", ())
+                    .await
+                    .unwrap();
+            } else {
+                post(tx, &first, (2024, 3, 5)).await.unwrap();
+                assert_eq!(balance(tx, account).await, dec("-240000"));
+                let second = half(tx, t, &last).await;
+                post(tx, &second, (2024, 3, 5)).await.unwrap();
+            }
+            assert_eq!(balance(tx, account).await, dec("-480000"));
+        });
+    }
 }
 
 /// Nothing is delivered for an advance that is paid back, so its difference is realised.

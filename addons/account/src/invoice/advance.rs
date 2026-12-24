@@ -171,6 +171,8 @@ pub struct Policy {
     pub lines: &'static str,
     /// Rows (order_id, item_id, source_id, unit_id) of advance items only.
     pub links: &'static str,
+    /// Rows (order_id, item_id) of what an order delivers, excluding advance items.
+    pub goods: &'static str,
     /// Regular gross already invoiced on the order, excluding advance items.
     pub billed: &'static str,
 }
@@ -1020,11 +1022,14 @@ fn spread(delta: Decimal, carriers: &[Carrier], inc: &Increment) -> Result<Vec<(
     Ok(parts)
 }
 
-/// The items of `document` that take `delta`, a rate difference of its advance: what it delivers, by
-/// untaxed amount. An unedited reversal keeps the original value of its item (`bill_ledger`), so the
-/// payable or receivable takes the share of that item. `None` when the document has neither.
+/// The items of `document` that take `delta`, a rate difference of the advance of `order`: what it
+/// delivers for that order, by untaxed amount. An unedited reversal keeps the original value of its item (`bill_ledger`), so the
+/// payable or receivable takes the share of that item. `None` when the document delivers nothing for
+/// the order.
 async fn carried(
     tx: &mut Transaction,
+    goods_of: &str,
+    order: i64,
     document: i64,
     delta: Decimal,
     inc: &Increment,
@@ -1032,11 +1037,17 @@ async fn carried(
     let kept = crate::moves::bill_ledger::original_amounts(tx, &[document]).await?;
     let rows = tx
         .query(
-            "SELECT id, display_type='product', amount_currency, balance FROM account_move_line
-             WHERE move_id=$1 AND order_advance IS NOT TRUE
-               AND (display_type='product' AND amount_currency<>0 OR display_type='payment_term')
-             ORDER BY id",
-            &[&document],
+            &format!(
+                "WITH goods AS (SELECT g.item_id FROM ({goods_of}) g
+                     JOIN account_move_line i ON i.id=g.item_id
+                     WHERE i.move_id=$1 AND g.order_id=$2)
+                 SELECT id, display_type='product', amount_currency, balance FROM account_move_line
+                 WHERE move_id=$1 AND order_advance IS NOT TRUE
+                   AND (display_type='payment_term' OR (display_type='product'
+                       AND amount_currency<>0 AND id IN (SELECT item_id FROM goods)))
+                 ORDER BY id"
+            ),
+            &[&document, &order],
         )
         .await?;
     let (mut goods, mut terms) = (Vec::new(), Vec::new());
@@ -1056,6 +1067,9 @@ async fn carried(
             fixed.insert(id);
         }
         goods.push(Carrier { id, weight });
+    }
+    if goods.is_empty() {
+        return Ok(None);
     }
     let mut rest = delta;
     let mut parts = Vec::new();
@@ -1083,14 +1097,21 @@ async fn carried(
 
 /// What the reversal `line` must be booked at: the value the reversed deduction released, in
 /// proportion. The reversal of the last part takes the remainder. `None` when it reverses nothing.
-async fn restored(tx: &mut Transaction, line: i64, inc: &Increment) -> Result<Option<Decimal>> {
+/// `batch` holds what this posting already gave back of each deduction.
+async fn restored(
+    tx: &mut Transaction,
+    line: i64,
+    inc: &Increment,
+    batch: &mut BTreeMap<i64, (Decimal, Decimal)>,
+) -> Result<Option<Decimal>> {
     let rows = tx
         .query(
             "SELECT o.amount_currency, o.balance, l.amount_currency,
                     COALESCE((SELECT SUM(r.amount_currency) FROM account_move_line r
                               WHERE r.analytic_reversal_line_id=o.id AND r.parent_state='posted'),0),
                     COALESCE((SELECT SUM(r.balance) FROM account_move_line r
-                              WHERE r.analytic_reversal_line_id=o.id AND r.parent_state='posted'),0)
+                              WHERE r.analytic_reversal_line_id=o.id AND r.parent_state='posted'),0),
+                    o.id
              FROM account_move_line l JOIN account_move_line o ON o.id=l.analytic_reversal_line_id
              WHERE l.id=$1 AND o.parent_state='posted' AND o.order_advance
                AND o.currency_id=l.currency_id AND o.account_id=l.account_id AND o.amount_currency<>0",
@@ -1103,11 +1124,20 @@ async fn restored(tx: &mut Transaction, line: i64, inc: &Increment) -> Result<Op
     let value = |index| row.try_get::<_, Decimal>(index).map_err(decode);
     let (document, booked, amount) = (value(0)?, value(1)?, value(2)?);
     let (earlier, given) = (value(3)?, value(4)?);
-    let left = document.checked_add(earlier).ok_or_else(range)?;
-    if amount == -left {
-        return Ok(Some(-booked.checked_add(given).ok_or_else(range)?));
-    }
-    Ok(Some(round(inc, ratio(booked, amount, document)?)?))
+    let now = batch.entry(row.try_get(5).map_err(decode)?).or_default();
+    let left = [earlier, now.0]
+        .into_iter()
+        .try_fold(document, |sum, v| sum.checked_add(v).ok_or_else(range))?;
+    let back = if amount == -left {
+        -[given, now.1]
+            .into_iter()
+            .try_fold(booked, |sum, v| sum.checked_add(v).ok_or_else(range))?
+    } else {
+        round(inc, ratio(booked, amount, document)?)?
+    };
+    now.0 = now.0.checked_add(amount).ok_or_else(range)?;
+    now.1 = now.1.checked_add(back).ok_or_else(range)?;
+    Ok(Some(back))
 }
 
 impl Policy {
@@ -1141,6 +1171,7 @@ impl Policy {
             self.links
         );
         let mut running = BTreeMap::<(i64, i64), (Decimal, Decimal)>::new();
+        let mut given_back = BTreeMap::new();
         let mut changed = false;
         for row in tx.query(&query, &[&ids, &orders]).await? {
             let order: i64 = row.try_get(0).map_err(decode)?;
@@ -1159,7 +1190,7 @@ impl Policy {
             } else if !funding {
                 variance(*open, *carrying, amount, balance, &inc)?
             } else if delivery {
-                match restored(tx, source, &inc).await? {
+                match restored(tx, source, &inc, &mut given_back).await? {
                     Some(value) => value.checked_sub(balance).ok_or_else(range)?,
                     None => Decimal::ZERO,
                 }
@@ -1177,7 +1208,9 @@ impl Policy {
             changed = true;
             if delivery {
                 let document: i64 = row.try_get(12).map_err(decode)?;
-                if let Some(mut parts) = carried(tx, document, -adjustment, &inc).await? {
+                if let Some(mut parts) =
+                    carried(tx, self.goods, order, document, -adjustment, &inc).await?
+                {
                     parts.push((source, adjustment));
                     revalue(tx, &parts).await?;
                     continue;
