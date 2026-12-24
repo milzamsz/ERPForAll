@@ -1001,8 +1001,8 @@ async fn credit(tx: &mut Transaction, b: &Books, document: &Records, date: Date)
         .unwrap();
     let id: i64 = tx
         .query(
-            "SELECT max(id)::int8 FROM account_move WHERE move_type = 'out_refund'",
-            &[],
+            "SELECT max(id)::int8 FROM account_move WHERE company_id = $1",
+            &[&b.company],
         )
         .await
         .unwrap()[0]
@@ -1409,6 +1409,109 @@ async fn only_the_taxes_of_the_original_need_no_rate_of_their_own() {
             ("tax", "110", "1870000"),
         ])
     );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Gives every product line of `draft` the tax `tax`.
+async fn retax(tx: &mut Transaction, draft: &Records, tax: i64) {
+    let ids: Vec<i64> = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND display_type = 'product'",
+            &[&draft.ids()[0]],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let commands = ids
+        .into_iter()
+        .map(|id| {
+            Command::update(
+                RecId::from_real(id).unwrap(),
+                RawVals::new().set_commands(
+                    "tax_ids",
+                    vec![Command::Set(vec![RecId::from_real(tax).unwrap()])],
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    draft
+        .write(
+            tx,
+            RawVals::new().set_commands("invoice_line_ids", commands),
+        )
+        .await
+        .unwrap();
+}
+
+/// One tax item can hold a tax that goes back at the rate of the books and one at a tax rate. A
+/// credit note with one tax at two tax rates is not credited again.
+#[tokio::test]
+async fn two_rates_of_one_tax_in_a_credit_note() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let mut plain = Vec::new();
+    for name in ["A", "B"] {
+        let parts = [("100", b.vat_out)];
+        plain.push(tax(&mut tx, b.company, (name, "sale", "10"), false, &parts).await);
+    }
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![
+            line("One", "100", &[plain[0]]),
+            line("Two", "100", &[plain[1]]),
+        ],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    tx.execute(
+        "UPDATE account_tax SET exchange_rate = 'tax' WHERE id = $1",
+        &[&plain[0]],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+    retax(&mut tx, &back, plain[0]).await;
+    post(&mut tx, &back).await.unwrap();
+    // 10 dollars at 17,000 and 10 at 16,900
+    assert_eq!(
+        items(&mut tx, &back).await,
+        listed([
+            ("payment_term", "-220", "-3740000"),
+            ("product", "100", "1700000"),
+            ("product", "100", "1700000"),
+            ("tax", "20", "339000"),
+            ("tax_exchange", "0", "1000"),
+        ])
+    );
+
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![
+            line("One", "100", &[plain[0]]),
+            line("Two", "100", &[plain[1]]),
+        ],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+    retax(&mut tx, &back, plain[0]).await;
+    post(&mut tx, &back).await.unwrap();
+    assert_eq!(stored(&mut tx, &back).await.len(), 2);
+    let again = credit(&mut tx, &b, &back, on(8, 4)).await;
+    let refused = post(&mut tx, &again).await.unwrap_err().to_string();
+    assert!(refused.contains("two tax rates"), "{refused}");
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

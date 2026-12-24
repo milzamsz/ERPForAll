@@ -33,6 +33,9 @@ pub(super) struct OwnRates<'a> {
     company: &'a Increment,
     foreign: &'a Increment,
     parts: Vec<Part<Place>>,
+    /// The tax and amount of lines that give back a tax at the rate of the books, although it has
+    /// a rate of its own by now.
+    at_books: Vec<(i64, Decimal, Place)>,
     /// Why there is no rate.
     problem: Option<String>,
 }
@@ -76,6 +79,7 @@ impl<'a> OwnRates<'a> {
             company: increment(invoice.company_currency)?,
             foreign: increment(invoice.currency)?,
             parts: Vec::new(),
+            at_books: Vec::new(),
             problem: None,
         }))
     }
@@ -96,7 +100,10 @@ impl<'a> OwnRates<'a> {
                 continue;
             }
             let rate = match self.rates.of(line, tax.tax_id, kept) {
-                None => continue,
+                None => {
+                    self.at_books.push((tax.tax_id, tax.amount, place.clone()));
+                    continue;
+                }
                 Some(Err(problem)) => {
                     self.problem.get_or_insert(problem);
                     continue;
@@ -144,37 +151,53 @@ impl<'a> OwnRates<'a> {
         let mut taxes: BTreeMap<InvoiceTaxKey, Decimal> = BTreeMap::new();
         let mut documents: BTreeMap<InvoiceTaxKey, BTreeMap<Option<Decimal>, Decimal>> =
             BTreeMap::new();
-        for part in &self.parts {
-            let own = || {
-                setup
-                    .repartitions
-                    .iter()
-                    .filter(|r| r.tax == part.tax && r.refund == self.document.refund)
-            };
-            let shares = distribute(part.document_tax, own(), self.foreign)?;
-            for ((rep, document), (_, amount)) in
-                shares
-                    .into_iter()
-                    .zip(distribute(part.amount, own(), self.company)?)
-            {
-                let (base_account, allocation) = &part.place;
-                let key = (
-                    rep.id,
-                    rep.account.unwrap_or(*base_account),
-                    if setup.analytic.contains(&part.tax) {
-                        allocation.clone()
+        let refund = self.document.refund;
+        let shares = |tax: i64, amount: Decimal, increment: &Increment, place: &Place| {
+            let own = setup
+                .repartitions
+                .iter()
+                .filter(|r| r.tax == tax && r.refund == refund);
+            let shares: Vec<(InvoiceTaxKey, Decimal)> = distribute(amount, own, increment)?
+                .into_iter()
+                .map(|(rep, share)| {
+                    let allocation = if setup.analytic.contains(&tax) {
+                        place.1.clone()
                     } else {
                         Vec::new()
-                    },
-                );
+                    };
+                    let key = (rep.id, rep.account.unwrap_or(place.0), allocation);
+                    (key, share)
+                })
+                .collect();
+            Ok::<_, Error>(shares)
+        };
+        for part in &self.parts {
+            for (key, document) in shares(part.tax, part.document_tax, self.foreign, &part.place)? {
                 let slot = documents
-                    .entry(key.clone())
+                    .entry(key)
                     .or_default()
                     .entry(part.rate.kept)
                     .or_default();
                 *slot = total(*slot, document)?;
+            }
+            for (key, amount) in shares(part.tax, part.amount, self.company, &part.place)? {
                 let slot = taxes.entry(key).or_default();
                 *slot = total(*slot, amount)?;
+            }
+        }
+        // both kinds of one tax share an item
+        let mut at_books: BTreeMap<InvoiceTaxKey, Decimal> = BTreeMap::new();
+        for (tax, amount, place) in &self.at_books {
+            for (key, document) in shares(*tax, *amount, self.foreign, place)? {
+                let slot = at_books.entry(key).or_default();
+                *slot = total(*slot, document)?;
+            }
+        }
+        for (key, document) in at_books {
+            if let Some(slot) = taxes.get_mut(&key) {
+                *slot = total(*slot, self.rates.booked(document, None, self.company)?)?;
+                let slot = documents.entry(key).or_default().entry(None).or_default();
+                *slot = total(*slot, document)?;
             }
         }
         let mut booked = Booked {

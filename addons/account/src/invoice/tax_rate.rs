@@ -258,6 +258,7 @@ pub(super) struct Document {
 /// A tax of the credited document, and what its posted credit notes gave back of it.
 #[derive(Clone, Copy)]
 struct Credited {
+    id: i64,
     rate: Decimal,
     document_rate: Decimal,
     tax_date: Date,
@@ -288,6 +289,8 @@ pub(super) struct Rates {
     /// that document with a rate of their own.
     origins: BTreeMap<i64, (i64, Vec<i64>)>,
     credited: BTreeMap<(i64, i64), Credited>,
+    /// The taxes a credited document has at two rates: which line had which is not stored.
+    ambiguous: BTreeSet<(i64, i64)>,
     /// The rate of the tax date, or why there is none.
     tax: std::result::Result<Decimal, String>,
     books: Option<FxSnapshot>,
@@ -305,6 +308,7 @@ impl Rates {
     ) -> Result<Self> {
         let mut origins = BTreeMap::new();
         let mut credited = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
         tx.flush().await?;
         for row in &tx
             .query(
@@ -315,7 +319,7 @@ impl Rates {
                         r.tax_amount + COALESCE(c.tax_amount, 0), \
                         ARRAY(SELECT t.account_tax_id::int8 \
                               FROM account_move_line_account_tax_rel t \
-                              WHERE t.account_move_line_id = o.id) \
+                              WHERE t.account_move_line_id = o.id), r.id::int8 \
                  FROM account_move_line l \
                  JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
@@ -342,9 +346,8 @@ impl Rates {
                 let left = |index: usize, batch: Decimal| -> Result<Decimal> {
                     plus(row.try_get(index).map_err(db)?, batch)
                 };
-                credited.insert(
-                    (origin, tax),
-                    Credited {
+                let found = Credited {
+                    id: row.try_get(11).map_err(db)?,
                         rate: row.try_get(3).map_err(db)?,
                         document_rate: row.try_get(4).map_err(db)?,
                         tax_date: row.try_get(5).map_err(db)?,
@@ -352,14 +355,20 @@ impl Rates {
                         document_tax: left(6, batch[1])?,
                         converted_price: left(8, batch[2])?,
                         tax_amount: left(9, batch[3])?,
-                    },
-                );
+                    };
+                if credited
+                    .insert((origin, tax), found)
+                    .is_some_and(|known: Credited| known.id != found.id)
+                {
+                    ambiguous.insert((origin, tax));
+                }
             }
         }
         let mut rates = Self {
             document,
             origins,
             credited,
+            ambiguous,
             tax: Ok(Decimal::ONE),
             books: None,
         };
@@ -412,6 +421,13 @@ impl Rates {
     ) -> Option<std::result::Result<Rate, String>> {
         if let Some((origin, _)) = self.origins.get(&line).filter(|_| self.credits(line, tax)) {
             let credited = self.credited.get(&(*origin, tax))?;
+            if self.ambiguous.contains(&(*origin, tax)) {
+                return Some(Err(
+                    "The document this one credits has a tax at two tax rates, so the rate of each \
+                     line is not known. Enter a new document instead of a credit note."
+                        .to_owned(),
+                ));
+            }
             return Some(Ok(Rate {
                 tax: credited.rate,
                 kept: kept.then_some(credited.document_rate),
@@ -428,7 +444,12 @@ impl Rates {
     }
 
     /// `amount` of the document currency at the rate of the books.
-    fn booked(&self, amount: Decimal, kept: Option<Decimal>, to: &Increment) -> Result<Decimal> {
+    pub(super) fn booked(
+        &self,
+        amount: Decimal,
+        kept: Option<Decimal>,
+        to: &Increment,
+    ) -> Result<Decimal> {
         match (kept, &self.books) {
             (Some(rate), _) => round(amount.checked_mul(rate).ok_or_else(range)?, to),
             (None, Some(books)) => Ok(books
