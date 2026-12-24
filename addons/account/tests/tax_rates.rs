@@ -1496,6 +1496,58 @@ async fn a_credit_note_belongs_to_the_tax_return_of_its_own_month() {
     h.cleanup().await.unwrap();
 }
 
+/// A bill whose tax belongs to July is posted in August. Once July is locked, it cannot go back to
+/// draft either: it would leave the return of July.
+#[tokio::test]
+async fn a_document_of_a_locked_tax_month_stays_posted() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    tx.execute(
+        "UPDATE res_company SET allow_posted_reset = true WHERE id = $1",
+        &[&b.company],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("res.company", None).await.unwrap();
+    let mut bills = Vec::new();
+    for (tax_date, field) in [
+        (on(7, 7), LockField::Tax),
+        (on(7, 7), LockField::Hard),
+        (on(8, 3), LockField::Tax),
+    ] {
+        let lines = vec![line("Service", "1000", &[b.purchase_vat])];
+        let bill = draft(&mut tx, &b, "in_invoice", on(8, 5), lines).await;
+        write(&mut tx, &bill, "tax_date", Cell::Date(tax_date)).await;
+        post(&mut tx, &bill).await.unwrap();
+        bills.push((bill, field));
+    }
+    let open = bills.pop().unwrap().0;
+    for (bill, field) in bills {
+        change_lock_dates(
+            &mut tx,
+            b.company,
+            &LockPatch::default().set(field, Some(on(7, 31))),
+        )
+        .await
+        .unwrap();
+        let known = returns(&mut tx).await;
+        let refused = tx
+            .savepoint(async |tx| bill.call::<(), ()>(tx, "button_draft", ()).await)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("2026-07-07"), "{refused}");
+        assert_eq!(bill.cell(&mut tx, "state").await.unwrap(), text("posted"));
+        assert_eq!(returns(&mut tx).await, known);
+    }
+    open.call::<(), ()>(&mut tx, "button_draft", ())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// A vendor credit keeps the cost of a line that goes back whole, and takes the rate of its own day
 /// for a line that goes back in part. That is right once, but nobody can tell afterwards which line
 /// had which rate, so this credit is not credited again.

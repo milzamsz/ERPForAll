@@ -949,6 +949,26 @@ pub(crate) async fn before_post(tx: &mut Transaction, env: &Env, moves: &[i64]) 
     Ok(())
 }
 
+/// Checks the posted documents among `moves` with such a tax before they go back to draft: they
+/// leave the tax return of their tax date.
+///
+/// # Errors
+///
+/// `UserError` when the tax date is in a period that is locked for tax.
+pub(crate) async fn before_reset(tx: &mut Transaction, env: &Env, moves: &[i64]) -> Result<()> {
+    let dates = tx
+        .query(
+            "SELECT DISTINCT m.company_id::int8, t.tax_date FROM account_move_tax_amount t \
+             JOIN account_move m ON m.id = t.move_id WHERE m.id = ANY($1::int8[]) ORDER BY 1, 2",
+            &[&moves],
+        )
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?)))
+        .collect::<Result<Vec<(i64, Date)>>>()?;
+    crate::moves::post::refuse_locked_tax_dates(tx, env, &dates).await
+}
+
 /// A vendor's tax invoice next to the calculated tax of its bill.
 struct VendorDifference {
     id: i64,

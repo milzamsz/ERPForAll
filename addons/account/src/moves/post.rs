@@ -892,6 +892,7 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             }
             let closed = read_closed(tx, &posted).await?;
             refuse_locked(tx, &closed, "reset to draft", LockScope::Tax, None).await?;
+            crate::invoice::tax_rate::before_reset(tx, moves.env(), &posted).await?;
             refuse_consequences(tx, &posted, "reset to draft").await?;
             crate::asset::cip::remove_cip_lines_for_moves(tx, &posted).await?;
             crate::recurring::origin::remove_drafts_for_moves(tx, moves.env(), &posted).await?;
