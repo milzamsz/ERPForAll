@@ -9,7 +9,7 @@ use super::items::{Key, Valued};
 use super::{Header, db};
 use crate::fiscal::calendar::next_day;
 use crate::moves::post::{
-    account_names, first_open_date, post_moves, post_generated_moves, reverse_move_with_options,
+    account_names, first_open_date, post_generated_moves, post_moves, reverse_move_with_options,
     strip_default_context,
 };
 
