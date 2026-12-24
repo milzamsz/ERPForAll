@@ -50,10 +50,20 @@ on final settlement, adjust the partial deductions before posting.
 Order advances do not carry product or receipt quantities. Direct purchase line associations
 remain exclusive to goods, so receipt valuation and matching use only those lines.
 
-For a foreign order the deduction uses the order currency. Posting compares the applied
-amount's historical carrying value with its value on the new document. The difference
-goes to the configured exchange gain or loss account through balanced journal items on that
-document. Inventory exchange rates stay unchanged.
+For a foreign order the deduction uses the order currency. An advance is not a balance in
+money, so it keeps the rate of its own date (IFRIC 22). The final document releases it at the
+value it was booked at, and the goods or services it covers take the same value, by untaxed
+amount. Example: an order of 100 with an advance of 30 at 16,000 and a final bill at 16,500
+costs 30 x 16,000 + 70 x 16,500 = 1,635,000, without an exchange result. Several advances
+release their average, and the last deduction takes the rest. A credit note on the final
+document gives the advance back at the value it released.
+
+A receipt keeps the rate of its order. The review of the price difference brings the value of
+the bill to the stock, as for every other bill. A refunded advance covers nothing: its
+difference goes to the configured exchange gain or loss account. A foreign advance needs taxes
+with an account of their own.
+
+The period-end revaluation leaves advances out on every account type.
 
 ## Cancellation and correction
 
