@@ -36,7 +36,8 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
              AND i.price_total IS NOT NULL",
 };
 
-/// A deduction that names another advance of its order moves to the order line of that advance.
+/// A deduction that names another advance of its order moves to the order line of that advance: to
+/// the smallest one that covers it, when a cent of tax gave the advance a second line.
 /// Whoever may edit the invoice may choose, without access to the order.
 ///
 /// # Errors
@@ -59,7 +60,7 @@ pub(super) async fn follow_advance(tx: &mut Transaction, items: &Records) -> Res
                          WHERE r.account_move_line_id=l.id ORDER BY 1)
                  = ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
                          WHERE r.account_move_line_id=a.id ORDER BY 1)
-             ORDER BY l.id, s2.id=s.id DESC, a.price_total DESC, a.id",
+             ORDER BY l.id, s2.id=s.id DESC, a.price_total+l.price_total>=0 DESC, a.price_total, a.id",
             &[&items.ids()],
         )
         .await?;

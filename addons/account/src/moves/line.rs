@@ -240,6 +240,7 @@ pub struct AccountMoveLine {
     #[field(
         many2one,
         comodel = "account.move",
+        check_company = true,
         copy = false,
         ondelete = "set null",
         index = "btree_not_null",

@@ -1913,7 +1913,17 @@ pub(super) async fn reverse_with_method(
         if !new_lines.is_empty() {
             let created_lines = unchecked_lines.create(tx, new_lines).await?;
             tx.flush().await?;
-            tx.execute("UPDATE account_move_line l SET analytic_reversal_line_id=p.src FROM unnest($1::int8[],$2::int8[]) p(id,src) WHERE l.id=p.id",&[&created_lines.ids(),&src_line_ids]).await?;
+            // an item that gives back a part of an order advance shows which one
+            tx.execute(
+                "UPDATE account_move_line l SET analytic_reversal_line_id=o.id, advance_move_id=CASE \
+                     WHEN o.order_advance THEN COALESCE(o.advance_move_id, CASE \
+                         WHEN o.price_total>0 AND o.analytic_reversal_line_id IS NULL \
+                         THEN o.move_id END) END \
+                 FROM unnest($1::int8[],$2::int8[]) p(id,src) \
+                 JOIN account_move_line o ON o.id=p.src WHERE l.id=p.id",
+                &[&created_lines.ids(), &src_line_ids],
+            )
+            .await?;
             for (src_id, rev_line_id) in src_line_ids.into_iter().zip(created_lines.ids()) {
                 line_pairs.push(Value::list([Value::Int(src_id), Value::Int(rev_line_id)]));
             }

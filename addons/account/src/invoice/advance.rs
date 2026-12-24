@@ -788,16 +788,7 @@ async fn portions(
         if share.is_zero() {
             continue;
         }
-        let defs = key
-            .taxes
-            .iter()
-            .map(|id| {
-                taxes
-                    .get(id)
-                    .map(|(def, _)| def.clone())
-                    .ok_or_else(|| Error::validation("A source tax is missing."))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let defs = definitions(&taxes, &key.taxes)?;
         for price in prices(share, left, &defs, inc)? {
             output.push(Portion {
                 key: key.clone(),
@@ -857,6 +848,39 @@ fn splits(gross: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<Vec<Vec<D
     Ok(found)
 }
 
+fn definitions(taxes: &BTreeMap<i64, (TaxDef, Arc<str>)>, ids: &[i64]) -> Result<Vec<TaxDef>> {
+    ids.iter()
+        .map(|id| {
+            taxes
+                .get(id)
+                .map(|(def, _)| def.clone())
+                .ok_or_else(|| Error::validation("A source tax is missing."))
+        })
+        .collect()
+}
+
+/// The amount before tax of a split.
+fn untaxed(prices: &[Decimal], taxes: &[TaxDef], inc: &Increment) -> Result<Decimal> {
+    prices.iter().try_fold(Decimal::ZERO, |sum, price| {
+        sum.checked_add(line(*price, taxes, inc)?.total_excluded)
+            .ok_or_else(range)
+    })
+}
+
+/// The amounts before tax that `gross` can have.
+fn bases(gross: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<BTreeSet<Decimal>> {
+    splits(gross, taxes, inc)?
+        .iter()
+        .map(|split| untaxed(split, taxes, inc))
+        .collect()
+}
+
+fn unusable_rest() -> Error {
+    Error::user(
+        "The tax rounding of this deduction leaves a rest of the advance that cannot be used later. Change the deduction by one unit of the smallest amount.",
+    )
+}
+
 /// Invert the same rounded computation used by invoice synchronization. `left` is what the advance
 /// has before this part, including and before tax: the last part uses up both, and an earlier one
 /// leaves a rest that a last part can use up.
@@ -874,12 +898,6 @@ fn prices(
             "A fixed tax per unit cannot be apportioned to a monetary advance.",
         ));
     }
-    let base = |prices: &[Decimal]| -> Result<Decimal> {
-        prices.iter().try_fold(Decimal::ZERO, |sum, price| {
-            sum.checked_add(line(*price, taxes, inc)?.total_excluded)
-                .ok_or_else(range)
-        })
-    };
     let mut found = splits(gross, taxes, inc)?;
     if found.is_empty() {
         return Err(Error::validation(
@@ -890,16 +908,16 @@ fn prices(
         return Ok(found.swap_remove(0));
     };
     let rest = open.checked_sub(gross).ok_or_else(range)?;
-    let mut bases = BTreeSet::new();
-    if rest.is_zero() {
-        bases.insert(Decimal::ZERO);
+    let usable = if rest.is_zero() {
+        BTreeSet::from([Decimal::ZERO])
     } else {
-        for split in splits(rest, taxes, inc)? {
-            bases.insert(base(&split)?);
-        }
-    }
+        bases(rest, taxes, inc)?
+    };
     for split in &found {
-        if bases.contains(&before.checked_sub(base(split)?).ok_or_else(range)?) {
+        let after = before
+            .checked_sub(untaxed(split, taxes, inc)?)
+            .ok_or_else(range)?;
+        if usable.contains(&after) {
             return Ok(split.clone());
         }
     }
@@ -907,9 +925,7 @@ fn prices(
         // an amount that was edited by hand before: posting names the problem
         return Ok(found.swap_remove(0));
     }
-    Err(Error::user(
-        "The tax rounding of this deduction leaves a rest that cannot be deducted later. Change the deduction by one unit of the smallest amount.",
-    ))
+    Err(unusable_rest())
 }
 
 /// Create through the native document model. Posting, approvals, reconciliation
@@ -1077,6 +1093,8 @@ impl Policy {
         self.check_choice(tx, &ids, &orders).await?;
         self.check_goods(tx, &ids, &orders).await?;
         self.check_proportion(tx, &ids, &orders).await?;
+        self.check_credited_quantity(tx, &ids, &orders).await?;
+        self.check_rest(tx, moves.env(), &ids, &orders).await?;
         let items = self.items("$2::bigint[]");
         let query = format!(
             "WITH items AS (
@@ -1250,6 +1268,94 @@ impl Policy {
         Ok(())
     }
 
+    /// What a deduction or refund leaves of an advance can be used up later: some price has that rest
+    /// as its amount before and including tax. A draft can be edited after its deduction was
+    /// proposed, so posting checks it.
+    async fn check_rest(
+        &self,
+        tx: &mut Transaction,
+        env: &Env,
+        moves: &[i64],
+        orders: &[i64],
+    ) -> Result<()> {
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT x.taxes, SUM(x.gross), SUM(x.base), MAX(x.rounding) FROM (
+                        SELECT k.order_id, k.advance_id, k.source_id, l.account_id, cur.rounding,
+                               ARRAY(SELECT r.account_tax_id::bigint
+                                     FROM account_move_line_account_tax_rel r
+                                     WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes,
+                               l.price_total*s.sign AS gross, l.price_subtotal*s.sign AS base,
+                               l.move_id=ANY($1) AND l.price_total*s.sign<0 AS taken
+                        FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
+                        JOIN account_move m ON m.id=l.move_id
+                        JOIN res_currency cur ON cur.id=m.currency_id
+                        CROSS JOIN LATERAL (SELECT CASE WHEN m.move_type IN ('out_refund','in_refund')
+                                                   THEN -1 ELSE 1 END AS sign) s
+                        WHERE NOT k.legacy AND (m.state='posted' OR m.id=ANY($1))
+                     ) x GROUP BY x.order_id, x.advance_id, x.source_id, x.account_id, x.taxes
+                     HAVING BOOL_OR(x.taken) AND SUM(x.gross)>0",
+                    self.items("$2::bigint[]")
+                ),
+                &[&moves, &orders],
+            )
+            .await?;
+        let mut rests = Vec::with_capacity(rows.len());
+        for row in rows {
+            rests.push((
+                row.try_get::<_, Vec<i64>>(0).map_err(decode)?,
+                row.try_get::<_, Decimal>(1).map_err(decode)?,
+                row.try_get::<_, Decimal>(2).map_err(decode)?,
+                Increment::new(row.try_get(3).map_err(decode)?)?,
+            ));
+        }
+        let ids: BTreeSet<_> = rests
+            .iter()
+            .flat_map(|rest| rest.0.iter().copied())
+            .collect();
+        let (taxes, _, _) = super::sync::load_taxes(tx, env, &ids).await?;
+        for (combination, gross, base, inc) in rests {
+            let defs = definitions(&taxes, &combination)?;
+            if !bases(gross, &defs, &inc)?.contains(&base) {
+                return Err(unusable_rest());
+            }
+        }
+        Ok(())
+    }
+
+    /// A credit note counts the quantity of a deduction. One with the whole quantity at a lower price
+    /// would leave a value that no later credit note can give back.
+    async fn check_credited_quantity(
+        &self,
+        tx: &mut Transaction,
+        moves: &[i64],
+        orders: &[i64],
+    ) -> Result<()> {
+        let stranded = tx
+            .query(
+                &format!(
+                    "SELECT 1 FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
+                     JOIN account_move_line o ON o.id=l.analytic_reversal_line_id AND o.price_total<0
+                     JOIN account_move_line e ON e.analytic_reversal_line_id=o.id
+                          AND (e.parent_state='posted' OR e.move_id=ANY($1))
+                     WHERE l.move_id=ANY($1) AND NOT k.legacy
+                     GROUP BY l.id, o.id
+                     HAVING ABS(SUM(e.quantity))>=ABS(o.quantity)
+                        AND ABS(SUM(e.price_total))<ABS(o.price_total) LIMIT 1",
+                    self.items("$2::bigint[]")
+                ),
+                &[&moves, &orders],
+            )
+            .await?;
+        if stranded.is_empty() {
+            return Ok(());
+        }
+        Err(Error::user(
+            "To give back a part of an advance, reduce the quantity of its deduction, not only the price. The rest could not be credited later.",
+        ))
+    }
+
     /// A credit note in a foreign currency gives back every advance its invoice used for goods with
     /// the same taxes, each by the same share: nobody can tell which goods an advance covered.
     async fn check_proportion(
@@ -1276,7 +1382,10 @@ impl Policy {
                             o.price_total,
                             COALESCE((SELECT SUM(c.price_total) FROM credited c
                                       WHERE c.move_id=d.move_id AND c.id=o.id),0),
-                            cur.rounding, o.advance_id
+                            cur.rounding, o.advance_id,
+                            COALESCE((SELECT SUM(e.price_total) FROM account_move_line e
+                                      WHERE e.analytic_reversal_line_id=o.id AND e.move_id<>d.move_id
+                                        AND (e.parent_state='posted' OR e.move_id=ANY($1))),0)
                      FROM (SELECT DISTINCT move_id, origin_id, order_id FROM credited) d
                      JOIN items o ON o.move_id=d.origin_id AND o.order_id=d.order_id
                      JOIN account_move m ON m.id=d.move_id
@@ -1288,7 +1397,7 @@ impl Policy {
                 &[&moves, &orders],
             )
             .await?;
-        let mut groups = BTreeMap::<Given, (Decimal, BTreeMap<i64, (Decimal, Decimal)>)>::new();
+        let mut groups = BTreeMap::<Given, (Decimal, BTreeMap<i64, [Decimal; 3]>)>::new();
         for row in rows {
             let key = (
                 row.try_get(0).map_err(decode)?,
@@ -1300,13 +1409,13 @@ impl Policy {
             *unit = row.try_get(6).map_err(decode)?;
             // an advance can have a second item for a cent of tax
             let part = parts.entry(row.try_get(7).map_err(decode)?).or_default();
-            for (sum, column) in [(&mut part.0, 4), (&mut part.1, 5)] {
+            for (sum, column) in part.iter_mut().zip([4, 5, 8]) {
                 *sum = sum
                     .checked_add(row.try_get(column).map_err(decode)?)
                     .ok_or_else(range)?;
             }
         }
-        let equal = |(unit, parts): &(Decimal, BTreeMap<i64, (Decimal, Decimal)>)| {
+        let equal = |(unit, parts): &(Decimal, BTreeMap<i64, [Decimal; 3]>)| {
             proportional(&parts.values().copied().collect::<Vec<_>>(), *unit)
         };
         if groups.values().all(equal) {
@@ -1346,23 +1455,44 @@ impl Policy {
                 &[&items],
             )
             .await?;
-        if misfit.is_empty() {
+        if !misfit.is_empty() {
+            return Err(Error::user(
+                "Choose an advance of this order with the same taxes.",
+            ));
+        }
+        let changed = tx
+            .query(
+                &format!(
+                    "SELECT 1 FROM ({links}) k JOIN account_move_line l ON l.id=k.item_id
+                     JOIN account_move_line o ON o.id=l.analytic_reversal_line_id
+                     WHERE l.id=ANY($1) AND l.advance_move_id IS NOT NULL
+                       AND l.advance_move_id<>COALESCE(o.advance_move_id,o.move_id) LIMIT 1"
+                ),
+                &[&items],
+            )
+            .await?;
+        if changed.is_empty() {
             return Ok(());
         }
         Err(Error::user(
-            "Choose an advance of this order with the same taxes.",
+            "A credit note gives back the advance of the document it credits.",
         ))
     }
 }
 
-/// Whether each part credits the same share of its original, up to the rounding of base and tax.
-/// `parts` holds (original, credited).
-fn proportional(parts: &[(Decimal, Decimal)], unit: Decimal) -> bool {
-    let sum =
-        |value: fn(&(Decimal, Decimal)) -> Decimal| -> Decimal { parts.iter().map(value).sum() };
-    let (original, credited) = (sum(|p| p.0), sum(|p| p.1));
+/// Whether each part credits the same share of its original, up to the rounding of base and tax, or
+/// all that earlier credit notes left. `parts` holds the original, credited and earlier amounts.
+fn proportional(parts: &[[Decimal; 3]], unit: Decimal) -> bool {
+    if parts
+        .iter()
+        .all(|[original, now, earlier]| now + earlier == *original)
+    {
+        return true;
+    }
+    let original: Decimal = parts.iter().map(|part| part[0]).sum();
+    let credited: Decimal = parts.iter().map(|part| part[1]).sum();
     let slack = unit * Decimal::from(3);
-    parts.iter().all(|(part, given)| {
+    parts.iter().all(|[part, given, _]| {
         ratio(credited, *part, original).is_ok_and(|expected| (given - expected).abs() <= slack)
     })
 }
@@ -2005,14 +2135,18 @@ mod tests {
     fn a_credit_note_gives_back_equal_shares() {
         let amount = |value: &str| -> Decimal { value.parse().unwrap() };
         let unit = amount("0.01");
-        let parts = |rows: [[&str; 2]; 2]| rows.map(|[a, b]| (amount(a), amount(b)));
-        assert!(proportional(&parts([["-30", "-10"], ["-15", "-5"]]), unit));
-        assert!(proportional(
-            &parts([["-33.33", "-11.10"], ["-15", "-5.01"]]),
-            unit
-        ));
-        assert!(!proportional(&parts([["-30", "-15"], ["-15", "0"]]), unit));
-        assert!(!proportional(&parts([["-30", "0"], ["-15", "-15"]]), unit));
+        let parts = |rows: [[&str; 3]; 2]| rows.map(|row| row.map(amount));
+        let equal = |rows| proportional(&parts(rows), unit);
+        assert!(equal([["-30", "-10", "0"], ["-15", "-5", "0"]]));
+        assert!(equal([["-33.33", "-11.10", "0"], ["-15", "-5.01", "0"]]));
+        assert!(!equal([["-30", "-15", "0"], ["-15", "0", "0"]]));
+        assert!(!equal([["-30", "0", "0"], ["-15", "-15", "0"]]));
+        // the last one takes what the rounding of the others left
+        assert!(equal([
+            ["-30", "-9.94", "-20.06"],
+            ["-15", "-5.06", "-9.94"]
+        ]));
+        assert!(!equal([["-30", "-9.94", "-10"], ["-15", "-5.06", "-5"]]));
     }
 
     /// Whatever part of an advance is deducted first, the rest uses up its tax and its base, so

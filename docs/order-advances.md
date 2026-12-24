@@ -63,14 +63,15 @@ first, then the next one, with one line per advance. Example: advances of 30 at 
 17,000. A deduction of 45 releases 480,000 + 255,000 = 735,000. When a contract ties an advance to
 certain goods, open the deduction line of the draft and choose it under **Advance Used**. It must be
 an advance of the same order with the same taxes. A partial credit note credits the same share of
-every deduction with the same taxes. A refund takes the advance it credits.
+every deduction with the same taxes: reduce their quantity, not only their price. A refund takes
+the advance it credits.
 
 An order with a deduction posted before this rule keeps its advances as one balance at their
 average, until they are used up.
 
 The accounting date of the advance document gives the rate, so it should be the day of the
 payment. **Accounting → More → Accounting → Advances Paid on Another Day** lists the foreign
-advances where the two differ. The amounts are not changed: an accountant decides whether the
+advances with a bank or cash entry on another day. The amounts are not changed: an accountant decides whether the
 document was due before it was paid.
 
 A receipt keeps the rate of its order. The review of the price difference brings the value of

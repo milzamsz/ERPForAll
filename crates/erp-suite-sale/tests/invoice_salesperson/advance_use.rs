@@ -229,7 +229,28 @@ fn a_credit_note_gives_back_every_advance_in_proportion() {
             .await
             .unwrap();
 
+        let cheaper = returned(tx, t, &last).await;
+        let changes = [
+            ("-30", "-1", "10"),
+            ("-15", "-1", "5"),
+            ("100", "0.5", "100"),
+        ];
+        credited(tx, &cheaper, &changes).await;
+        let refused = post(tx, &cheaper, DELIVERY_DAY).await.unwrap_err();
+        assert!(
+            refused.message().contains("reduce the quantity"),
+            "{refused}"
+        );
+        cheaper
+            .call::<(), ()>(tx, "button_cancel", ())
+            .await
+            .unwrap();
+
         let part = returned(tx, t, &last).await;
+        let row = used(tx, &part).await;
+        assert_eq!(row[0].1, Some(older.ids()[0]), "the draft shows it");
+        let refused = choose(tx, &part, row[0].0, &newer).await.unwrap_err();
+        assert!(refused.message().contains("it credits"), "{refused}");
         let changes = [
             ("-30", "-0.5", "20"),
             ("-15", "-0.5", "10"),
@@ -498,6 +519,50 @@ fn the_rate_of_an_advance_reaches_only_goods_with_its_taxes() {
         delete(tx, &note, &[exempt]).await;
         let refused = post(tx, &note, FINAL_DAY).await.unwrap_err();
         assert!(refused.message().contains("same taxes"), "{refused}");
+    });
+}
+
+/// An advance of 11.06 has 10.05 before 10% of tax. A deduction of 11.04 and 0.01 would leave a cent
+/// of tax without a base, which no invoice can deduct. The proposal avoids it, and posting refuses
+/// a draft that was changed to it.
+#[test]
+fn a_deduction_leaves_no_cent_that_cannot_be_used() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, _) = vat(tx, t).await;
+        let order = taxed_order(tx, t, true, &["100", "100"], &[tax]).await;
+        let advance = invoice(tx, t, &order, "fixed", "11.06").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let first = deducting(tx, t, &order, "11.05").await;
+        let sold = goods(tx, &first).await.last().unwrap().0;
+        delete(tx, &first, &[sold]).await;
+        let mut rows = used(tx, &first).await;
+        rows.sort_by_key(|row| row.2);
+        let env = env_of(tx, t.f.company);
+        let price = async |tx: &mut Transaction, item: i64, price: &str| {
+            env.records("account.move.line")
+                .unwrap()
+                .browse([item])
+                .unwrap()
+                .write(
+                    tx,
+                    RawVals::new().set_cell("price_unit", Cell::Decimal(dec(price))),
+                )
+                .await
+                .unwrap();
+        };
+        let known: Vec<Decimal> = goods(tx, &first).await.iter().map(|row| -row.1).collect();
+        assert_eq!(rows.len(), 2, "{known:?}");
+        price(tx, rows[0].0, "10.04").await;
+        price(tx, rows[1].0, "0.01").await;
+        let refused = post(tx, &first, FINAL_DAY).await.unwrap_err();
+        assert!(refused.message().contains("leaves a rest"), "{refused}");
+        price(tx, rows[0].0, &known[0].to_string()).await;
+        price(tx, rows[1].0, &known[1].to_string()).await;
+        post(tx, &first, FINAL_DAY).await.unwrap();
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
     });
 }
 
