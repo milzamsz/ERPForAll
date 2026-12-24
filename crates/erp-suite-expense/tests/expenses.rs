@@ -551,32 +551,6 @@ async fn verify_claim_after_a_hard_lock(tx: &mut Transaction, claim: &Records, c
 }
 
 /// One invoice line at net actual cost, a reusable linked credit, and a partial cash reimbursement.
-/// The entry takes its date from the expense. A claim approved after that day was hard locked posts
-/// on a later date, because the accountant cannot give it another one.
-async fn verify_claim_after_a_hard_lock(tx: &mut Transaction, claim: &Records, company: i64) {
-    let day = Date::from_ymd(2026, 11, 30).unwrap();
-    let undone = tx
-        .savepoint(async |tx| {
-            tx.execute(
-                "UPDATE res_company SET hard_lock_date=$2 WHERE id=$1",
-                &[&company, &day],
-            )
-            .await?;
-            tx.invalidate_all().await?;
-            claim.call::<_, Value>(tx, "action_post", ()).await?;
-            let entry = claim.related(tx, "move_id").await?;
-            assert_eq!(entry.cell(tx, "state").await?, Cell::Str("posted".into()));
-            assert!(matches!(entry.cell(tx, "date").await?, Cell::Date(date) if date > day));
-            Err::<(), _>(erp_fields::Error::user("undo the late claim"))
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        undone.to_string().contains("undo the late claim"),
-        "{undone}"
-    );
-}
-
 async fn billing_and_partial_reimbursement(
     tx: &mut Transaction,
     company: i64,

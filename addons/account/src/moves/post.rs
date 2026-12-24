@@ -2363,6 +2363,19 @@ pub(crate) async fn first_open_date(
                 date_to,
                 ..
             })) => Some(date_to),
+            // a period that is locked without the company date, such as one being locked now
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock {
+                period_id,
+                ..
+            })) => tx
+                .query(
+                    "SELECT date_to FROM account_fiscal_period WHERE id = $1",
+                    &[&period_id],
+                )
+                .await?
+                .first()
+                .map(|row| row.try_get(0).map_err(db))
+                .transpose()?,
             LockVerdict::Refused(_) => None,
         };
         match through {
