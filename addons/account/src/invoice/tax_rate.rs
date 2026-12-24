@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook};
+use erp_addon_base::res_currency_rate::clean_rate;
 use erp_sdk::money::{FxSnapshot, Increment, RateDateRule};
 use erp_sdk::prelude::*;
 use erp_sdk::{ErrorKind, Operation};
@@ -16,8 +17,6 @@ use crate::tax::compute::{self, AmountType, BaseLine, LineTaxes, TaxDef, TaxKind
 
 /// The rate type of these taxes. No other type stands in for it.
 const TAX_RATE_TYPE: &str = "tax";
-/// The decimals a rate is stored and applied with.
-const RATE_DECIMALS: u32 = 16;
 
 /// `account.move.tax.amount`: what a tax of a document amounts to in company currency, at which
 /// rate. Written by the invoice line sync for the taxes with a rate of their own; credit notes
@@ -222,12 +221,13 @@ fn record(id: i64) -> Result<RecId> {
     RecId::from_real(id).ok_or_else(|| Error::invariant(format!("record {id} is not stored")))
 }
 
-/// Company currency per unit of the document currency, with [`RATE_DECIMALS`] decimals.
+/// Company currency per unit of the document currency, as it is stored, shown and applied.
 fn unit_rate(snapshot: &FxSnapshot) -> Result<Decimal> {
-    let increment = Increment::new(Decimal::new(1, RATE_DECIMALS))?;
-    Ok(snapshot
+    let fine = Increment::new(Decimal::new(1, 20))?;
+    let unit = snapshot
         .convert_exact(Decimal::ONE)?
-        .quantize(&increment, CURRENCY_ROUNDING_MODE)?)
+        .quantize(&fine, CURRENCY_ROUNDING_MODE)?;
+    clean_rate(unit)
 }
 
 /// The taxes of a batch that have a rate of their own.

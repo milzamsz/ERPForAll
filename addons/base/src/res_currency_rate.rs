@@ -76,7 +76,22 @@ pub struct ResCurrencyRate {
     pub rate_type_id: Option<RecId>,
 }
 
-/// One over `rate`, with every digit an amount can hold.
+/// The digits of a rate. The web client refuses a record with a number of more digits, because
+/// JavaScript would change it.
+const RATE_DIGITS: u32 = 15;
+
+/// `rate` with one digit less than it can be stored with, so the noise of an inverse is gone.
+///
+/// # Errors
+///
+/// `Validation` when the rate is out of range.
+pub fn clean_rate(rate: Decimal) -> Result<Decimal> {
+    rate.round_sf(RATE_DIGITS - 1)
+        .map(|rate| rate.normalize())
+        .ok_or_else(|| Error::validation("The currency rate is out of range."))
+}
+
+/// One over `rate`, with the digits a rate can have.
 fn exact_inverse(rate: Decimal) -> Result<Decimal> {
     if rate <= Decimal::ZERO {
         return Err(Error::validation(
@@ -85,6 +100,8 @@ fn exact_inverse(rate: Decimal) -> Result<Decimal> {
     }
     Decimal::ONE
         .checked_div(rate)
+        .and_then(|inverse| inverse.round_sf(RATE_DIGITS))
+        .map(|inverse| inverse.normalize())
         .ok_or_else(|| Error::validation("The currency rate is out of range."))
 }
 
@@ -95,7 +112,8 @@ fn shown_inverse(rate: Decimal) -> Decimal {
     }
     Decimal::ONE
         .checked_div(rate)
-        .map_or(Decimal::ZERO, |inverse| inverse.round_dp(10).normalize())
+        .and_then(|inverse| clean_rate(inverse).ok())
+        .unwrap_or_default()
 }
 
 #[methods(ResCurrencyRate, addon = "base")]
@@ -239,5 +257,43 @@ impl ResCurrencyRate {
             );
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// JavaScript reads a number as a double, and the web client refuses one that changes by that.
+    fn survives(value: Decimal) -> bool {
+        value
+            .to_string()
+            .parse::<f64>()
+            .unwrap()
+            .to_string()
+            .parse()
+            == Ok(value)
+    }
+
+    #[test]
+    fn a_rate_entered_as_company_currency_per_unit_comes_back_and_can_be_shown() {
+        for text in [
+            "16100",
+            "16314.27",
+            "17853",
+            "0.92",
+            "1.3",
+            "18522.75",
+            "0.0000619",
+        ] {
+            let entered: Decimal = text.parse().unwrap();
+            let rate = exact_inverse(entered).unwrap();
+            assert!(survives(rate), "{text}: {rate}");
+            assert_eq!(shown_inverse(rate), entered);
+        }
+        for text in ["0.88", "0.00006", "3", "7", "16000.000333"] {
+            let shown = shown_inverse(text.parse().unwrap());
+            assert!(survives(shown), "{text}: {shown}");
+        }
     }
 }

@@ -1980,6 +1980,48 @@ async fn a_vendor_credit_at_two_rates_of_the_books_is_not_credited_again() {
     h.cleanup().await.unwrap();
 }
 
+/// The web client refuses a whole document with a number that a double cannot hold, such as a rate
+/// from two rates that do not divide evenly.
+#[tokio::test]
+async fn every_stored_number_can_be_shown() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    // 16,500 and 16,400 for 0.88 of a dollar
+    for (kind, day) in [("spot", on(7, 2)), ("tax", on(7, 2))] {
+        let id = rate(&mut tx, &b, kind, day, "16500").await;
+        tx.execute(
+            "UPDATE res_currency_rate SET rate = 0.88 WHERE currency_id = $1 AND name = $2 \
+             AND rate = 1 AND id <> $3",
+            &[&b.foreign, &day, &id],
+        )
+        .await
+        .unwrap();
+    }
+    tx.invalidate_model("res.currency.rate", None)
+        .await
+        .unwrap();
+    let lines = vec![line("Service", "1000", &[b.sale_vat])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    let row = &tx
+        .query(
+            "SELECT rate, document_rate, percentage, base_percentage, statutory_percentage \
+             FROM account_move_tax_amount WHERE move_id = $1",
+            &[&sale.ids()[0]],
+        )
+        .await
+        .unwrap()[0];
+    assert_eq!(row.get::<_, Decimal>(0), dec("18750"));
+    for index in 0..5 {
+        let value = row.get::<_, Decimal>(index).normalize();
+        let double: f64 = value.to_string().parse().unwrap();
+        assert_eq!(dec(&double.to_string()), value);
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// The setting of a tax changes after an invoice: its credit note still gives back what was booked.
 #[tokio::test]
 async fn a_credit_note_keeps_the_tax_rate_after_the_setting_changes() {
