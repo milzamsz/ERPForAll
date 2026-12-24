@@ -133,9 +133,12 @@ impl<'a> OwnRates<'a> {
                 tax: tax.tax_id,
                 fixed: matches!(kind, Some((TaxKind::Simple(AmountType::Fixed), _))),
                 percentage: match kind {
-                    Some((TaxKind::Simple(AmountType::Percent), amount)) => amount,
+                    Some((TaxKind::Simple(AmountType::Percent | AmountType::Division), amount)) => {
+                        amount
+                    }
                     _ => Decimal::ZERO,
                 },
+                reducible: matches!(kind, Some((TaxKind::Simple(AmountType::Percent), _))),
                 rate,
                 document_base: tax.base,
                 document_tax: tax.amount,

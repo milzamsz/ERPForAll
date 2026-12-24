@@ -318,7 +318,8 @@ struct Credited {
     tax_amount: Decimal,
     /// What is left of the base on its tax return.
     tax_base: Decimal,
-    percentage: Decimal,
+    /// The percentage of the document, when its earlier credit notes used the same one.
+    percentage: Option<Decimal>,
     /// The percentages that give the base.
     base: [Decimal; 2],
 }
@@ -375,7 +376,8 @@ impl Rates {
                               FROM account_move_line_account_tax_rel t \
                               WHERE t.account_move_line_id = o.id), r.id::int8, r.mixed, \
                         r.tax_base + COALESCE(c.tax_base, 0), r.percentage, \
-                        r.base_percentage, r.statutory_percentage \
+                        r.base_percentage, r.statutory_percentage, \
+                        COALESCE(c.changed, false) \
                  FROM account_move_line l \
                  JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
@@ -384,7 +386,8 @@ impl Rates {
                  LEFT JOIN LATERAL (SELECT SUM(c.document_tax) AS document_tax, \
                          SUM(c.document_base) AS document_base, \
                          SUM(c.converted_price) AS converted_price, SUM(c.tax_amount) AS tax_amount, \
-                         SUM(c.tax_base) AS tax_base \
+                         SUM(c.tax_base) AS tax_base, \
+                         bool_or(c.percentage IS DISTINCT FROM r.percentage) AS changed \
                      FROM account_move_tax_amount c JOIN account_move cm ON cm.id = c.move_id \
                      WHERE c.origin_move_id = o.move_id AND c.tax_id = r.tax_id \
                        AND cm.state = 'posted') c ON true \
@@ -413,7 +416,11 @@ impl Rates {
                     converted_price: left(7, batch[2])?,
                     tax_amount: left(8, batch[3])?,
                     tax_base: left(12, batch[4])?,
-                    percentage: row.try_get(13).map_err(db)?,
+                    percentage: if row.try_get(16).map_err(db)? {
+                        None
+                    } else {
+                        Some(row.try_get(13).map_err(db)?)
+                    },
                     base: [
                         row.try_get(14).map_err(db)?,
                         row.try_get(15).map_err(db)?,
@@ -638,8 +645,10 @@ pub(super) struct Part<K> {
     pub tax: i64,
     /// A fixed amount per unit does not follow the price.
     pub fixed: bool,
-    /// Zero for a tax that is no percentage.
+    /// Zero for a fixed tax.
     pub percentage: Decimal,
+    /// Whether the law can name another base for it: a percentage of the price before tax.
+    pub reducible: bool,
     pub rate: Rate,
     pub document_base: Decimal,
     pub document_tax: Decimal,
@@ -708,7 +717,7 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given)
         let last_tax = if part.fixed {
             !taxed.is_zero() && left.document_tax == -sign * taxed
         } else {
-            last_price && left.percentage == part.percentage
+            last_price && left.percentage == Some(part.percentage)
         };
         if last_price {
             part.price = plus(part.price, -sign * left.converted_price - price)?;
@@ -762,7 +771,14 @@ pub(super) fn amounts<K>(
                 tax_base: Decimal::ZERO,
                 tax_amount: Decimal::ZERO,
                 percentage: part.percentage,
-                base: [part.percentage, Decimal::ZERO],
+                base: [
+                    if part.reducible {
+                        part.percentage
+                    } else {
+                        Decimal::ZERO
+                    },
+                    Decimal::ZERO,
+                ],
                 mixed: rates.books.is_some() && at_books.contains(&part.tax),
             }),
         };
@@ -780,7 +796,7 @@ pub(super) fn amounts<K>(
             // the base goes back as it was reported, whatever the tax says by now
             Some((_, left)) => left.base,
             None => [
-                row.percentage,
+                row.base[0],
                 own.statutory.get(tax).copied().unwrap_or_default(),
             ],
         };

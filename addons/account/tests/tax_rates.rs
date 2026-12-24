@@ -1640,6 +1640,55 @@ async fn halves_after_a_new_percentage_are_equal() {
     h.cleanup().await.unwrap();
 }
 
+/// The percentage changes for one credit note only, also for a tax that is a part of its own price.
+/// The next one takes no more than its own tax.
+#[tokio::test]
+async fn a_percentage_that_comes_back_takes_no_rest() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    for (kind, price, percentages, amounts) in [
+        (
+            "percent",
+            "1000",
+            ["11", "10", "11"],
+            ["-815000", "-896500"],
+        ),
+        // 20% of 450 and 10% of 400
+        (
+            "division",
+            "720",
+            ["20", "10", "10"],
+            ["-652000", "-652000"],
+        ),
+    ] {
+        let mut set = Vec::new();
+        for percentage in percentages {
+            set.push(dec(percentage));
+        }
+        let change = async |tx: &mut Transaction, amount: Decimal| {
+            tx.execute(
+                "UPDATE account_tax SET amount = $2, amount_type = $3 WHERE id = $1",
+                &[&b.sale_vat, &amount, &kind],
+            )
+            .await
+            .unwrap();
+            tx.invalidate_model("account.tax", None).await.unwrap();
+        };
+        change(&mut tx, set[0]).await;
+        let lines = vec![line("Service", price, &[b.sale_vat])];
+        let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+        post(&mut tx, &sale).await.unwrap();
+        for (percentage, amount) in set[1..].iter().zip(amounts) {
+            change(&mut tx, *percentage).await;
+            let back = credit_half(&mut tx, &b, &sale).await;
+            assert_eq!(stored(&mut tx, &back).await[0][3], dec(amount), "{kind}");
+        }
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// Two services that cancel each other leave no price and no base. One of them can still go back
 /// alone, with its own base.
 #[tokio::test]
