@@ -273,8 +273,8 @@ async fn verify(
     let published = tx
         .query(
             &format!(
-                "SELECT id::bigint, company_id::bigint,analytic_account_id IS NOT NULL FROM {table}
-                   WHERE id=ANY($1) AND published ORDER BY company_id,id"
+                "SELECT id::bigint, company_id::bigint,analytic_account_id IS NOT NULL,variance_id IS NULL
+                   FROM {table} WHERE id=ANY($1) AND published ORDER BY company_id,id"
             ),
             &[&ids],
         )
@@ -285,8 +285,13 @@ async fn verify(
         super::resolve::policy_lock(tx, company, true).await?;
         let new_version = !previous.contains_key(&id);
         if book {
-            if new_version {
-                require_variance(tx, id).await?;
+            // Under every costing method a vendor return can leave stock at another cost than the
+            // price it settles. The table constraint cannot ask for this account: books published
+            // before this check may lack it and must keep posting.
+            if new_version && row.try_get::<_, bool>(3).map_err(db)? {
+                return Err(Error::validation(
+                    "Choose a Cost variance account before publishing the book. A vendor return at another price than its stock cost needs it.",
+                ));
             }
             verify_cutover(tx, id, company, new_version).await?;
         }
@@ -355,26 +360,6 @@ async fn verify(
         }
     }
     Ok(())
-}
-
-/// Under every costing method a vendor return can leave stock at another cost than the purchase
-/// price it settles. Without a variance account that return is refused at the warehouse, so a new
-/// book needs one before publication. A book published earlier keeps posting: only the version
-/// that replaces it is asked.
-async fn require_variance(tx: &mut Transaction, id: i64) -> Result<()> {
-    if tx
-        .query(
-            "SELECT 1 FROM stock_posting_book WHERE id=$1 AND variance_id IS NULL",
-            &[&id],
-        )
-        .await?
-        .is_empty()
-    {
-        return Ok(());
-    }
-    Err(Error::validation(
-        "Choose a price variance account before publishing the inventory posting book. A vendor return at another price than its stock cost needs it.",
-    ))
 }
 
 /// A live switch must have one clean physical opening boundary. Prior receipts cannot be

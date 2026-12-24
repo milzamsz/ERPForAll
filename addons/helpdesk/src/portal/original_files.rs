@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Restore a complete dated message and its staged files in a single transaction.
 use super::{
-    Ticket, bounded,
+    Customer, Ticket, bounded,
     correspondence::{Message, RESTORING, restore_messages},
-    downloadable_ticket,
+    invalid_row,
     models::PublicFile,
     public_env,
 };
@@ -175,6 +175,8 @@ impl Ticket {
         .await
     }
 
+    /// A download address names a file and no company, and the session then holds all companies of
+    /// the customer. The ticket is checked in its own company, if the session holds that one.
     #[method]
     async fn _can_read_portal_attachment(
         this: &RecordSet<Ticket>,
@@ -182,15 +184,25 @@ impl Ticket {
         attachment_id: i64,
     ) -> Result<bool> {
         let id = this.as_records().ensure_one()?.int()?;
-        downloadable_ticket(tx, this.env(), id).await?;
-        Ok(!tx
+        let rows = tx
             .query(
-                "SELECT 1 FROM helpdesk_public_file f JOIN helpdesk_update u ON u.id=f.update_id
-              WHERE f.attachment_id=$1 AND u.ticket_id=$2 AND u.source_key IS NOT NULL",
+                "SELECT t.company_id::bigint FROM helpdesk_public_file f
+              JOIN helpdesk_update u ON u.id=f.update_id JOIN helpdesk_ticket t ON t.id=u.ticket_id
+              WHERE f.attachment_id=$1 AND t.id=$2 AND u.source_key IS NOT NULL",
                 &[&attachment_id, &id],
             )
-            .await?
-            .is_empty())
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        let company: i64 = row.try_get(0).map_err(|_| invalid_row())?;
+        let env = this.env();
+        if !tx.companies(env).await?.iter().any(|c| c.get() == company) {
+            return Ok(false);
+        }
+        let customer = Customer::identify(tx, &env.with_company(company)?).await?;
+        customer.ticket(tx, id).await?;
+        Ok(true)
     }
 }
 

@@ -118,7 +118,7 @@ pub(super) async fn prepare(
     // Publication asked for this account, so a later revision may replace it but not remove it.
     if book && matches!(vals.get("variance_id"), Some(Cell::Null)) {
         return Err(Error::validation(
-            "Choose another price variance account instead of removing it. A vendor return at another price than its stock cost needs it.",
+            "Choose another Cost variance account instead of removing it. A vendor return at another price than its stock cost needs it.",
         ));
     }
     let unpublish = matches!(vals.get("published"), Some(Cell::Bool(false)));
@@ -312,18 +312,27 @@ impl PostingBook {
         Ok(())
     }
 
-    #[compute(depends=["wip_id","landed_cost_id","nrv_expense_id","nrv_allowance_id"])]
+    #[compute(depends=["published","variance_id","wip_id","landed_cost_id","nrv_expense_id","nrv_allowance_id"])]
     async fn _account_guidance(
         this: &RecordSet<PostingBook>,
         tx: &mut Transaction,
         out: &mut Assign<'_, PostingBook>,
     ) -> Result<()> {
+        let published = this.as_records().cells(tx, "published").await?;
+        let variance = this.as_records().cells(tx, "variance_id").await?;
         let wip = this.as_records().cells(tx, "wip_id").await?;
         let landed = this.as_records().cells(tx, "landed_cost_id").await?;
         let expense = this.as_records().cells(tx, "nrv_expense_id").await?;
         let allowance = this.as_records().cells(tx, "nrv_allowance_id").await?;
         for i in 0..wip.len() {
             let mut messages = Vec::new();
+            // Only a book published before the account was required can lack it.
+            if matches!(
+                (&published[i], &variance[i]),
+                (Cell::Bool(true), Cell::Null)
+            ) {
+                messages.push("Vendor returns need Cost variance.");
+            }
             if matches!(&wip[i], Cell::Null) {
                 messages.push("Manufacturing needs Work in progress.");
             }

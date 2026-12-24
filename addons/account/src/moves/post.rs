@@ -18,7 +18,6 @@
 //! exists, so a posted entry never returns to draft or to cancelled: it is reversed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
@@ -113,7 +112,7 @@ impl AccountMove {
     #[method]
     async fn _post_generated(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
         let moves = this.as_records();
-        let _generated = GeneratedPosting::enter(tx, moves)?;
+        mark_generated(tx, moves);
         moves.call(tx, "_post_required", ()).await
     }
 
@@ -447,43 +446,21 @@ pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     post_or_submit(tx, moves, false).await
 }
 
-/// The entries this transaction posts on a date that nobody chose for them: the schedules (deferral,
+/// Marks an entry this transaction posts on a date that nobody chose for it: the schedules (deferral,
 /// recurring entry, depreciation), and the entries of a source document such as a payroll batch, an
-/// expense or a bank transaction. A hard lock moves them into the first open month like the other lock
-/// dates ([`shifted_date`]), because nobody could give them another date; every other entry is refused.
-#[derive(Default)]
-struct GeneratedEntries(Arc<Mutex<BTreeSet<i64>>>);
+/// expense or a bank transaction. A hard lock moves it into the first open month like the other lock
+/// dates ([`shifted_date`]), because nobody could give it another date; every other entry is refused.
+struct GeneratedEntry;
 
-/// Marks `ids` as generated until it is dropped.
-pub(crate) struct GeneratedPosting {
-    entries: Arc<Mutex<BTreeSet<i64>>>,
-    ids: Vec<i64>,
-}
-
-impl GeneratedPosting {
-    pub(crate) fn enter(tx: &mut Transaction, moves: &Records) -> Result<Self> {
-        let entries = Arc::clone(&tx.extension::<GeneratedEntries>().0);
-        let ids = moves.ids();
-        entries
-            .lock()
-            .map_err(|_| Error::internal("The generated posting scope is poisoned."))?
-            .extend(&ids);
-        Ok(Self { entries, ids })
-    }
-}
-
-impl Drop for GeneratedPosting {
-    fn drop(&mut self) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        for id in &self.ids {
-            entries.remove(id);
-        }
+fn mark_generated(tx: &mut Transaction, moves: &Records) {
+    for id in moves.ids() {
+        tx.mark_scoped_id::<GeneratedEntry>(id);
     }
 }
 
 /// [`post_moves`] for generated entries: a hard lock re-dates them.
 pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
-    let _generated = GeneratedPosting::enter(tx, moves)?;
+    mark_generated(tx, moves);
     post_moves(tx, moves).await
 }
 
@@ -2220,8 +2197,8 @@ pub(crate) async fn preview_date(tx: &mut Transaction, env: &Env, id: i64) -> Re
 }
 
 /// The accounting date of each entry: its own date, or the first open one when a lock date refuses
-/// it. A hard lock refuses the entry instead, unless its date was generated
-/// ([`GeneratedPosting`]). The re-dated entries are checked again and a
+/// it. The hard lock date refuses the entry instead, unless its date was generated
+/// ([`GeneratedEntry`]). The re-dated entries are checked again and a
 /// refusal of the new date (a period that is not open) is final. The entries of `taxed` reach
 /// the tax report, so the tax lock date binds them too.
 ///
@@ -2263,14 +2240,7 @@ async fn accounting_dates(
     let journals: BTreeSet<_> = headers
         .iter()
         .zip(&verdicts)
-        .filter(|(_, verdict)| {
-            matches!(
-                verdict,
-                LockVerdict::Refused(
-                    LockRefusal::Dates { .. } | LockRefusal::Period(PeriodVerdict::HardLock { .. })
-                )
-            )
-        })
+        .filter(|(_, verdict)| matches!(verdict, LockVerdict::Refused(LockRefusal::Dates { .. })))
         .map(|(header, _)| header.journal)
         .collect();
     let mut numbered = BTreeSet::new();
@@ -2287,24 +2257,26 @@ async fn accounting_dates(
             numbered.insert(row.try_get::<_, i64>(0).map_err(db)?);
         }
     }
-    let generated = tx
-        .extension::<GeneratedEntries>()
-        .0
-        .lock()
-        .map_err(|_| Error::internal("The generated posting scope is poisoned."))?
-        .clone();
+    let generated = tx.scoped_ids::<GeneratedEntry>();
     let mut dates = Vec::with_capacity(headers.len());
     let mut moved = Vec::new();
     for (index, (header, verdict)) in headers.iter().zip(verdicts).enumerate() {
         match verdict {
             LockVerdict::Allowed => dates.push(header.date),
             LockVerdict::Refused(LockRefusal::Dates { violations, .. }) => {
-                if !generated.contains(&header.id)
+                let generated = generated.binary_search(&header.id).is_ok();
+                if !generated
                     && let Some(hard) = violations.iter().find(|v| v.field() == LockField::Hard)
                 {
+                    // the date of a sales document is its invoice date
+                    let field = if header.is_sale_document() {
+                        "invoice"
+                    } else {
+                        "accounting"
+                    };
                     return Err(Error::validation(format!(
                         "The {} is dated {}, on or before the hard lock date {}. Choose a later \
-                         accounting date.",
+                         {field} date.",
                         header.label(),
                         header.date,
                         hard.through()
@@ -2316,8 +2288,9 @@ async fn accounting_dates(
                     .max()
                     .ok_or_else(|| Error::invariant("a lock refusal names no lock date"))?;
                 let reset = SequenceReset::parse(&header.journal_reset)?;
+                let start = next_day(latest);
                 let date = shifted_date(
-                    next_day(latest),
+                    start,
                     days.get(&header.company)
                         .ok_or_else(|| {
                             Error::missing(format!("Company {} is unavailable.", header.company))
@@ -2327,38 +2300,9 @@ async fn accounting_dates(
                     numbered.contains(&header.journal),
                     header.is_sale_document(),
                 )?;
-                // Nobody can post a generated entry another way, so a lock that includes today
-                // moves it past today.
-                dates.push(if generated.contains(&header.id) {
-                    date.max(next_day(latest))
-                } else {
-                    date
-                });
-                moved.push(index);
-            }
-            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. }))
-                if generated.contains(&header.id) =>
-            {
-                let through = hard_locked_through(
-                    tx,
-                    header.company,
-                    header.journal_class(),
-                    taxed.contains(&header.id),
-                )
-                .await?;
-                let reset = SequenceReset::parse(&header.journal_reset)?;
-                let date = shifted_date(
-                    next_day(through),
-                    days.get(&header.company)
-                        .ok_or_else(|| {
-                            Error::missing(format!("Company {} is unavailable.", header.company))
-                        })?
-                        .date,
-                    reset,
-                    numbered.contains(&header.journal),
-                    header.is_sale_document(),
-                )?;
-                dates.push(date.max(next_day(through)));
+                // A sales document is not dated past today. Nobody can post a generated one another
+                // way, so a lock that includes today moves it past today.
+                dates.push(if generated { date.max(start) } else { date });
                 moved.push(index);
             }
             refused => {
@@ -2384,38 +2328,6 @@ async fn accounting_dates(
         verdict.into_result()?;
     }
     Ok(dates)
-}
-
-/// The last day a hard-locked period or a lock date binds an entry of `journal` in `company`.
-async fn hard_locked_through(
-    tx: &mut Transaction,
-    company: i64,
-    journal: JournalClass,
-    taxed: bool,
-) -> Result<Date> {
-    tx.query(
-        "SELECT GREATEST( \
-           (SELECT max(p.date_to) FROM account_fiscal_period p WHERE p.company_id = c.id \
-             AND p.status IN ('hard_locking', 'hard_locked')), \
-           (SELECT max(GREATEST(a.fiscalyear_lock_date, a.hard_lock_date, \
-              CASE WHEN $2 THEN a.sale_lock_date END, \
-              CASE WHEN $3 THEN a.purchase_lock_date END, \
-              CASE WHEN $4 THEN a.tax_lock_date END)) FROM res_company a \
-             WHERE starts_with(c.parent_path, a.parent_path))) \
-         FROM res_company c WHERE c.id = $1",
-        &[
-            &company,
-            &(journal == JournalClass::Sale),
-            &(journal == JournalClass::Purchase),
-            &taxed,
-        ],
-    )
-    .await?
-    .first()
-    .ok_or_else(|| Error::missing("The company of a journal entry no longer exists."))?
-    .try_get::<_, Option<Date>>(0)
-    .map_err(db)?
-    .ok_or_else(|| Error::invariant("A hard-locked period has no last day."))
 }
 
 /// The first day from `date` on that takes an entry of a general journal of `company`.
@@ -2447,13 +2359,23 @@ pub(crate) async fn first_open_date(
             LockVerdict::Refused(LockRefusal::Dates { ref violations, .. }) => {
                 violations.iter().map(|v| v.through()).max()
             }
-            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. })) => {
-                Some(hard_locked_through(tx, company, JournalClass::Other, false).await?)
-            }
             LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::FiscalLock {
                 date_to,
                 ..
             })) => Some(date_to),
+            // a period that is locked without the company date, such as one being locked now
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock {
+                period_id,
+                ..
+            })) => tx
+                .query(
+                    "SELECT date_to FROM account_fiscal_period WHERE id = $1",
+                    &[&period_id],
+                )
+                .await?
+                .first()
+                .map(|row| row.try_get(0).map_err(db))
+                .transpose()?,
             LockVerdict::Refused(_) => None,
         };
         match through {

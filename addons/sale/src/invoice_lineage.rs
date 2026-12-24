@@ -521,7 +521,8 @@ impl SalesInvoiceHeader {
                 .browse(rev_line_ids)?;
             tx.invalidate_records(&items, Some(&["sale_line_id", "sale_bundle_slot"]))
                 .await?;
-            invalidate_order_count(tx, &items).await?;
+            tx.invalidate_records(this.as_records(), Some(&["sale_order_count"]))
+                .await?;
             let sol = this
                 .env()
                 .records("sale.order.line")?
@@ -544,7 +545,7 @@ impl SalesInvoiceHeader {
     }
 }
 
-/// The "Sales Orders" count of the invoices of `items` follows their sales sources.
+/// Drop the "Sales Orders" count of the invoices of `items` after their links changed.
 async fn invalidate_order_count(tx: &mut Transaction, items: &Records) -> Result<()> {
     let invoices = items.related(tx, "move_id").await?;
     tx.invalidate_records(&invoices, Some(&["sale_order_count"]))

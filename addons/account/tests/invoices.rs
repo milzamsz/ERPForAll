@@ -984,6 +984,69 @@ async fn action_post_runs_the_invoice_checks() {
     h.cleanup().await.unwrap();
 }
 
+/// A bill of a hard-locked month is booked on a later accounting date and keeps its bill date; a
+/// customer invoice takes a later invoice date.
+#[tokio::test]
+async fn a_hard_locked_bill_posts_on_a_later_accounting_date() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    posting_groups::seed(&mut tx, false).await;
+    let b = books(&mut tx, "Late bill").await;
+    let day = |text: &str| Cell::Date(Date::parse_odoo(text).unwrap());
+    let line = || vec![product_line("1", "10", "0", &[])];
+    let bill = moves(&tx, b.company)
+        .create(&mut tx, vec![invoice("in_invoice", b.customer, line())])
+        .await
+        .unwrap();
+    let sale = moves(&tx, b.company)
+        .create(&mut tx, vec![invoice("out_invoice", b.customer, line())])
+        .await
+        .unwrap();
+    tx.execute(
+        "UPDATE res_company SET hard_lock_date='2026-11-30' WHERE id=$1",
+        &[&b.company],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_all().await.unwrap();
+    for (entry, field, label, booked) in [
+        (&bill, "date", "accounting", "2026-11-16"),
+        (&sale, "invoice_date", "invoice", "2026-12-01"),
+    ] {
+        let error = tx
+            .savepoint(async |tx| entry.call::<(), ()>(tx, "action_post", ()).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Validation, "{error}");
+        assert!(
+            error.to_string().contains(&format!(
+                "is dated 2026-11-16, on or before the hard lock date 2026-11-30. Choose a later \
+                 {label} date."
+            )),
+            "{error}"
+        );
+        entry
+            .write(&mut tx, RawVals::new().set_cell(field, day("2026-12-01")))
+            .await
+            .unwrap();
+        entry
+            .call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        assert_eq!(entry.cell(&mut tx, "state").await.unwrap(), text("posted"));
+        assert_eq!(
+            entry.cell(&mut tx, "date").await.unwrap(),
+            day("2026-12-01")
+        );
+        assert_eq!(
+            entry.cell(&mut tx, "invoice_date").await.unwrap(),
+            day(booked)
+        );
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// receivable lines to the new currency, the balance converted at its rate; sections and notes
 /// keep theirs)
 #[tokio::test]
@@ -2229,6 +2292,37 @@ async fn live_onchange_computes_draft_invoice_line_and_header_totals_before_save
         eval.dict().unwrap().get("amount_total").unwrap(),
         Value::Decimal(d("150"))
     );
+
+    // 4. The accounting date of an invoice follows its invoice date; an entry keeps its own.
+    let day = |text: &str| Value::Date(Date::parse_odoo(text).unwrap());
+    for (kind, expected) in [("in_invoice", Some(day("2026-11-26"))), ("entry", None)] {
+        let changed = env
+            .records("account.move")
+            .unwrap()
+            .web_call(
+                &mut tx,
+                "onchange",
+                &obj(vec![
+                    (
+                        "values",
+                        obj(vec![
+                            ("move_type", Value::str(kind)),
+                            ("state", Value::str("draft")),
+                            ("company_id", Value::Int(b.company)),
+                            ("currency_id", Value::Int(currency)),
+                            ("invoice_date", day("2026-11-26")),
+                            ("date", day("2026-12-01")),
+                        ]),
+                    ),
+                    ("field_names", Value::list([Value::str("invoice_date")])),
+                    ("fields_spec", obj(vec![("date", obj(vec![]))])),
+                ]),
+            )
+            .await
+            .unwrap();
+        let changed = changed.dict().unwrap().get("value").unwrap();
+        assert_eq!(changed.dict().unwrap().get("date").ok(), expected, "{kind}");
+    }
 
     // SYNC_OWNED_FIELDS are still refused on real persistence writes.
     let err = tx

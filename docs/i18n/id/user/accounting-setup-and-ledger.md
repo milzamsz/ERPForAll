@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "d0d1162057a91eba4c679ea4f29aaa6c9360cca4f82f219eb6ef3cc535aeaf71"
+source_hash: "aac732889e1f752f62835ec2a9b0077552ef3c2a47d9d6749bacc2b1122cc6fc"
 models: []
 rpc: []
 spec_ids: []
@@ -63,6 +63,7 @@ Pilih pelanggan atau pemasok sebelum menambahkan produk. Saat mengusulkan pajak 
 1. Buka **Accounting → More → Configuration → Fiscal Periods** untuk memeriksa periode akuntansi terbuka pada tahun buku berjalan.
 2. Setelah tutup buku bulanan atau tahunan selesai, tutup periode terkait (atau tetapkan tanggal kunci di **Accounting → More → Configuration → Settings**) guna mencegah posting mundur yang mengubah laporan keuangan final.
 3. Hanya Administrator Akuntansi berwenang yang dapat mengubah tanggal kunci atau membuka kembali periode tertutup bila diperlukan penyesuaian audit.
+4. Saat Anda memposting entri bertanggal di bulan terkunci, ERPForAll memindahkannya ke bulan terbuka pertama. **Hard Lock Date** menolaknya sampai Anda memilih tanggal yang lebih baru. Entri yang tanggalnya ditentukan ERPForAll (jadwal, penggajian, biaya karyawan, transaksi bank, dan point of sale) tetap pindah ke bulan terbuka pertama.
 
 <a id="currency-revaluation"></a>
 ## Revaluasi Kurs Akhir Periode

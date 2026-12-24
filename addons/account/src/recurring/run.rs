@@ -2,6 +2,7 @@
 //! An accountant's period-close run for deferred revenue and prepaid expenses.
 
 use super::{db, resolve_default_today};
+use crate::fiscal::ensure::ANCESTOR_OF_C;
 use erp_sdk::{Operation, prelude::*, serde_json::json};
 
 #[model(name = "account.deferral.run", description = "Deferral Run",
@@ -107,34 +108,13 @@ async fn lock_drafts(tx: &mut Transaction, records: &Records, op: Operation) -> 
 }
 
 /// The normal posting action can move a locked journal into an open period.
-/// A close must never create that journal after the accountant's cutoff, and it reports a period
-/// that is hard locked: the accountant decides to post it later, from the schedule itself.
+/// A close must never create that journal after the accountant's cutoff.
 async fn post_period(
     tx: &mut Transaction,
     entry: &Records,
     period: i64,
     cutoff: Date,
 ) -> Result<()> {
-    let locked = tx
-        .query(
-            "SELECT p.date FROM account_recurring_period p \
-             JOIN account_recurring_entry e ON e.id = p.entry_id \
-             JOIN res_company c ON c.id = e.company_id \
-             WHERE p.id = $1 AND (EXISTS (SELECT 1 FROM account_fiscal_period f \
-                 WHERE f.company_id = c.id AND p.date BETWEEN f.date_from AND f.date_to \
-                 AND f.status IN ('hard_locking', 'hard_locked')) \
-               OR EXISTS (SELECT 1 FROM res_company a \
-                 WHERE starts_with(c.parent_path, a.parent_path) AND a.hard_lock_date >= p.date))",
-            &[&period],
-        )
-        .await?;
-    if let Some(row) = locked.first() {
-        let date: Date = row.try_get(0).map_err(db)?;
-        return Err(Error::user(format!(
-            "The period of {date} is hard locked. Post it from its schedule to date the journal \
-             in the first open month."
-        )));
-    }
     entry
         .call::<_, ()>(tx, "action_post_next_entry", ())
         .await?;
@@ -256,7 +236,12 @@ impl AccountDeferralRun {
         let rid = run.as_records().ids()[0];
         let criteria = tx
             .query(
-                "SELECT company_id::int8, cutoff_date FROM account_deferral_run WHERE id=$1",
+                &format!(
+                    "SELECT c.id::int8, r.cutoff_date, \
+                       (SELECT max(a.hard_lock_date) FROM res_company a WHERE {ANCESTOR_OF_C}) \
+                     FROM account_deferral_run r JOIN res_company c ON c.id=r.company_id \
+                     WHERE r.id=$1"
+                ),
                 &[&rid],
             )
             .await?;
@@ -265,6 +250,7 @@ impl AccountDeferralRun {
             .ok_or_else(|| Error::missing("Deferral run no longer exists."))?;
         let company: i64 = row.try_get(0).map_err(db)?;
         let cutoff: Date = row.try_get(1).map_err(db)?;
+        let hard_lock: Option<Date> = row.try_get(2).map_err(db)?;
         let visible = schedules(tx, run.env(), company, cutoff).await?;
         let locked = tx.query(
             "SELECT id::int8 FROM account_recurring_entry WHERE id = ANY($1) AND company_id = $2 \
@@ -300,6 +286,7 @@ impl AccountDeferralRun {
         for row in rows {
             let id: i64 = row.try_get(0).map_err(db)?;
             let sequence: i32 = row.try_get(2).map_err(db)?;
+            let date: Date = row.try_get(3).map_err(db)?;
             if previous != Some(id) {
                 expected = row.try_get::<_, i32>(4).map_err(db)? + 1;
                 previous = Some(id);
@@ -308,6 +295,14 @@ impl AccountDeferralRun {
             // The one-period action always posts the next period; never call it for a different one.
             let reason = if sequence != expected {
                 Some("A preceding recognition period still needs to be posted.".to_owned())
+            } else if hard_lock >= Some(date) {
+                // the schedule would date the journal in the first open month: that is the
+                // accountant's decision, not the one of a close
+                Some(
+                    "The period is hard locked. Post it from its schedule to date the journal in \
+                     the first open month."
+                        .to_owned(),
+                )
             } else {
                 let entry = entries.browse([id])?;
                 let period: i64 = row.try_get(5).map_err(db)?;
@@ -328,7 +323,6 @@ impl AccountDeferralRun {
             };
             if let Some(reason) = reason {
                 let name: String = row.try_get(1).map_err(db)?;
-                let date: Date = row.try_get(3).map_err(db)?;
                 failures.push(format!("{name} — period {sequence} ({date}): {reason}"));
             }
         }

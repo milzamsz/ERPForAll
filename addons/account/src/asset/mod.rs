@@ -1534,8 +1534,7 @@ async fn post_asset_depreciation(
     if let Some(original) = nrow.try_get::<_, Option<i64>>(4).map_err(db)? {
         // The original draft carries this installment's own ledger items and dimensions.
         let entry = asset.env().records("account.move")?.browse([original])?;
-        let _generated = crate::moves::post::GeneratedPosting::enter(tx, &entry)?;
-        return Box::pin(entry.call::<_, ()>(tx, "_post_required", ())).await;
+        return Box::pin(entry.call::<_, ()>(tx, "_post_generated", ())).await;
     }
 
     let env = crate::moves::post::strip_default_context(asset.env());

@@ -524,7 +524,6 @@ async fn ensure_admin(tx: &mut erp_orm::Transaction, company: i64) -> i64 {
         .unwrap()
 }
 
-/// One invoice line at net actual cost, a reusable linked credit, and a partial cash reimbursement.
 /// The entry takes its date from the expense. A claim approved after that day was hard locked posts
 /// on a later date, because the accountant cannot give it another one.
 async fn verify_claim_after_a_hard_lock(tx: &mut Transaction, claim: &Records, company: i64) {
@@ -551,6 +550,7 @@ async fn verify_claim_after_a_hard_lock(tx: &mut Transaction, claim: &Records, c
     );
 }
 
+/// One invoice line at net actual cost, a reusable linked credit, and a partial cash reimbursement.
 async fn billing_and_partial_reimbursement(
     tx: &mut Transaction,
     company: i64,

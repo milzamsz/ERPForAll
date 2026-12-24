@@ -154,6 +154,7 @@
               <field name="invoice_date" string="Invoice Date" readonly="state != 'draft'" invisible="move_type not in ('out_invoice', 'out_refund')"/>
               <field name="invoice_date" string="Bill Date" readonly="state != 'draft'" invisible="move_type not in ('in_invoice', 'in_refund')"/>
               <field name="invoice_date" string="Receipt Date" readonly="state != 'draft'" invisible="move_type not in ('out_receipt', 'in_receipt')"/>
+              <field name="date" string="Accounting Date" readonly="state != 'draft'" invisible="move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
               <field name="invoice_date_due" readonly="state != 'draft'"/>
               <field name="invoice_payment_term_id" readonly="state != 'draft'"/>
               <field name="issued_installments" groups="account.group_account_manager" invisible="not issued_installments" readonly="1"/>
