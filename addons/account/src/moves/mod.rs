@@ -645,6 +645,18 @@ impl AccountMove {
                     "A linked credit or reversal must keep its document type.",
                 ));
             }
+            // a journal entry is not synchronized, so the stored taxes would stay on a tax return
+            if matches!(kind, Cell::Str(kind) if kind.as_ref() == "entry")
+                && this
+                    .mapped(tx, AccountMove::OWN_TAX_RATE)
+                    .await?
+                    .contains(&true)
+            {
+                return Err(Error::user(
+                    "An invoice whose taxes have their own exchange rate cannot become a journal \
+                     entry. Cancel it and enter the journal entry on its own.",
+                ));
+            }
         }
         let skip = skip_balance_check(this.env())?;
         if vals.contains("journal_id") && !vals.contains("name") {

@@ -1548,6 +1548,46 @@ async fn a_document_of_a_locked_tax_month_stays_posted() {
     h.cleanup().await.unwrap();
 }
 
+/// A journal entry has no taxes to report, so an invoice with stored taxes does not become one.
+/// Without such a tax the document type changes as before.
+#[tokio::test]
+async fn an_invoice_with_stored_taxes_does_not_become_a_journal_entry() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let general: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_journal WHERE code = 'GEN' AND company_id = $1",
+            &[&b.company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    for (tax, refused) in [(vec![b.sale_vat], true), (vec![], false)] {
+        let lines = vec![line("Service", "1000", &tax)];
+        let sale = draft(&mut tx, &b, "out_invoice", on(7, 7), lines).await;
+        let changed = tx
+            .savepoint(async |tx| {
+                sale.write(
+                    tx,
+                    RawVals::new()
+                        .set_cell("move_type", text("entry"))
+                        .set_cell("journal_id", Cell::Id(general)),
+                )
+                .await
+            })
+            .await;
+        if refused {
+            let error = changed.unwrap_err().to_string();
+            assert!(error.contains("cannot become a journal"), "{error}");
+        } else {
+            changed.unwrap();
+        }
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// A vendor credit keeps the cost of a line that goes back whole, and takes the rate of its own day
 /// for a line that goes back in part. That is right once, but nobody can tell afterwards which line
 /// had which rate, so this credit is not credited again.
