@@ -1,8 +1,9 @@
 -- SPDX-License-Identifier: MIT OR Apache-2.0
 -- Advances posted before 1.49 lack the mark that keeps them out of the revaluation, and a rate
 -- difference of their deductions sits in entries that a credit note does not reverse. They are not
--- converted. The upgrade stops before any change, so the old release can finish or credit them. A
--- database without order advances has no such table or no such row, and a second run finds the same.
+-- converted. The upgrade stops before any change, and a credit note does not help: such a database
+-- stays on its release until both kinds of advances are supported. A database without order advances
+-- has no such table or no such row, and a second run finds the same.
 DO $$
 BEGIN
     IF to_regclass('public.account_advance_request') IS NOT NULL THEN
