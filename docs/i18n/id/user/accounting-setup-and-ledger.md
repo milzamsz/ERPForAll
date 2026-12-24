@@ -102,6 +102,7 @@ Pada faktur atau tagihan dalam valuta asing:
 * Pada tagihan pemasok, centang **Tax Invoice Received** setelah faktur pajaknya diterima, lalu isi pajaknya pada **Tax on Tax Invoice**. Posting berhenti jika nilainya berbeda. Perbaiki tanggal pajaknya, atau klik **Confirm Tax Difference**. Konfirmasi hanya berlaku untuk selisih itu.
 * Nota kredit mengembalikan pajak dengan kurs dokumen asalnya, dan dilaporkan pada masa pajak menurut tanggal pajaknya sendiri.
 * Tanggal pajak di periode yang sudah dikunci untuk pajak akan ditolak.
+* Faktur yang sudah terbit dari sistem lain mempertahankan item pajaknya sendiri. Biarkan pajaknya memakai kurs dokumen selama impor.
 
 **Accounting → More → Accounting → Taxes by Tax Date** menampilkan pajak ini per bulan, termasuk untuk dokumen dalam rupiah. Gunakan untuk menyiapkan SPT Masa. **Tax Report** mengikuti tanggal akuntansi.
 

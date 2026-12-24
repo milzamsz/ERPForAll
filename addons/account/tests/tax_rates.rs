@@ -1588,6 +1588,309 @@ async fn an_invoice_with_stored_taxes_does_not_become_a_journal_entry() {
     h.cleanup().await.unwrap();
 }
 
+/// Credits one half of `sale` on 20 August.
+async fn credit_half(tx: &mut Transaction, b: &Books, sale: &Records) -> Records {
+    let back = credit(tx, b, sale, on(8, 20)).await;
+    let item: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND display_type = 'product'",
+            &[&back.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let half = RawVals::new().set_cell("quantity", Cell::Decimal(dec("0.5")));
+    let command = Command::update(RecId::from_real(item).unwrap(), half);
+    back.write(
+        tx,
+        RawVals::new().set_commands("invoice_line_ids", vec![command]),
+    )
+    .await
+    .unwrap();
+    post(tx, &back).await.unwrap();
+    back
+}
+
+/// The percentage of a tax changes after an invoice. Its credit notes take the new percentage in
+/// dollars, as for every tax, and the tax in rupiah follows them, equal for equal halves. What was
+/// not given back in dollars stays.
+#[tokio::test]
+async fn halves_after_a_new_percentage_are_equal() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![line("Service", "1000", &[b.sale_vat])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    tx.execute(
+        "UPDATE account_tax SET amount = 10 WHERE id = $1",
+        &[&b.sale_vat],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    for _ in 0..2 {
+        let back = credit_half(&mut tx, &b, &sale).await;
+        assert_eq!(stored(&mut tx, &back).await[0][3], dec("-815000"));
+    }
+    // 10 dollars at 16,300
+    assert_eq!(balance(&mut tx, b.vat_out).await, dec("-163000"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The percentage changes for one credit note only, also for a tax that is a part of its own price.
+/// The next one takes no more than its own tax.
+#[tokio::test]
+async fn a_percentage_that_comes_back_takes_no_rest() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    for (kind, price, percentages, amounts) in [
+        (
+            "percent",
+            "1000",
+            ["11", "10", "11"],
+            ["-815000", "-896500"],
+        ),
+        // 20% of 450 and 10% of 400
+        (
+            "division",
+            "720",
+            ["20", "10", "10"],
+            ["-652000", "-652000"],
+        ),
+    ] {
+        let mut set = Vec::new();
+        for percentage in percentages {
+            set.push(dec(percentage));
+        }
+        let change = async |tx: &mut Transaction, amount: Decimal| {
+            tx.execute(
+                "UPDATE account_tax SET amount = $2, amount_type = $3 WHERE id = $1",
+                &[&b.sale_vat, &amount, &kind],
+            )
+            .await
+            .unwrap();
+            tx.invalidate_model("account.tax", None).await.unwrap();
+        };
+        change(&mut tx, set[0]).await;
+        let lines = vec![line("Service", price, &[b.sale_vat])];
+        let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+        post(&mut tx, &sale).await.unwrap();
+        for (percentage, amount) in set[1..].iter().zip(amounts) {
+            change(&mut tx, *percentage).await;
+            let back = credit_half(&mut tx, &b, &sale).await;
+            assert_eq!(stored(&mut tx, &back).await[0][3], dec(amount), "{kind}");
+        }
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Two services that cancel each other leave no price and no base. One of them can still go back
+/// alone, with its own base.
+#[tokio::test]
+async fn one_of_two_opposite_lines_goes_back_with_its_base() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    // the second time a cent is left, whose base says nothing about the percentage
+    for two in ["-1200", "-1199.99"] {
+        tx.execute(
+            "UPDATE account_tax SET statutory_rate = 12 WHERE id = $1",
+            &[&b.sale_vat],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+        let lines = vec![
+            line("One", "1200", &[b.sale_vat]),
+            line("Two", two, &[b.sale_vat]),
+            line("Other", "3000", &[]),
+        ];
+        let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+        post(&mut tx, &sale).await.unwrap();
+        // the law names another rate by now
+        tx.execute(
+            "UPDATE account_tax SET statutory_rate = 11 WHERE id = $1",
+            &[&b.sale_vat],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+        let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+        let others: Vec<i64> = tx
+            .query(
+                "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND name <> 'One' AND display_type = 'product'",
+                &[&back.ids()[0]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let commands = others
+            .into_iter()
+            .map(|id| Command::delete(RecId::from_real(id).unwrap()))
+            .collect::<Vec<_>>();
+        back.write(
+            &mut tx,
+            RawVals::new().set_commands("invoice_line_ids", commands),
+        )
+        .await
+        .unwrap();
+        post(&mut tx, &back).await.unwrap();
+        assert_eq!(
+            stored(&mut tx, &back).await,
+            [["16300", "-19560000", "-17930000", "-2151600"].map(dec)]
+        );
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Taxes that round to nothing in dollars hide a new percentage there. The company amount follows it
+/// all the same.
+#[tokio::test]
+async fn a_new_percentage_is_not_taken_for_rounding() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = (0..20)
+        .map(|_| line("Click", "0.04", &[b.sale_vat]))
+        .collect();
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    // 20 times 11% of 652 rupiah
+    assert_eq!(stored(&mut tx, &sale).await[0][3], dec("1434.4"));
+    tx.execute(
+        "UPDATE account_tax SET amount = 0 WHERE id = $1",
+        &[&b.sale_vat],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+    post(&mut tx, &back).await.unwrap();
+    assert_eq!(stored(&mut tx, &back).await[0][3], Decimal::ZERO);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A tax of 110.01 goes back in halves of 55.00. In the company currency the document and the books
+/// have one amount, so the cent stays, as it does for every other tax.
+#[tokio::test]
+async fn halves_of_a_home_invoice_can_be_credited() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let lines = vec![line("Service", "1000.06", &[b.sale_vat])];
+    let sale = draft_in(&mut tx, &b, "out_invoice", b.home, on(8, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    for _ in 0..2 {
+        credit_half(&mut tx, &b, &sale).await;
+    }
+    assert_eq!(balance(&mut tx, b.vat_out).await, dec("-0.01"));
+    assert_eq!(returns(&mut tx).await, [(8, dec("0.01"))]);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The law changes the rate on the tax invoice between an invoice and its credit notes: the base
+/// goes back as it was reported, in dollars and in the company currency.
+#[tokio::test]
+async fn a_credit_note_gives_back_the_reported_base() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let mut sales = Vec::new();
+    for currency in [b.foreign, b.home] {
+        let lines = vec![line("Service", "1000.06", &[b.sale_vat])];
+        let sale = draft_in(&mut tx, &b, "out_invoice", currency, on(7, 3), lines).await;
+        post(&mut tx, &sale).await.unwrap();
+        sales.push(sale);
+    }
+    tx.execute(
+        "UPDATE account_tax SET statutory_rate = 11 WHERE id = $1",
+        &[&b.sale_vat],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    for sale in &sales {
+        for _ in 0..2 {
+            credit_half(&mut tx, &b, sale).await;
+        }
+        let left: Decimal = tx
+            .query(
+                "SELECT SUM(tax_base) FROM account_move_tax_amount \
+                 WHERE move_id = $1 OR origin_move_id = $1",
+                &[&sale.ids()[0]],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_eq!(left, Decimal::ZERO);
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The original items of an issued document leave no room for a calculated exchange difference.
+#[tokio::test]
+async fn issued_taxes_are_not_adopted_with_a_rate_of_their_own() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    // the draft is older than the setting
+    let setting = async |tx: &mut Transaction, value: &str| {
+        tx.execute(
+            "UPDATE account_tax SET exchange_rate = $2 WHERE id = $1",
+            &[&b.sale_vat, &value],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+    };
+    setting(&mut tx, "document").await;
+    let lines = vec![line("Service", "1000", &[b.sale_vat])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    tx.execute(
+        "INSERT INTO ir_model_data (module, name, model, res_id) \
+         VALUES ('archive', 'sale', 'account.move', $1)",
+        &[&sale.ids()[0]],
+    )
+    .await
+    .unwrap();
+    setting(&mut tx, "tax").await;
+    let before = items(&mut tx, &sale).await;
+    let item = Value::Map(std::sync::Arc::new(erp_sdk::ValueMap::from([
+        ("line_ref".into(), Value::str("archive.vat")),
+        ("tax_id".into(), Value::Int(b.sale_vat)),
+        ("repartition_id".into(), Value::Int(1)),
+        ("account_id".into(), Value::Int(b.vat_out)),
+        ("currency_id".into(), Value::Int(b.foreign)),
+        ("balance".into(), Value::str("-1815000")),
+        ("amount_currency".into(), Value::str("-110")),
+    ])));
+    let refused = sale
+        .call::<_, ()>(
+            &mut tx,
+            "action_adopt_issued_tax_items",
+            ("archive.sale".to_owned(), vec![item]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("its own exchange rate"), "{refused}");
+    assert_eq!(items(&mut tx, &sale).await, before);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// A vendor credit keeps the cost of a line that goes back whole, and takes the rate of its own day
 /// for a line that goes back in part. That is right once, but nobody can tell afterwards which line
 /// had which rate, so this credit is not credited again.

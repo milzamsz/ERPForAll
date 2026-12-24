@@ -2,7 +2,7 @@
 //! The tax items of one invoice whose taxes have an exchange rate of their own.
 use super::{Allocation, Invoice, InvoiceTaxKey, Line, Repartition, distribute, total};
 use crate::invoice::tax_rate::{self, Document, Given, OwnTaxes, Part, Rates};
-use crate::tax::compute::{AmountType, BaseLine, LineTaxes, TaxDef, TaxKind};
+use crate::tax::compute::{AmountType, BaseLine, LineTaxes, TaxKind};
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +21,6 @@ pub(super) struct Booked {
 
 /// The tax definitions of a batch, as the sync loaded them.
 pub(super) struct Setup<'a> {
-    pub taxes: &'a BTreeMap<i64, (TaxDef, Arc<str>)>,
     pub repartitions: &'a [Repartition],
     pub analytic: &'a BTreeSet<i64>,
 }
@@ -119,16 +118,32 @@ impl<'a> OwnRates<'a> {
                 .find(|(known, _)| *known == rate.tax)
                 .and_then(|(_, taxes)| taxes.taxes.iter().find(|t| t.tax_id == tax.tax_id))
                 .ok_or_else(|| Error::invariant("a converted tax was left out"))?;
+            // one currency, one amount: that of the document
+            let (price, amount) = if self.document.currency == self.document.company_currency {
+                (tax.base, tax.amount)
+            } else {
+                (own.base, own.amount)
+            };
+            let kind = priced
+                .taxes
+                .iter()
+                .find(|def| def.id == tax.tax_id)
+                .map(|def| (&def.kind, def.amount));
             self.parts.push(Part {
                 tax: tax.tax_id,
-                fixed: priced.taxes.iter().any(|def| {
-                    def.id == tax.tax_id && matches!(def.kind, TaxKind::Simple(AmountType::Fixed))
-                }),
+                fixed: matches!(kind, Some((TaxKind::Simple(AmountType::Fixed), _))),
+                percentage: match kind {
+                    Some((TaxKind::Simple(AmountType::Percent | AmountType::Division), amount)) => {
+                        amount
+                    }
+                    _ => Decimal::ZERO,
+                },
+                reducible: matches!(kind, Some((TaxKind::Simple(AmountType::Percent), _))),
                 rate,
                 document_base: tax.base,
                 document_tax: tax.amount,
-                price: own.base,
-                amount: own.amount,
+                price,
+                amount,
                 place: place.clone(),
             });
         }
@@ -230,12 +245,8 @@ impl<'a> OwnRates<'a> {
             &self.rates,
             (&parts, &at_books),
             self.own,
-            |tax| {
-                setup.taxes.get(&tax).and_then(|(def, _)| {
-                    matches!(def.kind, TaxKind::Simple(AmountType::Percent)).then_some(def.amount)
-                })
-            },
             self.company,
+            given,
         )?;
         tax_rate::store(tx, env, self.document, &amounts).await?;
         mark(tx, env, invoice, true, self.problem).await?;
