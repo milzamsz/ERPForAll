@@ -3,7 +3,7 @@ summary = "Journals, ledgers, taxes, invoices and payments"
 category = "Accounting"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.53.0"
+version = "1.54.0"
 required_migrations = [
     "migrations/1.45/post-backfill_fiscal_tax_lines.sql",
     "migrations/1.17/post-procurement-ledger.sql",
@@ -50,6 +50,7 @@ data = [
     "views/account_bank_statement_views.xml",
     "views/account_exchange_difference_views.xml",
     "views/account_tax_amount_views.xml",
+    "views/account_advance_views.xml",
     "views/account_currency_revaluation_views.xml",
     "views/account_followup_views.xml",
     "views/account_analytic_views.xml",

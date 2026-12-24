@@ -967,3 +967,89 @@ fn a_mixed_credit_note_shares_the_difference() {
         db.cleanup().await.unwrap();
     });
 }
+
+/// Two vendor advances of 30 dollars, at 16,000 and at 16,500. A bill deducts the oldest first, one
+/// line per advance, unless the accountant names the other one. The cost takes their rates.
+#[test]
+fn a_vendor_bill_uses_the_oldest_advance_or_the_chosen_one() {
+    run(async {
+        let (db, orm) = installed().await;
+        for (deduct, chosen, left, cost) in [
+            ("45", false, "247500", "1635000"),
+            ("30", true, "480000", "1650000"),
+        ] {
+            let mut tx = begin(&orm).await;
+            let i = import(&mut tx, "fifo", |world| vec![(world.service, "1", "100")]).await;
+            let company = i.world.company;
+            let su = tx.env().with_company(company).unwrap();
+            let request = async |tx: &mut Transaction, vals: RawVals| -> Records {
+                let vals = vals.set_cell("order_id", Cell::Id(i.order.ids()[0]));
+                let wizard = create(tx, &su, "purchase.deposit", vals).await;
+                document(tx, &wizard, "action_create_bill", "account.move").await
+            };
+            let second = RawVals::new()
+                .set_cell("method", text("percentage"))
+                .set_cell("amount", Cell::Decimal(dec("30")));
+            let second = request(&mut tx, second).await;
+            let paid = Cell::Date(ago(&i.world, 8));
+            second
+                .write(
+                    &mut tx,
+                    RawVals::new()
+                        .set_cell("invoice_date", paid.clone())
+                        .set_cell("date", paid),
+                )
+                .await
+                .unwrap();
+            second
+                .call::<(), ()>(&mut tx, "action_post", ())
+                .await
+                .unwrap();
+            assert_eq!(balance(&mut tx, company, i.prepaid).await, dec("975000"));
+            let bill = RawVals::new()
+                .set_cell("method", text("regular"))
+                .set_cell("override_deduction", Cell::Bool(true))
+                .set_cell("deduction", Cell::Decimal(dec(deduct)));
+            let bill = request(&mut tx, bill).await;
+            let items: Vec<i64> = tx
+                .query(
+                    "SELECT id FROM account_move_line \
+                     WHERE move_id=$1 AND advance_move_id IS NOT NULL ORDER BY id",
+                    &[&bill.ids()[0]],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(items.len(), if chosen { 1 } else { 2 });
+            let line = rec(&su, "account.move.line", items[0]);
+            let name = |id: i64| RawVals::new().set_cell("advance_move_id", Cell::Id(id));
+            let refused = tx
+                .savepoint(async |tx| line.write(tx, name(bill.ids()[0])).await)
+                .await
+                .unwrap_err();
+            assert!(refused.message().contains("same taxes"), "{refused}");
+            if chosen {
+                line.write(&mut tx, name(second.ids()[0])).await.unwrap();
+            }
+            bill.write(
+                &mut tx,
+                RawVals::new().set_cell("invoice_date", Cell::Date(i.world.today)),
+            )
+            .await
+            .unwrap();
+            bill.call::<(), ()>(&mut tx, "action_post", ())
+                .await
+                .unwrap();
+            assert_eq!(balance(&mut tx, company, i.prepaid).await, dec(left));
+            assert_eq!(
+                balance(&mut tx, company, i.world.books.expense).await,
+                dec(cost)
+            );
+            tx.rollback().await.unwrap();
+        }
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}

@@ -309,6 +309,15 @@ impl SalesInvoiceItem {
                 "A package invoice item keeps the original sales component.",
             ));
         }
+        if matches!(vals.get("advance_move_id"), Some(Cell::Id(_))) {
+            return tx
+                .savepoint(async |tx| {
+                    sup.call(tx, this.as_records(), (vals,)).await?;
+                    tx.flush().await?;
+                    crate::downpayment::follow_advance(tx, this.as_records()).await
+                })
+                .await;
+        }
         // Check the persisted component allocation after accounting's write, inside
         // the same savepoint. A deferred price recomputation must not leave an
         // incompatible draft behind, even when posting has not happened yet.
@@ -601,7 +610,7 @@ impl SaleOrder {
     }
 }
 
-async fn assign_sources(
+pub(super) async fn assign_sources(
     tx: &mut Transaction,
     items: &Records,
     desired: Vec<(Option<RecId>, Option<BigInt>)>,

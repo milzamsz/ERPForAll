@@ -196,6 +196,15 @@ impl DirectBillItem {
         sup: Super,
     ) -> Result<()> {
         let items = this.as_records();
+        if matches!(vals.get("advance_move_id"), Some(Cell::Id(_))) {
+            return tx
+                .savepoint(async |tx| {
+                    sup.call(tx, items, (vals,)).await?;
+                    tx.flush().await?;
+                    crate::deposit::POLICY.check_chosen(tx, &items.ids()).await
+                })
+                .await;
+        }
         let identity = ["move_id", "product_id", "product_uom_id", "display_type"];
         let commercial = ["quantity", "price_unit", "discount", "tax_ids"];
         if !identity.iter().any(|f| vals.contains(f)) &&

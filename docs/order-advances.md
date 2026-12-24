@@ -40,8 +40,9 @@ the advance available. The optional payment status addon counts posted bills and
 including a deposit only once even when it has several items.
 
 Regular documents automatically allocate the open balance against the gross value of goods
-still to bill. **Change proportional deduction** accepts a gross override, including zero,
-up to the smaller of the new document and the open advance. On a purchase order select
+still to bill, for each tax combination on its own: an advance covers only goods with its own
+taxes, up to their value. **Change proportional deduction** accepts a gross override, including
+zero, up to the smaller of those goods and the open advance. On a purchase order select
 **Bill goods with deduction** in **Register Deposit** to override the default. Post the advance
 before posting a document that consumes it. A fully covered goods bill may have zero due.
 Cancel an edited advance and recreate it from its order. Cancelled advances release
@@ -54,9 +55,23 @@ For a foreign order the deduction uses the order currency. An advance is not a b
 money, so it keeps the rate of its own date (IFRIC 22). The final document releases it at the
 value it was booked at, and the goods or services it covers take the same value, by untaxed
 amount. Example: an order of 100 with an advance of 30 at 16,000 and a final bill at 16,500
-costs 30 x 16,000 + 70 x 16,500 = 1,635,000, without an exchange result. Several advances
-release their average, and the last deduction takes the rest. A credit note on the final
-document gives the advance back at the value it released.
+costs 30 x 16,000 + 70 x 16,500 = 1,635,000, without an exchange result. A credit note on the
+final document gives the advance back at the value it released.
+
+Each advance keeps its own rate. A deduction uses the advance with the oldest accounting date
+first, then the next one, with one line per advance. Example: advances of 30 at 16,000 and 30 at
+17,000. A deduction of 45 releases 480,000 + 255,000 = 735,000. When a contract ties an advance to
+certain goods, open the deduction line of the draft and choose it under **Advance Used**. It must be
+an advance of the same order with the same taxes. A partial credit note credits the same share of
+every deduction with the same taxes. A refund takes the advance it credits.
+
+An order with a deduction posted before this rule keeps its advances as one balance at their
+average, until they are used up.
+
+The accounting date of the advance document gives the rate, so it should be the day of the
+payment. **Accounting → More → Accounting → Advances Paid on Another Day** lists the foreign
+advances where the two differ. The amounts are not changed: an accountant decides whether the
+document was due before it was paid.
 
 A receipt keeps the rate of its order. The review of the price difference brings the value of
 the bill to the stock, as for every other bill. A refunded advance covers nothing: its

@@ -51,6 +51,8 @@
         <field name="tax_ids" widget="many2many_tags"/>
         <field name="service_start_date" feature_company_field="deferral_from_lines"/>
         <field name="service_end_date" feature_company_field="deferral_from_lines"/>
+        <field name="advance_move_id" invisible="not advance_move_id" optional="hide" domain="[('state', '=', 'posted'), ('partner_id', '=', partner_id), ('line_ids.order_advance', '=', True)]"/>
+        <field name="partner_id" invisible="1"/>
         <field name="currency_id" invisible="1"/>
         <field name="price_subtotal"/>
       </list>
@@ -89,6 +91,8 @@
               <field name="tax_ids" widget="many2many_tags" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="service_start_date" feature_company_field="deferral_from_lines" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="service_end_date" feature_company_field="deferral_from_lines" readonly="parent_state in ('posted', 'cancel')"/>
+              <field name="partner_id" invisible="1" readonly="1"/>
+              <field name="advance_move_id" invisible="not advance_move_id" readonly="parent_state in ('posted', 'cancel')" domain="[('state', '=', 'posted'), ('partner_id', '=', partner_id), ('line_ids.order_advance', '=', True)]"/>
               <field name="currency_id" invisible="1" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="price_subtotal" readonly="1"/>
             </group>
@@ -162,6 +166,7 @@
               <field name="tax_invoice_received" readonly="state != 'draft'" invisible="not own_tax_rate or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
               <field name="tax_invoice_amount" readonly="state != 'draft'" invisible="not own_tax_rate or not tax_invoice_received"/>
               <field name="tax_confirmed_difference" readonly="1" invisible="not own_tax_rate or not tax_confirmed_difference"/>
+              <field name="advance_paid_date" invisible="not advance_paid_date"/>
               <field name="invoice_date_due" readonly="state != 'draft'"/>
               <field name="invoice_payment_term_id" readonly="state != 'draft'"/>
               <field name="issued_installments" groups="account.group_account_manager" invisible="not issued_installments" readonly="1"/>
