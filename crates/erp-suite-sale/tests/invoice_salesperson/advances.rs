@@ -140,7 +140,7 @@ fn foreign_vendor_advance_clears_at_its_original_value_when_the_rate_changes() {
         let today = erp_addon_base::company_calendar::business_date(&mut tx, f.company)
             .await
             .unwrap();
-        // Ledger conversion uses the last spot rate strictly before each entry date.
+        // Ledger conversion uses the last spot rate on or before each entry date.
         let yesterday = erp_fields::Date::from_days(today.days() - 1);
         let tomorrow = erp_fields::Date::from_days(today.days() + 1);
         env.records("res.currency")
@@ -153,7 +153,7 @@ fn foreign_vendor_advance_clears_at_its_original_value_when_the_rate_changes() {
         for (currency, day, rate) in [
             (home, yesterday, 1),
             (foreign, yesterday, 2),
-            (foreign, today, 3),
+            (foreign, tomorrow, 3),
         ] {
             create(
                 &mut tx,
