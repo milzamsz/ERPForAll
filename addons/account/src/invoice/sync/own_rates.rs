@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The tax items of one invoice whose taxes have an exchange rate of their own.
 use super::{Allocation, Invoice, InvoiceTaxKey, Line, Repartition, distribute, total};
-use crate::invoice::tax_rate::{self, Document, Given, Part, Rates};
+use crate::invoice::tax_rate::{self, Document, Given, OwnTaxes, Part, Rates};
 use crate::tax::compute::{AmountType, BaseLine, LineTaxes, TaxDef, TaxKind};
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
@@ -29,12 +29,12 @@ pub(super) struct Setup<'a> {
 pub(super) struct OwnRates<'a> {
     document: Document,
     rates: Rates,
-    own: &'a BTreeMap<i64, Option<Decimal>>,
+    own: &'a OwnTaxes,
     company: &'a Increment,
     foreign: &'a Increment,
     parts: Vec<Part<Place>>,
-    /// The tax and amount of lines that give back a tax at the rate of the books, although it has
-    /// a rate of its own by now.
+    /// The taxes at the rate of the books, with their amount in the document currency: one of them
+    /// can share a tax item with the same tax at a rate of its own.
     at_books: Vec<(i64, Decimal, Place)>,
     /// Why there is no rate.
     problem: Option<String>,
@@ -47,10 +47,7 @@ impl<'a> OwnRates<'a> {
         env: &Env,
         invoice: &Invoice,
         lines: &[&Line],
-        (own, increments): (
-            &'a BTreeMap<i64, Option<Decimal>>,
-            &'a BTreeMap<i64, Increment>,
-        ),
+        (own, increments): (&'a OwnTaxes, &'a BTreeMap<i64, Increment>),
         refund: bool,
         given: &Given,
     ) -> Result<Option<Self>> {
@@ -58,7 +55,7 @@ impl<'a> OwnRates<'a> {
             .iter()
             .filter(|l| l.kind.as_ref() == "product")
             .map(|l| {
-                let taxes = l.taxes.iter().copied().filter(|t| own.contains_key(t));
+                let taxes = l.taxes.iter().copied().filter(|t| own.has(l.id, *t));
                 (l.id, taxes.collect::<Vec<_>>())
             })
             .filter(|(_, taxes)| !taxes.is_empty())
@@ -96,10 +93,11 @@ impl<'a> OwnRates<'a> {
     ) -> Result<()> {
         let mut computed: Vec<(Decimal, LineTaxes)> = Vec::new();
         for tax in &result.taxes {
-            if !self.own.contains_key(&tax.tax_id) {
-                continue;
-            }
-            let rate = match self.rates.of(line, tax.tax_id, kept) {
+            let rate = self
+                .own
+                .has(line, tax.tax_id)
+                .then(|| self.rates.of(line, tax.tax_id, kept));
+            let rate = match rate.flatten() {
                 None => {
                     self.at_books.push((tax.tax_id, tax.amount, place.clone()));
                     continue;
@@ -221,6 +219,7 @@ impl<'a> OwnRates<'a> {
                 }
             }
         }
+        let at_books = self.at_books.iter().map(|(tax, _, _)| *tax).collect();
         let parts = if self.problem.is_none() {
             self.parts
         } else {
@@ -229,7 +228,7 @@ impl<'a> OwnRates<'a> {
         };
         let amounts = tax_rate::amounts(
             &self.rates,
-            &parts,
+            (&parts, &at_books),
             self.own,
             |tax| {
                 setup.taxes.get(&tax).and_then(|(def, _)| {

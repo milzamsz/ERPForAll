@@ -717,7 +717,12 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
         .flat_map(|l| l.taxes.iter().copied())
         .collect();
     let (taxes, repartitions, analytic_taxes) = load_taxes(tx, env, &tax_ids).await?;
-    let own_taxes = super::tax_rate::own_rate_taxes(tx, env, &tax_ids).await?;
+    let taxed: Vec<i64> = lines
+        .iter()
+        .filter(|l| l.kind.as_ref() == "product" && !l.taxes.is_empty())
+        .map(|l| l.id)
+        .collect();
+    let own_taxes = super::tax_rate::own_rate_taxes(tx, env, &tax_ids, &taxed).await?;
     // The issued tax checks share the already loaded tax definitions across the batch.
     let issued_repartitions: BTreeMap<_, _> =
         if invoices.iter().any(|invoice| invoice.issued_tax.is_some()) {

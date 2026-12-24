@@ -1447,6 +1447,47 @@ async fn retax(tx: &mut Transaction, draft: &Records, tax: i64) {
         .unwrap();
 }
 
+/// The setting of a tax changes after an invoice: its credit note still gives back what was booked.
+#[tokio::test]
+async fn a_credit_note_keeps_the_tax_rate_after_the_setting_changes() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let parts = [("100", b.vat_out)];
+    let own = tax(&mut tx, b.company, ("A", "sale", "10"), true, &parts).await;
+    let lines = vec![line("One", "100", &[own])];
+    let sale = draft(&mut tx, &b, "out_invoice", on(7, 3), lines).await;
+    post(&mut tx, &sale).await.unwrap();
+    tx.execute(
+        "UPDATE account_tax SET exchange_rate = 'document' WHERE id = $1",
+        &[&own],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let back = credit(&mut tx, &b, &sale, on(8, 3)).await;
+    post(&mut tx, &back).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &back).await,
+        listed([
+            ("payment_term", "-110", "-1870000"),
+            ("product", "100", "1700000"),
+            ("tax", "10", "163000"),
+            ("tax_exchange", "0", "7000"),
+        ])
+    );
+    assert_eq!(
+        stored(&mut tx, &back).await,
+        [["16300", "-1630000", "-1630000", "-163000"].map(dec)]
+    );
+    // a new invoice follows the setting
+    let lines = vec![line("One", "100", &[own])];
+    let next = draft(&mut tx, &b, "out_invoice", on(8, 3), lines).await;
+    assert!(stored(&mut tx, &next).await.is_empty());
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// One tax item can hold a tax that goes back at the rate of the books and one at a tax rate. A
 /// credit note with one tax at two tax rates is not credited again.
 #[tokio::test]
@@ -1492,6 +1533,9 @@ async fn two_rates_of_one_tax_in_a_credit_note() {
             ("tax_exchange", "0", "1000"),
         ])
     );
+    let again = credit(&mut tx, &b, &back, on(8, 4)).await;
+    let refused = post(&mut tx, &again).await.unwrap_err().to_string();
+    assert!(refused.contains("two tax rates"), "{refused}");
 
     let sale = draft(
         &mut tx,

@@ -138,6 +138,10 @@ pub struct AccountMoveTaxAmount {
         string = "Tax Amount"
     )]
     pub tax_amount: Decimal,
+    /// The document also gives back a part of this tax at the rate of the books. Which line had
+    /// which rate is not stored, so it cannot be credited.
+    #[field(boolean, default = false, string = "Partly at the Rate of the Books")]
+    pub mixed: bool,
 }
 
 fn kept_by_sync() -> Error {
@@ -215,30 +219,66 @@ fn unit_rate(snapshot: &FxSnapshot) -> Result<Decimal> {
         .quantize(&increment, CURRENCY_ROUNDING_MODE)?)
 }
 
-/// The taxes of `tax_ids` that have a rate of their own, with the rate the tax invoice names when
-/// the law reduces the base.
+/// The taxes of a batch that have a rate of their own.
+#[derive(Default)]
+pub(super) struct OwnTaxes {
+    /// By their setting.
+    set: BTreeSet<i64>,
+    /// By the document a line credits, whatever the setting says by now: `(line, tax)`.
+    credited: BTreeSet<(i64, i64)>,
+    /// The rate the tax invoice names when the law reduces the base.
+    statutory: BTreeMap<i64, Decimal>,
+}
+
+impl OwnTaxes {
+    /// Whether `tax` on `line` has a rate of its own.
+    pub(super) fn has(&self, line: i64, tax: i64) -> bool {
+        self.set.contains(&tax) || self.credited.contains(&(line, tax))
+    }
+}
+
+/// The taxes among `tax_ids` on the product `lines` that have a rate of their own.
 pub(super) async fn own_rate_taxes(
     tx: &mut Transaction,
     env: &Env,
     tax_ids: &BTreeSet<i64>,
-) -> Result<BTreeMap<i64, Option<Decimal>>> {
+    lines: &[i64],
+) -> Result<OwnTaxes> {
+    let mut own = OwnTaxes::default();
     if tax_ids.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(own);
     }
     let taxes = env
         .records("account.tax")?
         .browse(tax_ids.iter().copied())?;
     let sources = taxes.cells(tx, "exchange_rate").await?;
     let statutory = taxes.cells(tx, "statutory_rate").await?;
-    let mut own = BTreeMap::new();
     for ((id, source), statutory) in taxes.ids().into_iter().zip(sources).zip(statutory) {
         if matches!(source, Cell::Str(source) if source.as_ref() == "tax") {
-            let statutory = match statutory {
-                Cell::Decimal(rate) if rate > Decimal::ZERO => Some(rate),
-                _ => None,
-            };
-            own.insert(id, statutory);
+            own.set.insert(id);
         }
+        if let Cell::Decimal(rate) = statutory
+            && rate > Decimal::ZERO
+        {
+            own.statutory.insert(id, rate);
+        }
+    }
+    tx.flush().await?;
+    for row in &tx
+        .query(
+            "SELECT DISTINCT l.id::int8, r.tax_id::int8 FROM account_move_line l \
+             JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
+             JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
+             JOIN account_move_tax_amount r ON r.move_id = o.move_id \
+             JOIN account_move_line_account_tax_rel t \
+                 ON t.account_move_line_id = o.id AND t.account_tax_id = r.tax_id \
+             WHERE l.id = ANY($1::int8[])",
+            &[&lines],
+        )
+        .await?
+    {
+        own.credited
+            .insert((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?));
     }
     Ok(own)
 }
@@ -319,7 +359,7 @@ impl Rates {
                         r.tax_amount + COALESCE(c.tax_amount, 0), \
                         ARRAY(SELECT t.account_tax_id::int8 \
                               FROM account_move_line_account_tax_rel t \
-                              WHERE t.account_move_line_id = o.id), r.id::int8 \
+                              WHERE t.account_move_line_id = o.id), r.id::int8, r.mixed \
                  FROM account_move_line l \
                  JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
@@ -346,19 +386,20 @@ impl Rates {
                 let left = |index: usize, batch: Decimal| -> Result<Decimal> {
                     plus(row.try_get(index).map_err(db)?, batch)
                 };
+                let id: i64 = row.try_get(11).map_err(db)?;
                 let found = Credited {
-                    id: row.try_get(11).map_err(db)?,
-                        rate: row.try_get(3).map_err(db)?,
-                        document_rate: row.try_get(4).map_err(db)?,
-                        tax_date: row.try_get(5).map_err(db)?,
-                        document_base: left(7, batch[0])?,
-                        document_tax: left(6, batch[1])?,
-                        converted_price: left(8, batch[2])?,
-                        tax_amount: left(9, batch[3])?,
-                    };
-                if credited
-                    .insert((origin, tax), found)
-                    .is_some_and(|known: Credited| known.id != found.id)
+                    id,
+                    rate: row.try_get(3).map_err(db)?,
+                    document_rate: row.try_get(4).map_err(db)?,
+                    tax_date: row.try_get(5).map_err(db)?,
+                    document_base: left(7, batch[0])?,
+                    document_tax: left(6, batch[1])?,
+                    converted_price: left(8, batch[2])?,
+                    tax_amount: left(9, batch[3])?,
+                };
+                let known = credited.insert((origin, tax), found);
+                if row.try_get::<_, Option<bool>>(12).map_err(db)? == Some(true)
+                    || known.is_some_and(|known: Credited| known.id != id)
                 {
                     ambiguous.insert((origin, tax));
                 }
@@ -421,7 +462,8 @@ impl Rates {
     ) -> Option<std::result::Result<Rate, String>> {
         if let Some((origin, _)) = self.origins.get(&line).filter(|_| self.credits(line, tax)) {
             let credited = self.credited.get(&(*origin, tax))?;
-            if self.ambiguous.contains(&(*origin, tax)) {
+            // in the company currency every rate is one
+            if self.books.is_some() && self.ambiguous.contains(&(*origin, tax)) {
                 return Some(Err(
                     "The document this one credits has a tax at two tax rates, so the rate of each \
                      line is not known. Enter a new document instead of a credit note."
@@ -595,6 +637,7 @@ struct Stored {
     converted_price: Decimal,
     tax_base: Decimal,
     tax_amount: Decimal,
+    mixed: bool,
 }
 
 /// Gives the last credit note of a tax what is left of it, so that nothing remains of the
@@ -608,6 +651,9 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given)
         Decimal::ONE
     };
     for ((origin, tax), left) in &rates.credited {
+        if rates.ambiguous.contains(&(*origin, *tax)) {
+            continue;
+        }
         let own: Vec<usize> = parts
             .iter()
             .enumerate()
@@ -657,12 +703,12 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given)
 #[derive(Default)]
 pub(super) struct Amounts(BTreeMap<(i64, Option<i64>), Stored>);
 
-/// Adds up `parts` per tax. `statutory` holds the rate on the tax invoice of a tax with a reduced
-/// base, and `defs` the rate it is calculated with.
+/// Adds up `parts` per tax. `at_books` holds the taxes the document also has at the rate of the
+/// books, and `defs` the rate a tax is calculated with.
 pub(super) fn amounts<K>(
     rates: &Rates,
-    parts: &[Part<K>],
-    statutory: &BTreeMap<i64, Option<Decimal>>,
+    (parts, at_books): (&[Part<K>], &BTreeSet<i64>),
+    own: &OwnTaxes,
     defs: impl Fn(i64) -> Option<Decimal>,
     increment: &Increment,
 ) -> Result<Amounts> {
@@ -684,6 +730,7 @@ pub(super) fn amounts<K>(
                 converted_price: Decimal::ZERO,
                 tax_base: Decimal::ZERO,
                 tax_amount: Decimal::ZERO,
+                mixed: rates.books.is_some() && at_books.contains(&part.tax),
             }),
         };
         row.document_base = plus(row.document_base, sign * part.document_base)?;
@@ -692,7 +739,7 @@ pub(super) fn amounts<K>(
         row.tax_amount = plus(row.tax_amount, sign * part.amount)?;
     }
     for ((tax, _), row) in &mut rows {
-        row.tax_base = match (statutory.get(tax).copied().flatten(), defs(*tax)) {
+        row.tax_base = match (own.statutory.get(tax).copied(), defs(*tax)) {
             (Some(statutory), Some(effective)) => round(
                 row.converted_price
                     .checked_mul(effective)
@@ -778,7 +825,7 @@ pub(super) async fn store(
         .query(
             "SELECT id::int8, tax_id::int8, origin_move_id::int8, tax_date, rate, document_rate, \
                     document_base, document_tax, converted_price, tax_base, tax_amount, \
-                    company_id = $2 AND currency_id = $3 AND company_currency_id = $4 \
+                    company_id = $2 AND currency_id = $3 AND company_currency_id = $4, mixed \
              FROM account_move_tax_amount WHERE move_id = $1",
             &[
                 &document.id,
@@ -802,6 +849,7 @@ pub(super) async fn store(
                 converted_price: row.try_get(8).map_err(db)?,
                 tax_base: row.try_get(9).map_err(db)?,
                 tax_amount: row.try_get(10).map_err(db)?,
+                mixed: row.try_get(12).map_err(db)?,
             },
         );
     }
@@ -833,6 +881,7 @@ pub(super) async fn store(
                 .set_cell("converted_price", Cell::Decimal(row.converted_price))
                 .set_cell("tax_base", Cell::Decimal(row.tax_base))
                 .set_cell("tax_amount", Cell::Decimal(row.tax_amount))
+                .set_cell("mixed", Cell::Bool(row.mixed))
         })
         .collect();
     if !rows.is_empty() {
