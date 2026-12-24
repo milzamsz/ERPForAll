@@ -124,11 +124,16 @@ fn a_published_book_cannot_be_edited() {
             .unwrap();
         let result = tx
             .savepoint(async |tx| {
-                book.write(tx, RawVals::new().set_cell("method", text("fifo")))
-                    .await
+                book.write(
+                    tx,
+                    RawVals::new()
+                        .set_cell("method", text("fifo"))
+                        .set_cell("change_reason", text("Another method")),
+                )
+                .await
             })
             .await;
-        refused(result, "Published inventory configuration is immutable");
+        refused(result, "before changing its scope or costing policy");
         tx.rollback().await.unwrap();
         drop(tx);
         w.db.cleanup().await.unwrap();
