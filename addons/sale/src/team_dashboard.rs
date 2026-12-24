@@ -250,7 +250,7 @@ async fn compute_dashboard_cards(
                     tx,
                     comp,
                     today,
-                    RateDateRule::StrictlyBefore,
+                    RateDateRule::OnOrBefore,
                     &[from, to],
                 )
                 .await?;
