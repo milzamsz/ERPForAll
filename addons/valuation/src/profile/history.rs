@@ -115,6 +115,12 @@ pub(super) async fn prepare(
             ));
         }
     }
+    // Publication asked for this account, so a later revision may replace it but not remove it.
+    if book && matches!(vals.get("variance_id"), Some(Cell::Null)) {
+        return Err(Error::validation(
+            "Choose another price variance account instead of removing it. A vendor return at another price than its stock cost needs it.",
+        ));
+    }
     let unpublish = matches!(vals.get("published"), Some(Cell::Bool(false)));
     if vals.contains("published") && !unpublish {
         return Err(Error::validation(

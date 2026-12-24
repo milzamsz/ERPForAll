@@ -43,6 +43,7 @@ fn a_billed_lot_clears_interim_once_in_both_document_orders() {
         let grni = account(&mut tx, company, "SI210", "liability_current").await;
         let cogs = account(&mut tx, company, "SI610", "expense_direct_cost").await;
         let adjustment = account(&mut tx, company, "SI620", "expense").await;
+        let variance = account(&mut tx, company, "SI630", "expense").await;
         let income = account(&mut tx, company, "SI410", "income").await;
         account(&mut tx, company, "SI121", "asset_receivable").await;
         let journal = create(
@@ -81,6 +82,7 @@ fn a_billed_lot_clears_interim_once_in_both_document_orders() {
                 .set_cell("grni_id", Cell::Id(grni))
                 .set_cell("cogs_id", Cell::Id(cogs))
                 .set_cell("adjustment_id", Cell::Id(adjustment))
+                .set_cell("variance_id", Cell::Id(variance))
                 .set_cell("delivered_interim_from", Cell::Date(start))
                 .set_cell("delivered_interim_id", Cell::Id(interim)),
         )

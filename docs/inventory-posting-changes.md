@@ -10,6 +10,8 @@ On an Inventory Loss location, **Use for inventory counts** selects the companyâ
 
 Accounting managers can save new draft rules on a published book. Existing published rules keep their own checks. Enter a reason for edits to a published configuration. Enter an effective date for account changes. The date must be no earlier than today and after the bookâ€™s latest posting. An earlier date resolves the previous accounts from the first subsequent revision. The form displays the most recently entered configuration, including a scheduled change. Preview a specific accounting date to see the effective accounts.
 
+A new book needs a price variance account under every costing method. A vendor return settles the purchase price while stock leaves at its current cost, and the difference goes there. A later revision can replace this account but not remove it. Books published before this rule keep posting.
+
 The first implementation deliberately checks open inventory, allowance and work in progress conservatively across the book or company. Reconcile these accounts before a change. Change a balance-bearing account on the company business date so a balance cannot accumulate between validation and a future switch. The immutable log shows the actor, UTC time, changed fields, effective date and reason. Unpublishing is available only while the configuration is unused. Resolve any outstanding clearing amounts and review future assignments before enabling a new posting policy.
 
 ## Invoice-date expenses
