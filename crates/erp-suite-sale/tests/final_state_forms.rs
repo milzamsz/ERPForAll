@@ -318,6 +318,11 @@ fn guarded() -> Vec<Guarded> {
             ("payment_state", ExprValue::str("not_paid")),
             ("sale_order_count", ExprValue::Int(0)),
             ("purchase_order_count", ExprValue::Int(0)),
+            // a tax with its own rate shows every field of it
+            ("own_tax_rate", ExprValue::Bool(true)),
+            ("tax_rate_note", ExprValue::str("No rate")),
+            ("tax_invoice_received", ExprValue::Bool(true)),
+            ("tax_confirmed_difference", ExprValue::Int(1)),
         ]
     };
     let mut forms = vec![
