@@ -366,6 +366,16 @@ async fn consolidated(tx: &mut Transaction, run: &Records) -> BTreeMap<String, D
     .await
 }
 
+/// The web client can open what the button returned: only it knows which views it takes.
+async fn opens_a_list(tx: &mut Transaction, run: &Records, shown: Value) {
+    let opened: Value = run
+        .call(tx, "erp_normalize_action_result", (1_u64, shown))
+        .await
+        .unwrap();
+    let opened = format!("{opened:?}");
+    assert!(opened.contains("account.consolidation.line"), "{opened}");
+}
+
 async fn sums(
     tx: &mut Transaction,
     sql: &str,
@@ -508,10 +518,11 @@ async fn capital_keeps_the_rate_of_each_entry_and_leaves_no_false_goodwill() {
     );
     execute(&mut tx, &run).await.unwrap();
     // the earlier method, repeated for a comparison that takes this adjustment into both
-    let _: Value = run
+    let shown: Value = run
         .call(&mut tx, "action_compare_historical_rates", ())
         .await
         .unwrap();
+    opens_a_list(&mut tx, &run, shown).await;
     let other: i64 = tx
         .query(
             "SELECT id::int8 FROM account_consolidation_run WHERE compared_run_id = $1",

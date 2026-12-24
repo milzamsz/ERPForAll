@@ -2562,7 +2562,7 @@ async fn compare(
     let rows = tx
         .query(
             "SELECT res_id::int8 FROM ir_model_data \
-                 WHERE module = 'account' AND name = 'view_consolidation_line_comparison'",
+                 WHERE module = 'account' AND name = 'view_consolidation_line_comparison_list'",
             &[],
         )
         .await?;
@@ -2575,7 +2575,9 @@ async fn compare(
         "name": title,
         "res_model": "account.consolidation.line",
         "target": "current",
-        "views": [[view, "pivot"], [false, "list"]],
+        "views": [[view, "list"], [false, "form"]],
+        // the client groups in the order of the names: by run first, so no total adds up both runs
+        "context": {"search_default_groupby_run": 1, "search_default_groupby_statement_item": 1},
         "domain": [
             ["run_id", "in", [id, other.ids()[0]]],
             ["consolidation_account_id.section", "in", sections],

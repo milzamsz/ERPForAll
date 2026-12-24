@@ -178,10 +178,11 @@ async fn equity_from_before_the_acquisition_is_a_part_of_the_price() {
         );
 
         // the comparison shows the figures without the date and cannot be locked
-        let _: Value = run
+        let shown: Value = run
             .call(&mut tx, "action_compare_acquisitions", ())
             .await
             .unwrap();
+        opens_a_list(&mut tx, &run, shown).await;
         let other: i64 = tx
             .query(
                 "SELECT id::int8 FROM account_consolidation_run WHERE compared_run_id = $1",

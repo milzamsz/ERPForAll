@@ -320,15 +320,38 @@
     </field>
   </record>
 
-  <record id="view_consolidation_line_comparison" model="ir.ui.view">
-    <field name="name">account.consolidation.line.comparison</field>
+  <record id="view_consolidation_line_comparison_list" model="ir.ui.view">
+    <field name="name">account.consolidation.line.comparison.list</field>
+    <field name="model">account.consolidation.line</field>
+    <field name="priority">99</field>
+    <field name="arch" type="xml">
+      <list string="Comparison of Two Runs">
+        <field name="consolidation_account_id"/>
+        <field name="run_id"/>
+        <field name="posting_level"/>
+        <field name="company_id"/>
+        <field name="label"/>
+        <field name="group_amount"/>
+        <field name="currency_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_consolidation_line_search" model="ir.ui.view">
+    <field name="name">account.consolidation.line.search</field>
     <field name="model">account.consolidation.line</field>
     <field name="arch" type="xml">
-      <pivot string="Historical Rates: Both Methods">
-        <field name="consolidation_account_id" type="row"/>
-        <field name="run_id" type="col"/>
-        <field name="group_amount" type="measure"/>
-      </pivot>
+      <search string="Consolidation Lines">
+        <field name="label"/>
+        <field name="consolidation_account_id"/>
+        <field name="company_id"/>
+        <field name="run_id"/>
+        <group>
+          <filter name="groupby_run" string="Consolidation Run" context="{'group_by': 'run_id'}"/>
+          <filter name="groupby_statement_item" string="Group FS Item" context="{'group_by': 'consolidation_account_id'}"/>
+          <filter name="groupby_level" string="Posting Level" context="{'group_by': 'posting_level'}"/>
+          <filter name="groupby_entity" string="Entity" context="{'group_by': 'company_id'}"/>
+        </group>
+      </search>
     </field>
   </record>
 
