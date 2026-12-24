@@ -27,7 +27,7 @@
 //!
 //! Not here yet: moves with origin moves (chained reservation from what the origins brought,
 //! W-I2.15) keep their state; removal strategies other than oldest first; the negative-sibling
-//! offset of the reference; packaging rounding; the scheduler's chunked assignment and the
+//! offset of the reference; packaging rounding and the
 //! waiting queue per key.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -576,7 +576,9 @@ pub(crate) async fn unreserve_moves(
         .records("stock.move.line")?
         .browse(lines)?
         .unlink(tx)
-        .await
+        .await?;
+    // Assigned moves keep their original date while the transfer can be rescheduled.
+    crate::operation_type_reservation::reschedule(records.env(), tx, moves, &[]).await
 }
 
 /// The moves of the transfers `pickings`, ascending.

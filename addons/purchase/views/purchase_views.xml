@@ -113,14 +113,20 @@
           <button name="action_open_rfq_send" type="object" string="Send by Email" invisible="state not in ('draft', 'sent')"/>
           <button name="action_open_alternative_wizard" type="object" string="Alternative" invisible="state not in ('draft', 'sent')"/>
           <button name="button_approve" type="object" string="Approve Order" class="btn-primary" invisible="state != 'to approve'" groups="purchase.group_purchase_manager"/>
+          <button name="action_register_deposit" type="object" string="Register Deposit" groups="account.group_account_user" invisible="state != 'purchase'"/>
           <button name="action_create_vendor_bill" type="object" string="Create Bill" groups="account.group_account_user" invisible="state != 'purchase'"/>
           <button name="action_bill_remaining" type="object" string="Bill Remaining" groups="account.group_account_user" invisible="state != 'purchase'"/>
-          <button name="action_open_down_payment" type="object" string="Down Payment" groups="account.group_account_user" invisible="state != 'purchase'"/>
           <button name="action_send_receipt_reminder" type="object" string="Reminder" invisible="state != 'purchase' or mail_reminder_confirmed"/>
           <button name="button_lock" type="object" string="Lock" invisible="state != 'purchase' or locked"/>
           <button name="button_unlock" type="object" string="Unlock" invisible="not locked" groups="purchase.group_purchase_manager"/>
           <button name="button_draft" type="object" string="Set to Draft" invisible="state != 'cancel'"/>
           <button name="button_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state == 'cancel' or locked or cancel_blocked"/>
+          <button name="button_cancel" type="object" string="Cancel and refund" groups="account.group_account_user"
+                  invisible="state != 'purchase' or locked or cancel_blocked or advance_invoiced == 0"
+                  context="{'advance_disposition': 'refund'}" confirm="Cancel this order and create a draft credit note for the open posted advance?"/>
+          <button name="button_cancel" type="object" string="Cancel and keep advance" groups="account.group_account_user"
+                  invisible="state != 'purchase' or locked or cancel_blocked or advance_invoiced == 0"
+                  context="{'advance_disposition': 'keep'}" confirm="Cancel this order and leave the posted advance open?"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,sent,purchase" readonly="1"/>
         </header>
         <sheet>
@@ -167,6 +173,18 @@
                   <field name="amount_untaxed"/>
                   <field name="amount_tax"/>
                   <field name="amount_total"/>
+                </group>
+              </group>
+            </page>
+            <page string="Vendor deposits" name="advances" groups="account.group_account_user" invisible="state not in ('purchase', 'cancel')">
+              <group>
+                <group>
+                  <field name="advance_invoiced" readonly="1"/>
+                  <field name="advance_paid" readonly="1"/>
+                </group>
+                <group>
+                  <field name="advance_deducted" readonly="1"/>
+                  <field name="advance_open" readonly="1"/>
                 </group>
               </group>
             </page>
@@ -360,19 +378,19 @@
   <record id="menu_purchase_config" model="ir.ui.menu"><field name="web_icon">lucide:sliders-horizontal</field></record>
   <record id="menu_purchase_general_settings" model="ir.ui.menu"><field name="web_icon">lucide:settings</field></record>
   <record id="menu_purchase_config_supplierinfo" model="ir.ui.menu"><field name="web_icon">lucide:tag</field></record>
-
-  <record id="view_purchase_advance_payment_bill_form" model="ir.ui.view">
-    <field name="name">purchase.advance.payment.bill.form</field>
-    <field name="model">purchase.advance.payment.bill</field>
+  <record id="view_purchase_deposit_form" model="ir.ui.view">
+    <field name="name">purchase.deposit.form</field>
+    <field name="model">purchase.deposit</field>
     <field name="arch" type="xml">
-      <form string="Down Payment" record_mode="record">
+      <form string="Register Deposit" record_mode="record">
         <group>
-          <field name="purchase_order_id" readonly="1"/>
+          <field name="order_id" readonly="1"/>
           <field name="method" widget="radio"/>
-          <field name="percentage" invisible="method != 'percentage'"/>
+          <field name="amount" invisible="method != 'percentage'"/>
           <field name="fixed_amount" invisible="method != 'fixed'"/>
-          <field name="payment_item_id" options="{'no_create': True, 'no_open': True}" domain="[('partner_id', '=', partner_id), ('company_id', '=', company_id), ('currency_id', '=', currency_id), ('account_id.account_type', '=', 'liability_payable'), ('move_id.origin_payment_id', '!=', False), ('parent_state', '=', 'posted'), ('full_reconcile_id', '=', False), ('amount_currency', '&gt;', 0)]"/>
-          <field name="partner_id" invisible="1"/>
+          <field name="confirm_excess" invisible="method == 'regular'"/>
+          <field name="override_deduction" invisible="method != 'regular'"/>
+          <field name="deduction" invisible="method != 'regular' or not override_deduction"/>
           <field name="currency_id" invisible="1"/>
           <field name="company_id" invisible="1"/>
         </group>

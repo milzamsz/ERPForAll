@@ -62,20 +62,21 @@ function setupOrderFetch(initialConfig: string | null = null, savedCalls?: any[]
   }));
 }
 
-test("ERX and Surveys are discoverable under their application categories", async () => {
+test("ERX, Surveys and Report Center are discoverable under their application categories", async () => {
   history.replaceState(null, "", "/erp");
   const root = createHost();
-  setupOrderFetch(null, undefined, { ...sampleMenus, roots: [1, 2], nodes: [
+  setupOrderFetch(null, undefined, { ...sampleMenus, nodes: [
     { ...sampleMenus.nodes[0], module: "erx", label: "ERX" },
     { ...sampleMenus.nodes[1], module: "survey", label: "Surveys" },
+    { ...sampleMenus.nodes[2], module: "reporting", label: "Report Center" },
   ] });
   const app = new HumanApp(root, baseBootstrap);
   try {
     await app.start();
-    for (const [category, id] of [["sales", "1"], ["productivity", "2"]]) {
+    for (const [category, ids] of [["sales", ["1"]], ["productivity", ["2", "3"]]] as const) {
       root.querySelector<HTMLButtonElement>(`.home-category-pill[data-category="${category}"]`)!.click();
       const visible = [...root.querySelectorAll<HTMLElement>(".home-grid .app-tile")].filter(t => t.style.display !== "none");
-      expect(visible.map(t => t.dataset["menuId"])).toEqual([id]);
+      expect(visible.map(t => t.dataset["menuId"])).toEqual(ids);
     }
   } finally {
     app.dispose();

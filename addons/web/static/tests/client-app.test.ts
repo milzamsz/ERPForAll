@@ -3746,6 +3746,43 @@ test("developer mode inspects the actual loaded form even without addon provider
   });
   expect(panel()!.textContent).not.toContain("Private fixture value");
   expect(panel()!.textContent).not.toContain("test-token-not-secret");
+  expect(root.querySelector(".debug-menu-dropdown")?.textContent).not.toContain("View Fields");
+  expect(root.querySelector('[id^="field-info-"]')?.textContent).toContain("Name (name)\nType: char\nWidget: char");
+});
+
+test.each(["list", "form"])("View Fields opens the authorized list with an exact model filter from a %s", async mode => {
+  history.replaceState(null, "", `/erp/action-20${mode === "form" ? "/7" : ""}?debug=1`);
+  const fieldsAction = { wire_major: 1, id: 21, name: "Fields", model: "ir.model.fields", target: "current",
+    views: [{ id: 2, type: "list" }, { id: 1, type: "form" }], domain: null, context: null };
+  const notesAction = { ...fieldsAction, id: 20, model: "test.note", name: "Notes" };
+  const metadata = JSON.parse(JSON.stringify(description).replaceAll("test.note", "ir.model.fields"));
+  metadata.fields["ir.model.fields"].model = { ...metadata.fields["ir.model.fields"].name, label: "Model" };
+  const domains: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    const fields = body.ids?.[0] === 21 || path.includes("ir.model.fields");
+    if (fields && path.endsWith("web_search_read")) domains.push(body.domain);
+    const value = path.endsWith("erp_load_web_menus") ? {
+      wire_major: 1, registry_version: "r1", roots: [10, 11], nodes: [
+        { module: null, id: 10, parent_id: null, label: "Notes", action_id: 20, children: [], icon: null },
+        { module: null, id: 11, parent_id: null, label: "Fields", action_id: 21, children: [], icon: null },
+      ]
+    } : path.endsWith("has_access") ? true
+      : path.endsWith("erp_load_web_action_ref") && body.xml_id === "base.technical_fields_action" ? fieldsAction
+      : (path.endsWith("erp_load_web_action") || path.endsWith("erp_load_web_action_views"))
+        ? actionMetadata(path, fields ? fieldsAction : notesAction, fields ? metadata : description)
+      : path.endsWith("get_views") ? (fields ? metadata : description)
+      : path.endsWith("web_search_read") ? { length: 0, records: [] }
+      : path.endsWith("web_read") ? [{ id: 7, name: "Fixture" }] : [];
+    return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+  }));
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  if (mode === "list") expect(root.querySelector<HTMLTableCellElement>("th.sortable-column")?.title).toContain("Name (name)\nType: char\nWidget: char");
+  root.querySelector<HTMLButtonElement>(".debug-menu-button")!.click();
+  const shortcut = () => [...root.querySelectorAll<HTMLButtonElement>(".debug-menu-dropdown button")].find(item => item.textContent?.includes("View Fields"));
+  await vi.waitFor(() => expect(shortcut()).toBeDefined());
+  shortcut()!.click();
+  await vi.waitFor(() => expect(domains).toContainEqual([["model", "=", "test.note"]]));
 });
 
 /// Second review pass: the developer menu appears with ?debug=1 and re-opening it disposes the earlier render.

@@ -968,7 +968,7 @@ async fn the_upgrade_marks_the_runs_of_the_earlier_method() {
     .await
     .unwrap();
     tx.execute(
-        include_str!("../migrations/1.51/post-mark_period_end_consolidations.sql"),
+        include_str!("../migrations/1.50/post-mark_period_end_consolidations.sql"),
         &[],
     )
     .await

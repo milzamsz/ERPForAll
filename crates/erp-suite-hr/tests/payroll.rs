@@ -340,6 +340,7 @@ async fn check() {
             .set_cell("credit_id", Cell::Id(ids[1])),
     )
     .await;
+    verify_batch_after_a_hard_lock(&mut tx, &run, company).await;
     let first = run
         .call::<_, Value>(&mut tx, "action_post_payroll", ())
         .await
@@ -396,6 +397,39 @@ async fn check() {
     if sealed {
         payroll_vault::check(&db, &orm, company).await;
     }
+}
+
+/// The entry takes its date from the payroll period. A batch approved after that period was hard
+/// locked posts on a later date, because nobody can give it another one.
+async fn verify_batch_after_a_hard_lock(tx: &mut Transaction, run: &Records, company: i64) {
+    let end = Date::from_ymd(2026, 4, 30).unwrap();
+    let undone = tx
+        .savepoint(async |tx| {
+            tx.execute(
+                "UPDATE res_company SET hard_lock_date=$2 WHERE id=$1",
+                &[&company, &end],
+            )
+            .await?;
+            tx.invalidate_all().await?;
+            run.call::<_, Value>(tx, "action_post_payroll", ()).await?;
+            let row = tx
+                .query(
+                    "SELECT m.state::text, m.date FROM hr_payroll_posting p \
+                     JOIN account_move m ON m.id=p.move_id WHERE p.run_id=$1",
+                    &[&run.int()?],
+                )
+                .await?
+                .remove(0);
+            assert_eq!(row.get::<_, String>(0), "posted");
+            assert!(row.get::<_, Date>(1) > end);
+            Err::<(), _>(erp_fields::Error::user("undo the late batch"))
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        undone.to_string().contains("undo the late batch"),
+        "{undone}"
+    );
 }
 
 async fn verify_nonbank_approval(

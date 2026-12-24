@@ -21,8 +21,6 @@ use erp_sdk::{UserId, Value};
 use erp_testkit::tokio_postgres::types::{FromSql, ToSql};
 use erp_testkit::{TemplateDb, TestDb};
 
-#[path = "purchase_to_pay/advances.rs"]
-mod advances;
 #[path = "purchase_to_pay/controls.rs"]
 mod controls;
 #[path = "purchase_to_pay/golden.rs"]
@@ -311,11 +309,6 @@ async fn set_finance_features(tx: &mut Transaction, enabled: bool) {
 /// A company with an inventory journal, a published FIFO posting book, a purchase journal, a bank
 /// journal with an outstanding payments account, and a vendor with a stocked and a service item.
 async fn world(tx: &mut Transaction) -> World {
-    world_with(tx, "fifo").await
-}
-
-/// As [`world`], with a book of another costing method.
-async fn world_with(tx: &mut Transaction, method: &str) -> World {
     let company = xmlid(tx, "base", "main_company").await;
     let today = erp_addon_base::company_calendar::business_date(tx, company)
         .await
@@ -325,7 +318,7 @@ async fn world_with(tx: &mut Transaction, method: &str) -> World {
     let _administrator = user(tx, company, "p2p-admin", &[("base", "group_system")]).await;
     let env = tx.env().with_company(company).unwrap();
     let unit = xmlid(tx, "uom", "product_uom_unit").await;
-    let books = books(tx, &env, company, today, method).await;
+    let books = books(tx, &env, company, today).await;
     let vendor = create(
         tx,
         &env,
@@ -367,7 +360,7 @@ async fn world_with(tx: &mut Transaction, method: &str) -> World {
     }
 }
 
-async fn books(tx: &mut Transaction, env: &Env, company: i64, today: Date, method: &str) -> Books {
+async fn books(tx: &mut Transaction, env: &Env, company: i64, today: Date) -> Books {
     let mut codes = Vec::new();
     for (code, kind) in [
         ("PT2110", "liability_payable"),
@@ -441,7 +434,7 @@ async fn books(tx: &mut Transaction, env: &Env, company: i64, today: Date, metho
             .set_cell("name", text("P2P FIFO book"))
             .set_cell("company_id", Cell::Id(company))
             .set_cell("effective_from", Cell::Date(today))
-            .set_cell("method", text(method))
+            .set_cell("method", text("fifo"))
             .set_cell("journal_id", Cell::Id(stock_journal))
             .set_cell("asset_id", Cell::Id(inventory))
             .set_cell("grni_id", Cell::Id(grni))

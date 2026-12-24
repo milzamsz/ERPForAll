@@ -12,6 +12,7 @@ pub(crate) struct PostingProfile {
     pub asset_id: i64,
     pub grni_id: i64,
     pub cogs_id: i64,
+    pub delivered_interim_id: Option<i64>,
     pub adjustment_id: i64,
     pub variance_id: Option<i64>,
     pub nrv_expense_id: Option<i64>,
@@ -31,6 +32,7 @@ pub(super) struct AccountSet {
     pub asset: Option<i64>,
     pub grni: Option<i64>,
     pub cogs: Option<i64>,
+    pub delivered: Option<i64>,
     pub adjustment: Option<i64>,
     pub variance: Option<i64>,
     pub analytic: Option<i64>,
@@ -64,6 +66,7 @@ impl Effective {
             (&mut to.journal, from.journal, "journal"),
             (&mut to.asset, from.asset, "asset"),
             (&mut to.grni, from.grni, "grni"),
+            (&mut to.delivered, from.delivered, "delivered_interim"),
             (&mut to.cogs, from.cogs, "cogs"),
             (&mut to.adjustment, from.adjustment, "adjustment"),
             (&mut to.variance, from.variance, "variance"),
@@ -120,6 +123,7 @@ impl Effective {
             journal_id: a.journal.ok_or_else(|| missing("journal"))?,
             asset_id: a.asset.ok_or_else(|| missing("stock account"))?,
             grni_id: a.grni.ok_or_else(|| missing("GRNI account"))?,
+            delivered_interim_id: a.delivered,
             cogs_id: a
                 .cogs
                 .ok_or_else(|| missing("cost of goods sold account"))?,
@@ -282,6 +286,21 @@ pub(crate) async fn select_effective_profile(
     event: &str,
     target: Option<i64>,
 ) -> Result<Option<PostingProfile>> {
+    select_at(env, tx, company, product, site, date, event, target, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn select_at(
+    env: &Env,
+    tx: &mut Transaction,
+    company: i64,
+    product: i64,
+    site: Option<i64>,
+    date: Date,
+    event: &str,
+    target: Option<i64>,
+    location: Option<i64>,
+) -> Result<Option<PostingProfile>> {
     verify_company(env, company)?;
     let primary = primary_book(tx, company, date).await?;
     let book = match (primary, target) {
@@ -309,7 +328,7 @@ pub(crate) async fn select_effective_profile(
         }
         (Some(primary), None) => primary,
     };
-    evaluate(tx, book, product, site, date, event)
+    evaluate(tx, book, product, site, date, event, location)
         .await
         .map(Some)
 }
@@ -323,6 +342,20 @@ pub(crate) async fn shadow_profiles(
     date: Date,
     event: &str,
 ) -> Result<Vec<PostingProfile>> {
+    shadows_at(env, tx, company, product, site, date, event, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn shadows_at(
+    env: &Env,
+    tx: &mut Transaction,
+    company: i64,
+    product: i64,
+    site: Option<i64>,
+    date: Date,
+    event: &str,
+    location: Option<i64>,
+) -> Result<Vec<PostingProfile>> {
     verify_company(env, company)?;
     policy_lock(tx, company, false).await?;
     let rows=tx.query("SELECT id::bigint,cost_scope='site' FROM stock_posting_book WHERE company_id=$1 AND purpose='shadow' AND published AND effective_from <= $2 AND (effective_to IS NULL OR effective_to >= $2) ORDER BY id FOR SHARE",&[&company,&date]).await?;
@@ -334,7 +367,7 @@ pub(crate) async fn shadow_profiles(
             post_async: false,
             management: true,
         };
-        result.push(evaluate(tx, book, product, site, date, event).await?);
+        result.push(evaluate(tx, book, product, site, date, event, location).await?);
     }
     Ok(result)
 }
@@ -353,19 +386,25 @@ pub(super) async fn evaluate(
     site: Option<i64>,
     date: Date,
     event: &str,
+    location: Option<i64>,
 ) -> Result<PostingProfile> {
     let book = settings.id;
-    let exists=tx.query("SELECT b.company_id::bigint FROM product_product p JOIN product_template t ON t.id=p.product_tmpl_id JOIN stock_posting_book b ON b.id=$1 WHERE p.id=$2 AND (t.company_id IS NULL OR t.company_id=b.company_id OR EXISTS (SELECT 1 FROM res_company owner JOIN res_company current_company ON current_company.id=b.company_id AND starts_with(current_company.parent_path,owner.parent_path) WHERE owner.id=t.company_id)) AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM stock_warehouse w WHERE w.id=$3 AND w.company_id=b.company_id))",&[&book,&product,&site]).await?;
+    let exists=tx.query("SELECT b.company_id::bigint,coalesce(b.delivered_interim_from<=$4,false) FROM product_product p JOIN product_template t ON t.id=p.product_tmpl_id JOIN stock_posting_book b ON b.id=$1 WHERE p.id=$2 AND (t.company_id IS NULL OR t.company_id=b.company_id OR EXISTS (SELECT 1 FROM res_company owner JOIN res_company current_company ON current_company.id=b.company_id AND starts_with(current_company.parent_path,owner.parent_path) WHERE owner.id=t.company_id)) AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM stock_warehouse w WHERE w.id=$3 AND w.company_id=b.company_id)) AND ($5::bigint IS NULL OR EXISTS(SELECT 1 FROM stock_location l WHERE l.id=$5 AND l.active AND l.usage='inventory' AND (l.company_id IS NULL OR l.company_id=b.company_id)))",&[&book,&product,&site,&date,&location]).await?;
     if exists.is_empty() {
         return Err(Error::validation(
             "Choose a product and warehouse available in the posting book's company.",
+        ));
+    }
+    if location.is_some() && !matches!(event, "inventory_loss" | "inventory_gain") {
+        return Err(Error::validation(
+            "Choose a loss location only for an inventory gain or loss.",
         ));
     }
     let mut result = Effective::default();
     for row in tx
         .query(
             include_str!("effective.sql"),
-            &[&book, &product, &site, &date, &event],
+            &[&book, &product, &site, &date, &event, &location],
         )
         .await?
     {
@@ -377,6 +416,7 @@ pub(super) async fn evaluate(
                     asset: get(2)?,
                     grni: get(3)?,
                     cogs: get(4)?,
+                    delivered: get(14)?,
                     adjustment: get(5)?,
                     variance: get(6)?,
                     analytic: get(13)?,
@@ -387,12 +427,27 @@ pub(super) async fn evaluate(
             get(0)?,
         );
     }
+    if settings.management || !exists[0].try_get::<_, bool>(1).map_err(db)? {
+        result.accounts.delivered = None;
+    } else if result.accounts.delivered.is_none() {
+        return Err(Error::validation(
+            "Configure Stock Interim (Delivered) before invoice-date cost recognition.",
+        ));
+    }
     let resolved = result.finish(
         book,
         settings.per_site,
         settings.management,
         settings.post_async,
     )?;
+    if resolved
+        .delivered_interim_id
+        .is_some_and(|a| a == resolved.asset_id || a == resolved.grni_id)
+    {
+        return Err(Error::validation(
+            "Stock Interim (Delivered) must be distinct from inventory and GRNI.",
+        ));
+    }
     // Recheck at use time: referenced journals and ledger accounts can be archived after publication.
     if resolved.analytic_account_id.is_some() {
         let company: i64 = exists[0].try_get(0).map_err(db)?;
@@ -424,13 +479,14 @@ async fn validate_targets(
         p.opening_id,
         p.wip_id,
         p.landed_cost_id,
+        p.delivered_interim_id,
     ];
     let source = "
         SELECT b.company_id, $2::bigint AS journal_id,
             ($3::bigint[])[1] AS asset_id, ($3)[2] AS grni_id, ($3)[3] AS cogs_id,
             ($3)[4] AS adjustment_id, ($3)[5] AS variance_id, ($3)[6] AS nrv_expense_id,
             ($3)[7] AS nrv_allowance_id, ($3)[8] AS opening_id, ($3)[9] AS wip_id,
-            ($3)[10] AS landed_cost_id, $4::bigint AS analytic_account_id, $5::date AS effective_from
+            ($3)[10] AS landed_cost_id, ($3)[11] AS delivered_interim_id, $4::bigint AS analytic_account_id, $5::date AS effective_from
           FROM stock_posting_book b WHERE b.id=$1";
     let invalid = tx
         .query(

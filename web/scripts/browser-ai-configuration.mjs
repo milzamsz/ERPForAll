@@ -20,7 +20,9 @@ const page = await context.newPage();
 // The actual catalog endpoint, CSRF, credentials and upstream protocols have
 // independent native integration coverage in ai_config_install/provider_models.rs.
 const catalog = ["local-model", "provider/browser"];
+let catalogRequests = 0;
 await page.route(`${origin}/erp/ai/provider/models`, async route => {
+  catalogRequests++;
   const request = route.request();
   assert.equal(request.method(), "POST");
   assert.ok(request.headers()["x-csrf-token"], "catalog request must carry CSRF");
@@ -48,6 +50,7 @@ async function selectedModels(ids) {
   await page.waitForFunction(expected => JSON.stringify([...document.querySelectorAll(".ai-model-selection button[data-model-id]")].map(button => button.dataset.modelId)) === JSON.stringify(expected), ids);
 }
 async function clearModels() {
+  if (await (await models()).isDisabled()) await page.getByRole("button", {name: "Load models", exact: true}).click();
   for (const id of catalog) {
     await removeModel(id).click();
     await removeModel(id).waitFor({state: "detached"});
@@ -64,7 +67,10 @@ try {
   await providerRow.getByRole("cell", {name: "local", exact: true}).first().click();
   let control = await models();
   await selectedModels(["local-model"]);
+  assert.equal(catalogRequests, 0, "opening the inactive provider must not contact its catalog");
+  await page.getByRole("button", {name: "Load models", exact: true}).click();
   await control.selectOption("provider/browser");
+  assert.equal(catalogRequests, 1);
   await selectedModels(catalog);
   const saved = page.waitForResponse(response => response.url().endsWith("/ai.provider/web_save") && response.status() === 200);
   await control.press("Alt+s"); await saved;

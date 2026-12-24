@@ -73,7 +73,7 @@ pub(crate) async fn invoice(
         .set_commands("invoice_line_ids", lines);
     let m = env.records("account.move")?.create(tx, vec![vals]).await?;
     verify_invoice(tx, &m, q, refund).await?;
-    m.call::<(), ()>(tx, "_post_required", ()).await?;
+    m.call::<(), ()>(tx, "_post_generated", ()).await?;
     m.int()
 }
 /// Comparing a grand total alone would allow a changed rate or account to move tax between
@@ -387,7 +387,7 @@ pub(crate) async fn close(
             .set_cell("move_type", Cell::Str("entry".into()))
             .set_commands("line_ids", commands);
         let move_ = svc.records("account.move")?.create(tx, vec![entry]).await?;
-        move_.call::<(), ()>(tx, "_post_required", ()).await?;
+        move_.call::<(), ()>(tx, "_post_generated", ()).await?;
         closed.insert("move_id".into(), Cell::Id(move_.int()?));
         for (invoice, acc) in matches {
             let terms = receivable(&svc, tx, invoice).await?;

@@ -89,6 +89,7 @@
         <field name="package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
         <field name="owner_id" groups="stock.group_tracking_owner" feature_group="stock.group_tracking_owner"/>
         <filter name="internal_loc" string="Internal Locations" domain="[('location_id.usage', '=', 'internal')]"/>
+        <filter name="negative_stock" string="Negative stock" domain="[('quantity', '&lt;', 0)]"/>
         <filter name="counted" string="Counted" domain="[('inventory_quantity_set', '=', True)]"/>
         <filter name="to_count" string="Scheduled Counts" domain="[('inventory_date', '!=', False)]"/>
         <group>

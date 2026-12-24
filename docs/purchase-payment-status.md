@@ -21,7 +21,7 @@ its observable rules in our own words. No code is copied (`AGENTS.md` rule 4); t
 ## Which documents count
 
 A posted vendor bill (`in_invoice`) or vendor credit note (`in_refund`) linked to the order through
-`purchase.direct.bill.line` (`order_id`, `bill_id`). This is the same link the **Vendor Bills** button uses
+`purchase.direct.bill.line` or `purchase.deposit.item` (`order_id`, `bill_id`). The **Vendor Bills** button uses both links
 (`bill_buttons.rs`, `ORDER_BILLS`), so the status and the button never disagree.
 
 - Draft and cancelled documents are ignored.
@@ -104,7 +104,7 @@ sale addon does.
 | Storage | Stored fields, daily job refreshes overdue values | Computed on read, no job | No stale overdue values and no scheduled job. Cost: no search or group by in v1. |
 | Currency | Converts each bill to the order currency at the bill date | No conversion | Linked bills must share the order currency. Refuse loudly otherwise. |
 | `invoicing_legacy` state | Treated as settled | Not applicable | The account addon has no such payment state. |
-| Down payment bills | Counted | Not applicable | The purchase addon has no down payment flow. |
+| Down payment bills | Counted | Counted | Count posted deposits and refunds once. A goods bill uses its net amount after deductions. See [order advances](order-advances.md). |
 
 ## Out of scope for v1
 

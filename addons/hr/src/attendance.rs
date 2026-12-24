@@ -159,12 +159,16 @@ pub(super) async fn company(env: &Env, tx: &mut Transaction) -> Result<i64> {
         .ok_or_else(|| Error::access("Select a company to access attendance."))
 }
 
-async fn employee(env: &Env, tx: &mut Transaction) -> Result<(Records, i64)> {
+async fn attendance_link(env: &Env, tx: &mut Transaction) -> Result<(Records, i64)> {
     if !tx.has_group(env, "base.group_user").await? {
         return Err(Error::access("Attendance requires an internal user."));
     }
     let company = company(env, tx).await?;
-    let rec = linked_employee(env, tx, company).await?;
+    Ok((linked_employee(env, tx, company).await?, company))
+}
+
+async fn employee(env: &Env, tx: &mut Transaction) -> Result<(Records, i64)> {
+    let (rec, company) = attendance_link(env, tx).await?;
     if rec.is_empty() {
         return Err(Error::validation(
             "Ask HR to link an active employee to your user in this company.",
@@ -284,10 +288,15 @@ impl HrAttendance {
     #[rpc(effect = read, model)]
     async fn my_status(this: &RecordSet<HrAttendance>, tx: &mut Transaction) -> Result<Value> {
         let env = this.env();
-        let (person, _) = employee(env, tx).await?;
-        let checked_in = checked_in_at(env, tx, person.int()?).await?;
+        let (person, _) = attendance_link(env, tx).await?;
+        // The menu is available to internal users before HR links an employee.
+        if person.is_empty() {
+            return Ok(result(json!({"employee_id":null,"checked_in":null})));
+        }
+        let employee_id = person.int()?;
+        let checked_in = checked_in_at(env, tx, employee_id).await?;
         Ok(result(
-            json!({"employee_id":person.int()?,"checked_in":checked_in}),
+            json!({"employee_id":employee_id,"checked_in":checked_in}),
         ))
     }
 

@@ -90,7 +90,7 @@ export class WizardDialog {
     this.notification.hidden = true;
     this.notification.setAttribute("data-wizard-notice", "");
     this.dialog.append(head, this.statusRow, this.notification, sheet, footer);
-    this.surface = new RecordForm({ ...(env.profileTitle ? { profileTitle: true } : {}), ...(env.messages ? { messages: env.messages } : {}), editorLocale: env.editorLocale, numericLocale: env.numericLocale, notify: message => env.messages ? env.messages.notifications.add(message, { level: "danger" }) : env.notice(message), signal: this.abort.signal, form: this.form, state: env.state, view: env.view, rpc: env.rpc, context: env.context, ...(env.views ? { views: env.views } : {}),
+    this.surface = new RecordForm({ debug: env.debug, ...(env.profileTitle ? { profileTitle: true } : {}), ...(env.messages ? { messages: env.messages } : {}), editorLocale: env.editorLocale, numericLocale: env.numericLocale, notify: message => env.messages ? env.messages.notifications.add(message, { level: "danger" }) : env.notice(message), signal: this.abort.signal, form: this.form, state: env.state, view: env.view, rpc: env.rpc, context: env.context, ...(env.views ? { views: env.views } : {}),
       run: job => {
         if (this.dead || this.pending || this.commitPending !== undefined || this.uncertain || this.saveUncertain) return;
         void job().catch(error => env.report(error));

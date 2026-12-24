@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #[path = "landed_reviews.rs"]
 mod landed_reviews;
+#[path = "posting_configuration.rs"]
+mod posting_configuration;
 use super::*;
 use erp_addon_base::ir_config_setting::{read_values, write_values};
 use erp_fields::RecId;
@@ -149,7 +151,9 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
             .unwrap()
             .write(
                 &mut tx,
-                RawVals::new().set_cell("effective_to", Cell::Date(first)),
+                RawVals::new()
+                    .set_cell("effective_to", Cell::Date(first))
+                    .set_cell("change_reason", Cell::Str("Retire the old book".into())),
             )
             .await
             .unwrap();
@@ -232,6 +236,27 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
                 .call::<_, ()>(&mut tx, "action_publish", ())
                 .await
                 .unwrap();
+            let today = erp_addon_base::company_calendar::business_date(&mut tx, company)
+                .await
+                .unwrap();
+            let refused = tx
+                .savepoint(async |tx| {
+                    draft
+                        .write(
+                            tx,
+                            RawVals::new()
+                                .set_cell("variance_id", Cell::Null)
+                                .set_cell("change_reason", Cell::Str("Remove the account".into()))
+                                .set_cell("change_from", Cell::Date(today)),
+                        )
+                        .await
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("price variance account"),
+                "{method}: {refused}"
+            );
         }
         tx.rollback().await.unwrap();
         drop(tx);

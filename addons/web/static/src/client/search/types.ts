@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import type { EditorLocale } from "../datetime-values.js";
 import type { Field } from "../metadata.js";
 
 export type FacetType = "field" | "filter" | "groupBy" | "favorite";
@@ -46,7 +47,8 @@ export interface FilterItem {
   isActive: boolean;
   groupNumber?: number;
   fieldName?: string;
-  custom?: { field: string; operator: string; value: string | number | boolean };
+  custom?: { field: string; operator: string; value: string | number | boolean | (string | number)[] | null; labels?: string[] }
+    | { source: string };
   type?: "filter" | "dateFilter";
   dateOptions?: { id: string; label: string; domain: unknown[]; isActive: boolean }[];
 }
@@ -109,6 +111,8 @@ export interface FavoriteStore {
 }
 
 export interface SearchModelOptions {
+  debug?: boolean;
+  editorLocale?: EditorLocale;
   layout?: () => { columns: string[]; sort: string };
   /** Additional server-admitted filters, supplied before URL restoration. */
   filters?: readonly FilterItem[];

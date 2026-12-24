@@ -3,6 +3,29 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn historical_leave_line_views_render_for_an_hr_officer() {
+    run(|| async {
+        let (db, orm) = installed("erp-suite-hr:hr_leave:v1", "hr_leave").await;
+        let (_, _, officer, _, _) = attendance::people(&db, &orm).await;
+        let mut hr = orm
+            .begin(erp_sdk::UserId::new(officer).unwrap())
+            .await
+            .unwrap();
+        // Opening a history form requests both views for each line, even with no history.
+        for model in [
+            "hr.leave.history.request",
+            "hr.leave.history.decision",
+            "hr.leave.history.debit",
+            "hr.leave.history.activation",
+            "hr.leave.history.grant",
+        ] {
+            super::leave::ui_views(&mut hr, model, &["list", "form"]).await;
+        }
+        hr.rollback().await.unwrap();
+    });
+}
+
+#[test]
 fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically() {
     run(|| async {
         let db = TestDb::create().await.unwrap();

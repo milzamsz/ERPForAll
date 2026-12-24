@@ -194,6 +194,7 @@ pub(super) async fn post(
     for part in parts {
         tx.execute("INSERT INTO stock_cost_allocation(company_id,product_id,distribution_id,source_id,kind,quantity,value,source_value,transaction_amount) VALUES($1,$2,$3,$4,'return',$5,$6,$7,$8)",&[&u.company,&u.product,&id,&part.original.source_id,&part.original.quantity,&part.original.value,&part.source_value,&part.foreign.map(|f|f.amount)]).await?;
         if customer {
+            sales::on_return(tx, id, part.original, inc).await?;
             crate::adjustment::restore_allowance(
                 env,
                 tx,

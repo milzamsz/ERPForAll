@@ -235,25 +235,53 @@ impl PerformanceReview {
         tx: &mut Transaction,
         out: &mut Assign<'_, PerformanceReview>,
     ) -> Result<()> {
-        this.as_records()
-            .check_access(tx, erp_sdk::Operation::Read)
-            .await?;
-        let ids = this.ids();
-        let visible = sources(this.as_records(), tx).await?;
-        check_visibility(this.env(), tx, visible).await?;
-        let sql = format!("{PERIODS} {MEASURES}");
-        let rows = tx.query(&sql, &[&ids]).await?;
-        let mut positions: std::collections::BTreeMap<_, _> =
-            ids.iter().enumerate().map(|(idx, id)| (*id, idx)).collect();
-        for row in rows {
-            let id: i64 = row.try_get(0).map_err(decode)?;
-            let idx = positions
-                .remove(&id)
-                .ok_or_else(|| Error::invariant("Unexpected performance review."))?;
-            let planned: Decimal = row.try_get(1).map_err(decode)?;
-            let run: Decimal = row.try_get(2).map_err(decode)?;
-            let good: Decimal = row.try_get(3).map_err(decode)?;
-            let lost: Decimal = row.try_get(4).map_err(decode)?;
+        let records = this.as_records();
+        // A draft has no stored period. Its origin, if any, describes a different
+        // interval and must never supply figures for the edited work center.
+        let ids: Vec<_> = records
+            .rec_ids()
+            .iter()
+            .filter_map(|id| id.as_real().map(|v| v.get()))
+            .collect();
+        let mut measures = std::collections::BTreeMap::new();
+        if !ids.is_empty() {
+            let saved = records.browse(ids.iter().copied())?;
+            saved.check_access(tx, erp_sdk::Operation::Read).await?;
+            let visible = sources(&saved, tx).await?;
+            check_visibility(this.env(), tx, visible).await?;
+            let sql = format!("{PERIODS} {MEASURES}");
+            for row in tx.query(&sql, &[&ids]).await? {
+                let id: i64 = row.try_get(0).map_err(decode)?;
+                let minutes = [
+                    row.try_get::<_, Decimal>(1).map_err(decode)?,
+                    row.try_get(2).map_err(decode)?,
+                    row.try_get(3).map_err(decode)?,
+                    row.try_get(4).map_err(decode)?,
+                ];
+                if measures.insert(id, minutes).is_some() {
+                    return Err(Error::invariant("Duplicate performance review."));
+                }
+            }
+        }
+        for (idx, id) in records.rec_ids().iter().enumerate() {
+            let Some([planned, run, good, lost]) =
+                id.as_real().and_then(|v| measures.get(&v.get())).copied()
+            else {
+                for field in [
+                    PerformanceReview::AVAILABILITY,
+                    PerformanceReview::PERFORMANCE,
+                    PerformanceReview::QUALITY,
+                    PerformanceReview::OEE,
+                ] {
+                    out.set(idx, field, "Insufficient data".to_owned())?;
+                }
+                out.set(
+                    idx,
+                    PerformanceReview::BASIS,
+                    "Choose a work center and a period.".to_owned(),
+                )?;
+                continue;
+            };
             let ideal = good
                 .checked_add(lost)
                 .ok_or_else(|| Error::validation("Output time exceeds decimal precision."))?;
@@ -274,21 +302,6 @@ impl PerformanceReview {
                 },
             )?;
             out.set(idx,PerformanceReview::BASIS,format!("{} staffed machine-minutes at current work-center capacity, {} timed run minutes. Primary outputs assigned to this operation represent {} ideal good minutes and {} ideal scrap minutes in the selected shifts.",planned.round_dp(2),run.round_dp(2),good.round_dp(2),lost.round_dp(2)))?;
-        }
-        for idx in positions.into_values() {
-            for field in [
-                PerformanceReview::AVAILABILITY,
-                PerformanceReview::PERFORMANCE,
-                PerformanceReview::QUALITY,
-                PerformanceReview::OEE,
-            ] {
-                out.set(idx, field, "Insufficient data".to_owned())?;
-            }
-            out.set(
-                idx,
-                PerformanceReview::BASIS,
-                "Choose a work center and a period.".to_owned(),
-            )?;
         }
         Ok(())
     }

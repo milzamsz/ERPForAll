@@ -671,6 +671,26 @@ impl StockLocation {
 
     #[method]
     #[rpc(effect = read)]
+    async fn action_view_stock_shortages(
+        this: &RecordSet<StockLocation>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let id = the_one(this.as_records(), tx).await?;
+        window(
+            tx,
+            this.as_records(),
+            "Negative or over-reserved stock",
+            "stock.quant",
+            vec![
+                leaf("location_id", "=", Value::Int(id)),
+                leaf("available_quantity", "<", Value::Int(0)),
+            ],
+        )
+        .await
+    }
+
+    #[method]
+    #[rpc(effect = read)]
     async fn action_view_quants(
         this: &RecordSet<StockLocation>,
         tx: &mut Transaction,

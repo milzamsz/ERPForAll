@@ -341,6 +341,20 @@ test("Apple Glass chrome is scoped to the default theme and keeps fixed overlays
   expect(loginCard.body).toMatch(/backdrop-filter:\s*var\(--glass-blur-heavy\)/);
 });
 
+test("wallpaper presets never override opaque menu surfaces when transparency is reduced", () => {
+  for (const selector of [
+    ":root[data-wallpaper]:not([data-glass-intensity]):not([data-office-theme])",
+    ...["subtle", "balanced", "vivid"].map(value => `:root[data-wallpaper][data-glass-intensity="${value}"]:not([data-office-theme])`),
+    ':root[data-wallpaper][data-wallpaper-tone="dark"]:not([data-theme="dark"]):not([data-office-theme])',
+    ':root[data-wallpaper][data-wallpaper-tone="dark"][data-glass-intensity="vivid"]:not([data-theme="dark"]):not([data-office-theme])',
+    ':root[data-theme="dark"][data-wallpaper]:not([data-office-theme])'
+  ]) {
+    const presets = rulesOf(clientCss, selector).filter(rule => rule.body.includes("--glass-bg-elevated:"));
+    expect(presets.length, selector).toBeGreaterThan(0);
+    for (const rule of presets) expect(rule.media).toBe("@media screen and (not (prefers-reduced-transparency: reduce))");
+  }
+});
+
 test("reduced transparency restores solid opaque surfaces and disables backdrop filters", () => {
   const reducedRoot = rulesOf(clientCss, ":root")
     .filter(r => r.media?.includes("prefers-reduced-transparency: reduce"))

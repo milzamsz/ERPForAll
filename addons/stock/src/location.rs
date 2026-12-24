@@ -22,7 +22,9 @@ use crate::warehouse::StockWarehouse;
     rec_names_search = ["complete_name", "barcode"],
     company_access = direct(field = "company_id", branch = "exact", empty = "allow"),
     company_match = "parent_of",
+    unique_indexes=[("_count_destination","(company_id) WHERE is_count_location","Choose one inventory count location per company.")],
     constraints = [
+        ("_count_usage","CHECK (NOT is_count_location OR (usage='inventory' AND active AND company_id IS NOT NULL))","The count location must be an active inventory loss location for one company."),
         (
             "_barcode_company_uniq",
             "UNIQUE (barcode, company_id)",
@@ -79,6 +81,14 @@ pub struct StockLocation {
         string = "Location Type"
     )]
     pub usage: Option<Arc<str>>,
+    /// This company's explicit destination for gains and losses on counts.
+    #[field(
+        boolean,
+        default = false,
+        copy = false,
+        string = "Use for inventory counts"
+    )]
+    pub is_count_location: bool,
     /// Parent location.
     #[field(
         many2one,
@@ -149,6 +159,15 @@ pub struct StockLocation {
         inverse_name = "location_id"
     )]
     pub policy_ids: Vec<RecId>,
+    /// A form edit writes the exact location's policy through the normal policy guard.
+    #[field(
+        boolean,
+        compute = "_compute_forbid_negative",
+        inverse = "_inverse_forbid_negative",
+        copy = false,
+        string = "Forbid Negative Stock"
+    )]
+    pub forbid_negative: bool,
     /// Warehouse whose generated role this location fills (topology ADR D9).
     #[field(
         many2one,
@@ -174,6 +193,38 @@ pub struct StockLocation {
 
 #[methods(StockLocation, addon = "stock")]
 impl StockLocation {
+    #[compute(depends = ["policy_ids.forbid_negative"])]
+    fn _compute_forbid_negative(batch: &mut Batch<'_, StockLocation>) -> Result<()> {
+        for index in batch.indices() {
+            let policies = batch.get(index, StockLocation::POLICY_IDS)?;
+            let enabled = batch
+                .values_of(StockLocationPolicy::FORBID_NEGATIVE, &policies)?
+                .into_iter()
+                .any(|flag| flag);
+            batch.set(index, StockLocation::FORBID_NEGATIVE, enabled)?;
+        }
+        Ok(())
+    }
+
+    #[method]
+    async fn _inverse_forbid_negative(
+        this: &RecordSet<StockLocation>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let flags = this.mapped(tx, StockLocation::FORBID_NEGATIVE).await?;
+        for (location, enabled) in this.as_records().iter().zip(flags) {
+            let policy = location.related(tx, "policy_ids").await?;
+            policy.ensure_one()?;
+            policy
+                .write(
+                    tx,
+                    RawVals::new().set_cell("forbid_negative", Cell::Bool(enabled)),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Ownership inputs are derived; the insertion trigger creates the policy in the same statement.
     #[method(override)]
     async fn create(

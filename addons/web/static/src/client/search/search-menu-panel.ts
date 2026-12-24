@@ -2,6 +2,7 @@
 import { createHotkeyBoundary } from "@erpforall/elang";
 import { reportHotkeyError } from "../../../../../../web/src/runtime/hotkeys.js";
 import { icon } from "../icons.js";
+import { customFilterForm } from "./custom-filter-form.js";
 import type { SearchModel } from "./search-model.js";
 import { GROUP_INTERVALS } from "./types.js";
 
@@ -135,66 +136,11 @@ export function createSearchMenuPanel(model: SearchModel, onUpdate: () => void, 
     filterList.append(customFilterToggle);
 
     if (customFilterOpen) {
-      const customForm = document.createElement("form");
-      customForm.className = "erp-custom-filter-form";
-
-      const fieldSelect = document.createElement("select");
-      fieldSelect.className = "erp-custom-field-select";
-      fieldSelect.setAttribute("aria-label", "Custom filter field");
-      for (const [name, field] of model.fields.entries()) {
-        const opt = new Option(field.label || name, name);
-        fieldSelect.append(opt);
-      }
-
-      const opSelect = document.createElement("select");
-      opSelect.className = "erp-custom-op-select";
-      opSelect.setAttribute("aria-label", "Custom filter operator");
-      opSelect.append(
-        new Option("contains", "ilike"),
-        new Option("is equal to", "="),
-        new Option("is not equal to", "!="),
-        new Option("greater than", ">"),
-        new Option("less than", "<"),
-        new Option("greater or equal", ">="),
-        new Option("less or equal", "<=")
-      );
-
-      const valInput = document.createElement("input");
-      valInput.className = "erp-custom-val-input";
-      valInput.type = "text";
-      valInput.placeholder = "Value…";
-      valInput.setAttribute("aria-label", "Custom filter value");
-
-      const applyBtn = document.createElement("button");
-      applyBtn.type = "submit";
-      applyBtn.className = "erp-btn erp-btn-sm erp-btn-primary";
-      applyBtn.textContent = "Apply";
-
-      const note = document.createElement("p");
-      note.className = "erp-custom-filter-note muted";
-      note.hidden = true;
-
-      customForm.append(fieldSelect, opSelect, valInput, applyBtn, note);
-      customForm.addEventListener("submit", e => {
-        e.preventDefault();
-        e.stopPropagation();
-        const fieldName = fieldSelect.value;
-        const op = opSelect.value;
-        const val = valInput.value.trim();
-        if (fieldName && val) {
-          try {
-            model.addCustomFilter(fieldName, op, val);
-            customFilterOpen = false;
-            render();
-            onUpdate();
-          } catch (error) {
-            note.setAttribute("role", "alert");
-            note.hidden = false;
-            note.textContent = error instanceof Error ? error.message : "Unable to apply this filter.";
-          }
-        }
-      });
-      filterList.append(customForm);
+      filterList.append(customFilterForm(model, () => {
+        customFilterOpen = false;
+        render();
+        onUpdate();
+      }));
     }
     if (!model.viewFiltersReady()) {
       const status = document.createElement("p");

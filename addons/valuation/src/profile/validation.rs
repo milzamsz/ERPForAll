@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Publication is serialized with both competing configuration edits and postings in the book.
+use super::history;
 use super::models::{PostingClass, PostingVersion};
 use super::resolve::db;
 use erp_sdk::{Operation, ValueMap, prelude::*};
@@ -80,10 +81,27 @@ impl PostingVersion {
     ) -> Result<Records> {
         let records = this.as_records();
         records.check_access(tx, Operation::Create).await?;
+        if vals
+            .iter()
+            .any(|v| v.contains("retired_vendor_bill") || v.contains("revision_ids"))
+        {
+            return Err(Error::validation(
+                "The upgrade marker and change history are managed by the system.",
+            ));
+        }
         // Server-side validation also covers defaults, imports and nested one-to-many creates.
         tx.savepoint(async move |tx| {
             let created: Records = sup.call(tx, records, (vals,)).await?;
             verify(&created, tx, &BTreeMap::new()).await?;
+            history::record(
+                tx,
+                &created,
+                table(is_book(&created)?),
+                BTreeMap::new(),
+                None,
+                false,
+            )
+            .await?;
             Ok(created)
         })
         .await
@@ -92,28 +110,48 @@ impl PostingVersion {
     async fn write(
         this: &RecordSet<PostingVersion>,
         tx: &mut Transaction,
-        vals: RawVals,
+        mut vals: RawVals,
         sup: Super,
     ) -> Result<()> {
         let records = this.as_records();
         records.check_access(tx, Operation::Write).await?;
         tx.savepoint(async move |tx| {
-            let old_ends = published_ends(tx, records, is_book(records)?).await?;
-            if !old_ends.is_empty() {
-                if vals.iter().any(|(key, _)| key != "effective_to") {
-                    return Err(Error::validation(
-                        "Published inventory configuration is immutable. Set its end date and publish a new version.",
-                    ));
-                }
-                let Some(Cell::Date(new_end)) = vals.get("effective_to") else {
-                    return Err(Error::validation(
-                        "Provide an end date to retire a published inventory configuration.",
-                    ));
-                };
-                validate_end_dates(old_ends.values().copied(), *new_end)?;
+            let book = is_book(records)?;
+            let name = table(book);
+            let old_ends = published_ends(tx, records, book).await?;
+            if vals.contains("retired_vendor_bill") || vals.contains("revision_ids")
+                || vals.iter_commands().any(|(field,_)| !book || field!="rule_ids") {
+                return Err(Error::validation("Change history and retired rules are read-only."));
             }
+            if !book && !tx.query("SELECT FROM stock_posting_rule WHERE id=ANY($1) AND retired_vendor_bill LIMIT 1",&[&records.ids()]).await?.is_empty() {
+                return Err(Error::validation("This legacy Vendor bill rule is retired. Review the supplier receipt accounts instead."));
+            }
+            let only_rules = book && vals.iter().next().is_none() && vals.iter_commands().next().is_some();
+            if only_rules {
+                // Each nested rule runs the same draft, publish and retirement checks as the menu.
+                return sup.call(tx, records, (vals,)).await;
+            }
+            let before = history::snapshots(tx,name,&records.ids()).await?;
+            let change = if !old_ends.is_empty() {
+                if old_ends.len()!=records.ids().len() || vals.iter_commands().next().is_some() {
+                    return Err(Error::validation("Save published accounts separately from drafts and rule commands."));
+                }
+                if vals.contains("effective_to") {
+                    let Some(Cell::Date(new_end)) = vals.get("effective_to") else {
+                        return Err(Error::validation("Provide an inclusive end date."));
+                    };
+                    validate_end_dates(old_ends.values().copied(), *new_end)?;
+                }
+                let change=history::prepare(tx,records,book,&vals).await?;
+                vals.insert("change_from".into(),Cell::Null);
+                vals.insert("change_reason".into(),Cell::Null);
+                Some(change)
+            } else {
+                None
+            };
             sup.call(tx, records, (vals,)).await?;
-            verify(records, tx, &old_ends).await
+            verify(records, tx, &old_ends).await?;
+            history::record(tx,records,name,before,change,false).await
         })
         .await
     }
@@ -133,7 +171,13 @@ impl PostingVersion {
                 "Published inventory configuration must be retained for historical accounting.",
             ));
         }
-        sup.call(tx, records, ()).await
+        tx.savepoint(async move |tx| {
+            let name = table(is_book(records)?);
+            let before = history::snapshots(tx, name, &records.ids()).await?;
+            history::record(tx, records, name, before, None, true).await?;
+            sup.call(tx, records, ()).await
+        })
+        .await
     }
     #[method(override)]
     async fn upsert(
@@ -197,6 +241,20 @@ async fn verify(
     tx.flush().await?;
     let ids = records.ids();
     let table = table(book);
+    if book {
+        if !tx.query("SELECT FROM stock_posting_book WHERE id=ANY($1) AND delivered_interim_from IS NOT NULL
+                 AND (purpose<>'primary' OR delivered_interim_id IS NULL OR delivered_interim_from<effective_from OR delivered_interim_id=asset_id OR delivered_interim_id=grni_id) LIMIT 1",&[&ids]).await?.is_empty() {
+            return Err(Error::validation("Invoice-date recognition needs a distinct current asset for Stock Interim (Delivered), an in-range start date and a primary book."));
+        }
+        if records.env().registry().model("sale.stock.delivery.move.link").is_none() && !tx.query("SELECT FROM stock_posting_book WHERE id=ANY($1) AND delivered_interim_from IS NOT NULL AND published",&[&ids]).await?.is_empty() {
+            return Err(Error::validation("Install Sales and Inventory integration before enabling invoice-date costs."));
+        }
+    } else if !tx.query("SELECT FROM stock_posting_rule r LEFT JOIN stock_location l ON l.id=r.loss_location_id
+               WHERE r.id=ANY($1) AND (r.event='vendor_bill' OR (r.loss_location_id IS NOT NULL AND
+                 (NOT l.active OR l.usage<>'inventory' OR l.company_id<>r.company_id OR r.event NOT IN ('inventory_loss','inventory_gain')
+                  OR r.method IS NOT NULL OR r.assign_class_id IS NOT NULL))) LIMIT 1",&[&ids]).await?.is_empty() {
+        return Err(Error::validation("Use an active Inventory Loss location in the book company for gains and losses. Set costing policies across all locations. Vendor bills use the receipt configuration."));
+    }
     let invalid_scope = !book
         && !tx
             .query(
@@ -360,6 +418,27 @@ async fn verify_cutover(
                 r.try_get(0).map_err(db)?,
                 r.try_get(1).map_err(db)?,
             )?;
+            let amounts = tx
+                .query(include_str!("delivered_balance.sql"), &[&id])
+                .await?;
+            let total = amounts
+                .last()
+                .ok_or_else(|| Error::invariant("Missing interim balance."))?;
+            if !total.try_get::<_, Decimal>(3).map_err(db)?.is_zero()
+                || !total.try_get::<_, Decimal>(4).map_err(db)?.is_zero()
+                || !tx
+                    .query(
+                        "SELECT 1 FROM stock_cost_sale_clearing WHERE book_id=$1 AND NOT retired
+                     AND recognition_date>$2 LIMIT 1",
+                        &[&id, &date],
+                    )
+                    .await?
+                    .is_empty()
+            {
+                return Err(Error::validation(
+                    "Settle both delivered and invoiced interim balances before retiring this book.",
+                ));
+            }
         }
         crate::publication::require_settled(tx, company, id, date).await?;
     }

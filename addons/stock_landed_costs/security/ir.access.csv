@@ -5,3 +5,5 @@ access_stock_landed_cost_lines_user,Landed Costs: stock.landed.cost.lines (user)
 access_stock_landed_cost_lines_manager,Landed Costs: stock.landed.cost.lines (manager),stock_landed_costs.model_stock_landed_cost_lines,stock.group_stock_manager,crud,
 access_stock_valuation_adjustment_lines_user,Landed Costs: stock.valuation.adjustment.lines (user),stock_landed_costs.model_stock_valuation_adjustment_lines,stock.group_stock_user,r,
 access_stock_valuation_adjustment_lines_manager,Landed Costs: stock.valuation.adjustment.lines (manager),stock_landed_costs.model_stock_valuation_adjustment_lines,stock.group_stock_manager,crud,
+access_stock_landed_receipt_user,Receipt costs (user),stock_landed_costs.model_stock_landed_receipt,stock.group_stock_user,r,
+access_stock_landed_receipt_manager,Receipt costs (manager),stock_landed_costs.model_stock_landed_receipt,stock.group_stock_manager,r,

@@ -443,3 +443,122 @@ fn linked_credit_price_and_discount_require_review_only_while_active() {
         );
     });
 }
+
+#[test]
+fn paid_deposit_is_counted_once_and_never_matched_as_goods() {
+    run(async {
+        let (_db, orm) = with_purchase_match().await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xmlid(&mut tx, "base", "main_company").await;
+        let env = tx.env().with_company(company).unwrap();
+        books(&mut tx, company).await;
+        let account = create(
+            &mut tx,
+            company,
+            "account.account",
+            RawVals::new()
+                .set_cell("code", text("PPS131"))
+                .set_cell("name", text("Vendor advances"))
+                .set_cell("account_type", text("asset_prepayments")),
+        )
+        .await;
+        env.records("res.company")
+            .unwrap()
+            .browse([company])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("vendor_advance_account_id", Cell::Id(account)),
+            )
+            .await
+            .unwrap();
+        let vendor = create(
+            &mut tx,
+            company,
+            "res.partner",
+            RawVals::new().set_cell("name", text("Advance match vendor")),
+        )
+        .await;
+        let order = received_order(&mut tx, company, vendor, 5).await;
+        let wizard = env
+            .records("purchase.deposit")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("order_id", Cell::Id(order.ids()[0]))
+                        .set_cell("method", text("percentage"))
+                        .set_cell("amount", Cell::Decimal(Decimal::from(30))),
+                ],
+            )
+            .await
+            .unwrap();
+        let deposit = open(&mut tx, &wizard, "action_create_bill", "account.move").await;
+        assert_eq!(
+            bill_status(&mut tx, company, deposit.ids()[0]).await,
+            text("No bill items")
+        );
+        assert_eq!(
+            order.cell(&mut tx, "payment_status").await.unwrap(),
+            text("no_invoice")
+        );
+        deposit
+            .call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            order.cell(&mut tx, "amount_billed").await.unwrap(),
+            Cell::Decimal(Decimal::from(150))
+        );
+        let payment = env
+            .records("account.payment.register")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![RawVals::new().set_commands(
+                    "invoice_ids",
+                    [Command::set([RecId::from_real(deposit.ids()[0]).unwrap()])],
+                )],
+            )
+            .await
+            .unwrap();
+        payment
+            .call::<(), Value>(&mut tx, "action_create_payments", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            order.cell(&mut tx, "payment_status").await.unwrap(),
+            text("paid")
+        );
+        for field in ["advance_paid", "amount_paid", "advance_open"] {
+            assert_eq!(
+                order.cell(&mut tx, field).await.unwrap(),
+                Cell::Decimal(Decimal::from(150)),
+                "{field}"
+            );
+        }
+        let bill = open(&mut tx, &order, "action_create_vendor_bill", "account.move").await;
+        assert_eq!(
+            bill_status(&mut tx, company, bill.ids()[0]).await,
+            text("Matched")
+        );
+        bill.call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        for (field, expected) in [
+            ("amount_billed", 500),
+            ("amount_due", 350),
+            ("advance_deducted", 150),
+            ("advance_open", 0),
+        ] {
+            assert_eq!(
+                order.cell(&mut tx, field).await.unwrap(),
+                Cell::Decimal(Decimal::from(expected)),
+                "{field}"
+            );
+        }
+    });
+}

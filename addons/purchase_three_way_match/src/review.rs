@@ -154,7 +154,8 @@ async fn inspect(
             "SELECT i.id,i.move_id,s.purchase_line_id,s.order_id FROM account_move_line i
         LEFT JOIN purchase_direct_bill_line s ON s.bill_line_id=i.id
         WHERE i.move_id=ANY($1) AND i.display_type='product'
-          AND i.is_advance IS NOT TRUE AND i.advance_item_id IS NULL ORDER BY i.id LIMIT $2",
+          AND NOT EXISTS (SELECT 1 FROM purchase_deposit_item a WHERE a.bill_line_id=i.id)
+        ORDER BY i.id LIMIT $2",
             &[&bills, &probe],
         )
         .await?;

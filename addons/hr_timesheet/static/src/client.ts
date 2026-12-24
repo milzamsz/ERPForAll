@@ -105,10 +105,9 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
     dirty = false;
     return result;
   }
-  function renderUnavailable(message: string) {
+  function renderUnavailable(message: string, needsProfile = false) {
     notices.hidden = true;
     notices.textContent = "";
-    const needsProfile = /\bemployee\b/i.test(message);
     const card = el("div", undefined, "view-empty-card ts-empty-card");
     card.dataset["state"] = needsProfile ? "setup" : "unavailable";
     const glyph = el("div", undefined, "view-empty-icon");
@@ -120,9 +119,9 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
       "view-empty-title",
     );
     const detail = el("p", message, "view-empty-body ts-empty-message");
-    detail.setAttribute("role", "alert");
+    detail.setAttribute("role", needsProfile ? "status" : "alert");
     const actions = el("div", undefined, "view-empty-actions");
-    const retryBtn = action(t("Retry"), () => load(""), "primary");
+    const retryBtn = action(needsProfile ? t("Refresh") : t("Retry"), () => load(""), "primary");
     retryBtn.classList.add("view-empty-cta");
     retryBtn.prepend(icon("refresh-cw"));
     actions.append(retryBtn);
@@ -175,6 +174,18 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
   }
   async function load(date: string) {
     const next = record(await rpc("hr.timesheet.week", "weekly", { date, week_id: viewedWeek }));
+    if (disposed) return;
+    if (viewedWeek === 0 && next["state"] === "employee_required" && next["employee_id"] === null) {
+      week = next;
+      capacity = [];
+      capacityError = "";
+      saveEditor = undefined;
+      renderUnavailable(
+        t("Ask HR to link your account to an active employee in this company. Then choose Refresh."),
+        true,
+      );
+      return;
+    }
     let info: Row[] = [],
       failure = "";
     try {
@@ -597,7 +608,7 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
       },
       discard: () => {
         dirty = false;
-        render();
+        if (week["start"]) render();
       },
     },
   };

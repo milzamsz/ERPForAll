@@ -26,7 +26,6 @@ mod lines;
 pub(crate) mod plan;
 mod removal;
 
-pub(crate) use apply::refresh_moves;
 pub use apply::{
     compute_fx_difference, reconcile_lines, settled_currency_amount, unreconcile_partials,
 };

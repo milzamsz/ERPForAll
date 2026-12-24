@@ -617,6 +617,8 @@ impl StockWarehouse {
         sup: Super,
     ) -> Result<()> {
         sup.call(tx, this.as_records(), ()).await?;
+        // Warehouse deletion can cascade directly to operation types.
+        crate::reservation_scheduler::sync(tx, this.env()).await?;
         crate::res_company::invalidate_company_locations(tx).await
     }
 

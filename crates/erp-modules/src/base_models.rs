@@ -327,7 +327,7 @@ static POST_COMMIT_DECL: ModelDecl = ModelDecl::new("base", POST_COMMIT)
 
 /// The installed module catalog supplies the category related by this extension.
 /// Standalone registries that do not load module metadata keep their original fields.
-pub(crate) static PRIVILEGE_CATEGORY: ModelDecl = ModelDecl::new("base", "res.groups.privilege")
+pub static PRIVILEGE_CATEGORY: ModelDecl = ModelDecl::new("base", "res.groups.privilege")
     .inherit(&["res.groups.privilege"])
     .fields(&[FieldDecl::many2one("category_id", CATEGORY).string("Application")])
     .at(file!(), line!());

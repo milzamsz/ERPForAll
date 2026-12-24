@@ -11,8 +11,5 @@
         <field name="tag">reporting.center</field>
     </record>
     <menuitem id="menu_report_center" name="Report Center" groups="base.group_user"
-              action="action_report_center" sequence="85"/>
-    <record id="menu_report_center" model="ir.ui.menu">
-        <field name="web_icon">lucide:chart-column</field>
-    </record>
+              action="action_report_center" sequence="85" web_icon="base,static/description/icons/reporting.svg"/>
 </erp>

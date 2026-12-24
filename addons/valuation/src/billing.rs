@@ -98,6 +98,7 @@ impl InventoryBill {
         let (): () = sup.call(tx, moves, (reverse,)).await?;
         crate::adjustment::fence_gl_sources(tx, &moves.ids()).await?;
         let protected=tx.query("SELECT 1 WHERE EXISTS (SELECT 1 FROM stock_cost_distribution WHERE account_move_id=ANY($1)) OR
+            EXISTS (SELECT 1 FROM stock_cost_sale_clearing WHERE account_move_id=ANY($1) OR reversal_id=ANY($1)) OR
             EXISTS (SELECT 1 FROM stock_cost_adjustment WHERE account_move_id=ANY($1) AND state='posted') OR EXISTS (SELECT 1 FROM stock_cost_allowance WHERE account_move_id=ANY($1)) OR
             EXISTS (SELECT 1 FROM stock_cost_adjustment a JOIN account_move_line l ON l.id=a.opening_line_id WHERE a.state='posted' AND l.move_id=ANY($1)) OR
             (NOT $2 AND EXISTS (SELECT 1 FROM stock_cost_bill_clearing WHERE bill_id=ANY($1)))", &[&moves.ids(),&reverse]).await?;
@@ -107,6 +108,29 @@ impl InventoryBill {
             ));
         }
         Ok(())
+    }
+
+    #[method(override)]
+    async fn _prepare_customer_posting(
+        this: &RecordSet<Bill>,
+        tx: &mut Transaction,
+        date: Date,
+        sup: Super,
+    ) -> Result<()> {
+        let invoices = this.as_records();
+        let (): () = sup.call(tx, invoices, (date,)).await?;
+        crate::ledger::sales::invoice(invoices, tx, date).await
+    }
+
+    #[method(override)]
+    async fn _reset_customer_posting(
+        this: &RecordSet<Bill>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let invoices = this.as_records();
+        let (): () = sup.call(tx, invoices, ()).await?;
+        crate::ledger::sales::reset(invoices, tx).await
     }
 
     #[method(override)]

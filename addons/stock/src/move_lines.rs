@@ -22,9 +22,9 @@
 //! statements after the engine call, under locks already held; the transfer counters follow from
 //! the move counter triggers in those statements.
 //!
-//! Not here yet, each refused by name where it would matter: lots and serial rows,
-//! a line without a move (the transfer creating one), lines of a done or cancelled move and
-//! corrections of done lines. The done transition ([`crate::done`]) reuses
+//! Detailed Operations can select an existing open move by transfer and product. A line never
+//! creates a move. Closed moves and corrections of done lines are refused here.
+//! The done transition ([`crate::done`]) reuses
 //! [`reservation_changes`] and [`sync_moves`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -38,6 +38,7 @@ use crate::move_counters::{cell_id, lock_move_roots, notify_pickings};
 use crate::move_units::{
     LINE_SNAPSHOT_FIELDS, LINE_UNIT_INPUTS, Target, fill_create_for, write_groups_for,
 };
+use crate::picking_detailed_operations::DetailChanges;
 use crate::quant_engine::{QuantChange, QuantKey, apply_quant_changes_in_chunks};
 
 /// Line columns whose change moves the line's reservation (its quantity or its quant key).
@@ -360,6 +361,18 @@ pub(crate) async fn settle(
     nets: HashMap<QuantKey, Decimal>,
     probed: bool,
 ) -> Result<()> {
+    if let Some(changes) = tx.extension::<Option<DetailChanges>>() {
+        changes.lines.extend(records.ids());
+        changes.moves.extend(moves);
+        changes.roots.extend(roots);
+        for (key, delta) in nets {
+            *changes.nets.entry(key).or_default() += delta;
+        }
+        return Ok(());
+    }
+    if nets.keys().any(|key| key.lot_id.is_some()) {
+        crate::done::check_serial_sources(records.env(), tx, &records.ids()).await?;
+    }
     apply_reserved(tx, nets, probed).await?;
     sync_moves(tx, moves).await?;
     recompute_states(tx, moves).await?;
@@ -373,6 +386,84 @@ pub(crate) async fn settle(
     notify_pickings(records, tx, roots).await
 }
 
+/// Resolve the transfer form's new lines in one caller-scoped search. A split over several lots
+/// can use the same operation, but two matching operations require an explicit choice.
+async fn resolve_line_moves(
+    records: &Records,
+    tx: &mut Transaction,
+    vals_list: &mut [RawVals],
+) -> Result<Vec<i64>> {
+    let default_move = match records.env().context().get("default_move_id") {
+        Some(Value::Int(id)) => Some(id),
+        _ => None,
+    };
+    let mut moves = BTreeSet::new();
+    let mut missing = Vec::new();
+    for vals in vals_list {
+        validate_lot_vals(vals)?;
+        let move_id = match vals.get("move_id") {
+            None => default_move,
+            Some(Cell::Null | Cell::Bool(false)) => None,
+            Some(cell) => Some(cell_id(cell).ok_or(StockError::LineNeedsMove)?),
+        };
+        if let Some(id) = move_id {
+            moves.insert(id);
+            if !vals.contains("move_id") {
+                vals.insert("move_id".into(), Cell::Id(id));
+            }
+        } else {
+            let picking = vals.get("picking_id").and_then(cell_id);
+            let product = vals.get("product_id").and_then(cell_id);
+            let key = picking.zip(product).ok_or(StockError::LineNeedsMove)?;
+            missing.push((key, vals));
+        }
+    }
+    tx.flush().await?;
+    if !missing.is_empty() {
+        let (pickings, products): (Vec<_>, Vec<_>) = missing.iter().map(|(key, _)| *key).unzip();
+        let candidates = records
+            .env()
+            .records("stock.move")?
+            .search_with(
+                tx,
+                &Domain::and([
+                    Domain::field("picking_id")?.in_(pickings),
+                    Domain::field("product_id")?.in_(products),
+                    Domain::field("state")?.not_in(vec!["done", "cancel"]),
+                    Domain::field("is_scrap")?.eq(false),
+                ]),
+                &SearchOptions::new().fetch_fields(["picking_id", "product_id"]),
+            )
+            .await?;
+        let mut matches = HashMap::new();
+        for ((id, picking), product) in candidates
+            .ids()
+            .into_iter()
+            .zip(candidates.cells(tx, "picking_id").await?)
+            .zip(candidates.cells(tx, "product_id").await?)
+        {
+            let (Cell::Id(picking), Cell::Id(product)) = (picking, product) else {
+                return Err(Error::internal(
+                    "A matching operation has no transfer or product.",
+                ));
+            };
+            matches
+                .entry((picking, product))
+                .and_modify(|id| *id = None)
+                .or_insert(Some(id));
+        }
+        for (key, vals) in missing {
+            let id = matches
+                .get(&key)
+                .ok_or(StockError::LineMoveMissing)?
+                .ok_or(StockError::LineMoveAmbiguous)?;
+            vals.insert("move_id".into(), Cell::Id(id));
+            moves.insert(id);
+        }
+    }
+    Ok(moves.into_iter().collect())
+}
+
 /// Create lines: the move's transfer, company, product, locations, unit and picked flag are taken
 /// when not given, the product-unit snapshot is stamped, the moves are locked before the insert,
 /// and the reservations, move quantities and states follow.
@@ -382,10 +473,6 @@ pub(crate) async fn create_lines(
     mut vals_list: Vec<RawVals>,
     sup: Super<(Vec<RawVals>,), Records>,
 ) -> Result<Records> {
-    let default_move = match records.env().context().get("default_move_id") {
-        Some(Value::Int(id)) => Some(id),
-        _ => None,
-    };
     if vals_list.is_empty() {
         return sup.call(tx, records, (vals_list,)).await;
     }
@@ -401,17 +488,7 @@ pub(crate) async fn create_lines(
             .as_ref(),
     )?;
     validate_lot_defaults(records.env())?;
-    let mut moves = BTreeSet::new();
-    for vals in &vals_list {
-        validate_lot_vals(vals)?;
-        let move_id = match vals.get("move_id") {
-            Some(cell) => cell_id(cell),
-            None => default_move,
-        };
-        moves.insert(move_id.ok_or(StockError::LineNeedsMove)?);
-    }
-    tx.flush().await?;
-    let moves: Vec<i64> = moves.into_iter().collect();
+    let moves = resolve_line_moves(records, tx, &mut vals_list).await?;
     // the caller-named moves pass the record check before the statements below lock and read them
     records
         .env()
@@ -436,10 +513,7 @@ pub(crate) async fn create_lines(
         BTreeSet::new()
     };
     for vals in &mut vals_list {
-        let move_id = match vals.get("move_id") {
-            Some(cell) => cell_id(cell),
-            None => default_move,
-        };
+        let move_id = vals.get("move_id").and_then(cell_id);
         // a missing move is left to the foreign key
         let Some(row) = move_id.and_then(|id| rows.get(&id)) else {
             continue;
@@ -447,11 +521,20 @@ pub(crate) async fn create_lines(
         if matches!(row.state.as_str(), "done" | "cancel") {
             return Err(StockError::LineMoveClosed.into());
         }
+        if vals
+            .get("product_id")
+            .and_then(cell_id)
+            .is_some_and(|id| id != row.product_id)
+        {
+            return Err(StockError::LineRelink {
+                field: label(tx, "product_id")?,
+            }
+            .into());
+        }
         let automatic =
             configured.contains(&row.location_dest_id) && !vals.contains("location_dest_id");
         vals.insert("auto_putaway".into(), Cell::Bool(automatic));
         let defaults = [
-            ("move_id", move_id.map(Cell::Id)),
             ("picking_id", row.picking_id.map(Cell::Id)),
             ("company_id", Some(Cell::Id(row.company_id))),
             ("product_id", Some(Cell::Id(row.product_id))),

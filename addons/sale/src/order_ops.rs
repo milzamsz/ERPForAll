@@ -19,7 +19,7 @@ const POSTED_INVOICES: &str = "SELECT DISTINCT o.id::int8, o.name, m.name, m.id:
     JOIN sale_order o ON o.id = s.order_id \
     JOIN account_move_line l ON l.id = k.invoice_item_id \
     JOIN account_move m ON m.id = l.move_id \
-    WHERE s.order_id = ANY($1) AND m.state = 'posted' \
+    WHERE s.order_id = ANY($1) AND m.state = 'posted' AND NOT COALESCE(s.is_downpayment,false) \
     AND m.move_type IN ('out_invoice', 'out_refund') ORDER BY 1, 3";
 
 /// The draft customer invoices and credit notes of the orders.
@@ -424,7 +424,7 @@ impl SaleOrder {
         }
     }
 
-    /// The cancel step: in the base, an order with a posted invoice or credit note is refused,
+    /// Posted goods documents prevent cancellation. Advances require a disposition,
     /// otherwise its draft invoices and credit notes are cancelled and the state becomes `cancel`.
     /// Stricter than the reference, which cancels the order and leaves the posted invoice: what
     /// was invoiced stays recorded on the order. The write right on the orders comes first: the
@@ -463,8 +463,15 @@ impl SaleOrder {
             .iter()
             .map(|row| row.try_get(0).map_err(decode))
             .collect::<Result<_>>()?;
-        erp_addon_account::moves::cancel_document_drafts(tx, records.env(), &drafts).await?;
-        records.write_base(tx, state("cancel")).await
+        tx.savepoint(async |tx| {
+            erp_addon_account::moves::cancel_document_drafts(tx, records.env(), &drafts).await?;
+            for id in stored(records) {
+                let order = records.browse([id])?;
+                crate::downpayment::POLICY.cancel(tx, &order).await?;
+            }
+            records.write_base(tx, state("cancel")).await
+        })
+        .await
     }
 
     /// The orders whose Cancel would be refused: in the base, those with a posted invoice or

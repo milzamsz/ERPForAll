@@ -18,7 +18,7 @@ use erp_sdk::{Command, Context, ErrorKind, Orm, SUPERUSER_ID, UserId};
 use erp_testkit::TestDb;
 
 const MIGRATION: &str = include_str!(
-    "../../../addons/account/migrations/1.52/post-hide_unconfirmed_consolidations.sql"
+    "../../../addons/account/migrations/1.51/post-hide_unconfirmed_consolidations.sql"
 );
 
 /// The list to decide on before the upgrade: accounting readers and the groups they stop seeing.

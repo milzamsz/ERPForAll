@@ -233,6 +233,8 @@ async fn books(tx: &mut Transaction, company: i64) {
         ("ISP121", "asset_receivable"),
         ("ISP600", "expense"),
         ("ISP211", "liability_payable"),
+        ("ISP221", "liability_current"),
+        ("ISP131", "asset_prepayments"),
     ] {
         let account = create(
             tx,
@@ -246,6 +248,24 @@ async fn books(tx: &mut Transaction, company: i64) {
         .await;
         defaults.push(account);
     }
+    env_of(tx, company)
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new()
+                .set_cell("customer_deposit_account_id", Cell::Id(defaults[4]))
+                .set_cell("income_currency_exchange_account_id", Cell::Id(defaults[0]))
+                .set_cell(
+                    "expense_currency_exchange_account_id",
+                    Cell::Id(defaults[2]),
+                )
+                .set_cell("vendor_advance_account_id", Cell::Id(defaults[5])),
+        )
+        .await
+        .unwrap();
     for (name, code, kind, account) in [
         ("Salesperson invoices", "ISPS", "sale", defaults[0]),
         ("Salesperson bills", "ISPP", "purchase", defaults[2]),
@@ -415,6 +435,17 @@ async fn posted_invoice(f: &Fixture, tx: &mut Transaction) -> (Records, Records)
 /// A draft vendor bill of a confirmed purchase order for a service.
 async fn vendor_bill(f: &Fixture, tx: &mut Transaction, details: RawVals) -> (Records, Records) {
     let env = env_of(tx, f.company);
+    let order = confirmed_purchase(f, tx, details).await;
+    let action: Value = order
+        .call(tx, "action_create_vendor_bill", ())
+        .await
+        .unwrap();
+    let bill = opened(&env, action, "account.move");
+    (order, bill)
+}
+
+async fn confirmed_purchase(f: &Fixture, tx: &mut Transaction, details: RawVals) -> Records {
+    let env = env_of(tx, f.company);
     let order = create(
         tx,
         f.company,
@@ -443,12 +474,7 @@ async fn vendor_bill(f: &Fixture, tx: &mut Transaction, details: RawVals) -> (Re
         .call::<(), ()>(tx, "button_confirm", ())
         .await
         .unwrap();
-    let action: Value = order
-        .call(tx, "action_create_vendor_bill", ())
-        .await
-        .unwrap();
-    let bill = opened(&env, action, "account.move");
-    (order, bill)
+    order
 }
 
 /// A draft customer invoice of one line, created by `env`'s user with `vals` on top.
@@ -511,22 +537,6 @@ fn sales_order_invoice_carries_salesperson_and_order_number() {
             Cell::Id(term)
         );
 
-        let held = create(
-            &mut tx,
-            f.company,
-            "account.account",
-            RawVals::new()
-                .set_cell("code", text("ISP230"))
-                .set_cell("name", text("Customer advances"))
-                .set_cell("account_type", text("liability_current")),
-        )
-        .await;
-        tx.execute(
-            "UPDATE res_company SET customer_advance_account_id = $2 WHERE id = $1",
-            &[&f.company, &held],
-        )
-        .await
-        .unwrap();
         let advance = confirmed_sale(&mut tx, f.company, f.customer, f.seller, f.desk).await;
         let advance_term = xmlid(&mut tx, "account", "account_payment_term_45days").await;
         advance

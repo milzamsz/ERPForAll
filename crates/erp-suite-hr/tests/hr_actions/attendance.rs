@@ -79,6 +79,48 @@ const OUT: &str = "ff20519c-df3b-4d02-8689-a2f334d15361";
 const OTHER: &str = "bd3b86a9-c195-4286-826e-2994c6945f84";
 
 #[test]
+fn unlinked_officers_can_check_status_but_cannot_punch_or_read_personal_history() {
+    run(|| async {
+        let (db, orm) = cloned_installed().await;
+        let (_, worker, officer, _, person) = people(&db, &orm).await;
+        let receipt = punch(&orm, worker, "in", IN).await.unwrap();
+        for (uid, expected) in [
+            (
+                officer,
+                serde_json::json!({"employee_id":null,"checked_in":null}),
+            ),
+            (
+                worker,
+                serde_json::json!({"employee_id":person,"checked_in":receipt["at"]}),
+            ),
+        ] {
+            let mut tx = orm.begin(erp_sdk::UserId::new(uid).unwrap()).await.unwrap();
+            let attendance = tx.env().records("hr.attendance").unwrap();
+            let Value::Json(status) = attendance
+                .call::<(), Value>(&mut tx, "my_status", ())
+                .await
+                .unwrap()
+            else {
+                panic!("expected personal attendance status");
+            };
+            assert_eq!(*status, expected);
+            if uid == officer {
+                let error = attendance
+                    .call::<_, Value>(&mut tx, "my_history", (String::new(), 1_i64))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Validation);
+            }
+            tx.rollback().await.unwrap();
+        }
+        assert_eq!(
+            punch(&orm, officer, "in", OTHER).await.unwrap_err().kind(),
+            ErrorKind::Validation
+        );
+    });
+}
+
+#[test]
 fn concurrent_check_in_and_check_out_replay_the_original_committed_receipts() {
     run(|| async {
         let (db, orm) = cloned_installed().await;

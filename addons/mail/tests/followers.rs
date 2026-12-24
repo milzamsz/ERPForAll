@@ -76,6 +76,94 @@ fn of_ticket(id: i64) -> Domain {
 }
 
 #[tokio::test]
+async fn technical_followers_filter_unreadable_contacts_before_pagination() {
+    use erp_sdk::ValueMap;
+
+    let policy = DomainPolicy::builder(Otherwise::Allow)
+        .rule(
+            "res.partner",
+            Operation::Read,
+            Domain::condition("name", Operator::Ne, "Restricted").unwrap(),
+        )
+        .build()
+        .unwrap();
+    let h = Harness::builder([
+        &erp_addon_base::ADDON,
+        &erp_addon_mail::ADDON,
+        &support::ADDON,
+    ])
+    .policy(policy)
+    .build()
+    .await
+    .unwrap();
+    let mut tx = h.begin().await.unwrap();
+    let own = user_with_partner(&mut tx).await;
+    let other = partner(&mut tx, "Restricted").await;
+    let t = ticket(&mut tx, "T").await;
+    follower(&mut tx, TICKET, t, other, &[]).await;
+    let visible = follower(&mut tx, TICKET, t, own, &[]).await;
+    tx.flush().await.unwrap();
+    tx.invalidate_all().await.unwrap();
+    let rows = tx.env().with_user(42).records("mail.followers").unwrap();
+    // The underlying follower ACL still permits both raw rows.
+    assert_eq!(rows.search(&mut tx, &of_ticket(t)).await.unwrap().len(), 2);
+
+    let xml = roxmltree::Document::parse(include_str!("../views/technical_views.xml")).unwrap();
+    let action = xml
+        .descendants()
+        .find(|node| node.attribute("id") == Some("technical_followers_action"))
+        .unwrap();
+    let source = action
+        .children()
+        .find(|node| node.attribute("name") == Some("domain"))
+        .and_then(|node| node.text())
+        .unwrap();
+    let terms: Vec<[String; 3]> = erp_sdk::serde_json::from_str(source).unwrap();
+    let domain = Value::list(
+        terms
+            .into_iter()
+            .map(|term| Value::list(term.map(Value::str))),
+    );
+    let fields = ["partner_id", "res_model", "is_active"]
+        .map(|name| (name.to_owned(), Value::Map(Arc::new(ValueMap::new()))));
+    let args = Value::Map(Arc::new(ValueMap::from([
+        ("domain".to_owned(), domain),
+        (
+            "specification".to_owned(),
+            Value::Map(Arc::new(fields.into())),
+        ),
+        ("order".to_owned(), Value::str("id")),
+        ("limit".to_owned(), Value::Int(1)),
+    ])));
+    let page = rows
+        .web_call(&mut tx, "web_search_read", &args)
+        .await
+        .unwrap();
+    let page = page.dict().unwrap();
+    assert_eq!(page.get("length").unwrap(), Value::Int(1));
+    let Value::Rows(records) = page.get("records").unwrap() else {
+        panic!("expected a page of followers");
+    };
+    assert_eq!(records.len(), 1);
+    let row = records.get(0).unwrap();
+    assert_eq!(row.get("id").unwrap(), Value::Int(visible));
+    assert_eq!(row.get("is_active").unwrap(), Value::Bool(true));
+    let form = rows
+        .browse([visible])
+        .unwrap()
+        .read(
+            &mut tx,
+            &["partner_id", "res_model", "is_active", "subtype_ids"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(form[0].get("res_model"), Some(&Value::str(TICKET)));
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_partner_follows_a_record_once() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();

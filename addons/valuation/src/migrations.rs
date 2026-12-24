@@ -14,3 +14,15 @@ async fn forget_admission_lock_wait(tx: &mut Transaction, _from: &SemverVersion)
     .await?;
     Ok(())
 }
+
+/// Never widen the old Vendor bill scope to every operation when retiring that choice.
+#[erp_sdk::migration(addon = "valuation", version = "1.10", stage = post)]
+async fn retire_vendor_bill_rules(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.execute(
+        "UPDATE stock_posting_rule SET retired_vendor_bill=true, event=NULL, published=false
+        WHERE event='vendor_bill'",
+        &[],
+    )
+    .await?;
+    Ok(())
+}

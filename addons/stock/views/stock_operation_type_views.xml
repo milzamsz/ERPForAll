@@ -44,6 +44,8 @@
                   <field name="create_backorder"/>
                   <field name="move_type"/>
                   <field name="reservation_method"/>
+                  <field name="reservation_days_before" string="Days Before" invisible="reservation_method != 'by_date'"/>
+                  <field name="reservation_days_before_priority" string="Days Before (Urgent)" invisible="reservation_method != 'by_date'"/>
                   <field name="print_label"/>
                 </group>
                 <group string="Lots/Serial Numbers" groups="stock.group_production_lot" feature_group="stock.group_production_lot">

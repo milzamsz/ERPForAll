@@ -51,7 +51,11 @@ The printed accounting documents, built on the shared document parts of the web 
                         <t t-if="line.display_type in ('line_section', 'line_subsection')" t-call="web.document_line_section" columns="columns" text="line.name"/>
                         <t t-elif="line.display_type == 'line_note'" t-call="web.document_line_note" columns="columns" text="line.name"/>
                         <tr t-else="">
-                            <td><span t-if="line.name" t-field="line.name"/><span t-elif="line.product_id" t-field="line.product_id"/></td>
+                            <td><span t-if="line.name" t-field="line.name"/><span t-elif="line.product_id" t-field="line.product_id"/>
+                                <t t-if="not line.hide_delivery_lots and line.delivery_lot_details">
+                                    <br/><span t-field="line.delivery_lot_details"/>
+                                </t>
+                            </td>
                             <td class="text-end"><span t-field="line.quantity"/><t t-if="line.product_uom_id"> <span t-field="line.product_uom_id.name"/></t></td>
                             <td class="text-end"><span t-field="line.price_unit" t-options="{'widget': 'float', 'precision': o.currency_id.decimal_places}"/></td>
                             <td t-if="discounted" class="text-end"><span t-if="line.discount" t-field="line.discount"/></td>

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Lots and serial numbers (`stock.lot`) and their name scope rows (`stock.lot.name.scope`):
-//! tables only. Name generation, the company default and the statement that
-//! keeps the scope rows are's.
+//! Lots and serial numbers (`stock.lot`), their availability on transfers and name scope rows.
 
 use erp_sdk::prelude::*;
 
@@ -58,6 +56,80 @@ pub struct StockLot {
     /// Description.
     #[field(html, string = "Description")]
     pub note: Option<Arc<str>>,
+    /// Balances and movements used to select serial numbers in Detailed Operations.
+    #[field(
+        one2many,
+        comodel = "stock.quant",
+        inverse_name = "lot_id",
+        readonly,
+        copy = false
+    )]
+    pub quant_ids: Vec<RecId>,
+    #[field(
+        one2many,
+        comodel = "stock.move.line",
+        inverse_name = "lot_id",
+        readonly,
+        copy = false
+    )]
+    pub move_line_ids: Vec<RecId>,
+}
+
+/// Filter in SQL before the name search applies its limit. Both autocomplete and the full
+/// picker use this method. Receipts and returns may select a serial without stock at source.
+async fn transfer_lots(env: &Env, tx: &mut Transaction) -> Result<Domain> {
+    let id = |key: &str| match env.context().get(key) {
+        None | Some(Value::False | Value::Bool(false)) => Ok(None),
+        Some(Value::Int(value)) if value > 0 => Ok(Some(value)),
+        _ => Err(Error::validation(format!("Select {key} by its record id."))),
+    };
+    let Some(location) = id("lot_source_id")? else {
+        return Ok(Domain::FALSE);
+    };
+    let company = id("default_company_id")?
+        .or(env.company_id()?)
+        .ok_or_else(|| Error::validation("Select the transfer company."))?;
+    let scope = Domain::field("company_id")?.eq(company);
+    let lots = scope.clone() | Domain::field("company_id")?.eq(false);
+    let usage = env
+        .records("stock.location")?
+        .browse([location])?
+        .cell(tx, "usage")
+        .await?;
+    if !matches!(usage, Cell::Str(s) if matches!(s.as_ref(), "internal" | "transit")) {
+        return Ok(lots);
+    }
+    let source = scope & Domain::field("location_id")?.eq(location);
+    let quants = Domain::field("quant_ids")?;
+    let mut available = quants.any(source.clone() & Domain::field("available_quantity")?.ge(1));
+    if let Some(picking) = id("default_picking_id")? {
+        // A swap can reuse either serial already held by this transfer.
+        let own = Domain::field("move_line_ids")?.any(
+            source.clone()
+                & Domain::field("picking_id")?.eq(picking)
+                & Domain::field("active")?.eq(true)
+                & Domain::field("membership")?.eq("open")
+                & Domain::field("quantity_product_uom")?.ge(1),
+        );
+        available = available | (own & quants.any(source & Domain::field("quantity")?.ge(1)));
+    }
+    Ok(lots & (Domain::field("product_id.product_tmpl_id.tracking")?.ne("serial") | available))
+}
+
+#[methods(StockLot, addon = "stock")]
+impl StockLot {
+    #[method(override)]
+    async fn web_name_search(
+        this: &RecordSet<StockLot>,
+        tx: &mut Transaction,
+        mut args: erp_sdk::web::WebNameSearch,
+        sup: Super,
+    ) -> Result<Vec<Value>> {
+        if this.env().context().get("lot_source_id").is_some() {
+            args.domain = args.domain & transfer_lots(this.env(), tx).await?;
+        }
+        sup.call(tx, this.as_records(), (args,)).await
+    }
 }
 
 /// `stock.lot.name.scope`: per product and lot name, how many lots without a company

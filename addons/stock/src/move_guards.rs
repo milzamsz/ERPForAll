@@ -301,7 +301,11 @@ impl StockMove {
         let relinked = vals.contains("picking_id");
         let referenced = relinked || names(&vals, "reference_ids");
         let deadline = vals.contains("date_deadline");
-        if records.is_empty() || !(units || counted || referenced || deadline) {
+        let schedule = relinked
+            || ["priority", "date", "picking_type_id"]
+                .iter()
+                .any(|field| vals.contains(field));
+        if records.is_empty() || !(units || counted || referenced || deadline || schedule) {
             return sup.call(tx, records, (vals,)).await;
         }
         // access first, then the root locks, then the unit work (which records the units as used)
@@ -309,7 +313,7 @@ impl StockMove {
         let ids = records.ids();
         let mut plan = None;
         let mut roots = Vec::new();
-        if counted || referenced || deadline {
+        if counted || referenced || deadline || schedule {
             // discovery reads the stored transfer, chain and deadline of each move
             tx.flush().await?;
             if deadline {
@@ -326,7 +330,7 @@ impl StockMove {
             if let Some(plan) = &plan {
                 lock_move_roots(tx, &plan.moves(), &new_root).await?;
             }
-            if counted || referenced {
+            if counted || referenced || schedule {
                 roots = lock_move_roots(tx, &ids, &new_root).await?;
             }
         }
@@ -343,6 +347,9 @@ impl StockMove {
         let restate = STATE_INPUTS.iter().any(|f| vals.contains(f));
         sup.call(tx, records, (vals,)).await?;
         tx.flush().await?;
+        if schedule {
+            crate::operation_type_reservation::reschedule(records.env(), tx, &ids, &[]).await?;
+        }
         if restate {
             recompute_states(tx, &ids).await?;
             records.modified_external(tx, &["state"]).await?;
@@ -632,14 +639,30 @@ impl StockPicking {
         }
         check_picking_write(records, tx, &vals).await?;
         let reevaluate = !records.is_empty() && STATE_INPUT_FIELDS.iter().any(|f| vals.contains(f));
-        if reevaluate {
+        let schedule = !records.is_empty()
+            && ["scheduled_date", "priority", "picking_type_id"]
+                .iter()
+                .any(|field| vals.contains(field));
+        if reevaluate || schedule {
             records.check_access(tx, Operation::Write).await?;
             // the transfers are locked ascending before their policy or source changes
             lock_pickings(tx, &records.ids()).await?;
             let source = vals.get("location_id").and_then(cell_id);
             lock_sources(tx, source.into_iter().collect()).await?;
         }
-        sup.call(tx, records, (vals,)).await?;
+        if vals
+            .commands("move_line_ids")
+            .is_some_and(|lines| lines.len() > 1)
+            && !records.is_empty()
+        {
+            crate::picking_detailed_operations::write_details(records, tx, vals, sup).await?;
+        } else {
+            sup.call(tx, records, (vals,)).await?;
+        }
+        if schedule {
+            crate::operation_type_reservation::reschedule(records.env(), tx, &[], &records.ids())
+                .await?;
+        }
         if reevaluate {
             tx.flush().await?;
             notify_pickings(records, tx, &records.ids()).await?;

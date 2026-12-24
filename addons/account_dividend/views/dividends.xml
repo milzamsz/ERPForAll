@@ -5,9 +5,9 @@
     <field name="name">account.share.holding.list</field>
     <field name="model">account.share.holding</field>
     <field name="arch" type="xml">
-      <list editable="bottom">
+      <list>
         <field name="partner_id"/><field name="holder_company_id"/>
-        <field name="percentage" sum="Total share"/><field name="withholding_pct"/>
+        <field name="percentage"/><field name="withholding_pct"/>
       </list>
     </field>
   </record>

@@ -3,7 +3,7 @@ summary = "Document chatter, private conversations, activities and message deliv
 category = "Productivity/Discuss"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.6.1"
+version = "1.6.3"
 depends = ["base"]
 data = [
     "security/ir.access.csv",

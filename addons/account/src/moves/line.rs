@@ -214,18 +214,7 @@ pub struct AccountMoveLine {
         string = "Reversed Journal Item"
     )]
     pub analytic_reversal_line_id: Option<RecId>,
-    /// A down payment: held on its account at the value of its own date until an invoice releases
-    /// it. Set by the invoicing workflow only, like the four fields below.
-    #[field(
-        boolean,
-        default = false,
-        readonly = true,
-        copy = false,
-        string = "Down Payment"
-    )]
-    pub is_advance: bool,
-    /// The down payment this line releases or pays back, at the value the down payment was booked
-    /// at.
+    /// Original advance deduction for each side of its exchange adjustment.
     #[field(
         many2one,
         comodel = "account.move.line",
@@ -233,40 +222,19 @@ pub struct AccountMoveLine {
         copy = false,
         ondelete = "restrict",
         index = "btree_not_null",
-        string = "Released Down Payment"
+        string = "Advance exchange source"
     )]
-    pub advance_item_id: Option<RecId>,
-    /// The payment that was made before this down payment had a document. The down payment takes the
-    /// value of the payment, and posting matches the two.
-    #[field(
-        many2one,
-        comodel = "account.move.line",
-        readonly = true,
-        copy = false,
-        ondelete = "restrict",
-        index = "btree_not_null",
-        string = "Paid Before"
-    )]
-    pub advance_payment_item_id: Option<RecId>,
-    /// A down payment of an order that began before down payments were held as a liability: it is
-    /// on revenue, and its order finishes that way.
+    pub advance_exchange_source_id: Option<RecId>,
+    /// Holds, deducts or gives back an order advance. Posting sets it. An advance is settled with
+    /// goods or services, not with money, so the period-end revaluation leaves it out.
     #[field(
         boolean,
         default = false,
         readonly = true,
         copy = false,
-        string = "Down Payment on Revenue"
+        string = "Order advance"
     )]
-    pub revenue_advance: bool,
-    /// What posted invoices have not deducted yet of a down payment on revenue.
-    #[field(
-        monetary,
-        currency_field = "currency_id",
-        readonly = true,
-        copy = false,
-        string = "Not Deducted Yet"
-    )]
-    pub revenue_advance_left: Decimal,
+    pub order_advance: bool,
     /// Optional CIP or Fixed Asset receiving construction costs from this line.
     #[field(
         many2one,
@@ -289,6 +257,22 @@ pub struct AccountMoveLine {
     /// Label.
     #[field(char, string = "Label")]
     pub name: Option<Arc<str>>,
+    /// Optional return source of a credit item. Inventory rechecks the source at posting.
+    #[field(bigint, readonly = true, copy = false)]
+    pub delivery_return_id: Option<erp_sdk::BigInt>,
+    /// The optional sales delivery integration resolves and validates these choices at posting.
+    #[field(text, copy = false, string = "Lots to bill (Name=Quantity per line)")]
+    pub delivery_lot_choice: Option<Arc<str>>,
+    #[field(boolean, default = false, string = "Hide lots on printed invoice")]
+    pub hide_delivery_lots: bool,
+    #[field(
+        text,
+        compute = "_compute_delivery_lots",
+        compute_sudo = false,
+        readonly = true,
+        string = "Lots and serial numbers"
+    )]
+    pub delivery_lot_details: Option<Arc<str>>,
     /// Order inside the entry.
     #[field(integer, default = 10)]
     pub sequence: i32,
@@ -299,6 +283,7 @@ pub struct AccountMoveLine {
         selection = [
             ("product", "Product"),
             ("dimension_expense", "Allocated expense"),
+            ("advance_exchange", "Advance exchange difference"),
             ("tax", "Tax"),
             ("payment_term", "Payment Term"),
             ("line_section", "Section"),
@@ -731,12 +716,14 @@ fn clear_replaced_allocation(vals: &mut RawVals) {
 fn refuse_line_inputs(vals: &RawVals) -> Result<()> {
     if [
         "dimension_set_id",
+        "advance_exchange_source_id",
+        "order_advance",
         "bill_source_line_id",
         "bill_commercial_only",
     ]
     .iter()
     .any(|name| vals.contains(name))
-        || matches!(vals.get("display_type"), Some(Cell::Str(kind)) if kind.as_ref()=="dimension_expense")
+        || matches!(vals.get("display_type"), Some(Cell::Str(kind)) if matches!(kind.as_ref(), "dimension_expense" | "advance_exchange"))
     {
         return Err(Error::access(
             "Posted ledger assignments are managed by the posting workflow.",
@@ -744,20 +731,6 @@ fn refuse_line_inputs(vals: &RawVals) -> Result<()> {
     }
     if let Some(Cell::Json(input)) = vals.get("bill_dimension_allocation") {
         crate::bill_allocation::validate_draft(input)?;
-    }
-    if [
-        "is_advance",
-        "advance_item_id",
-        "advance_payment_item_id",
-        "revenue_advance",
-        "revenue_advance_left",
-    ]
-    .iter()
-    .any(|name| vals.contains(name))
-    {
-        return Err(Error::access(
-            "Down payments and their deductions are set by the invoicing workflow.",
-        ));
     }
     if vals.contains("analytic_reversal_line_id") {
         return Err(Error::access(
@@ -1086,6 +1059,49 @@ const CURRENCY_ONLY_REFUSED: &str = "Changing only the currency of a journal ite
 
 #[methods(AccountMoveLine, addon = "account")]
 impl AccountMoveLine {
+    /// The accounting addon can run without stock, sales or inventory accounting.
+    #[compute(
+        depends = ["move_id", "parent_state", "quantity", "delivery_lot_choice"],
+        depends_context = ["uid", "allowed_company_ids"]
+    )]
+    async fn _compute_delivery_lots(
+        this: &RecordSet<AccountMoveLine>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, AccountMoveLine>,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let ids: Vec<_> = records
+            .rec_ids()
+            .iter()
+            .filter_map(|id| id.as_real().or(id.origin()).map(|key| key.get()))
+            .collect();
+        let details: erp_sdk::ValueMap = if !ids.is_empty()
+            && tx
+                .exposure()
+                .get(records.model_id(), "_delivery_lot_summary")
+                .is_some()
+        {
+            records
+                .browse(ids)?
+                .call(tx, "_delivery_lot_summary", ())
+                .await?
+        } else {
+            Default::default()
+        };
+        for (index, id) in records.rec_ids().iter().enumerate() {
+            let value = id
+                .as_real()
+                .or(id.origin())
+                .and_then(|key| details.get(key.get().to_string().as_str()))
+                .and_then(|v| match v {
+                    Value::Str(text) => Some(text.clone()),
+                    _ => None,
+                });
+            out.set(index, AccountMoveLine::DELIVERY_LOT_DETAILS, value)?;
+        }
+        Ok(())
+    }
+
     #[compute(depends = ["balance", "is_storno"])]
     fn _compute_entry_sides(batch: &mut Batch<'_, AccountMoveLine>) -> Result<()> {
         for i in batch.indices() {
@@ -1176,11 +1192,8 @@ impl AccountMoveLine {
                 "move_id",
                 "parent_state",
                 "analytic_reversal_line_id",
-                "is_advance",
-                "advance_item_id",
-                "advance_payment_item_id",
-                "revenue_advance",
-                "revenue_advance_left",
+                "advance_exchange_source_id",
+                "order_advance",
                 "dimension_set_id",
                 "bill_source_line_id",
                 "bill_commercial_only",
@@ -1190,7 +1203,7 @@ impl AccountMoveLine {
                 "matched_credit_ids",
             ],
         )?;
-        if matches!(env.context().get("default_display_type"), Some(Value::Str(kind)) if kind.as_ref() == "dimension_expense")
+        if matches!(env.context().get("default_display_type"), Some(Value::Str(kind)) if matches!(kind.as_ref(), "dimension_expense" | "advance_exchange"))
         {
             return Err(Error::access(
                 "Allocated expenses can only be created by posting a bill.",

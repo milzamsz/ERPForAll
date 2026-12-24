@@ -695,7 +695,12 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
         })
         .collect();
     // in ascending key chunks under the engine's bound, so a large validation is not refused
-    apply_quant_changes_in_chunks(tx, &changes).await?;
+    let balances = apply_quant_changes_in_chunks(tx, &changes).await?;
+    // Scanned sessions have their own completion flow. Automatic callers of button_validate
+    // also keep their existing outcome. Both still pass the locked policy checks above.
+    if scanned.is_empty() {
+        crate::negative_stock::check(records, tx, &changes, &balances).await?;
+    }
 
     let env = records.env();
     if !deleted.is_empty() {
@@ -784,6 +789,78 @@ async fn stamp_completion(
     Ok(())
 }
 
+/// Check the final state of a batch of open lines, both when editing reservations and when
+/// validating (after resolving typed serials). The quant counter still reflects the old
+/// reservations at this point. Look for *other* open lines so a line can use its own reservation
+/// and a swap made in one save never sees the intermediate assignments.
+pub(crate) async fn check_serial_sources(
+    env: &Env,
+    tx: &mut Transaction,
+    lines: &[i64],
+) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let conflicts = tx
+        .query(
+            "SELECT l.lot_id, l.product_id, held.id IS NOT NULL, held.picking_id
+               FROM stock_move_line l
+               JOIN product_product pp ON pp.id = l.product_id
+               JOIN product_template pt ON pt.id = pp.product_tmpl_id
+               JOIN stock_location src ON src.id = l.location_id
+               LEFT JOIN stock_quant q ON q.company_id = l.company_id
+                AND q.product_id = l.product_id AND q.location_id = l.location_id
+                AND q.lot_id = l.lot_id AND q.package_id IS NOT DISTINCT FROM l.package_id
+                AND q.owner_id IS NOT DISTINCT FROM l.owner_id
+               LEFT JOIN stock_move_line held ON held.company_id = l.company_id
+                AND held.product_id = l.product_id AND held.location_id = l.location_id
+                AND held.lot_id = l.lot_id AND held.id <> l.id
+                AND held.membership = 'open' AND held.active AND held.quantity_product_uom > 0
+              WHERE l.id = ANY($1) AND l.membership = 'open' AND l.active
+                AND l.quantity_product_uom > 0 AND l.lot_id IS NOT NULL
+                AND pt.is_storable AND pt.tracking = 'serial' AND src.usage IN ('internal', 'transit')
+                AND (COALESCE(q.quantity, 0) < 1 OR held.id IS NOT NULL)
+              ORDER BY l.id, held.id LIMIT 1",
+            &[&lines],
+        )
+        .await?;
+    let Some(row) = conflicts.first() else {
+        return Ok(());
+    };
+    let lot: i64 = row.try_get(0).map_err(decode)?;
+    let product = product_name(tx, row.try_get(1).map_err(decode)?).await?;
+    let Cell::Str(serial) = env
+        .records("stock.lot")?
+        .browse([lot])?
+        .cell(tx, "name")
+        .await?
+    else {
+        return Err(Error::invariant("A serial number has no name."));
+    };
+    let unit = format!("Serial number '{serial}' for product '{product}'");
+    if row.try_get::<_, bool>(2).map_err(decode)? {
+        // Only identify a conflicting transfer if it is visible to the caller.
+        if let Some(picking) = row.try_get::<_, Option<i64>>(3).map_err(decode)?
+            && let Cell::Str(name) = env
+                .records("stock.picking")?
+                .search(tx, &Domain::field("id")?.eq(picking))
+                .await?
+                .cell(tx, "name")
+                .await?
+        {
+            return Err(Error::user(format!(
+                "{unit} is already reserved on transfer '{name}'."
+            )));
+        }
+        return Err(Error::user(format!(
+            "{unit} is already reserved on another operation line."
+        )));
+    }
+    Err(Error::user(format!(
+        "{unit} is not in stock at the source location."
+    )))
+}
+
 /// Resolve `lot_name` into `stock.lot` records and verify lot/serial tracking rules on lines
 /// entering the done ledger.
 async fn resolve_and_check_lots(
@@ -814,6 +891,7 @@ async fn resolve_and_check_lots(
     let lot_model = records.env().records("stock.lot")?;
     let mut lines_by_lot = BTreeMap::<i64, Vec<i64>>::new();
     let mut seen_serials = BTreeSet::<(i64, i64, i64)>::new();
+    let mut serial_sources = Vec::new();
     for row in rows {
         let line_id: i64 = row.try_get(0).map_err(decode)?;
         let company_id: i64 = row.try_get(1).map_err(decode)?;
@@ -895,6 +973,9 @@ async fn resolve_and_check_lots(
                         )));
                     }
                     crate::lot::fence_serial(tx, sid).await?;
+                    if matches!(src_usage.as_str(), "internal" | "transit") {
+                        serial_sources.push(line_id);
+                    }
                     if dst_usage == "internal" && src_usage != "internal" {
                         let existing_qty: Decimal = tx
                             .query(
@@ -923,7 +1004,8 @@ async fn resolve_and_check_lots(
             }
         }
     }
-    crate::move_lines::write_completion_field(records, tx, "lot_id", lines_by_lot).await
+    crate::move_lines::write_completion_field(records, tx, "lot_id", lines_by_lot).await?;
+    check_serial_sources(records.env(), tx, &serial_sources).await
 }
 
 #[methods(StockPicking, addon = "stock")]

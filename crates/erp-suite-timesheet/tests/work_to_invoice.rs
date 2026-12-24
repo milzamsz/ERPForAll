@@ -8,7 +8,7 @@
 #[path = "work_to_invoice/history_delivery.rs"]
 mod history_delivery;
 mod support;
-use erp_fields::{Cell, Decimal, RecId, Value};
+use erp_fields::{Cell, Decimal, ErrorKind, RecId, Value};
 use erp_orm::{Command, Context, RawVals, Records, SUPERUSER_ID, Transaction};
 
 async fn assert_nothing_to_invoice(tx: &mut Transaction, order: &Records) {
@@ -266,6 +266,63 @@ async fn assigned_timesheet_review(
             .is_err()
     );
     tx.rollback().await.unwrap();
+}
+
+#[test]
+fn weekly_requires_an_employee_for_time_entries_but_not_for_setup() {
+    support::run(|| async {
+        let (db, installed) = support::installed(&["hr_timesheet"], false).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xid(&mut tx, "base", "main_company").await;
+        support::ensure_admin(&mut tx, company).await;
+        let internal = xid(&mut tx, "base", "group_user").await;
+        let uid = user(&mut tx, company, "time-onboarding", &[internal]).await;
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let orm = support::policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(erp_orm::UserId::new(uid).unwrap()).await.unwrap();
+        let weeks = tx.env().records("hr.timesheet.week").unwrap();
+        let Value::Json(setup) = weeks
+            .call(&mut tx, "weekly", (String::new(), 0_i64))
+            .await
+            .unwrap()
+        else {
+            panic!("expected timesheet setup");
+        };
+        assert_eq!(
+            *setup,
+            erp_sdk::serde_json::json!({"state":"employee_required","employee_id":null})
+        );
+        let log = (
+            "2020-02-05".to_owned(),
+            "internal".to_owned(),
+            0_i64,
+            "Onboarding".to_owned(),
+            30_i64,
+            false,
+        );
+        let error = tx
+            .env()
+            .records("hr.timesheet.entry")
+            .unwrap()
+            .call::<_, i64>(&mut tx, "log_work", log)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UserError);
+        assert!(error.to_string().contains("active employee"));
+
+        let other_company = tx.env().with_company(company + 1).unwrap();
+        let refused = weeks
+            .with_env(other_company)
+            .call::<_, Value>(&mut tx, "weekly", (String::new(), 0_i64))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Access);
+        tx.rollback().await.unwrap();
+    });
 }
 
 #[test]

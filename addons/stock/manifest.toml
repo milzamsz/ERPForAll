@@ -3,17 +3,19 @@ summary = "Manage stock and logistics activities"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.20.11"
+version = "1.21.2"
 depends = ["base", "product", "barcodes_gs1_nomenclature", "reporting"]
 data = [
     "security/stock_security.xml",
     "security/stock_group_classification.xml",
     "security/ir.access.csv",
+    "data/res.partner.csv",
     "data/default_barcode_patterns.xml",
     "data/stock_data.xml",
     "data/stock_sequence_data.xml",
     "data/stock_batch_data.xml",
     "views/settings_views.xml",
+    "views/stock_operation_type_views.xml",
     "views/stock_picking_type_kanban.xml",
     "views/stock_picking_views.xml",
     "views/res_partner_views.xml",
@@ -23,7 +25,6 @@ data = [
     "data/stock_warehouse_data.xml",
     "views/stock_warehouse_views.xml",
     "views/stock_location_views.xml",
-    "views/stock_operation_type_views.xml",
     "views/stock_route_views.xml",
     "views/stock_lot_views.xml",
     "views/stock_package_views.xml",

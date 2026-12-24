@@ -19,28 +19,20 @@ fn db_err(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("An inventory count record could not be read.").with_source(e)
 }
 
-/// Find or create the virtual inventory adjustment location (`usage = 'inventory'`, non-scrap).
+/// Only use a designated adjustment location. A purpose such as Samples must never win by name.
 pub(crate) async fn ensure_inventory_location(
     env: &Env,
     tx: &mut Transaction,
     company_id: i64,
 ) -> Result<i64> {
-    let rows = tx
-        .query(
-            "SELECT id::int8 FROM stock_location \
-             WHERE usage = 'inventory' AND active IS TRUE \
-               AND (company_id = $1 OR company_id IS NULL) \
-               AND lower(name) NOT LIKE '%scrap%' \
-             ORDER BY company_id NULLS LAST, id LIMIT 1",
-            &[&company_id],
-        )
-        .await?;
+    let rows = tx.query("SELECT id::bigint FROM stock_location WHERE is_count_location AND usage='inventory' AND active AND company_id=$1", &[&company_id]).await?;
     if let Some(row) = rows.first() {
         return row.try_get(0).map_err(db_err);
     }
     let mut vals = RawVals::new();
     vals.insert("name".into(), Cell::Str("Inventory adjustment".into()));
     vals.insert("usage".into(), Cell::Str("inventory".into()));
+    vals.insert("is_count_location".into(), Cell::Bool(true));
     vals.insert("company_id".into(), Cell::Id(company_id));
     let created =
         crate::features::create_derived(&env.sudo(true).records("stock.location")?, tx, vec![vals])

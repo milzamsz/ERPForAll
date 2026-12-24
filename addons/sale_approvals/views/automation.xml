@@ -12,6 +12,40 @@
       </list>
     </field>
   </record>
+  <record id="followup_run_list" model="ir.ui.view">
+    <field name="name">sale.quotation.automation.run.list</field>
+    <field name="model">sale.quotation.automation.run</field>
+    <field name="arch" type="xml">
+      <list create="0" edit="0" delete="0">
+        <field name="create_date"/><field name="started_by" string="Initiator ID"/>
+        <field name="action_number" string="Action ID"/><field name="company_id"/>
+        <field name="quotation"/><field name="outcome"/><field name="correlation"/>
+      </list>
+    </field>
+  </record>
+  <record id="followup_run_form" model="ir.ui.view">
+    <field name="name">sale.quotation.automation.run.form</field>
+    <field name="model">sale.quotation.automation.run</field>
+    <field name="arch" type="xml">
+      <form string="Quotation follow-up run" create="0" edit="0" delete="0" record_mode="record">
+        <sheet>
+          <group>
+            <group string="Result">
+              <field name="outcome"/>
+              <field name="quotation"/>
+              <field name="company_id"/>
+            </group>
+            <group string="Execution">
+              <field name="create_date" string="Recorded at"/>
+              <field name="started_by" string="Initiator ID"/>
+              <field name="action_number" string="Action ID"/>
+              <field name="correlation"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
   <record id="followup_form" model="ir.ui.view">
     <field name="name">sale.quotation.automation.form</field>
     <field name="model">sale.quotation.automation</field>
@@ -37,13 +71,7 @@
             <field name="code" widget="code" options="{'mode': 'lua'}" readonly="state != 'draft'"/>
           </group>
           <group string="Run history">
-            <field name="run_ids" readonly="1">
-              <list create="0" edit="0" delete="0">
-                <field name="create_date"/><field name="started_by" string="Initiator ID"/>
-                <field name="action_number" string="Action ID"/><field name="company_id"/>
-                <field name="quotation"/><field name="outcome"/><field name="correlation"/>
-              </list>
-            </field>
+            <field name="run_ids" readonly="1" nolabel="1"/>
           </group>
         </sheet>
       </form>

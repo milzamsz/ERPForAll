@@ -101,4 +101,34 @@ pub async fn check(db: &TestDb, orm: &Orm, modules: &[&str]) {
             result.err()
         );
     }
+    // The client requests the line list and form together, even for a new payroll batch.
+    for (module, model) in [
+        ("hr_payroll", "hr.payslip.input"),
+        ("hr_payroll_account", "hr.payroll.posting"),
+    ] {
+        if !modules.contains(&module) {
+            continue;
+        }
+        let views = erp_addon_web::metadata_test_support::test_get_views(
+            &tx.env(),
+            &mut tx,
+            model,
+            ["list", "form"]
+                .into_iter()
+                .map(|kind| Value::list([Value::False, Value::str(kind)]))
+                .collect(),
+            32 * 1024 * 1024,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{model}: {error}"));
+        assert_eq!(views.views.len(), 2, "{model}");
+        if model == "hr.payroll.posting" {
+            for view in &views.views {
+                let root = serde_json::to_value(&view.nodes[view.root as usize]).unwrap();
+                for action in ["create", "edit", "delete"] {
+                    assert_eq!(root[action], false, "{model}: {action}");
+                }
+            }
+        }
+    }
 }

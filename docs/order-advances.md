@@ -1,0 +1,72 @@
+# Sales down payments and vendor deposits
+
+## Setup and upgrade
+
+Upgrade Accounting, Sales, Purchase and any installed Purchase Payment Status and Purchase Bill Matching addons together.
+The upgrade adds two optional company accounts, internal order and invoice associations,
+and a ledger role for exchange differences. Neither account is inferred from a journal.
+
+In company accounting settings choose **Customer deposits** from current liabilities and
+**Vendor advances** from current assets or prepayments. For foreign orders also configure
+the company exchange gain and loss accounts. An archived or incompatible account blocks use.
+
+Existing orders without advances keep their normal invoice and bill actions. Posted documents
+are never rewritten. Before upgrading, finish or cancel existing down-payment drafts. After
+upgrading, recreate any remaining old drafts from their orders. Before upgrading, check
+open down payments against their journal items with Accounting. Reverse any outstanding
+revenue-booked advances under the old policy before replacing them under the new one.
+The new policy requires a deposit account and cannot reclassify the original revenue.
+
+## Register, pay and deduct
+
+Use **Create Invoice** on a confirmed sales order or **Register Deposit** on an approved
+purchase order. Choose a percentage of the order total or a fixed amount. Both include tax.
+Amounts are rounded in the order currency. A second advance uses the same process.
+An explicit confirmation is required if total advances exceed the order value. Reusing a
+consumed request cannot generate another document.
+
+Each tax combination receives a share of the gross advance proportional to its order value.
+For a 100,000,000 order plus 11% tax, 30% creates a 33,300,000 document comprising a
+30,000,000 base and 3,300,000 tax. The ordinary final document applies those amounts and
+leaves 77,700,000 due. Price-included taxes retain their native price convention. At a
+rounding boundary a tax combination may need a second item to represent an exact gross
+amount. Unsupported fixed-per-unit taxes and negative tax groups stop the wizard.
+
+Post and settle through the existing invoice or bill workflow. Standard approval and payment
+controls apply. The order shows invoiced or billed advances, settled amounts, deductions and
+the open advance in order currency. Drafts reserve amounts immediately. Paid uses posted
+documents only. Cancellation releases a draft reservation. A linked credit note decreases
+the advance available. The optional payment status addon counts posted bills and credits,
+including a deposit only once even when it has several items.
+
+Regular documents automatically allocate the open balance against the gross value of goods
+still to bill. **Change proportional deduction** accepts a gross override, including zero,
+up to the smaller of the new document and the open advance. On a purchase order select
+**Bill goods with deduction** in **Register Deposit** to override the default. Post the advance
+before posting a document that consumes it. A fully covered goods bill may have zero due.
+Cancel an edited advance and recreate it from its order. Cancelled advances release
+their order limit and cannot be reset to draft. When tax rounding leaves a residual
+on final settlement, adjust the partial deductions before posting.
+Order advances do not carry product or receipt quantities. Direct purchase line associations
+remain exclusive to goods, so receipt valuation and matching use only those lines.
+
+For a foreign order the deduction uses the order currency. Posting compares the applied
+amount's historical carrying value with its value on the new document. The difference
+goes to the configured exchange gain or loss account through balanced journal items on that
+document. Inventory exchange rates stay unchanged.
+
+## Cancellation and correction
+
+Where normal cancellation controls permit it, choose **Cancel and refund** to draft a credit
+note for the open posted balance or **Cancel and keep advance** to retain that balance.
+Pending drafts are cancelled in the same transaction. Posted goods documents and downstream
+fulfilment can still prevent cancellation. Use a credit note to correct a posted advance.
+
+## Upgrade verification
+
+On a copy of an existing installation, compare posted document balances before and after
+upgrading. Check that an unconfigured company cannot issue an advance. Configure both
+accounts and issue two deposits. Retry a consumed wizard and verify only the original
+documents exist. Settle one document and check the order totals. Bill in two parts, changing
+the first deduction, and verify the final open balance is zero. Repeat with a refunded order
+and with a different invoice exchange rate. Check the receipt and inventory value separately.

@@ -113,6 +113,8 @@
   <record id="technical_followers_action" model="ir.actions.act_window">
     <field name="name">Followers</field>
     <field name="res_model">mail.followers</field>
+    <!-- Both views read partner_id.active. Filter before pagination using the caller's contact rules. -->
+    <field name="domain">[["partner_id", "access", "read"]]</field>
     <field name="view_mode">list,form</field>
     <field name="view_id" ref="technical_followers_list"/>
     <field name="search_view_id" ref="technical_followers_search"/>

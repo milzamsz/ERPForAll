@@ -179,7 +179,7 @@ async fn post_entry(
         .set_cell("currency_id", currency)
         .set_commands("line_ids", commands);
     let entry = env.records("account.move")?.create(tx, vec![vals]).await?;
-    entry.call::<_, ()>(tx, "_post_required", ()).await?;
+    entry.call::<_, ()>(tx, "_post_generated", ()).await?;
     Ok(entry)
 }
 pub(crate) async fn distribution(

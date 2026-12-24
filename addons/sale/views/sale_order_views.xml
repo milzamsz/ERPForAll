@@ -200,6 +200,12 @@ The total with taxes and
           <button name="action_unlock" type="object" string="Unlock" invisible="state != 'sale' or not locked" groups="sales_team.group_sale_manager"/>
           <button name="action_draft" type="object" string="Set to Quotation" invisible="state != 'cancel'"/>
           <button name="action_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state == 'cancel' or locked or cancel_blocked"/>
+          <button name="action_cancel" type="object" string="Cancel and refund" groups="account.group_account_user"
+                  invisible="state != 'sale' or locked or cancel_blocked or advance_invoiced == 0"
+                  context="{'advance_disposition': 'refund'}" confirm="Cancel this order and create a draft credit note for the open posted advance?"/>
+          <button name="action_cancel" type="object" string="Cancel and keep advance" groups="account.group_account_user"
+                  invisible="state != 'sale' or locked or cancel_blocked or advance_invoiced == 0"
+                  context="{'advance_disposition': 'keep'}" confirm="Cancel this order and leave the posted advance open?"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,sent,sale" readonly="1"/>
         </header>
         <sheet>
@@ -249,6 +255,18 @@ The total with taxes and
             </page>
             <page string="Optional Products" name="optional_products">
               <field name="sale_order_option_ids" readonly="locked or state == 'cancel'"/>
+            </page>
+            <page string="Down payments" name="advances" groups="account.group_account_user" invisible="state not in ('sale', 'cancel')">
+              <group>
+                <group>
+                  <field name="advance_invoiced" readonly="1"/>
+                  <field name="advance_paid" readonly="1"/>
+                </group>
+                <group>
+                  <field name="advance_deducted" readonly="1"/>
+                  <field name="advance_open" readonly="1"/>
+                </group>
+              </group>
             </page>
             <page string="Other Info" name="other_information">
               <group>

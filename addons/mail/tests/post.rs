@@ -1292,6 +1292,47 @@ async fn post_inputs_are_validated() {
 }
 
 #[tokio::test]
+async fn external_email_draft_keeps_the_action_target_without_reference_inputs() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let id = ticket(&mut tx, "Contoh").await;
+    let record = record_of(&tx.env(), TICKET, id);
+    let action: Value = record
+        .call(&mut tx, "action_open_external_email", ())
+        .await
+        .unwrap();
+    let Value::Json(action) = action else {
+        panic!("expected an external email action");
+    };
+    let context = &action["context"];
+    let model = context["default_model"].as_str().unwrap();
+    let res_id = context["default_res_id"].as_i64().unwrap();
+    let draft = tx
+        .env()
+        .with_context([
+            ("default_model", Value::Str(model.into())),
+            ("default_res_id", Value::Int(res_id)),
+        ])
+        .records(action["res_model"].as_str().unwrap())
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("subject", text("Document"))
+                    .set_cell("body", text("Please review.")),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft.cell(&mut tx, "model").await.unwrap(), text(TICKET));
+    assert_eq!(draft.cell(&mut tx, "res_id").await.unwrap(), Cell::Id(id));
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn external_email_requires_document_write_even_when_internal_notes_allow_a_reader() {
     let h = harness_with(true).await;
     let mut tx = h.begin().await.unwrap();

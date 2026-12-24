@@ -344,6 +344,15 @@ pub struct StockPicking {
     /// `assigned` only while it is 0, that is, while every non-scrap move is make-to-stock.
     #[field(integer, required = true, readonly = true, copy = false, default = 0)]
     pub mto_nonscrap_count: i32,
+    /// A Ready transfer may still have demand to reserve under the direct shipping policy.
+    #[field(boolean, compute = "_compute_can_check_availability")]
+    pub can_check_availability: bool,
+    /// Plain text shown only in the negative stock confirmation dialog.
+    #[field(text, compute = "_compute_negative_stock_warning", readonly = true)]
+    pub negative_stock_warning: Option<Arc<str>>,
+    /// Preserve the backorder decision when the same transfer opens the stock warning.
+    #[field(integer, compute = "_compute_negative_stock_warning", readonly = true)]
+    pub negative_stock_choice: i32,
     /// Traceability lines included on customer-facing delivery slips.
     #[field(
         boolean,
@@ -380,6 +389,24 @@ pub struct StockPicking {
 
 #[methods(StockPicking, addon = "stock")]
 impl StockPicking {
+    #[compute(depends = [
+        "state",
+        "waiting_count",
+        "confirmed_positive_demand_count",
+        "partially_available_count"
+    ])]
+    fn _compute_can_check_availability(batch: &mut Batch<'_, StockPicking>) -> Result<()> {
+        for index in batch.indices() {
+            let state = batch.get(index, StockPicking::STATE)?;
+            let open = matches!(state.as_deref(), Some("confirmed" | "waiting" | "assigned"));
+            let needed = batch.get(index, StockPicking::WAITING_COUNT)? > 0
+                || batch.get(index, StockPicking::CONFIRMED_POSITIVE_DEMAND_COUNT)? > 0
+                || batch.get(index, StockPicking::PARTIALLY_AVAILABLE_COUNT)? > 0;
+            batch.set(index, StockPicking::CAN_CHECK_AVAILABILITY, open && needed)?;
+        }
+        Ok(())
+    }
+
     #[compute(depends_context = ["uid"])]
     async fn _compute_delivery_disclosures(
         this: &RecordSet<StockPicking>,

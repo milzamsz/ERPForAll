@@ -63,38 +63,6 @@ Choose the customer or vendor before adding products. Purchase orders and invoic
 2. When month-end or year-end review finishes, close or lock completed periods (or set lock dates in **Accounting → More → Configuration → Settings**) to prevent backdated postings from altering audited financial statements.
 3. Only authorized Accounting Administrators can adjust lock dates or reopen a closed period if a statutory adjustment is required.
 
-<a id="customer-down-payments"></a>
-## Customer Down Payments
-
-A down payment is a liability until the delivery is invoiced. Before the first one, set the **Customer advance account** under **Settings → Users & Companies → Companies → Accounting**. It must be a current liability account. Until it is set, creating a down payment invoice is refused.
-
-* The down payment invoice posts to the advance account at the rate of its own date.
-* The next invoice of the order deducts it at that same value, and the revenue it covers takes that value too.
-* To deduct only a part, change the **Quantity** of the deduction, not its price. The rest stays open for the next invoice.
-* A credit note on that invoice gives the down payment back.
-* If the customer paid before the invoice, choose the open payment under **Already Paid With** when you create the down payment. The down payment then takes the exchange rate of the payment, and posting matches the two. The payment must cover the whole down payment invoice.
-
-Give each sales tax its own account. In a foreign currency, a down payment or deduction with a tax that has none is refused, because its rate difference would stay on the advance account.
-
-Orders whose down payment was already posted as revenue finish that way. **Accounting → More → Accounting → Down Payments on Revenue** lists what they have not deducted yet, so you can reclassify it at the period end.
-
-<a id="vendor-down-payments"></a>
-## Vendor Down Payments
-
-A down payment to a vendor is a prepayment until the final bill. Before the first one, set the **Vendor advance account** under **Settings → Users & Companies → Companies → Accounting**. It must be a prepayments account.
-
-1. Open the confirmed purchase order and choose **Down Payment**.
-2. Enter a percentage or an amount, both before tax. It cannot be above the part of the order that is not billed yet.
-3. If you paid the vendor before this document, choose the open payment under **Already Paid With**. The down payment then takes the exchange rate of the payment, and posting matches the two. The payment must cover the whole document; make a second down payment for the rest.
-4. Check the draft bill against the document of the vendor and post it. The amount is the quantity, at a price of 1.
-
-The next bill of the order deducts the down payment at the value it was booked at. A bill that is smaller takes a part, and the next bill takes the rest.
-
-* The order total, its budget commitment and its billing status do not change.
-* A taxed down payment in a foreign currency needs a tax with an account of its own. A tax included in the price cannot be used.
-* For stocked products the goods come in at the rate of the order. After the final bill, an accounting manager reviews the price difference on the inventory clearing. It brings the rate of the down payment to the stock, and to the cost of the units already sold. With standard cost, or when all units went back to the vendor, the difference goes to the purchase price variance account. Check **goods received not invoiced** at the period end: a difference that waits for this review does not stop the closing.
-* An order with an open down payment cannot be cancelled or lowered below it. Credit the down payment bill first.
-
 <a id="currency-revaluation"></a>
 ## Period-End Currency Revaluation
 

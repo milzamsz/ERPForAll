@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "ddf9cb5c23f0ea31d4982438bb76f00ab806ee19b9d2936d2fbb0364b687af64"
+source_hash: "d0d1162057a91eba4c679ea4f29aaa6c9360cca4f82f219eb6ef3cc535aeaf71"
 models: []
 rpc: []
 spec_ids: []
@@ -63,38 +63,6 @@ Pilih pelanggan atau pemasok sebelum menambahkan produk. Saat mengusulkan pajak 
 1. Buka **Accounting → More → Configuration → Fiscal Periods** untuk memeriksa periode akuntansi terbuka pada tahun buku berjalan.
 2. Setelah tutup buku bulanan atau tahunan selesai, tutup periode terkait (atau tetapkan tanggal kunci di **Accounting → More → Configuration → Settings**) guna mencegah posting mundur yang mengubah laporan keuangan final.
 3. Hanya Administrator Akuntansi berwenang yang dapat mengubah tanggal kunci atau membuka kembali periode tertutup bila diperlukan penyesuaian audit.
-
-<a id="customer-down-payments"></a>
-## Uang Muka Pelanggan
-
-Uang muka adalah liabilitas sampai penyerahannya difakturkan. Sebelum membuat yang pertama, isi **Customer advance account** di **Settings → Users & Companies → Companies → Accounting**. Akunnya harus liabilitas jangka pendek. Selama belum diisi, faktur uang muka tidak dapat dibuat.
-
-* Faktur uang muka diposting ke akun uang muka pada kurs tanggalnya sendiri.
-* Faktur berikutnya untuk pesanan itu memotongnya dengan nilai yang sama, dan pendapatan yang ditutupnya memakai nilai itu juga.
-* Untuk memotong sebagian, ubah **Quantity** pada baris potongan, bukan harganya. Sisanya tetap terbuka untuk faktur berikutnya.
-* Nota kredit atas faktur itu mengembalikan uang mukanya.
-* Jika pelanggan membayar sebelum fakturnya ada, pilih pembayaran yang masih terbuka di **Already Paid With** saat membuat uang muka. Uang muka lalu memakai kurs pembayaran itu, dan posting mencocokkan keduanya. Pembayarannya harus menutup seluruh faktur uang muka.
-
-Beri setiap pajak penjualan akun sendiri. Dalam mata uang asing, uang muka atau potongan dengan pajak tanpa akun ditolak, karena selisih kursnya akan tertinggal di akun uang muka.
-
-Pesanan yang uang mukanya sudah diposting sebagai pendapatan diselesaikan dengan cara lama. **Accounting → More → Accounting → Down Payments on Revenue** menampilkan sisa yang belum dipotong agar dapat Anda reklasifikasi pada akhir periode.
-
-<a id="vendor-down-payments"></a>
-## Uang Muka ke Vendor
-
-Uang muka ke vendor adalah biaya dibayar di muka sampai tagihan akhirnya. Sebelum membuat yang pertama, isi **Vendor advance account** di **Settings → Users & Companies → Companies → Accounting**. Akunnya harus bertipe biaya dibayar di muka (prepayments).
-
-1. Buka pesanan pembelian yang sudah dikonfirmasi lalu pilih **Down Payment**.
-2. Isi persentase atau nilainya, keduanya sebelum pajak. Nilainya tidak boleh melebihi bagian pesanan yang belum ditagih.
-3. Jika Anda membayar vendor sebelum dokumen ini ada, pilih pembayaran yang masih terbuka di **Already Paid With**. Uang muka lalu memakai kurs pembayaran itu, dan posting mencocokkan keduanya. Pembayarannya harus menutup seluruh dokumen; buat uang muka kedua untuk sisanya.
-4. Cocokkan draf tagihan dengan dokumen vendor lalu posting. Nilainya ada di kuantitas, dengan harga 1.
-
-Tagihan berikutnya untuk pesanan itu memotong uang muka dengan nilai saat dibukukan. Tagihan yang lebih kecil memotong sebagian, dan tagihan berikutnya memotong sisanya.
-
-* Total pesanan, komitmen anggaran, dan status tagihannya tidak berubah.
-* Uang muka kena pajak dalam mata uang asing memerlukan pajak yang punya akun sendiri. Pajak yang sudah termasuk dalam harga tidak dapat dipakai.
-* Untuk produk stok, barang masuk dengan kurs pesanan. Setelah tagihan akhir, manajer akuntansi meninjau selisih harga pada kliring persediaan. Peninjauan itu membawa kurs uang muka ke nilai stok dan ke harga pokok unit yang sudah terjual. Pada metode biaya standar, atau bila semua unit dikembalikan ke vendor, selisihnya masuk ke akun selisih harga pembelian. Periksa akun **barang diterima belum ditagih** pada akhir periode: selisih yang menunggu peninjauan ini tidak menghentikan penutupan.
-* Pesanan dengan uang muka yang masih terbuka tidak dapat dibatalkan atau diturunkan di bawah nilainya. Buat nota kredit atas tagihan uang mukanya terlebih dahulu.
 
 <a id="currency-revaluation"></a>
 ## Revaluasi Kurs Akhir Periode

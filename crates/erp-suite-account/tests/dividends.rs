@@ -124,6 +124,28 @@ async fn action(tx: &mut Transaction, doc: &Records, method: &'static str) -> Re
 }
 
 #[test]
+fn direct_owner_list_and_form_render_in_the_shareholder_register() {
+    big_stack(|| async {
+        let (_db, orm) = install("account_dividend").await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let views = erp_addon_web::metadata_test_support::test_get_views(
+            &tx.env(),
+            &mut tx,
+            "account.share.holding",
+            ["list", "form"]
+                .map(|kind| Value::list([Value::False, Value::str(kind)]))
+                .into(),
+            32 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(views.views.len(), 2);
+    });
+}
+
+#[test]
 fn direct_entitlements_and_indirect_interests_stay_separate_through_posting_and_reversal() {
     big_stack(workflow);
 }

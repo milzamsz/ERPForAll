@@ -124,6 +124,8 @@ pub mod move_units;
 
 // Reservation of moves from free stock and unreservation (check availability, unreserve).
 mod reservation;
+mod reservation_scheduler;
+pub use reservation_scheduler::job_kinds;
 
 // Make-to-stock confirmation of moves and transfers, and the defaults a move takes from its transfer.
 mod confirm;
@@ -132,6 +134,7 @@ mod confirm;
 mod backorder;
 mod backorder_choice;
 mod done;
+mod negative_stock;
 /// What a done or cancelled move or transfer may still change; the forms keep every other field
 /// read-only in those states.
 pub use done::{CANCELLED_PICKING_WRITABLE, DONE_MOVE_WRITABLE, DONE_PICKING_WRITABLE};
