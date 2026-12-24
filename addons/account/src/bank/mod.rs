@@ -12,8 +12,8 @@ use erp_sdk::Operation;
 use erp_sdk::money::RateDateRule;
 use erp_sdk::prelude::*;
 
+use crate::moves::post::post_generated_moves;
 use crate::moves::post::strip_default_context;
-use crate::moves::post_moves;
 use crate::reconcile::reconcile_lines;
 
 const MAX_CSV_BYTES: usize = 1_048_576;
@@ -1321,7 +1321,8 @@ impl AccountBankStatementLine {
             let item_ids = entries.ids();
 
             let move_rec = env.records("account.move")?.browse([move_id])?;
-            post_moves(tx, &move_rec).await?;
+            // the date is the one of the bank transaction
+            post_generated_moves(tx, &move_rec).await?;
 
             if let Some(payments) = batch {
                 payments.settle(tx, line.as_records(), &item_ids[1..]).await?;

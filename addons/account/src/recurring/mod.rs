@@ -16,8 +16,8 @@ use erp_sdk::prelude::*;
 use erp_sdk::serde_json::Value as Json;
 
 use crate::fiscal::settings::FiscalCalendar;
+use crate::moves::post::post_generated_moves;
 use crate::moves::post::strip_default_context;
-use crate::moves::post_moves;
 
 /// Pure exact-decimal period installment allocator conserving `sum == total_amount` across
 /// `1..=total_periods` (last period absorbs rounding remainder).
@@ -179,7 +179,7 @@ async fn post_journal(
     crate::moves::unchecked(&env.records("account.move.line")?)
         .create(tx, items)
         .await?;
-    post_moves(tx, &env.records("account.move")?.browse([move_id])?).await?;
+    post_generated_moves(tx, &env.records("account.move")?.browse([move_id])?).await?;
     Ok(move_id)
 }
 

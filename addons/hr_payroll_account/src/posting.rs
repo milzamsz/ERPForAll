@@ -218,7 +218,7 @@ async fn post(tx: &mut Transaction, run: &Records) -> Result<Value> {
             ],
         )
         .await?;
-    entry.call::<_, ()>(tx, "_post_required", ()).await?;
+    entry.call::<_, ()>(tx, "_post_generated", ()).await?;
     let record = RawVals::new()
         .set_cell("run_id", Cell::Id(run.int()?))
         .set_cell("move_id", Cell::Id(entry.int()?));

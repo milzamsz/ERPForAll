@@ -506,7 +506,7 @@ pub(super) async fn post_reserved(tx: &mut Transaction, entry: &Records, id: i64
         .first()
         .ok_or_else(|| Error::validation("The issued schedule has no next reserved journal."))?;
     let mid: i64 = row.try_get(0).map_err(db)?;
-    super::post_moves(tx, &entry.env().records("account.move")?.browse([mid])?).await
+    super::post_generated_moves(tx, &entry.env().records("account.move")?.browse([mid])?).await
 }
 
 /// Called from the regular posting transaction for both schedule and direct journal posting.

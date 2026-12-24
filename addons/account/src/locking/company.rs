@@ -148,12 +148,13 @@ async fn finish(tx: &mut Transaction, company: i64, changes: &[Change]) -> Resul
     }
     Ok(())
 }
-/// Change a company's soft lock dates with authorization, period synchronization and atomic H4 evidence.
-/// Hard activation and exceptions remain unavailable; owning fiscal status operations are separate.
+/// Change a company's lock dates with authorization, period synchronization and atomic H4 evidence.
+/// A hard lock date set here binds postings but does not harden the fiscal periods it covers; that
+/// is the separate fiscal status operation. Exceptions remain unavailable.
 /// A savepoint makes even a caught validation error leave policy/evidence unchanged.
 /// # Errors
 /// `Access` outside company/manager scope; `Validation` for invalid/future dates or hard lowering;
-/// `UserError` for unavailable hard activation; audit/database/synchronization errors.
+/// `UserError` for a hard lock date that covers draft entries; audit/database/synchronization errors.
 pub async fn change_lock_dates(
     tx: &mut Transaction,
     company: i64,
