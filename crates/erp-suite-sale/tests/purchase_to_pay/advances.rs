@@ -910,6 +910,46 @@ fn a_mixed_credit_note_shares_the_difference() {
         );
         let before = balance(&mut tx, company, books.grni).await;
         rate_of_17000(&mut tx, &i).await;
+        // the rest of the payable is settled at another rate, which is realised as usual
+        let su = tx.env().with_company(company).unwrap();
+        let mut accounts = Vec::new();
+        for (code, kind) in [("PT7100", "income_other"), ("PT7200", "expense")] {
+            let account = create(
+                &mut tx,
+                &su,
+                "account.account",
+                RawVals::new()
+                    .set_cell("code", text(code))
+                    .set_cell("name", text(code))
+                    .set_cell("account_type", text(kind)),
+            )
+            .await;
+            accounts.push(account.ids()[0]);
+        }
+        let exchange = create(
+            &mut tx,
+            &su,
+            "account.journal",
+            RawVals::new()
+                .set_cell("name", text("Exchange"))
+                .set_cell("code", text("PTX"))
+                .set_cell("type", text("general"))
+                .set_cell("company_id", Cell::Id(company)),
+        )
+        .await;
+        rec(&su, "res.company", company)
+            .write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("currency_exchange_journal_id", Cell::Id(exchange.ids()[0]))
+                    .set_cell("income_currency_exchange_account_id", Cell::Id(accounts[0]))
+                    .set_cell(
+                        "expense_currency_exchange_account_id",
+                        Cell::Id(accounts[1]),
+                    ),
+            )
+            .await
+            .unwrap();
         credited(&mut tx, &i, &bill).await;
         assert_eq!(
             balance(&mut tx, company, books.expense).await,
