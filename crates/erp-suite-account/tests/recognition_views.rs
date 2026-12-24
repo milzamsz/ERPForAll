@@ -34,6 +34,37 @@ fn recurring_period_and_manual_deferral_run_views_render() -> Result<(), Box<dyn
     )
 }
 
+/// Every consolidation view, among them the list that compares two runs.
+#[test]
+fn consolidation_views_render() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = erp_sdk::RegistryBuilder::new([
+        &erp_addon_base::ADDON,
+        &erp_addon_web::ADDON,
+        &erp_addon_uom::ADDON,
+        &erp_addon_product::ADDON,
+        &erp_addon_analytic::ADDON,
+        &erp_addon_account::ADDON,
+    ])
+    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
+    .build()?;
+    native_view_layouts::check(
+        registry,
+        &[
+            (
+                "account",
+                "security/account_security.xml",
+                include_str!("../../../addons/account/security/account_security.xml"),
+            ),
+            (
+                "account",
+                "views/account_consolidation_views.xml",
+                include_str!("../../../addons/account/views/account_consolidation_views.xml"),
+            ),
+        ],
+        22,
+    )
+}
+
 /// The service period on invoice lines, the Deferrals button and the company's deferral policy.
 #[test]
 fn deferral_fields_render_on_the_invoice_and_company_forms()

@@ -77,10 +77,10 @@ fn everywhere(env: &Env, companies: &[i64]) -> Env {
 
 /// How many records of each consolidation model `user` finds, with `active` companies switched on.
 /// Without a condition, so each model answers for itself.
-async fn found(orm: &Orm, user: UserId, active: &[i64]) -> [usize; 6] {
+async fn found(orm: &Orm, user: UserId, active: &[i64]) -> [usize; 7] {
     let mut tx = orm.begin(user).await.unwrap();
     let env = everywhere(&tx.env(), active);
-    let mut out = [0; 6];
+    let mut out = [0; 7];
     for (index, model) in [
         "account.consolidation.group",
         "account.consolidation.account",
@@ -88,6 +88,7 @@ async fn found(orm: &Orm, user: UserId, active: &[i64]) -> [usize; 6] {
         "account.consolidation.adjustment",
         "account.consolidation.adjustment.line",
         "account.consolidation.line",
+        "account.consolidation.acquisition",
     ]
     .into_iter()
     .enumerate()
@@ -437,6 +438,15 @@ async fn access() {
         ["parent.manager", "sub.accountant", "sub.reader"]
             .map(|login| (login.to_owned(), "GRP".to_owned()))
     );
+    tx.execute(
+        "INSERT INTO account_consolidation_acquisition \
+             (run_id, currency_id, company_id, local_currency_id, acquisition_date) \
+         SELECT r.id, r.currency_id, c.id, c.currency_id, r.date_from \
+         FROM account_consolidation_run r CROSS JOIN res_company c WHERE r.id = $1 AND c.id = $2",
+        &[&b.run, &b.sub],
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     let [
         reader,
@@ -465,7 +475,7 @@ async fn access() {
         (sub_accountant, &both[1..]),
         (parent_manager, &both[..1]),
     ] {
-        assert_eq!(found(&secured, user, active).await, [0; 6]);
+        assert_eq!(found(&secured, user, active).await, [0; 7]);
         assert_eq!(opened(&secured, user, active, &b).await, (false, [0; 3]));
     }
 
@@ -771,7 +781,7 @@ async fn access() {
     }
     tx.commit().await.unwrap();
     let seen = found(&secured, parent_manager, &both[..1]).await;
-    assert_eq!(seen[2..], [0; 4], "the run, its adjustment and comparison");
+    assert_eq!(seen[2..], [0; 5], "the run, its adjustment and comparison");
 
     // a run from before the companies were stored waits for an accounting administrator
     let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)

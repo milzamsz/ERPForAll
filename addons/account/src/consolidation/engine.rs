@@ -10,6 +10,7 @@ use erp_sdk::money::{Increment, RateDateRule};
 use erp_sdk::prelude::*;
 use erp_sdk::{ErrorKind, Operation};
 
+use super::acquisition;
 use super::historical;
 use super::{
     AccountConsolidationGroup, db, default_fs_code_for_account_type, ensure_group_company_access,
@@ -81,10 +82,11 @@ pub fn pair_ic_balances_inc(
 
 /// What the actions of a run fill in. Nobody else may, and a copy starts without them: the
 /// figures would lose the companies they belong to.
-const RUN_RESULTS: [&str; 14] = [
+const RUN_RESULTS: [&str; 16] = [
     "state",
     "historical_method",
     "compared_run_id",
+    "compared_method",
     "rate_warnings",
     "member_company_ids",
     "members_to_confirm",
@@ -96,6 +98,7 @@ const RUN_RESULTS: [&str; 14] = [
     "total_nci_profit",
     "group_net_profit",
     "line_ids",
+    "acquisition_ids",
 ];
 
 /// Whether `vals` sets `name`, as a value or as commands on its records.
@@ -170,10 +173,11 @@ pub struct AccountConsolidationRun {
         string = "Historical Rates"
     )]
     pub historical_method: Option<Arc<str>>,
-    /// Spot rates that stood in for missing historical rates in the last execution.
-    #[field(text, readonly = true, copy = false, string = "Rate Warnings")]
+    /// What the last execution decided and an accountant has to check: spot rates that stood in
+    /// for missing historical rates, and acquisitions with a difference.
+    #[field(text, readonly = true, copy = false, string = "Warnings")]
     pub rate_warnings: Option<Arc<str>>,
-    /// The run this one repeats with the earlier method.
+    /// The run this one repeats with another method.
     #[field(
         many2one,
         comodel = "account.consolidation.run",
@@ -184,6 +188,18 @@ pub struct AccountConsolidationRun {
         string = "Compared Run"
     )]
     pub compared_run_id: Option<RecId>,
+    /// What this run does differently from the compared one.
+    #[field(
+        selection,
+        selection = [
+            ("period_end", "Earlier method"),
+            ("founded", "Without acquisition dates"),
+        ],
+        readonly = true,
+        copy = false,
+        string = "Comparison"
+    )]
+    pub compared_method: Option<Arc<str>>,
     /// Companies whose figures the run holds, stored when it is executed. Reading it needs access
     /// to all of them and to every company now in the group.
     #[field(
@@ -285,6 +301,15 @@ pub struct AccountConsolidationRun {
         string = "Consolidation Lines"
     )]
     pub line_ids: Vec<RecId>,
+    /// How the equity of each bought company was eliminated.
+    #[field(
+        one2many,
+        comodel = "account.consolidation.acquisition",
+        inverse_name = "run_id",
+        readonly = true,
+        string = "Acquisitions"
+    )]
+    pub acquisition_ids: Vec<RecId>,
 }
 
 #[methods(AccountConsolidationRun, addon = "account")]
@@ -526,7 +551,8 @@ impl AccountConsolidationRun {
         let lock_rows = tx
             .query(
                 "SELECT state::text, group_id::int8, date_from, date_to, \
-                        compared_run_id::int8 \
+                        compared_run_id::int8, \
+                        COALESCE(compared_method, 'period_end') = 'founded' \
                  FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
                 &[&run_id],
             )
@@ -544,7 +570,9 @@ impl AccountConsolidationRun {
         let date_from: Date = lock_row.try_get(2).map_err(db)?;
         let date_to: Date = lock_row.try_get(3).map_err(db)?;
         let compared: Option<i64> = lock_row.try_get(4).map_err(db)?;
-        let per_entry = compared.is_none();
+        // before each entry had its own rate there were no acquisition dates either
+        let per_entry = compared.is_none() || lock_row.try_get(5).map_err(db)?;
+        let with_acquisitions = compared.is_none();
         if date_to.days() < date_from.days() {
             return Err(Error::validation(
                 "Period End cannot be earlier than Period Start.",
@@ -585,12 +613,15 @@ impl AccountConsolidationRun {
             method: String,
             ownership_pct: Decimal,
             investment_account_id: Option<i64>,
+            /// The first day of a company the group bought.
+            bought: Option<Date>,
         }
         let unit_rows = tx
             .query(
                 "SELECT u.company_id::int8, c.name::text, c.currency_id::int8, \
                         COALESCE(u.is_parent, false), u.consolidation_method::text, \
-                        u.ownership_pct, u.investment_account_id::int8 \
+                        u.ownership_pct, u.investment_account_id::int8, u.acquisition_date, \
+                        COALESCE(u.acquisition_kind, 'purchase') = 'common_control' \
                  FROM account_consolidation_unit u \
                  JOIN res_company c ON c.id = u.company_id \
                  WHERE u.group_id = $1 ORDER BY u.is_parent DESC, u.id",
@@ -609,7 +640,11 @@ impl AccountConsolidationRun {
             .into_iter()
             .map(|c| c.get())
             .collect();
-        let mut units = Vec::with_capacity(unit_rows.len());
+        let mut units: Vec<UnitInfo> = Vec::with_capacity(unit_rows.len());
+        let mut bought = historical::Bought::default();
+        let mut purposes = BTreeMap::new();
+        // the companies the group buys after the period, with the day
+        let mut outside = BTreeMap::<i64, (String, Date)>::new();
         let mut group_company_ids = BTreeSet::new();
         for urow in unit_rows {
             let cid: i64 = urow.try_get(0).map_err(db)?;
@@ -624,16 +659,45 @@ impl AccountConsolidationRun {
                     "Unsupported consolidation method '{method}' for company {cid}."
                 )));
             }
+            let company_name: String = urow.try_get(1).map_err(db)?;
+            let mut acquired: Option<Date> = urow.try_get(7).map_err(db)?;
+            if let Some(day) = acquired {
+                if !with_acquisitions {
+                    purposes.insert(cid, historical::Purpose::Comparison);
+                    acquired = None;
+                } else if day > date_to {
+                    // not in the group yet: the others deal with it as with a third party
+                    purposes.insert(cid, historical::Purpose::Outside);
+                    outside.insert(cid, (company_name, day));
+                    continue;
+                } else if urow.try_get(8).map_err(db)? {
+                    return Err(Error::user(format!(
+                        "{company_name} was bought under common control. The accounts for the \
+                         difference between the price and the book value are not decided yet, so \
+                         this group cannot be consolidated from {day} on."
+                    )));
+                } else {
+                    purposes.insert(cid, historical::Purpose::Acquisition(day));
+                    bought.companies.push(cid);
+                    bought.days.push(day);
+                }
+            }
             group_company_ids.insert(cid);
             units.push(UnitInfo {
                 company_id: cid,
-                company_name: urow.try_get(1).map_err(db)?,
+                company_name,
                 local_currency_id: urow.try_get(2).map_err(db)?,
                 is_parent: urow.try_get(3).map_err(db)?,
                 method,
                 ownership_pct: urow.try_get(5).map_err(db)?,
                 investment_account_id: urow.try_get(6).map_err(db)?,
+                bought: acquired,
             });
+        }
+        if units.is_empty() {
+            return Err(Error::user(format!(
+                "Every company of the group was bought after {date_to}."
+            )));
         }
 
         // Ensure Group FS Chart exists.
@@ -772,6 +836,11 @@ impl AccountConsolidationRun {
             &[&run_id],
         )
         .await?;
+        tx.execute(
+            "DELETE FROM account_consolidation_acquisition WHERE run_id = $1",
+            &[&run_id],
+        )
+        .await?;
 
         // Prepare currency rounding table for all unit currencies + group currency.
         let real_id = |id: i64| -> Result<RecId> {
@@ -804,6 +873,10 @@ impl AccountConsolidationRun {
         // Per-unit accumulators for Stage 2 (Investment vs Equity) and Stage 4 (NCI).
         let mut unit_translated_pnl = BTreeMap::<i64, Decimal>::new(); // signed: credit negative => profit is -sum
         let mut unit_equity_components = BTreeMap::<i64, BTreeMap<i64, Decimal>>::new(); // company_id -> (eq_fs_id -> signed sum)
+        // the equity of each bought company on the day before, by group item
+        let mut acquired_equity = BTreeMap::<i64, BTreeMap<i64, Decimal>>::new();
+        // share capital that came from its own reserves since then, by group item
+        let mut capitalised_equity = BTreeMap::<i64, BTreeMap<i64, Decimal>>::new();
         let mut unit_share_capital_group = BTreeMap::<i64, (i64, Decimal)>::new(); // (fs_id, credit magnitude > 0)
         // Parent investments keyed by optional subsidiary company_id -> (inv_fs_id, amount)
         let mut parent_inv_by_sub = BTreeMap::<i64, (i64, Decimal)>::new();
@@ -927,12 +1000,16 @@ impl AccountConsolidationRun {
         };
 
         let fixed = if per_entry {
-            historical::fixed_amounts(tx, group_id, date_from, date_to).await?
+            historical::fixed_amounts(tx, group_id, date_from, date_to, &purposes).await?
         } else {
             BTreeMap::new()
         };
         let mut fixed_open: BTreeSet<(i64, Option<i64>)> = fixed.keys().copied().collect();
+        fixed_open.retain(|(company, _)| {
+            !matches!(purposes.get(company), Some(historical::Purpose::Comparison))
+        });
         let mut rate_warnings = BTreeSet::new();
+        let mut acquisition_rates = BTreeMap::<i64, RateBook>::new();
 
         // =====================================================================
         // STAGE 1 (Posting Level 00): Local Extraction, Multi-Rate Translation & CTA
@@ -953,6 +1030,8 @@ impl AccountConsolidationRun {
             let local_inc = rounding_table
                 .get(real_id(unit.local_currency_id)?)?
                 .increment();
+            // the result of a bought company from before the acquisition is part of its equity
+            let unit_from = unit.bought.map_or(date_from, |day| day.max(date_from));
 
             // Read posted journal item balances for this unit:
             // - Exclude journal groups (e.g. tax-only/excluded journals) via j.journal_group_id IS NULL
@@ -962,27 +1041,24 @@ impl AccountConsolidationRun {
             // - Prior-year P&L (date < date_from) rolls into Retained Earnings!
             let rows = tx
                 .query(
-                    "SELECT l.account_id::int8, a.account_type::text, \
-                            COALESCE(a.include_initial_balance, true), \
-                            COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id)::int8, \
-                            SUM(CASE WHEN COALESCE(a.include_initial_balance, true) THEN l.balance \
-                                     WHEN l.date >= $2 THEN l.balance ELSE 0 END), \
-                            SUM(CASE WHEN NOT COALESCE(a.include_initial_balance, true) AND l.date < $2 \
-                                     THEN l.balance ELSE 0 END) \
-                     FROM account_move_line l \
-                     JOIN account_move m ON m.id = l.move_id \
-                     JOIN account_journal j ON j.id = m.journal_id \
-                     JOIN account_account a ON a.id = l.account_id \
-                     LEFT JOIN res_partner p ON p.id = l.partner_id \
-                     LEFT JOIN LATERAL ( \
-                         SELECT id FROM res_company WHERE partner_id = l.partner_id ORDER BY id LIMIT 1 \
-                     ) rc ON TRUE \
-                     WHERE l.company_id = $1 AND l.parent_state = 'posted' \
-                       AND j.journal_group_id IS NULL \
-                       AND l.date <= $3 AND a.account_type <> 'off_balance' \
-                     GROUP BY l.account_id, a.account_type, a.include_initial_balance, \
-                              COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id)",
-                    &[&unit.company_id, &date_from, &date_to],
+                    &format!(
+                        "SELECT l.account_id::int8, a.account_type::text, \
+                                COALESCE(a.include_initial_balance, true), tp.company, \
+                                SUM(CASE WHEN COALESCE(a.include_initial_balance, true) THEN l.balance \
+                                         WHEN l.date >= $4 THEN l.balance ELSE 0 END), \
+                                SUM(CASE WHEN NOT COALESCE(a.include_initial_balance, true) AND l.date < $4 \
+                                         THEN l.balance ELSE 0 END) \
+                         {} AND l.date <= $5 \
+                         GROUP BY l.account_id, a.account_type, a.include_initial_balance, tp.company",
+                        historical::SCOPE
+                    ),
+                    &[
+                        &unit.company_id,
+                        &bought.companies,
+                        &bought.days,
+                        &unit_from,
+                        &date_to,
+                    ],
                 )
                 .await?;
 
@@ -1091,35 +1167,174 @@ impl AccountConsolidationRun {
             };
             let mut dated = BTreeMap::new();
             let mut earlier = None;
-            if by_entry {
+            let is_equity = |fs_id: i64| {
+                fs_by_id.get(&fs_id).is_some_and(|item| {
+                    matches!(
+                        item.section.as_str(),
+                        "equity_capital" | "equity_retained" | "equity_cta"
+                    )
+                })
+            };
+            if by_entry || unit.bought.is_some() {
                 let holders: BTreeSet<historical::Holder> = balances
                     .iter()
-                    .filter(|balance| is_historical(balance.fs_id))
+                    .filter(|balance| {
+                        (by_entry && is_historical(balance.fs_id))
+                            || (unit.bought.is_some() && is_equity(balance.fs_id))
+                    })
                     .map(|balance| (balance.account, balance.raw_tp))
                     .collect();
-                let read =
-                    historical::read(tx, unit.company_id, &holders, date_from, date_to).await?;
-                let found = historical::by_entry(
-                    tx,
-                    &scope,
-                    &read.accounts,
-                    &fixed,
-                    (&historical_code, fallback_to_spot),
-                    &mut rate_warnings,
-                )
-                .await?;
-                dated = found.values;
-                for account in found.fixed {
-                    fixed_open.remove(&(unit.company_id, Some(account)));
+                let mut read =
+                    historical::read(tx, unit.company_id, &bought, &holders, (unit_from, date_to))
+                        .await?;
+                let (amounts, results) = if let Some(day) = unit.bought {
+                    historical::refuse_closing(
+                        tx,
+                        unit.company_id,
+                        &unit.company_name,
+                        day,
+                        (date_from, date_to),
+                    )
+                    .await?;
+                    let accounts_of = |wanted: &dyn Fn(i64) -> bool| -> Vec<i64> {
+                        balances
+                            .iter()
+                            .filter(|balance| wanted(balance.fs_id))
+                            .map(|balance| balance.account)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    };
+                    let equity_accounts = accounts_of(&is_equity);
+                    let capital_accounts = accounts_of(&|fs_id| {
+                        fs_by_id
+                            .get(&fs_id)
+                            .is_some_and(|item| item.section == "equity_capital")
+                    });
+                    let rates = if by_entry {
+                        // one rate at that day, so the translation difference starts at zero
+                        if let Some(item) = balances
+                            .iter()
+                            .filter(|balance| is_equity(balance.fs_id))
+                            .find(|balance| !is_historical(balance.fs_id))
+                            .and_then(|balance| fs_by_id.get(&balance.fs_id))
+                        {
+                            return Err(Error::user(format!(
+                                "{} was bought by the group, so its equity needs historical \
+                                 rates. Set them on the group item {}.",
+                                unit.company_name, item.code
+                            )));
+                        }
+                        Some(
+                            historical::rates_on(
+                                tx,
+                                &scope,
+                                day,
+                                (&historical_code, fallback_to_spot),
+                                &mut rate_warnings,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let last = crate::fiscal::calendar::previous_day(day);
+                    let found = acquisition::equity(
+                        &scope,
+                        &mut read,
+                        last,
+                        rates.as_ref(),
+                        &fixed,
+                        |holder| equity_accounts.contains(&holder.0),
+                    )?;
+                    for account in found.entered {
+                        fixed_open.remove(&(unit.company_id, account));
+                    }
+                    let of_unit = acquired_equity.entry(unit.company_id).or_default();
+                    for balance in &balances {
+                        if is_equity(balance.fs_id)
+                            && let Some(part) =
+                                found.accounts.get(&(balance.account, balance.raw_tp))
+                        {
+                            *of_unit.entry(balance.fs_id).or_insert(Decimal::ZERO) += part.amount;
+                        }
+                    }
+                    if let Some(part) = found.results {
+                        *of_unit.entry(retained_fs_id).or_insert(Decimal::ZERO) += part.amount;
+                    }
+                    let capitalised = historical::capitalised(
+                        tx,
+                        unit.company_id,
+                        &bought,
+                        (&capital_accounts, &equity_accounts),
+                        (day, date_to),
+                    )
+                    .await?;
+                    if !capitalised.is_empty() {
+                        let values = if by_entry {
+                            historical::by_entry(
+                                tx,
+                                &scope,
+                                &capitalised,
+                                &BTreeMap::new(),
+                                (&historical_code, fallback_to_spot),
+                                &mut rate_warnings,
+                            )
+                            .await?
+                            .into_iter()
+                            .map(|(holder, value)| (holder, value.group))
+                            .collect::<BTreeMap<_, _>>()
+                        } else {
+                            capitalised
+                                .into_iter()
+                                .map(|(holder, entries)| {
+                                    let sum: Decimal = entries.iter().map(|(_, v)| *v).sum();
+                                    Ok((holder, quantize_inc(sum, group_inc)?))
+                                })
+                                .collect::<Result<_>>()?
+                        };
+                        let of_unit = capitalised_equity.entry(unit.company_id).or_default();
+                        for balance in &balances {
+                            if let Some(amount) = values.get(&(balance.account, balance.raw_tp)) {
+                                *of_unit.entry(balance.fs_id).or_insert(Decimal::ZERO) += *amount;
+                            }
+                        }
+                    }
+                    if let Some(rates) = rates {
+                        acquisition_rates.insert(unit.company_id, rates);
+                    }
+                    (found.accounts, found.results)
+                } else {
+                    let found = historical::holders_of_fixed(
+                        unit.company_id,
+                        &unit.company_name,
+                        &read.accounts,
+                        &fixed,
+                    )?;
+                    for (account, _) in found.keys() {
+                        fixed_open.remove(&(unit.company_id, Some(*account)));
+                    }
+                    (found, fixed.get(&(unit.company_id, None)).copied())
+                };
+                if by_entry {
+                    dated = historical::by_entry(
+                        tx,
+                        &scope,
+                        &read.accounts,
+                        &amounts,
+                        (&historical_code, fallback_to_spot),
+                        &mut rate_warnings,
+                    )
+                    .await?;
                 }
-                if !read.earlier.is_empty() {
+                if by_entry && !read.earlier.is_empty() {
                     let (value, fixed_used) = historical::earlier_results(
                         tx,
                         &scope,
                         &read.earlier,
-                        fixed.get(&(unit.company_id, None)).copied(),
+                        results,
                         &average_code,
-                        date_from,
+                        unit_from,
                     )
                     .await?;
                     if fixed_used {
@@ -1184,7 +1399,10 @@ impl AccountConsolidationRun {
                             .entry(tp)
                             .or_insert((fs_id, Decimal::ZERO));
                         e.1 += grp_amt;
-                    } else {
+                    } else if !balance.raw_tp.is_some_and(|tp| {
+                        // paid for a company that is not in the group yet: it stays an asset
+                        outside.contains_key(&tp)
+                    }) {
                         parent_inv_untagged += grp_amt;
                     }
                 }
@@ -1328,7 +1546,7 @@ impl AccountConsolidationRun {
             return Err(Error::user(format!(
                 "{name} has a fixed group amount that applies to nothing. It needs entries on an \
                  account with historical rates, or results of earlier years, in a company with \
-                 another currency than the group."
+                 another currency than the group or with an acquisition date."
             )));
         }
 
@@ -1568,89 +1786,30 @@ impl AccountConsolidationRun {
             }
         }
 
-        // 2c. Parent Investment in Subsidiary vs Subsidiary Share Capital Elimination + Goodwill
+        // 2c. Parent Investment in Subsidiary vs Subsidiary Equity Elimination + Goodwill
         // Eliminate per subsidiary so Goodwill of one entity never nets against Bargain Purchase of another
         // and Equity-method associates are never wiped out.
+        // A company the group founded has only its share capital eliminated.
+        let founded_capital = |unit: &UnitInfo| -> Result<Option<(i64, Decimal)>> {
+            let Some(&(cap_fs, cap_mag)) = unit_share_capital_group.get(&unit.company_id) else {
+                return Ok(None);
+            };
+            let portion =
+                quantize_inc(cap_mag * unit.ownership_pct / Decimal::from(100), group_inc)?;
+            Ok((cap_mag > Decimal::ZERO && portion > Decimal::ZERO).then_some((cap_fs, portion)))
+        };
         let full_subs: Vec<&UnitInfo> = units
             .iter()
             .filter(|u| !u.is_parent && u.method == "full")
             .collect();
-        let mut eliminated_subs = BTreeSet::<i64>::new();
+        // the investment in each subsidiary: its group item and amount
+        let mut investments: Vec<(&UnitInfo, i64, Decimal)> = Vec::new();
         for unit in &full_subs {
-            let Some(&(inv_fs, sub_inv)) = parent_inv_by_sub.get(&unit.company_id) else {
-                continue;
-            };
-            if sub_inv <= Decimal::ZERO {
-                continue;
-            }
-            let Some(&(cap_fs, cap_mag)) = unit_share_capital_group.get(&unit.company_id) else {
-                continue;
-            };
-            if cap_mag <= Decimal::ZERO {
-                continue;
-            }
-            let parent_portion =
-                quantize_inc(cap_mag * unit.ownership_pct / Decimal::from(100), group_inc)?;
-            if parent_portion <= Decimal::ZERO {
-                continue;
-            }
-            eliminated_subs.insert(unit.company_id);
-            out_lines.push(OutLine {
-                fs_id: cap_fs,
-                company_id: Some(unit.company_id),
-                trading_partner_company_id: parent_company_id,
-                posting_level: "20_ic_elimination",
-                local_currency_id: group_currency_id,
-                local_amount: parent_portion,
-                exchange_rate: Decimal::ONE,
-                group_amount: parent_portion,
-                label: format!(
-                    "Subsidiary Share Capital Elimination ({}, {}%)",
-                    unit.company_name, unit.ownership_pct
-                ),
-                detail: None,
-            });
-            out_lines.push(OutLine {
-                fs_id: inv_fs,
-                company_id: parent_company_id,
-                trading_partner_company_id: Some(unit.company_id),
-                posting_level: "20_ic_elimination",
-                local_currency_id: group_currency_id,
-                local_amount: -sub_inv,
-                exchange_rate: Decimal::ONE,
-                group_amount: -sub_inv,
-                label: format!(
-                    "Investment in Subsidiary Elimination ({})",
-                    unit.company_name
-                ),
-                detail: None,
-            });
-            let goodwill = quantize_inc(sub_inv - parent_portion, group_inc)?;
-            if !goodwill.is_zero() {
-                let target_fs = if goodwill > Decimal::ZERO {
-                    goodwill_fs_id
-                } else {
-                    retained_fs_id
-                };
-                out_lines.push(OutLine {
-                    fs_id: target_fs,
-                    company_id: parent_company_id,
-                    trading_partner_company_id: Some(unit.company_id),
-                    posting_level: "20_ic_elimination",
-                    local_currency_id: group_currency_id,
-                    local_amount: goodwill,
-                    exchange_rate: Decimal::ONE,
-                    group_amount: goodwill,
-                    label: if goodwill > Decimal::ZERO {
-                        format!("Goodwill on Consolidation ({})", unit.company_name)
-                    } else {
-                        format!(
-                            "Bargain Purchase / Consolidation Reserve ({})",
-                            unit.company_name
-                        )
-                    },
-                    detail: None,
-                });
+            if let Some(&(inv_fs, amount)) = parent_inv_by_sub.get(&unit.company_id)
+                && amount > Decimal::ZERO
+                && (unit.bought.is_some() || founded_capital(unit)?.is_some())
+            {
+                investments.push((unit, inv_fs, amount));
             }
         }
         if parent_inv_untagged > Decimal::ZERO
@@ -1660,81 +1819,253 @@ impl AccountConsolidationRun {
                 .iter()
                 .copied()
                 .filter(|u| {
-                    !eliminated_subs.contains(&u.company_id)
-                        && unit_share_capital_group
-                            .get(&u.company_id)
-                            .is_some_and(|(_, m)| *m > Decimal::ZERO)
+                    !investments
+                        .iter()
+                        .any(|(known, ..)| known.company_id == u.company_id)
+                        && (u.bought.is_some()
+                            || unit_share_capital_group
+                                .get(&u.company_id)
+                                .is_some_and(|(_, m)| *m > Decimal::ZERO))
                 })
                 .collect();
-            if remaining_subs.len() == 1 {
-                let unit = remaining_subs[0];
-                let (cap_fs, cap_mag) = unit_share_capital_group[&unit.company_id];
-                let parent_portion =
-                    quantize_inc(cap_mag * unit.ownership_pct / Decimal::from(100), group_inc)?;
-                if parent_portion > Decimal::ZERO {
-                    out_lines.push(OutLine {
-                        fs_id: cap_fs,
-                        company_id: Some(unit.company_id),
-                        trading_partner_company_id: parent_company_id,
-                        posting_level: "20_ic_elimination",
-                        local_currency_id: group_currency_id,
-                        local_amount: parent_portion,
-                        exchange_rate: Decimal::ONE,
-                        group_amount: parent_portion,
-                        label: format!(
-                            "Subsidiary Share Capital Elimination ({}, {}%)",
-                            unit.company_name, unit.ownership_pct
-                        ),
-                        detail: None,
-                    });
-                    out_lines.push(OutLine {
-                        fs_id: inv_fs,
-                        company_id: parent_company_id,
-                        trading_partner_company_id: Some(unit.company_id),
-                        posting_level: "20_ic_elimination",
-                        local_currency_id: group_currency_id,
-                        local_amount: -parent_inv_untagged,
-                        exchange_rate: Decimal::ONE,
-                        group_amount: -parent_inv_untagged,
-                        label: format!(
-                            "Investment in Subsidiary Elimination ({})",
-                            unit.company_name
-                        ),
-                        detail: None,
-                    });
-                    let goodwill = quantize_inc(parent_inv_untagged - parent_portion, group_inc)?;
-                    if !goodwill.is_zero() {
-                        let target_fs = if goodwill > Decimal::ZERO {
-                            goodwill_fs_id
-                        } else {
-                            retained_fs_id
-                        };
-                        out_lines.push(OutLine {
-                            fs_id: target_fs,
-                            company_id: parent_company_id,
-                            trading_partner_company_id: Some(unit.company_id),
-                            posting_level: "20_ic_elimination",
-                            local_currency_id: group_currency_id,
-                            local_amount: goodwill,
-                            exchange_rate: Decimal::ONE,
-                            group_amount: goodwill,
-                            label: if goodwill > Decimal::ZERO {
-                                format!("Goodwill on Consolidation ({})", unit.company_name)
-                            } else {
-                                format!(
-                                    "Bargain Purchase / Consolidation Reserve ({})",
-                                    unit.company_name
-                                )
-                            },
-                            detail: None,
-                        });
+            match remaining_subs[..] {
+                [] => {}
+                [unit] => {
+                    if unit.bought.is_some() || founded_capital(unit)?.is_some() {
+                        investments.push((unit, inv_fs, parent_inv_untagged));
                     }
                 }
-            } else if remaining_subs.len() > 1 {
-                return Err(Error::user(
-                    "Multiple full-consolidated subsidiaries have untagged Parent Investment balances; tag each Parent Investment journal line with the subsidiary's Trading Partner Company so Goodwill / Bargain Purchase is calculated per subsidiary.",
+                _ => {
+                    return Err(Error::user(
+                        "Multiple full-consolidated subsidiaries have untagged Parent Investment balances; tag each Parent Investment journal line with the subsidiary's Trading Partner Company so Goodwill / Bargain Purchase is calculated per subsidiary.",
+                    ));
+                }
+            }
+        }
+        if let Some((unit, day)) = full_subs
+            .iter()
+            .filter_map(|unit| unit.bought.map(|day| (unit, day)))
+            .find(|(unit, _)| {
+                !investments
+                    .iter()
+                    .any(|(known, ..)| known.company_id == unit.company_id)
+            })
+        {
+            return Err(Error::user(format!(
+                "{} was bought on {day}, but the parent has no investment in it. Post the \
+                 investment on the account of the parent's unit, with the company as trading \
+                 partner.",
+                unit.company_name
+            )));
+        }
+        let fixed_goodwill = if bought.companies.is_empty() {
+            BTreeMap::new()
+        } else {
+            acquisition::locked_goodwill(tx, group_id).await?
+        };
+        let mut acquisitions = Vec::new();
+        for (unit, inv_fs, investment) in investments {
+            let name = &unit.company_name;
+            // the eliminated part of each equity item, as a debit
+            let mut portions = Vec::new();
+            let mut later_capital = Decimal::ZERO;
+            let of_unit = acquired_equity.get(&unit.company_id);
+            if unit.bought.is_some() {
+                let share = |amount: Decimal| {
+                    quantize_inc(-amount * unit.ownership_pct / Decimal::from(100), group_inc)
+                };
+                for (&fs_id, &amount) in of_unit.into_iter().flatten() {
+                    portions.push((
+                        fs_id,
+                        share(amount)?,
+                        format!(
+                            "Equity at Acquisition Elimination ({name}, {}%)",
+                            unit.ownership_pct
+                        ),
+                    ));
+                }
+                for (&fs_id, &amount) in unit_equity_components
+                    .get(&unit.company_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(fs_id, _)| {
+                        fs_by_id
+                            .get(fs_id)
+                            .is_some_and(|item| item.section == "equity_capital")
+                    })
+                {
+                    let part = |items: Option<&BTreeMap<i64, Decimal>>| {
+                        items
+                            .and_then(|items| items.get(&fs_id))
+                            .copied()
+                            .unwrap_or(Decimal::ZERO)
+                    };
+                    // reserves turned into share capital are no price paid: they stay reserves
+                    let capitalised = part(capitalised_equity.get(&unit.company_id));
+                    let moved = share(capitalised)?;
+                    let label = format!("Capitalised Reserves ({name}, {}%)", unit.ownership_pct);
+                    portions.push((fs_id, moved, label.clone()));
+                    portions.push((retained_fs_id, -moved, label));
+                    let later = amount - part(of_unit) - capitalised;
+                    later_capital -= later;
+                    portions.push((
+                        fs_id,
+                        share(later)?,
+                        format!(
+                            "Subsidiary Share Capital Elimination ({name}, {}%)",
+                            unit.ownership_pct
+                        ),
+                    ));
+                }
+            } else if let Some((fs_id, portion)) = founded_capital(unit)? {
+                portions.push((
+                    fs_id,
+                    portion,
+                    format!(
+                        "Subsidiary Share Capital Elimination ({name}, {}%)",
+                        unit.ownership_pct
+                    ),
                 ));
             }
+            let mut eliminate = |fs_id: i64, of_parent: bool, amount: Decimal, label: String| {
+                if amount.is_zero() {
+                    return;
+                }
+                let (company, partner) = if of_parent {
+                    (parent_company_id, Some(unit.company_id))
+                } else {
+                    (Some(unit.company_id), parent_company_id)
+                };
+                out_lines.push(OutLine {
+                    fs_id,
+                    company_id: company,
+                    trading_partner_company_id: partner,
+                    posting_level: "20_ic_elimination",
+                    local_currency_id: group_currency_id,
+                    local_amount: amount,
+                    exchange_rate: Decimal::ONE,
+                    group_amount: amount,
+                    label,
+                    detail: None,
+                });
+            };
+            let eliminated: Decimal = portions.iter().map(|(_, portion, _)| *portion).sum();
+            for (fs_id, portion, label) in portions {
+                eliminate(fs_id, false, portion, label);
+            }
+            eliminate(
+                inv_fs,
+                true,
+                -investment,
+                format!("Investment in Subsidiary Elimination ({name})"),
+            );
+            let excess = quantize_inc(investment - eliminated, group_inc)?;
+            let reserve = format!("Bargain Purchase / Consolidation Reserve ({name})");
+            let Some(day) = unit.bought else {
+                if excess > Decimal::ZERO {
+                    eliminate(
+                        goodwill_fs_id,
+                        true,
+                        excess,
+                        format!("Goodwill on Consolidation ({name})"),
+                    );
+                } else {
+                    eliminate(retained_fs_id, true, excess, reserve);
+                }
+                continue;
+            };
+
+            // Goodwill is an asset of the bought company: it is kept in its currency and
+            // translated at the closing rate. The first locked run fixes it.
+            let (basis, goodwill) = match fixed_goodwill.get(&(unit.company_id, day)) {
+                Some(known) => *known,
+                None => {
+                    let basis = match acquisition_rates.get(&unit.company_id) {
+                        Some(rates) => rates
+                            .snapshot(group_cur_rec, real_id(unit.local_currency_id)?)?
+                            .convert_exact(excess)?
+                            .quantize(
+                                rounding_table
+                                    .get(real_id(unit.local_currency_id)?)?
+                                    .increment(),
+                                CURRENCY_ROUNDING_MODE,
+                            )?,
+                        None => excess,
+                    };
+                    (basis, excess)
+                }
+            };
+            let mut closing = goodwill;
+            if goodwill > Decimal::ZERO {
+                eliminate(
+                    goodwill_fs_id,
+                    true,
+                    goodwill,
+                    format!("Goodwill at Acquisition ({name})"),
+                );
+                if unit.local_currency_id != group_currency_id {
+                    closing = translate_amount(unit.local_currency_id, basis, "closing")?.0;
+                    let change = closing - goodwill;
+                    eliminate(
+                        goodwill_fs_id,
+                        true,
+                        change,
+                        format!("Goodwill at Closing Rate ({name})"),
+                    );
+                    eliminate(
+                        cta_fs_id,
+                        true,
+                        -change,
+                        format!("Translation Reserve of Goodwill ({name})"),
+                    );
+                }
+            } else if goodwill < Decimal::ZERO {
+                eliminate(retained_fs_id, true, goodwill, reserve);
+                rate_warnings.insert(format!(
+                    "{name}: the price was {} below the share of the net assets on {day}. The run \
+                     keeps it as a reserve; an accountant decides whether it is income.",
+                    (-goodwill).normalize()
+                ));
+            }
+            let later = excess - goodwill;
+            if !later.is_zero() {
+                eliminate(
+                    retained_fs_id,
+                    true,
+                    later,
+                    format!("Later Difference of the Investment ({name})"),
+                );
+                rate_warnings.insert(format!(
+                    "{name}: the investment and the equity at acquisition differ by {} from \
+                     the goodwill a locked run fixed. The run keeps the difference in retained \
+                     earnings.",
+                    later.normalize()
+                ));
+            }
+            acquisitions.push(
+                RawVals::new()
+                    .set_cell("run_id", Cell::Id(run_id))
+                    .set_cell("company_id", Cell::Id(unit.company_id))
+                    .set_cell("local_currency_id", Cell::Id(unit.local_currency_id))
+                    .set_cell("acquisition_date", Cell::Date(day))
+                    .set_cell("ownership_pct", Cell::Decimal(unit.ownership_pct))
+                    .set_cell("investment", Cell::Decimal(investment))
+                    .set_cell(
+                        "acquired_equity",
+                        Cell::Decimal(
+                            -of_unit
+                                .into_iter()
+                                .flatten()
+                                .map(|(_, v)| *v)
+                                .sum::<Decimal>(),
+                        ),
+                    )
+                    .set_cell("later_capital", Cell::Decimal(later_capital))
+                    .set_cell("goodwill_basis", Cell::Decimal(basis))
+                    .set_cell("goodwill_acquired", Cell::Decimal(goodwill))
+                    .set_cell("goodwill", Cell::Decimal(closing))
+                    .set_cell("later_difference", Cell::Decimal(later)),
+            );
         }
 
         // =====================================================================
@@ -1765,6 +2096,13 @@ impl AccountConsolidationRun {
                     "Manual adjustment references Group FS Item {fs_id} which does not belong to this group."
                 ))
             })?;
+            if let Some((company, day)) = co_id.and_then(|company| outside.get(&company)) {
+                return Err(Error::user(format!(
+                    "The adjustment {} is about {company}, which the group bought on {day}, after \
+                     this period. Use a run without it.",
+                    arow.try_get::<_, String>(0).map_err(db)?
+                )));
+            }
             // Reflect entity-attributed top-side adjustments in the subsidiary's NCI base.
             if let Some(cid) = co_id {
                 if matches!(fs.section.as_str(), "income" | "cogs" | "expense") {
@@ -1961,6 +2299,13 @@ impl AccountConsolidationRun {
                 .create(tx, vals_list)
                 .await?;
         }
+        if !acquisitions.is_empty() {
+            strip_default_context(run.env())
+                .sudo(true)
+                .records("account.consolidation.acquisition")?
+                .create(tx, acquisitions)
+                .await?;
+        }
 
         let total_liabilities_equity = quantize_inc(-total_liab_eq_signed, group_inc)?;
         let total_assets = quantize_inc(total_assets, group_inc)?;
@@ -2016,6 +2361,7 @@ impl AccountConsolidationRun {
                 "rate_warnings",
                 "historical_method",
                 "line_ids",
+                "acquisition_ids",
             ]),
         )
         .await
@@ -2029,103 +2375,18 @@ impl AccountConsolidationRun {
         this: &RecordSet<AccountConsolidationRun>,
         tx: &mut Transaction,
     ) -> Result<Value> {
-        crate::require_feature(tx, crate::CONSOLIDATION_GROUP).await?;
-        let run = this.ensure_one()?;
-        run.as_records().check_access(tx, Operation::Write).await?;
-        tx.flush().await?;
-        let id = run.as_records().ids()[0];
-        let rows = tx
-            .query(
-                "SELECT name::text, group_id::int8, date_from, date_to, state::text, \
-                        COALESCE(historical_method, 'entry')::text, \
-                        (SELECT max(o.id)::int8 FROM account_consolidation_run o \
-                         WHERE o.compared_run_id = r.id), r.compared_run_id IS NOT NULL \
-                 FROM account_consolidation_run r WHERE r.id = $1 FOR UPDATE",
-                &[&id],
-            )
-            .await?;
-        let row = rows
-            .first()
-            .ok_or_else(|| Error::missing("Consolidation run does not exist."))?;
-        if row.try_get::<_, String>(4).map_err(db)? != "executed"
-            || row.try_get::<_, String>(5).map_err(db)? != "entry"
-            || row.try_get::<_, bool>(7).map_err(db)?
-        {
-            return Err(Error::user(
-                "Execute the consolidation run, then compare it with the earlier method before \
-                 locking it.",
-            ));
-        }
-        let group: i64 = row.try_get(1).map_err(db)?;
-        ensure_group_company_access(tx, run.env(), group).await?;
-        let from: Date = row.try_get(2).map_err(db)?;
-        let to: Date = row.try_get(3).map_err(db)?;
-        let known: Option<i64> = row.try_get(6).map_err(db)?;
-        let runs = strip_default_context(run.env()).records("account.consolidation.run")?;
-        let other = match known {
-            Some(other) => runs.browse([other])?,
-            None => {
-                let name: String = row.try_get(0).map_err(db)?;
-                let created = runs
-                    .create(
-                        tx,
-                        vec![
-                            RawVals::new()
-                                .set_cell(
-                                    "name",
-                                    Cell::Str(format!("{name} (earlier method)").into()),
-                                )
-                                .set_cell("group_id", Cell::Id(group))
-                                .set_cell("date_from", Cell::Date(from))
-                                .set_cell("date_to", Cell::Date(to)),
-                        ],
-                    )
-                    .await?;
-                created
-                    .write_base(tx, RawVals::new().set_cell("compared_run_id", Cell::Id(id)))
-                    .await?;
-                created
-            }
-        };
-        if known.is_some() {
-            // it follows the run it repeats; a write cannot move it to another group
-            let held = tx
-                .query(
-                    "SELECT group_id::int8 FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
-                    &[&other.ids()[0]],
-                )
-                .await?;
-            let held: i64 = held
-                .first()
-                .ok_or_else(|| Error::missing("Consolidation run does not exist."))?
-                .try_get(0)
-                .map_err(db)?;
-            ensure_group_company_access(tx, run.env(), held).await?;
-        }
-        other.call::<(), ()>(tx, "action_execute_run", ()).await?;
-        let rows = tx
-            .query(
-                "SELECT res_id::int8 FROM ir_model_data \
-                 WHERE module = 'account' AND name = 'view_consolidation_line_comparison'",
-                &[],
-            )
-            .await?;
-        let view: Option<i64> = rows
-            .first()
-            .map(|row| row.try_get(0).map_err(db))
-            .transpose()?;
-        Ok(Value::Json(Arc::new(erp_sdk::serde_json::json!({
-            "type": "ir.actions.act_window",
-            "name": "Historical Rates: Both Methods",
-            "res_model": "account.consolidation.line",
-            "target": "current",
-            "views": [[view, "pivot"], [false, "list"]],
-            "domain": [
-                ["run_id", "in", [id, other.ids()[0]]],
-                ["consolidation_account_id.section", "in",
-                 ["equity_capital", "equity_retained", "equity_cta", "equity_nci", "goodwill"]],
-            ],
-        }))))
+        compare(this.ensure_one()?, tx, "period_end").await
+    }
+
+    /// Repeats this run as if the group had founded every company, and opens equity, goodwill and
+    /// result of both side by side.
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn action_compare_acquisitions(
+        this: &RecordSet<AccountConsolidationRun>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        compare(this.ensure_one()?, tx, "founded").await
     }
 
     /// Locks an executed consolidation run after verifying exact double-entry balance (`diff == 0.00`).
@@ -2158,8 +2419,8 @@ impl AccountConsolidationRun {
         ensure_group_company_access(tx, run.env(), group_id).await?;
         if row.try_get(3).map_err(db)? {
             return Err(Error::user(
-                "This run repeats another one with the earlier method for historical rates. It is \
-                 for a comparison and cannot be locked.",
+                "This run repeats another one with another method. It is for a comparison and \
+                 cannot be locked.",
             ));
         }
         if !row.try_get::<_, bool>(4).map_err(db)? {
@@ -2178,6 +2439,7 @@ impl AccountConsolidationRun {
                 "Cannot lock consolidation run: Consolidated Balance Sheet is out of balance by {diff}."
             )));
         }
+        acquisition::check_lock(tx, id, group_id).await?;
         let uid = run.env().uid();
         let updated = tx
             .execute(
@@ -2195,6 +2457,132 @@ impl AccountConsolidationRun {
         tx.invalidate_records(run.as_records(), Some(&["state"]))
             .await
     }
+}
+
+/// Repeats `run` with another `method` in a run of its own that cannot be locked, and opens both
+/// side by side.
+async fn compare(
+    run: &RecordSet<AccountConsolidationRun>,
+    tx: &mut Transaction,
+    method: &str,
+) -> Result<Value> {
+    let mut sections = vec![
+        "equity_capital",
+        "equity_retained",
+        "equity_cta",
+        "equity_nci",
+        "goodwill",
+    ];
+    let (suffix, title) = if method == "founded" {
+        // the result from before an acquisition moves to equity
+        sections.extend(["income", "cogs", "expense", "nci_profit"]);
+        (
+            "without acquisition dates",
+            "With and Without Acquisition Dates",
+        )
+    } else {
+        ("earlier method", "Historical Rates: Both Methods")
+    };
+    crate::require_feature(tx, crate::CONSOLIDATION_GROUP).await?;
+    run.as_records().check_access(tx, Operation::Write).await?;
+    tx.flush().await?;
+    let id = run.as_records().ids()[0];
+    let rows = tx
+        .query(
+            "SELECT name::text, group_id::int8, date_from, date_to, state::text, \
+                        COALESCE(historical_method, 'entry')::text, \
+                        (SELECT max(o.id)::int8 FROM account_consolidation_run o \
+                         WHERE o.compared_run_id = r.id \
+                           AND COALESCE(o.compared_method, 'period_end') = $2), \
+                        r.compared_run_id IS NOT NULL \
+                 FROM account_consolidation_run r WHERE r.id = $1 FOR UPDATE",
+            &[&id, &method],
+        )
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::missing("Consolidation run does not exist."))?;
+    if row.try_get::<_, String>(4).map_err(db)? != "executed"
+        || row.try_get::<_, String>(5).map_err(db)? != "entry"
+        || row.try_get::<_, bool>(7).map_err(db)?
+    {
+        return Err(Error::user(
+            "Execute the consolidation run, then compare it before locking it.",
+        ));
+    }
+    let group: i64 = row.try_get(1).map_err(db)?;
+    ensure_group_company_access(tx, run.env(), group).await?;
+    let from: Date = row.try_get(2).map_err(db)?;
+    let to: Date = row.try_get(3).map_err(db)?;
+    let known: Option<i64> = row.try_get(6).map_err(db)?;
+    let runs = strip_default_context(run.env()).records("account.consolidation.run")?;
+    let other = match known {
+        Some(other) => runs.browse([other])?,
+        None => {
+            let name: String = row.try_get(0).map_err(db)?;
+            let created = runs
+                .create(
+                    tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("name", Cell::Str(format!("{name} ({suffix})").into()))
+                            .set_cell("group_id", Cell::Id(group))
+                            .set_cell("date_from", Cell::Date(from))
+                            .set_cell("date_to", Cell::Date(to)),
+                    ],
+                )
+                .await?;
+            created
+                .write_base(
+                    tx,
+                    RawVals::new()
+                        .set_cell("compared_run_id", Cell::Id(id))
+                        .set_cell("compared_method", Cell::Str(method.into())),
+                )
+                .await?;
+            created
+        }
+    };
+    if known.is_some() {
+        // it follows the run it repeats; a write cannot move it to another group
+        let held = tx
+            .query(
+                "SELECT group_id::int8 FROM account_consolidation_run WHERE id = $1 FOR UPDATE",
+                &[&other.ids()[0]],
+            )
+            .await?;
+        let held: i64 = held
+            .first()
+            .ok_or_else(|| Error::missing("Consolidation run does not exist."))?
+            .try_get(0)
+            .map_err(db)?;
+        ensure_group_company_access(tx, run.env(), held).await?;
+    }
+    other.call::<(), ()>(tx, "action_execute_run", ()).await?;
+    let rows = tx
+        .query(
+            "SELECT res_id::int8 FROM ir_model_data \
+                 WHERE module = 'account' AND name = 'view_consolidation_line_comparison_list'",
+            &[],
+        )
+        .await?;
+    let view: Option<i64> = rows
+        .first()
+        .map(|row| row.try_get(0).map_err(db))
+        .transpose()?;
+    Ok(Value::Json(Arc::new(erp_sdk::serde_json::json!({
+        "type": "ir.actions.act_window",
+        "name": title,
+        "res_model": "account.consolidation.line",
+        "target": "current",
+        "views": [[view, "list"], [false, "form"]],
+        // the client groups in the order of the names: by run first, so no total adds up both runs
+        "context": {"search_default_groupby_run": 1, "search_default_groupby_statement_item": 1},
+        "domain": [
+            ["run_id", "in", [id, other.ids()[0]]],
+            ["consolidation_account_id.section", "in", sections],
+        ],
+    }))))
 }
 
 /// `account.consolidation.adjustment`: top-side manual consolidation journal entry (e.g.

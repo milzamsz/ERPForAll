@@ -162,7 +162,10 @@ pub(super) struct Dated {
     pub earlier: BTreeMap<Holder, Vec<(Date, Decimal)>>,
 }
 
-const SCOPE: &str = "\
+/// The posted items of company `$1` that a run reads, with their partner `tp.company`. `$2` and
+/// `$3` are the companies bought by the group and the days of it: a sale to one of them before
+/// that day was a sale to a third party.
+pub(super) const SCOPE: &str = "\
     FROM account_move_line l \
     JOIN account_move m ON m.id = l.move_id \
     JOIN account_journal j ON j.id = m.journal_id \
@@ -171,17 +174,30 @@ const SCOPE: &str = "\
     LEFT JOIN LATERAL ( \
         SELECT id FROM res_company WHERE partner_id = l.partner_id ORDER BY id LIMIT 1 \
     ) rc ON TRUE \
+    LEFT JOIN unnest($2::int8[], $3::date[]) AS bought(company, day) \
+      ON bought.company = COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id) \
+    CROSS JOIN LATERAL (SELECT CASE \
+        WHEN COALESCE(a.include_initial_balance, true) OR bought.day IS NULL OR l.date >= bought.day \
+        THEN COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id) \
+        END::int8 AS company) tp \
     WHERE l.company_id = $1 AND l.parent_state = 'posted' AND j.journal_group_id IS NULL \
       AND a.account_type <> 'off_balance'";
+
+/// The companies bought by the group and the first day of each in it.
+#[derive(Debug, Default)]
+pub(super) struct Bought {
+    pub companies: Vec<i64>,
+    pub days: Vec<Date>,
+}
 
 /// Reads the items of the historical `holders` up to `to` by day, and the results before `from` by
 /// day. The filters are those of the balances of the run.
 pub(super) async fn read(
     tx: &mut Transaction,
     company: i64,
+    bought: &Bought,
     holders: &BTreeSet<Holder>,
-    from: Date,
-    to: Date,
+    (from, to): (Date, Date),
 ) -> Result<Dated> {
     let accounts: Vec<i64> = holders
         .iter()
@@ -194,14 +210,19 @@ pub(super) async fn read(
         let rows = tx
             .query(
                 &format!(
-                    "SELECT l.account_id::int8, \
-                        COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id)::int8, \
-                        l.date, SUM(l.balance) {SCOPE} \
-                       AND l.account_id = ANY($2::int8[]) AND l.date <= $4 \
-                       AND (COALESCE(a.include_initial_balance, true) OR l.date >= $3) \
+                    "SELECT l.account_id::int8, tp.company, l.date, SUM(l.balance) {SCOPE} \
+                       AND l.account_id = ANY($4::int8[]) AND l.date <= $6 \
+                       AND (COALESCE(a.include_initial_balance, true) OR l.date >= $5) \
                      GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3"
                 ),
-                &[&company, &accounts, &from, &to],
+                &[
+                    &company,
+                    &bought.companies,
+                    &bought.days,
+                    &accounts,
+                    &from,
+                    &to,
+                ],
             )
             .await?;
         for row in &rows {
@@ -217,13 +238,11 @@ pub(super) async fn read(
     for row in &tx
         .query(
             &format!(
-                "SELECT l.account_id::int8, \
-                    COALESCE(l.trading_partner_company_id, p.trading_partner_company_id, rc.id)::int8, \
-                    l.date, SUM(l.balance) {SCOPE} \
-                   AND NOT COALESCE(a.include_initial_balance, true) AND l.date < $2 \
+                "SELECT l.account_id::int8, tp.company, l.date, SUM(l.balance) {SCOPE} \
+                   AND NOT COALESCE(a.include_initial_balance, true) AND l.date < $4 \
                  GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3"
             ),
-            &[&company, &from],
+            &[&company, &bought.companies, &bought.days, &from],
         )
         .await?
     {
@@ -238,19 +257,162 @@ pub(super) async fn read(
     })
 }
 
-/// A fixed amount: the last day it covers and the balance in the group currency.
-pub(super) type Fixed = (Date, Decimal);
+/// The part of the entries from `from` to `to` on the `capital` accounts that came from the other
+/// `equity` accounts, such as retained earnings turned into share capital. Nobody paid for it. An
+/// entry that also takes in money or withholds a tax has only its smaller side as that part.
+pub(super) async fn capitalised(
+    tx: &mut Transaction,
+    company: i64,
+    bought: &Bought,
+    (capital, equity): (&[i64], &[i64]),
+    (from, to): (Date, Date),
+) -> Result<BTreeMap<Holder, Vec<(Date, Decimal)>>> {
+    let mut found: BTreeMap<Holder, Vec<(Date, Decimal)>> = BTreeMap::new();
+    for row in &tx
+        .query(
+            &format!(
+                "WITH moved AS ( \
+                     SELECT e.move_id, \
+                            SUM(e.balance) FILTER (WHERE e.account_id = ANY($4::int8[])) AS paid, \
+                            SUM(e.balance) FILTER (WHERE e.account_id <> ALL($4::int8[])) AS other \
+                     FROM account_move_line e \
+                     WHERE e.company_id = $1 AND e.account_id = ANY($5::int8[]) \
+                       AND e.date BETWEEN $6 AND $7 GROUP BY 1) \
+                 SELECT l.account_id::int8, tp.company, l.date, \
+                        SUM(l.balance * LEAST(1, abs(moved.other) / abs(moved.paid))) \
+                 {} AND l.account_id = ANY($4::int8[]) AND l.date BETWEEN $6 AND $7 \
+                 GROUP BY 1, 2, 3 HAVING SUM(l.balance) <> 0 ORDER BY 1, 2, 3",
+                SCOPE.replace(
+                    "WHERE l.company_id",
+                    "JOIN moved ON moved.move_id = l.move_id AND moved.paid * moved.other < 0 \
+                     WHERE l.company_id"
+                )
+            ),
+            &[
+                &company,
+                &bought.companies,
+                &bought.days,
+                &capital,
+                &equity,
+                &from,
+                &to,
+            ],
+        )
+        .await?
+    {
+        found
+            .entry((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?))
+            .or_default()
+            .push((row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?));
+    }
+    Ok(found)
+}
+
+/// Refuses a closing of the result of `company` in the fiscal year it was bought in, when the run
+/// from `from` to `to` holds it: it takes back the result from before `day` too, and does not say
+/// how much. That is an entry that brings accounts of the result to zero against equity, or, in
+/// any number of entries of which one takes the whole result to equity, no result left at the end
+/// although there was one before `day`.
+pub(super) async fn refuse_closing(
+    tx: &mut Transaction,
+    company: i64,
+    company_name: &str,
+    day: Date,
+    (from, to): (Date, Date),
+) -> Result<()> {
+    let (first, last) = year_of(year_end(tx, company).await?, day)?;
+    let (from, to) = (from.max(day), to.min(last));
+    if day == first || from > to {
+        return Ok(());
+    }
+    let rows = tx
+        .query(
+            "WITH result AS ( \
+                 SELECT l.move_id, l.account_id, l.date, l.balance FROM account_move_line l \
+                 JOIN account_move m ON m.id = l.move_id \
+                 JOIN account_journal j ON j.id = m.journal_id \
+                 JOIN account_account a ON a.id = l.account_id \
+                 WHERE l.company_id = $1 AND l.parent_state = 'posted' AND j.journal_group_id IS NULL \
+                   AND NOT COALESCE(a.include_initial_balance, true) \
+                   AND a.account_type NOT IN ('off_balance', 'equity_unaffected') \
+                   AND l.balance <> 0 AND l.date <= $5), \
+             closing AS ( \
+                 SELECT r.move_id, r.date FROM result r \
+                 WHERE r.date >= $4 AND NOT EXISTS ( \
+                     SELECT 1 FROM account_move_line l JOIN account_account a ON a.id = l.account_id \
+                     WHERE l.move_id = r.move_id AND l.balance <> 0 \
+                       AND COALESCE(a.include_initial_balance, true) AND a.account_type <> 'equity') \
+                 GROUP BY 1, 2 HAVING SUM(r.balance) <> 0 \
+                     AND bool_and((SELECT SUM(o.balance) = 0 \
+                             OR SUM(o.balance) FILTER (WHERE o.date >= $2) = 0 \
+                         FROM result o WHERE o.account_id = r.account_id AND o.date <= r.date)) \
+                     AND bool_or((SELECT SUM(o.balance) <> 0 FROM result o \
+                         WHERE o.account_id = r.account_id AND o.date BETWEEN $2 AND $3::date - 1))) \
+             (SELECT c.date FROM closing c ORDER BY c.date LIMIT 1) \
+             UNION ALL \
+             (SELECT $5::date WHERE EXISTS (SELECT 1 FROM result WHERE date >= $4) \
+                 AND EXISTS (SELECT 1 FROM account_move_line l \
+                     JOIN account_account a ON a.id = l.account_id \
+                     WHERE l.company_id = $1 AND l.parent_state = 'posted' AND l.balance <> 0 \
+                       AND a.account_type IN ('equity', 'equity_unaffected') \
+                       AND l.date BETWEEN $4 AND $5 \
+                     GROUP BY l.move_id, l.date \
+                     HAVING SUM(l.balance) <> 0 AND SUM(l.balance) = (SELECT SUM(o.balance) FROM result o \
+                         WHERE o.date >= $2 AND o.date < l.date)) \
+                 AND EXISTS (SELECT 1 FROM result WHERE date BETWEEN $2 AND $3::date - 1 \
+                             GROUP BY account_id HAVING SUM(balance) <> 0) \
+                 AND NOT EXISTS (SELECT 1 FROM result GROUP BY account_id \
+                     HAVING SUM(balance) <> 0 \
+                        AND SUM(balance) FILTER (WHERE date >= $2) <> 0)) \
+             LIMIT 1",
+            &[&company, &first, &day, &from, &to],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let date: Date = row.try_get(0).map_err(db)?;
+    Err(Error::user(format!(
+        "{company_name} was bought on {day} and closed its result of that year by {date}. The \
+         closing does not tell the result before the acquisition from the later one. Reverse it \
+         on the same day: a consolidation carries earlier results forward without a closing entry."
+    )))
+}
+
+/// A balance the group carries at an amount of its own: the last day it covers, the balance in the
+/// group currency and what set it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Fixed {
+    pub last: Date,
+    pub amount: Decimal,
+    pub label: &'static str,
+}
+
+/// What the fixed amounts of a company are for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Purpose {
+    /// A balance up to a date.
+    Balance,
+    /// The same in a comparison without acquisition dates, which skips an amount it cannot use.
+    Comparison,
+    /// The equity on the day before this one, when the group bought the company.
+    Acquisition(Date),
+    /// Nothing: the company is not in the group yet.
+    Outside,
+}
 
 /// The fixed amounts of `group` by company and account, `None` for the results of earlier years.
 ///
 /// # Errors
 ///
-/// `UserError` when one covers days after its balance ends: the run would count it too early.
+/// `UserError` when one covers days after its balance ends: the run would count it too early. For
+/// a company bought by the group, when one is not of the day before.
 pub(super) async fn fixed_amounts(
     tx: &mut Transaction,
     group: i64,
     from: Date,
     to: Date,
+    purposes: &BTreeMap<i64, Purpose>,
 ) -> Result<BTreeMap<(i64, Option<i64>), Fixed>> {
     let rows = tx
         .query(
@@ -264,21 +426,39 @@ pub(super) async fn fixed_amounts(
     for row in &rows {
         let account: Option<i64> = row.try_get(1).map_err(db)?;
         let date: Date = row.try_get(2).map_err(db)?;
+        let id: i64 = row.try_get(0).map_err(db)?;
+        let purpose = purposes.get(&id).copied().unwrap_or(Purpose::Balance);
         let last = if account.is_some() {
             to
         } else {
             previous_day(from)
         };
-        if date > last {
-            let company: String = row.try_get(4).map_err(db)?;
+        let company: String = row.try_get(4).map_err(db)?;
+        if let Purpose::Acquisition(day) = purpose {
+            let before = previous_day(day);
+            if date != before {
+                return Err(Error::user(format!(
+                    "{company} was bought on {day}, so its fixed group amounts are its equity on \
+                     {before}. One of them is up to {date}."
+                )));
+            }
+        } else if matches!(purpose, Purpose::Outside)
+            || (matches!(purpose, Purpose::Comparison) && date > last)
+        {
+            continue;
+        } else if date > last {
             return Err(Error::user(format!(
                 "A fixed group amount of {company} covers the time up to {date}, after {last}. \
                  It cannot be used for this period."
             )));
         }
         found.insert(
-            (row.try_get(0).map_err(db)?, account),
-            (date, row.try_get(3).map_err(db)?),
+            (id, account),
+            Fixed {
+                last: date,
+                amount: row.try_get(3).map_err(db)?,
+                label: "fixed",
+            },
         );
     }
     Ok(found)
@@ -345,11 +525,11 @@ impl Buckets {
         let round = |value: Decimal, increment: &Increment| -> Result<Decimal> {
             Ok(increment.quantize(value, CURRENCY_ROUNDING_MODE)?)
         };
-        if let Some((covered, (date, amount))) = fixed {
+        if let Some((covered, fixed)) = fixed {
             push(
-                format!("fixed up to {date}"),
+                format!("{} up to {}", fixed.label, fixed.last),
                 round(covered * scope.share, scope.local_increment)?,
-                round(amount * scope.share, scope.group_increment)?,
+                round(fixed.amount * scope.share, scope.group_increment)?,
             );
         }
         for bucket in self.0 {
@@ -366,7 +546,7 @@ impl Buckets {
 
 /// The amount up to the cut-off of `fixed`, and the entries after it.
 fn split(entries: &[(Date, Decimal)], fixed: Option<Fixed>) -> (Decimal, Vec<(Date, Decimal)>) {
-    let covered = |date: Date| fixed.is_some_and(|(last, _)| date <= last);
+    let covered = |date: Date| fixed.is_some_and(|fixed| date <= fixed.last);
     (
         entries
             .iter()
@@ -440,10 +620,84 @@ fn on(day: Option<Date>) -> String {
     day.map_or_else(|| "no date".to_owned(), |day| day.to_string())
 }
 
-/// The translated balances, and the accounts whose fixed amount was used.
-pub(super) struct ByEntry {
-    pub values: BTreeMap<Holder, Translated>,
-    pub fixed: Vec<i64>,
+/// The holder each fixed amount of an account belongs to: the one with entries up to its date.
+///
+/// # Errors
+///
+/// `UserError` when there are several, because which part is whose cannot be guessed.
+pub(super) fn holders_of_fixed(
+    company: i64,
+    company_name: &str,
+    accounts: &BTreeMap<Holder, Vec<(Date, Decimal)>>,
+    fixed: &BTreeMap<(i64, Option<i64>), Fixed>,
+) -> Result<BTreeMap<Holder, Fixed>> {
+    let mut found: BTreeMap<i64, (Holder, Fixed)> = BTreeMap::new();
+    for (holder, entries) in accounts {
+        let Some(amount) = fixed.get(&(company, Some(holder.0))) else {
+            continue;
+        };
+        if entries.iter().any(|(date, _)| *date <= amount.last)
+            && found.insert(holder.0, (*holder, *amount)).is_some()
+        {
+            return Err(several_partners(company_name, amount.last));
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+pub(super) fn several_partners(company_name: &str, last: Date) -> Error {
+    Error::user(format!(
+        "{company_name}: a fixed group amount up to {last} covers entries with several trading \
+         partners. Use one account per partner, so each has its own amount."
+    ))
+}
+
+/// The rates of `date` with one between the currencies of `scope`: those of type `code`, or the
+/// spot rates, reported in `warnings`, when `fallback` allows it.
+///
+/// # Errors
+///
+/// `UserError` naming the currency and day without a rate.
+pub(super) async fn rates_on(
+    tx: &mut Transaction,
+    scope: &Scope<'_>,
+    date: Date,
+    (code, fallback): (&str, bool),
+    warnings: &mut BTreeSet<String>,
+) -> Result<RateBook> {
+    let day = BTreeSet::from([date]);
+    let mut typed = books(tx, scope, &day, code, fallback).await?;
+    if snapshot(&typed, scope, date)?.is_some()
+        && let Some(book) = typed.remove(&date)
+    {
+        return Ok(book);
+    }
+    if fallback {
+        let mut spot = books(tx, scope, &day, erp_addon_base::SPOT_RATE_TYPE, false).await?;
+        if let Some(found) = snapshot(&spot, scope, date)?
+            && let Some(book) = spot.remove(&date)
+        {
+            warnings.insert(spot_warning(scope, date, code, &found));
+            return Ok(book);
+        }
+    }
+    Err(no_rate(
+        tx,
+        scope,
+        scope.local,
+        code,
+        &format!("on or before {date}"),
+    )
+    .await?)
+}
+
+fn spot_warning(scope: &Scope<'_>, date: Date, code: &str, found: &FxSnapshot) -> String {
+    format!(
+        "{}, {date}: no {code} rate of {}, so the spot rate of {} was used.",
+        scope.company_name,
+        found.from_currency(),
+        on(rate_day(found))
+    )
 }
 
 /// Translates each holder's entries at the rate of type `code` of their own day. Without one the
@@ -457,30 +711,13 @@ pub(super) async fn by_entry(
     tx: &mut Transaction,
     scope: &Scope<'_>,
     accounts: &BTreeMap<Holder, Vec<(Date, Decimal)>>,
-    fixed: &BTreeMap<(i64, Option<i64>), Fixed>,
+    fixed: &BTreeMap<Holder, Fixed>,
     (code, fallback): (&str, bool),
     warnings: &mut BTreeSet<String>,
-) -> Result<ByEntry> {
-    let fixed_of = |account: i64| fixed.get(&(scope.company, Some(account))).copied();
-    // a fixed amount belongs to the entries it covers; which part is whose cannot be guessed
-    let mut fixed_holder: BTreeMap<i64, Holder> = BTreeMap::new();
-    for (holder, entries) in accounts {
-        let Some((last, _)) = fixed_of(holder.0) else {
-            continue;
-        };
-        if entries.iter().any(|(date, _)| *date <= last)
-            && fixed_holder.insert(holder.0, *holder).is_some()
-        {
-            return Err(Error::user(format!(
-                "{}: a fixed group amount up to {last} covers entries with several trading \
-                 partners. Use one account per partner, so each has its own amount.",
-                scope.company_name
-            )));
-        }
-    }
+) -> Result<BTreeMap<Holder, Translated>> {
     let open: BTreeMap<Holder, (Decimal, Vec<(Date, Decimal)>)> = accounts
         .iter()
-        .map(|(holder, entries)| (*holder, split(entries, fixed_of(holder.0))))
+        .map(|(holder, entries)| (*holder, split(entries, fixed.get(holder).copied())))
         .collect();
     let dates: BTreeSet<Date> = open
         .values()
@@ -505,13 +742,9 @@ pub(super) async fn by_entry(
             if let Some(found) = snapshot(&typed, scope, date)? {
                 buckets.add(format!("rate of {}", on(rate_day(&found))), found, amount)?;
             } else if let Some(found) = snapshot(&spot, scope, date)? {
-                let day = on(rate_day(&found));
-                warnings.insert(format!(
-                    "{}, {date}: no {code} rate of {}, so the spot rate of {day} was used.",
-                    scope.company_name,
-                    found.from_currency()
-                ));
-                buckets.add(format!("spot rate of {day}"), found, amount)?;
+                warnings.insert(spot_warning(scope, date, code, &found));
+                let label = format!("spot rate of {}", on(rate_day(&found)));
+                buckets.add(label, found, amount)?;
             } else {
                 return Err(no_rate(
                     tx,
@@ -523,15 +756,10 @@ pub(super) async fn by_entry(
                 .await?);
             }
         }
-        let fixed = fixed_of(holder.0)
-            .filter(|_| fixed_holder.get(&holder.0) == Some(&holder))
-            .map(|fixed| (covered, fixed));
+        let fixed = fixed.get(&holder).map(|fixed| (covered, *fixed));
         out.insert(holder, buckets.translate(scope, fixed)?);
     }
-    Ok(ByEntry {
-        values: out,
-        fixed: fixed_holder.into_keys().collect(),
-    })
+    Ok(out)
 }
 
 /// Translates the results of earlier years, each at the rate of type `code` at the end of its own

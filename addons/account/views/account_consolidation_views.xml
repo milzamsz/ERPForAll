@@ -14,6 +14,7 @@
         <field name="consolidation_method"/>
         <field name="ownership_pct"/>
         <field name="investment_account_id"/>
+        <field name="acquisition_date"/>
       </list>
     </field>
   </record>
@@ -30,6 +31,8 @@
             <field name="consolidation_method"/>
             <field name="ownership_pct"/>
             <field name="investment_account_id"/>
+            <field name="acquisition_date" invisible="is_parent or consolidation_method != 'full'"/>
+            <field name="acquisition_kind" invisible="not acquisition_date"/>
           </group>
         </sheet>
       </form>
@@ -317,15 +320,88 @@
     </field>
   </record>
 
-  <record id="view_consolidation_line_comparison" model="ir.ui.view">
-    <field name="name">account.consolidation.line.comparison</field>
+  <record id="view_consolidation_line_comparison_list" model="ir.ui.view">
+    <field name="name">account.consolidation.line.comparison.list</field>
+    <field name="model">account.consolidation.line</field>
+    <field name="priority">99</field>
+    <field name="arch" type="xml">
+      <list string="Comparison of Two Runs">
+        <field name="consolidation_account_id"/>
+        <field name="run_id"/>
+        <field name="posting_level"/>
+        <field name="company_id"/>
+        <field name="label"/>
+        <field name="group_amount"/>
+        <field name="currency_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_consolidation_line_search" model="ir.ui.view">
+    <field name="name">account.consolidation.line.search</field>
     <field name="model">account.consolidation.line</field>
     <field name="arch" type="xml">
-      <pivot string="Historical Rates: Both Methods">
-        <field name="consolidation_account_id" type="row"/>
-        <field name="run_id" type="col"/>
-        <field name="group_amount" type="measure"/>
-      </pivot>
+      <search string="Consolidation Lines">
+        <field name="label"/>
+        <field name="consolidation_account_id"/>
+        <field name="company_id"/>
+        <field name="run_id"/>
+        <group>
+          <filter name="groupby_run" string="Consolidation Run" context="{'group_by': 'run_id'}"/>
+          <filter name="groupby_statement_item" string="Group FS Item" context="{'group_by': 'consolidation_account_id'}"/>
+          <filter name="groupby_level" string="Posting Level" context="{'group_by': 'posting_level'}"/>
+          <filter name="groupby_entity" string="Entity" context="{'group_by': 'company_id'}"/>
+        </group>
+      </search>
+    </field>
+  </record>
+
+  <!-- Acquisitions of a Run -->
+  <record id="view_consolidation_acquisition_list" model="ir.ui.view">
+    <field name="name">account.consolidation.acquisition.list</field>
+    <field name="model">account.consolidation.acquisition</field>
+    <field name="arch" type="xml">
+      <list>
+        <field name="company_id"/>
+        <field name="acquisition_date"/>
+        <field name="ownership_pct"/>
+        <field name="investment"/>
+        <field name="acquired_equity"/>
+        <field name="later_capital"/>
+        <field name="goodwill_acquired"/>
+        <field name="goodwill"/>
+        <field name="later_difference"/>
+        <field name="currency_id"/>
+        <field name="goodwill_basis"/>
+        <field name="local_currency_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_consolidation_acquisition_form" model="ir.ui.view">
+    <field name="name">account.consolidation.acquisition.form</field>
+    <field name="model">account.consolidation.acquisition</field>
+    <field name="arch" type="xml">
+      <form string="Acquisition" create="0" edit="0">
+        <sheet>
+          <group>
+            <group>
+              <field name="company_id" readonly="1"/>
+              <field name="acquisition_date" readonly="1"/>
+              <field name="ownership_pct" readonly="1"/>
+              <field name="investment" readonly="1"/>
+              <field name="acquired_equity" readonly="1"/>
+              <field name="later_capital" readonly="1"/>
+            </group>
+            <group>
+              <field name="goodwill_basis" readonly="1"/>
+              <field name="local_currency_id" readonly="1"/>
+              <field name="goodwill_acquired" readonly="1"/>
+              <field name="goodwill" readonly="1"/>
+              <field name="later_difference" readonly="1"/>
+              <field name="currency_id" readonly="1"/>
+            </group>
+          </group>
+        </sheet>
+      </form>
     </field>
   </record>
 
@@ -359,6 +435,7 @@
           <button name="action_execute_run" type="object" string="Execute Consolidation" class="btn-primary" invisible="state == 'locked'"/>
           <button name="action_lock_run" type="object" string="Lock Final Period" class="btn-primary" invisible="state != 'executed' or historical_method != 'entry' or compared_run_id"/>
           <button name="action_compare_historical_rates" type="object" string="Compare with Earlier Method" invisible="state != 'executed' or historical_method != 'entry' or compared_run_id"/>
+          <button name="action_compare_acquisitions" type="object" string="Compare without Acquisition Dates" invisible="state != 'executed' or historical_method != 'entry' or compared_run_id or not acquisition_ids"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,executed,locked"/>
         </header>
         <sheet>
@@ -371,6 +448,7 @@
               <field name="currency_id" readonly="1"/>
               <field name="historical_method" readonly="1" invisible="state == 'draft'"/>
               <field name="compared_run_id" readonly="1" invisible="not compared_run_id"/>
+              <field name="compared_method" readonly="1" invisible="not compared_run_id"/>
               <field name="members_to_confirm" readonly="1" invisible="not members_to_confirm"/>
               <field name="member_company_ids" widget="many2many_tags" readonly="not members_to_confirm" invisible="state == 'draft' and not members_to_confirm"/>
               <field name="rate_warnings" readonly="1" invisible="not rate_warnings"/>
@@ -388,6 +466,9 @@
           <notebook>
             <page string="Consolidation Ledger (All Posting Levels)" name="lines">
               <field name="line_ids" readonly="1"/>
+            </page>
+            <page string="Acquisitions" name="acquisitions" invisible="not acquisition_ids">
+              <field name="acquisition_ids" readonly="1"/>
             </page>
             <page string="Top-Side Manual Adjustments" name="adjustments" invisible="compared_run_id">
               <field name="adjustment_ids" readonly="state == 'locked'"/>
