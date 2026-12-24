@@ -262,13 +262,14 @@ struct Credited {
     document_rate: Decimal,
     tax_date: Date,
     document_base: Decimal,
+    document_tax: Decimal,
     converted_price: Decimal,
     tax_amount: Decimal,
 }
 
 /// What the documents of one batch give back of each tax of an original: they are posted together,
 /// so none of them sees the others as posted.
-pub(super) type Given = BTreeMap<(i64, i64), [Decimal; 3]>;
+pub(super) type Given = BTreeMap<(i64, i64), [Decimal; 4]>;
 
 /// The rate of a tax on one line.
 #[derive(Clone, Copy)]
@@ -283,8 +284,9 @@ pub(super) struct Rate {
 /// The rates of one document.
 pub(super) struct Rates {
     document: Document,
-    /// The credited document of a line, and its taxes with a rate of their own.
-    origins: BTreeMap<i64, i64>,
+    /// The credited document of a line with the taxes the credited line had, and the taxes of
+    /// that document with a rate of their own.
+    origins: BTreeMap<i64, (i64, Vec<i64>)>,
     credited: BTreeMap<(i64, i64), Credited>,
     /// The rate of the tax date, or why there is none.
     tax: std::result::Result<Decimal, String>,
@@ -292,12 +294,13 @@ pub(super) struct Rates {
 }
 
 impl Rates {
-    /// Reads the rates of `document`, whose product lines are `lines`.
+    /// Reads the rates of `document` for its product `lines` with their taxes that have a rate of
+    /// their own.
     pub(super) async fn load(
         tx: &mut Transaction,
         env: &Env,
         document: Document,
-        lines: &[i64],
+        lines: &[(i64, Vec<i64>)],
         given: &Given,
     ) -> Result<Self> {
         let mut origins = BTreeMap::new();
@@ -306,27 +309,34 @@ impl Rates {
         for row in &tx
             .query(
                 "SELECT l.id::int8, o.move_id::int8, r.tax_id::int8, r.rate, r.document_rate, \
-                        r.tax_date, r.document_tax, \
+                        r.tax_date, r.document_tax + COALESCE(c.document_tax, 0), \
                         r.document_base + COALESCE(c.document_base, 0), \
                         r.converted_price + COALESCE(c.converted_price, 0), \
-                        r.tax_amount + COALESCE(c.tax_amount, 0) \
+                        r.tax_amount + COALESCE(c.tax_amount, 0), \
+                        ARRAY(SELECT t.account_tax_id::int8 \
+                              FROM account_move_line_account_tax_rel t \
+                              WHERE t.account_move_line_id = o.id) \
                  FROM account_move_line l \
                  JOIN account_move_line o ON o.id = l.analytic_reversal_line_id \
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
                      AND om.move_type <> 'entry' \
                  LEFT JOIN account_move_tax_amount r ON r.move_id = o.move_id \
-                 LEFT JOIN LATERAL (SELECT SUM(c.document_base) AS document_base, \
+                 LEFT JOIN LATERAL (SELECT SUM(c.document_tax) AS document_tax, \
+                         SUM(c.document_base) AS document_base, \
                          SUM(c.converted_price) AS converted_price, SUM(c.tax_amount) AS tax_amount \
                      FROM account_move_tax_amount c JOIN account_move cm ON cm.id = c.move_id \
                      WHERE c.origin_move_id = o.move_id AND c.tax_id = r.tax_id \
                        AND cm.state = 'posted') c ON true \
                  WHERE l.id = ANY($1::int8[])",
-                &[&lines],
+                &[&lines.iter().map(|(line, _)| *line).collect::<Vec<_>>()],
             )
             .await?
         {
             let origin: i64 = row.try_get(1).map_err(db)?;
-            origins.insert(row.try_get(0).map_err(db)?, origin);
+            origins.insert(
+                row.try_get(0).map_err(db)?,
+                (origin, row.try_get(10).map_err(db)?),
+            );
             if let Some(tax) = row.try_get::<_, Option<i64>>(2).map_err(db)? {
                 let batch = given.get(&(origin, tax)).copied().unwrap_or_default();
                 let left = |index: usize, batch: Decimal| -> Result<Decimal> {
@@ -339,8 +349,9 @@ impl Rates {
                         document_rate: row.try_get(4).map_err(db)?,
                         tax_date: row.try_get(5).map_err(db)?,
                         document_base: left(7, batch[0])?,
-                        converted_price: left(8, batch[1])?,
-                        tax_amount: left(9, batch[2])?,
+                        document_tax: left(6, batch[1])?,
+                        converted_price: left(8, batch[2])?,
+                        tax_amount: left(9, batch[3])?,
                     },
                 );
             }
@@ -353,7 +364,10 @@ impl Rates {
             books: None,
         };
         if document.currency != document.company_currency {
-            if lines.iter().any(|line| !rates.origins.contains_key(line)) {
+            if lines
+                .iter()
+                .any(|(line, taxes)| taxes.iter().any(|tax| !rates.credits(*line, *tax)))
+            {
                 rates.tax = valid_rate(tx, env, document).await?;
             }
             let currencies = [
@@ -376,6 +390,13 @@ impl Rates {
         Ok(rates)
     }
 
+    /// Whether `line` credits a line with `tax`.
+    fn credits(&self, line: i64, tax: i64) -> bool {
+        self.origins
+            .get(&line)
+            .is_some_and(|(_, taxes)| taxes.contains(&tax))
+    }
+
     /// The rate of `tax` on `line`: the one of the credited document, else the one of the tax
     /// date. `None` when the credited document booked the tax at the rate of its books. `kept`
     /// says that the line keeps the company amount of the credited one.
@@ -389,7 +410,7 @@ impl Rates {
         tax: i64,
         kept: bool,
     ) -> Option<std::result::Result<Rate, String>> {
-        if let Some(origin) = self.origins.get(&line) {
+        if let Some((origin, _)) = self.origins.get(&line).filter(|_| self.credits(line, tax)) {
             let credited = self.credited.get(&(*origin, tax))?;
             return Some(Ok(Rate {
                 tax: credited.rate,
@@ -498,14 +519,24 @@ pub(super) fn converted(
     let price = compute::line_price(line)?
         .checked_mul(rate)
         .ok_or_else(range)?;
-    let per_unit = line.quantity.abs().checked_mul(rate).ok_or_else(range)?;
+    // The line becomes one unit at the converted price. A fixed tax follows the sign of the unit
+    // price and the quantity, which one unit cannot show when the price is zero.
+    let negative = |value: Decimal| value < Decimal::ZERO;
+    let flipped = negative(line.price_unit) && line.discount < Decimal::ONE_HUNDRED
+        || negative(-line.price_unit) && line.discount > Decimal::ONE_HUNDRED;
+    let units = if flipped == negative(price) {
+        line.quantity
+    } else {
+        -line.quantity
+    };
+    let per_line = units.checked_mul(rate).ok_or_else(range)?;
     let taxes = line
         .taxes
         .iter()
         .map(|tax| {
             let mut tax: TaxDef = tax.clone();
             if matches!(tax.kind, TaxKind::Simple(AmountType::Fixed)) {
-                tax.amount = tax.amount.checked_mul(per_unit).ok_or_else(range)?;
+                tax.amount = tax.amount.checked_mul(per_line).ok_or_else(range)?;
             }
             Ok(tax)
         })
@@ -522,6 +553,8 @@ pub(super) fn converted(
 /// A tax of one line. `K` says where it is booked.
 pub(super) struct Part<K> {
     pub tax: i64,
+    /// A fixed amount per unit does not follow the price.
+    pub fixed: bool,
     pub rate: Rate,
     pub document_base: Decimal,
     pub document_tax: Decimal,
@@ -545,7 +578,8 @@ struct Stored {
 
 /// Gives the last credit note of a tax what is left of it, so that nothing remains of the
 /// original amounts. The price decides which one is the last: a small tax can round to its whole
-/// in the document currency before the price is credited. Adds the document to `given`.
+/// in the document currency before the price is credited. A fixed tax follows the units, so there
+/// the tax itself decides. Adds the document to `given`.
 pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given) -> Result<()> {
     let sign = if rates.document.refund {
         -Decimal::ONE
@@ -568,20 +602,30 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given)
                 .try_fold(Decimal::ZERO, |sum, part| plus(sum, value(part)))
         };
         let base = sum(parts, |p| p.document_base)?;
-        if !base.is_zero() && left.document_base == -sign * base {
-            let (price, amount) = (sum(parts, |p| p.price)?, sum(parts, |p| p.amount)?);
-            let part = parts
-                .get_mut(last)
-                .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
+        let taxed = sum(parts, |p| p.document_tax)?;
+        let (price, amount) = (sum(parts, |p| p.price)?, sum(parts, |p| p.amount)?);
+        let last_price = !base.is_zero() && left.document_base == -sign * base;
+        let part = parts
+            .get_mut(last)
+            .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
+        let last_tax = if part.fixed {
+            !taxed.is_zero() && left.document_tax == -sign * taxed
+        } else {
+            last_price
+        };
+        if last_price {
             part.price = plus(part.price, -sign * left.converted_price - price)?;
+        }
+        if last_tax {
             part.amount = plus(part.amount, -sign * left.tax_amount - amount)?;
         }
         let batch = given.entry((*origin, *tax)).or_default();
-        for (slot, value) in
-            batch
-                .iter_mut()
-                .zip([base, sum(parts, |p| p.price)?, sum(parts, |p| p.amount)?])
-        {
+        for (slot, value) in batch.iter_mut().zip([
+            base,
+            taxed,
+            sum(parts, |p| p.price)?,
+            sum(parts, |p| p.amount)?,
+        ]) {
             *slot = plus(*slot, sign * value)?;
         }
     }

@@ -41,8 +41,6 @@ struct Books {
     purchase: i64,
     general: i64,
     bank: i64,
-    income: i64,
-    expense: i64,
     receivable: i64,
     vat_out: i64,
     vat_in: i64,
@@ -315,8 +313,6 @@ async fn books(tx: &mut Transaction) -> Books {
         purchase: journal(tx, company, "BILL", "purchase", expense).await,
         general,
         bank,
-        income,
-        expense,
         receivable: account(tx, company, "1100", "asset_receivable").await,
         vat_out,
         vat_in,
@@ -454,7 +450,8 @@ async fn post(tx: &mut Transaction, document: &Records) -> Result<()> {
 async fn items(tx: &mut Transaction, document: &Records) -> Vec<(String, Decimal, Decimal)> {
     tx.flush().await.unwrap();
     tx.query(
-        "SELECT display_type::text, amount_currency, balance FROM account_move_line \
+        "SELECT display_type::text, COALESCE(amount_currency, 0), COALESCE(balance, 0) \
+         FROM account_move_line \
          WHERE move_id = $1 ORDER BY 1, 2, 3",
         &[&document.ids()[0]],
     )
@@ -1243,6 +1240,175 @@ async fn small_amounts_keep_their_tax_in_company_currency() {
         .unwrap();
     post(&mut tx, &both).await.unwrap();
     assert_eq!(balance(&mut tx, b.vat_out).await, dec("-71.72"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A fixed tax per unit follows the units and their sign, not the price.
+#[tokio::test]
+async fn a_fixed_tax_follows_the_units() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let fixed = tax(
+        &mut tx,
+        b.company,
+        ("Levy", "sale", "5"),
+        true,
+        &[("100", b.vat_out)],
+    )
+    .await;
+    tx.execute(
+        "UPDATE account_tax SET amount_type = 'fixed' WHERE id = $1",
+        &[&fixed],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let units = |name: &str, quantity: &str, price: &str| {
+        Command::create(
+            RawVals::new()
+                .set_cell("name", text(name))
+                .set_cell("quantity", Cell::Decimal(dec(quantity)))
+                .set_cell("price_unit", Cell::Decimal(dec(price)))
+                .set_commands(
+                    "tax_ids",
+                    vec![Command::Set(vec![RecId::from_real(fixed).unwrap()])],
+                ),
+        )
+    };
+    // two free units taken back next to five sold ones: 25 less 10 dollars of tax
+    let mixed = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![units("Sold", "5", "50"), units("Free", "-2", "0")],
+    )
+    .await;
+    assert_eq!(
+        items(&mut tx, &mixed).await,
+        listed([
+            ("payment_term", "265", "4372500"),
+            ("product", "-250", "-4125000"),
+            ("product", "0", "0"),
+            ("tax", "-15", "-244500"),
+            ("tax_exchange", "0", "-3000"),
+        ])
+    );
+
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![units("Sold", "2", "50")],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    // one unit at the price of both: the whole price, and half of the tax
+    let half = credit(&mut tx, &b, &sale, on(8, 20)).await;
+    let id: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND display_type = 'product'",
+            &[&half.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    half.write(
+        &mut tx,
+        RawVals::new().set_commands(
+            "invoice_line_ids",
+            vec![Command::update(
+                RecId::from_real(id).unwrap(),
+                RawVals::new()
+                    .set_cell("quantity", Cell::Decimal(Decimal::ONE))
+                    .set_cell("price_unit", Cell::Decimal(dec("100"))),
+            )],
+        ),
+    )
+    .await
+    .unwrap();
+    post(&mut tx, &half).await.unwrap();
+    assert_eq!(stored(&mut tx, &half).await[0][3], dec("-81500"));
+    assert_eq!(balance(&mut tx, b.vat_out).await, dec("-81500"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A credit note with another tax than its original needs a valid rate for that tax. A tax that
+/// the original booked at the rate of its books goes back at the rate of the books.
+#[tokio::test]
+async fn only_the_taxes_of_the_original_need_no_rate_of_their_own() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let plain = tax(
+        &mut tx,
+        b.company,
+        ("Plain", "sale", "11"),
+        false,
+        &[("100", b.vat_out)],
+    )
+    .await;
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000", &[plain])],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    let other = credit(&mut tx, &b, &sale, on(8, 20)).await;
+    let id: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_move_line \
+             WHERE move_id = $1 AND display_type = 'product'",
+            &[&other.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    other
+        .write(
+            &mut tx,
+            RawVals::new().set_commands(
+                "invoice_line_ids",
+                vec![Command::update(
+                    RecId::from_real(id).unwrap(),
+                    RawVals::new().set_commands(
+                        "tax_ids",
+                        vec![Command::Set(vec![RecId::from_real(b.sale_vat).unwrap()])],
+                    ),
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+    let refused = post(&mut tx, &other).await.unwrap_err().to_string();
+    assert!(refused.contains("2026-08-20"), "{refused}");
+
+    // the tax gets a rate of its own after the sale
+    tx.execute(
+        "UPDATE account_tax SET exchange_rate = 'tax' WHERE id = $1",
+        &[&plain],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let same = credit(&mut tx, &b, &sale, on(8, 20)).await;
+    post(&mut tx, &same).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &same).await,
+        listed([
+            ("payment_term", "-1110", "-18870000"),
+            ("product", "1000", "17000000"),
+            ("tax", "110", "1870000"),
+        ])
+    );
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

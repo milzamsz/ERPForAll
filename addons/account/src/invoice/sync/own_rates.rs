@@ -44,17 +44,21 @@ impl<'a> OwnRates<'a> {
         env: &Env,
         invoice: &Invoice,
         lines: &[&Line],
-        own: &'a BTreeMap<i64, Option<Decimal>>,
-        increments: &'a BTreeMap<i64, Increment>,
+        (own, increments): (
+            &'a BTreeMap<i64, Option<Decimal>>,
+            &'a BTreeMap<i64, Increment>,
+        ),
         refund: bool,
         given: &Given,
     ) -> Result<Option<Self>> {
-        let taxed: Vec<i64> = lines
+        let taxed: Vec<(i64, Vec<i64>)> = lines
             .iter()
-            .filter(|l| {
-                l.kind.as_ref() == "product" && l.taxes.iter().any(|tax| own.contains_key(tax))
+            .filter(|l| l.kind.as_ref() == "product")
+            .map(|l| {
+                let taxes = l.taxes.iter().copied().filter(|t| own.contains_key(t));
+                (l.id, taxes.collect::<Vec<_>>())
             })
-            .map(|l| l.id)
+            .filter(|(_, taxes)| !taxes.is_empty())
             .collect();
         if taxed.is_empty() {
             return Ok(None);
@@ -112,6 +116,9 @@ impl<'a> OwnRates<'a> {
                 .ok_or_else(|| Error::invariant("a converted tax was left out"))?;
             self.parts.push(Part {
                 tax: tax.tax_id,
+                fixed: priced.taxes.iter().any(|def| {
+                    def.id == tax.tax_id && matches!(def.kind, TaxKind::Simple(AmountType::Fixed))
+                }),
                 rate,
                 document_base: tax.base,
                 document_tax: tax.amount,

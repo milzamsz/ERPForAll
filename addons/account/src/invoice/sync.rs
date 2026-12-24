@@ -750,8 +750,7 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
                 env,
                 invoice,
                 &own,
-                &own_taxes,
-                &increments,
+                (&own_taxes, &increments),
                 refund,
                 &given,
             )
