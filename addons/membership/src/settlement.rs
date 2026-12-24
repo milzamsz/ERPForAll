@@ -122,7 +122,7 @@ async fn post(
             ],
         )
         .await?;
-    let () = move_.call(tx, "_post_required", ()).await?;
+    let () = move_.call(tx, "_post_generated", ()).await?;
     move_.int()
 }
 #[methods(Settlement, addon = "membership")]

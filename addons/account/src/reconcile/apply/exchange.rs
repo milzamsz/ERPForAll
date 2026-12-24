@@ -8,7 +8,7 @@ use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
 use erp_sdk::money::Increment;
 
 use super::*;
-use crate::moves::post::{post_scheduled_moves, reverse_move_with_options, strip_default_context};
+use crate::moves::post::{post_generated_moves, reverse_move_with_options, strip_default_context};
 
 /// One match settled in the shared foreign currency.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +215,7 @@ pub(super) async fn post(
             .await?
             .ids();
         // nobody chose this date: a lock date moves the entry to the first open one
-        Box::pin(post_scheduled_moves(
+        Box::pin(post_generated_moves(
             tx,
             &clean.records("account.move")?.browse([entry_id])?,
         ))
@@ -375,7 +375,7 @@ pub(super) async fn reverse(tx: &mut Transaction, env: &Env, entries: &[i64]) ->
             Some("the match was removed"),
         ))
         .await?;
-        Box::pin(post_scheduled_moves(tx, &moves.browse([reversal])?)).await?;
+        Box::pin(post_generated_moves(tx, &moves.browse([reversal])?)).await?;
         let pairs = tx
             .query(
                 "SELECT o.id::int8, r.id::int8 FROM account_move_line o \

@@ -119,12 +119,9 @@ async fn post_period(
         .query(
             "SELECT p.date FROM account_recurring_period p \
              JOIN account_recurring_entry e ON e.id = p.entry_id \
-             JOIN res_company c ON c.id = e.company_id \
-             WHERE p.id = $1 AND (EXISTS (SELECT 1 FROM account_fiscal_period f \
-                 WHERE f.company_id = c.id AND p.date BETWEEN f.date_from AND f.date_to \
-                 AND f.status IN ('hard_locking', 'hard_locked')) \
-               OR EXISTS (SELECT 1 FROM res_company a \
-                 WHERE starts_with(c.parent_path, a.parent_path) AND a.hard_lock_date >= p.date))",
+             WHERE p.id = $1 AND EXISTS (SELECT 1 FROM account_fiscal_period f \
+                 WHERE f.company_id = e.company_id AND p.date BETWEEN f.date_from AND f.date_to \
+                 AND f.status IN ('hard_locking', 'hard_locked'))",
             &[&period],
         )
         .await?;

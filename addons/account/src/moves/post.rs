@@ -107,6 +107,16 @@ impl AccountMove {
         }).await
     }
 
+    /// [`_post_required`](Self::_post_required) for an entry that takes its date from a source
+    /// document, so its user cannot choose another accounting date. A hard lock moves the entry to
+    /// the first open date, as the other lock dates do, instead of refusing it.
+    #[method]
+    async fn _post_generated(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
+        let moves = this.as_records();
+        let _generated = GeneratedPosting::enter(tx, moves)?;
+        moves.call(tx, "_post_required", ()).await
+    }
+
     /// Resolve posting accounts supplied by installed vendor-bill integrations. Receives only
     /// authorized, locked draft vendor documents sharing the final accounting date.
     #[method]
@@ -437,31 +447,32 @@ pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     post_or_submit(tx, moves, false).await
 }
 
-/// The entries an automatic schedule (deferral, recurring entry, depreciation) is posting in this
-/// transaction. Nobody typed their dates, so a hard lock moves them to the first open date
-/// like the other lock dates; every other entry is refused.
+/// The entries this transaction posts on a date that nobody chose for them: the schedules (deferral,
+/// recurring entry, depreciation), and the entries of a source document such as a payroll batch, an
+/// expense or a bank transaction. A hard lock moves them to the first open date like the other lock
+/// dates, because nobody could give them another one; every other entry is refused.
 #[derive(Default)]
-struct ScheduledEntries(Arc<Mutex<BTreeSet<i64>>>);
+struct GeneratedEntries(Arc<Mutex<BTreeSet<i64>>>);
 
-/// Marks `ids` as scheduled until it is dropped.
-pub(crate) struct ScheduledPosting {
+/// Marks `ids` as generated until it is dropped.
+pub(crate) struct GeneratedPosting {
     entries: Arc<Mutex<BTreeSet<i64>>>,
     ids: Vec<i64>,
 }
 
-impl ScheduledPosting {
+impl GeneratedPosting {
     pub(crate) fn enter(tx: &mut Transaction, moves: &Records) -> Result<Self> {
-        let entries = Arc::clone(&tx.extension::<ScheduledEntries>().0);
+        let entries = Arc::clone(&tx.extension::<GeneratedEntries>().0);
         let ids = moves.ids();
         entries
             .lock()
-            .map_err(|_| Error::internal("The scheduled posting scope is poisoned."))?
+            .map_err(|_| Error::internal("The generated posting scope is poisoned."))?
             .extend(&ids);
         Ok(Self { entries, ids })
     }
 }
 
-impl Drop for ScheduledPosting {
+impl Drop for GeneratedPosting {
     fn drop(&mut self) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         for id in &self.ids {
@@ -470,9 +481,9 @@ impl Drop for ScheduledPosting {
     }
 }
 
-/// [`post_moves`] for the entries of an automatic schedule: a hard lock date re-dates them.
-pub(crate) async fn post_scheduled_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
-    let _scheduled = ScheduledPosting::enter(tx, moves)?;
+/// [`post_moves`] for generated entries: a hard lock re-dates them.
+pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
+    let _generated = GeneratedPosting::enter(tx, moves)?;
     post_moves(tx, moves).await
 }
 
@@ -2209,8 +2220,8 @@ pub(crate) async fn preview_date(tx: &mut Transaction, env: &Env, id: i64) -> Re
 }
 
 /// The accounting date of each entry: its own date, or the first open one when a lock date refuses
-/// it. A hard lock refuses the entry instead, unless a schedule posts it
-/// ([`ScheduledPosting`]). The re-dated entries are checked again and a
+/// it. A hard lock refuses the entry instead, unless its date was generated
+/// ([`GeneratedPosting`]). The re-dated entries are checked again and a
 /// refusal of the new date (a period that is not open) is final. The entries of `taxed` reach
 /// the tax report, so the tax lock date binds them too.
 ///
@@ -2276,11 +2287,11 @@ async fn accounting_dates(
             numbered.insert(row.try_get::<_, i64>(0).map_err(db)?);
         }
     }
-    let scheduled = tx
-        .extension::<ScheduledEntries>()
+    let generated = tx
+        .extension::<GeneratedEntries>()
         .0
         .lock()
-        .map_err(|_| Error::internal("The scheduled posting scope is poisoned."))?
+        .map_err(|_| Error::internal("The generated posting scope is poisoned."))?
         .clone();
     let mut dates = Vec::with_capacity(headers.len());
     let mut moved = Vec::new();
@@ -2288,7 +2299,7 @@ async fn accounting_dates(
         match verdict {
             LockVerdict::Allowed => dates.push(header.date),
             LockVerdict::Refused(LockRefusal::Dates { violations, .. }) => {
-                if !scheduled.contains(&header.id)
+                if !generated.contains(&header.id)
                     && let Some(hard) = violations.iter().find(|v| v.field() == LockField::Hard)
                 {
                     return Err(Error::validation(format!(
@@ -2319,7 +2330,7 @@ async fn accounting_dates(
                 moved.push(index);
             }
             LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. }))
-                if scheduled.contains(&header.id) =>
+                if generated.contains(&header.id) =>
             {
                 let through = hard_locked_through(
                     tx,

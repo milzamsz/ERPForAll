@@ -466,5 +466,44 @@ async fn match_combined_deposit(foreign: bool) {
             .get::<_, i64>(0),
         2
     );
+    // A bank transaction keeps the date of the bank. Matched after that day was hard locked, its
+    // entry takes a later date, because nobody can give the transaction another one.
+    let late = env
+        .records("account.bank.statement.line")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("journal_id", Cell::Id(journal))
+                    .set_cell("date", Cell::Date(date))
+                    .set_cell("payment_ref", Cell::Str("Late deposit".into()))
+                    .set_cell("amount", Cell::Decimal(dec("25")))
+                    .set_cell("counterpart_account_id", Cell::Id(accounts[1])),
+            ],
+        )
+        .await
+        .unwrap();
+    tx.execute(
+        "UPDATE res_company SET hard_lock_date=$2 WHERE id=$1",
+        &[&company, &date],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_all().await.unwrap();
+    late.call::<_, ()>(&mut tx, actions, ()).await.unwrap();
+    let entry = late.related(&mut tx, "move_id").await.unwrap();
+    assert_eq!(
+        entry.cell(&mut tx, "state").await.unwrap(),
+        Cell::Str("posted".into())
+    );
+    assert!(
+        matches!(entry.cell(&mut tx, "date").await.unwrap(), Cell::Date(posted) if posted > date)
+    );
+    assert_eq!(
+        late.cell(&mut tx, "date").await.unwrap(),
+        Cell::Date(date),
+        "the transaction itself keeps its date"
+    );
     tx.rollback().await.unwrap();
 }
