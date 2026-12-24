@@ -108,8 +108,8 @@ impl AccountMove {
     }
 
     /// [`_post_required`](Self::_post_required) for an entry that takes its date from a source
-    /// document, so its user cannot choose another accounting date. A hard lock moves the entry to
-    /// the first open date, as the other lock dates do, instead of refusing it.
+    /// document, so its user cannot choose another accounting date. A hard lock moves the entry into
+    /// the first open month, as the other lock dates do, instead of refusing it.
     #[method]
     async fn _post_generated(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
         let moves = this.as_records();
@@ -449,8 +449,8 @@ pub async fn post_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
 
 /// The entries this transaction posts on a date that nobody chose for them: the schedules (deferral,
 /// recurring entry, depreciation), and the entries of a source document such as a payroll batch, an
-/// expense or a bank transaction. A hard lock moves them to the first open date like the other lock
-/// dates, because nobody could give them another one; every other entry is refused.
+/// expense or a bank transaction. A hard lock moves them into the first open month like the other lock
+/// dates ([`shifted_date`]), because nobody could give them another date; every other entry is refused.
 #[derive(Default)]
 struct GeneratedEntries(Arc<Mutex<BTreeSet<i64>>>);
 
@@ -2316,7 +2316,7 @@ async fn accounting_dates(
                     .max()
                     .ok_or_else(|| Error::invariant("a lock refusal names no lock date"))?;
                 let reset = SequenceReset::parse(&header.journal_reset)?;
-                dates.push(shifted_date(
+                let date = shifted_date(
                     next_day(latest),
                     days.get(&header.company)
                         .ok_or_else(|| {
@@ -2326,7 +2326,14 @@ async fn accounting_dates(
                     reset,
                     numbered.contains(&header.journal),
                     header.is_sale_document(),
-                )?);
+                )?;
+                // Nobody can post a generated entry another way, so a lock that includes today
+                // moves it past today.
+                dates.push(if generated.contains(&header.id) {
+                    date.max(next_day(latest))
+                } else {
+                    date
+                });
                 moved.push(index);
             }
             LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. }))
@@ -2340,7 +2347,7 @@ async fn accounting_dates(
                 )
                 .await?;
                 let reset = SequenceReset::parse(&header.journal_reset)?;
-                dates.push(shifted_date(
+                let date = shifted_date(
                     next_day(through),
                     days.get(&header.company)
                         .ok_or_else(|| {
@@ -2350,7 +2357,8 @@ async fn accounting_dates(
                     reset,
                     numbered.contains(&header.journal),
                     header.is_sale_document(),
-                )?);
+                )?;
+                dates.push(date.max(next_day(through)));
                 moved.push(index);
             }
             refused => {
