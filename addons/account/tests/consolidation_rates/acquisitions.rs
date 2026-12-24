@@ -799,6 +799,9 @@ async fn a_reversed_accrual_is_no_closing() {
     entry(&mut tx, &g, (g.sub, "1000", "3000"), d(2023, 1, 10), "500").await;
     entry(&mut tx, &g, (g.sub, "5000", "1000"), d(2024, 6, 30), "100").await;
     entry(&mut tx, &g, (g.sub, "1000", "5000"), bought, "100").await;
+    // new share capital of both owners in the same month
+    entry(&mut tx, &g, (g.sub, "1000", "3000"), d(2024, 7, 15), "500").await;
+    entry(&mut tx, &g, (g.parent, "1500", "1000"), d(2024, 7, 15), "400").await;
     buy(&mut tx, &g, bought).await;
     let (_, whole) = executed(&mut tx, &g, 2024).await;
     // equity of 400 at the acquisition
