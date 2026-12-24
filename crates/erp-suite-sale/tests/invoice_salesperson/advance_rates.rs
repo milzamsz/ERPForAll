@@ -618,3 +618,169 @@ fn a_taxed_down_payment_changes_no_tax() {
         assert_eq!(settlement(tx, &last).await, dec("1270500"));
     });
 }
+
+/// The account of the advances may be revalued for other balances. The advance itself is not a
+/// balance in money and stays out, before and after a part of it is deducted.
+#[test]
+fn the_revaluation_leaves_an_advance_out_and_takes_the_rest_of_its_account() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let foreign: i64 = tx
+            .query(
+                "SELECT currency_id::int8 FROM product_pricelist WHERE id = $1",
+                &[&t.pricelist],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let mut targets = Vec::new();
+        for (code, kind) in [
+            ("ISP239", "liability_current"),
+            ("ISP119", "asset_current"),
+            ("ISP711", "income_other"),
+            ("ISP721", "expense"),
+        ] {
+            targets.push(
+                create(
+                    tx,
+                    t.f.company,
+                    "account.account",
+                    RawVals::new()
+                        .set_cell("code", text(code))
+                        .set_cell("name", text(code))
+                        .set_cell("account_type", text(kind)),
+                )
+                .await,
+            );
+        }
+        let env = env_of(tx, t.f.company);
+        env.records("account.account")
+            .unwrap()
+            .browse([account])
+            .unwrap()
+            .write(
+                tx,
+                RawVals::new().set_cell("revaluation_account_id", Cell::Id(targets[0])),
+            )
+            .await
+            .unwrap();
+        env.records("res.company")
+            .unwrap()
+            .browse([t.f.company])
+            .unwrap()
+            .write(
+                tx,
+                RawVals::new()
+                    .set_cell("receivable_revaluation_account_id", Cell::Id(targets[1]))
+                    .set_cell("unrealised_exchange_gain_account_id", Cell::Id(targets[2]))
+                    .set_cell("unrealised_exchange_loss_account_id", Cell::Id(targets[3])),
+            )
+            .await
+            .unwrap();
+        let closing = xmlid(tx, "base", "rate_type_closing").await;
+        tx.execute(
+            "INSERT INTO res_currency_rate (name, currency_id, company_id, rate, rate_type_id) \
+             SELECT $2, c.id, $1, CASE WHEN c.id = $3 THEN 1 ELSE 16400 END, $4 \
+             FROM res_currency c WHERE c.id = $3 \
+                OR c.id = (SELECT currency_id FROM res_company WHERE id = $1)",
+            &[&t.f.company, &day((2024, 1, 31)), &foreign, &closing],
+        )
+        .await
+        .unwrap();
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        // an ordinary debt of 50 on the same account
+        let journal: i64 = tx
+            .query(
+                "SELECT id::int8 FROM account_journal WHERE code = 'ISPX'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let line = |on: i64, sign: Decimal| {
+            Command::create(
+                RawVals::new()
+                    .set_cell("account_id", Cell::Id(on))
+                    .set_cell("name", text("Deposit received"))
+                    .set_cell("currency_id", Cell::Id(foreign))
+                    .set_cell("amount_currency", Cell::Decimal(sign * dec("50")))
+                    .set_cell("balance", Cell::Decimal(sign * dec("800000"))),
+            )
+        };
+        let entry = create(
+            tx,
+            t.f.company,
+            "account.move",
+            RawVals::new()
+                .set_cell("move_type", text("entry"))
+                .set_cell("journal_id", Cell::Id(journal))
+                .set_cell("date", Cell::Date(day(ADVANCE_DAY)))
+                .set_commands(
+                    "line_ids",
+                    [
+                        line(account, -Decimal::ONE),
+                        line(t.exchange[0], Decimal::ONE),
+                    ],
+                ),
+        )
+        .await;
+        env.records("account.move")
+            .unwrap()
+            .browse([entry])
+            .unwrap()
+            .call::<(), ()>(tx, "action_post", ())
+            .await
+            .unwrap();
+        let run = create(
+            tx,
+            t.f.company,
+            "account.currency.revaluation",
+            RawVals::new()
+                .set_cell("company_id", Cell::Id(t.f.company))
+                .set_cell("date", Cell::Date(day((2024, 1, 31)))),
+        )
+        .await;
+        env.records("account.currency.revaluation")
+            .unwrap()
+            .browse([run])
+            .unwrap()
+            .call::<(), ()>(tx, "action_compute", ())
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
+        let held: Vec<Decimal> = tx
+            .query(
+                "SELECT foreign_balance FROM account_currency_revaluation_line \
+                 WHERE run_id = $1 AND account_id = $2",
+                &[&run, &account],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Decimal>(0).normalize())
+            .collect();
+        assert_eq!(held, [dec("-50")], "the debt without the advance of 30");
+    });
+}
+
+/// The upgrade to Accounting 1.49 stops when an advance was posted before it, and only then.
+#[test]
+fn the_upgrade_stops_for_an_advance_that_is_already_posted() {
+    const STOP: &str = include_str!(
+        "../../../../addons/account/migrations/1.49/pre-refuse_posted_order_advances.sql"
+    );
+    traded(async |tx, t| {
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        tx.flush().await.unwrap();
+        tx.execute(STOP, &[]).await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let stopped = tx
+            .savepoint(async |tx| tx.execute(STOP, &[]).await)
+            .await
+            .unwrap_err();
+        assert!(format!("{stopped:?}").contains("P0001"), "{stopped:?}");
+    });
+}
