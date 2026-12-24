@@ -213,10 +213,10 @@ pub struct SalesInvoiceOrders {
 
 #[methods(AccountMove, addon = "sale")]
 impl SalesInvoiceOrders {
-    /// Follows the sales source of the invoice's items. The source field itself is reserved for
-    /// Sales, so it is not a dependency: an accountant reads this count on every invoice form. The
-    /// services that change a source invalidate the count.
-    #[compute(depends = ["line_ids"], depends_context = ["uid", "allowed_company_ids"])]
+    /// A dependency is read as the caller and the sales source of an item is reserved for Sales, so
+    /// naming it here would refuse an accountant the whole invoice form. The writers of the links
+    /// drop this value instead ([`crate::invoice_lineage`]).
+    #[compute(depends = [], depends_context = ["uid", "allowed_company_ids"])]
     async fn _compute_sale_order_count(
         this: &RecordSet<AccountMove>,
         tx: &mut Transaction,

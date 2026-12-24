@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "a0acaa7f4505f423134b129d4c85706fb34640196eb090259680273a43b7807e"
+source_hash: "ab91cc0aecb2ec6f1dab012850327cd65db4779cdccc7ef1d9928377ba02cbe3"
 models: []
 rpc: []
 spec_ids: []
@@ -89,5 +89,6 @@ Setelah persetujuan, sistem memeriksa kembali sisa kuantitas dan nominal saat po
 ## Mengatasi Kendala Posting AR/AP
 
 * **Bill Date Masih Kosong**: Tagihan pemasok wajib memiliki **Bill Date** sebelum diposting (terutama draf yang dibuat otomatis dari Pesanan Pembelian). Isi **Bill Date** pada header terlebih dahulu sebelum mengklik **Confirm**.
+* **Tagihan dari Bulan Terkunci**: Jika **Hard Lock Date** menolak tagihan yang terlambat, biarkan **Bill Date** apa adanya, pindahkan **Accounting Date** ke bulan terbuka, lalu klik **Confirm** lagi.
 * **Koreksi Dokumen Terposting**: Faktur dan tagihan yang sudah diposting bersifat permanen demi integritas audit. Gunakan **Credit Note** / **Refund** untuk membalik kesalahan alih-alih menghapus dokumen terposting.
 * **Faktur Masih Terbuka Setelah Pembayaran**: Pastikan pembayaran diposting ke akun piutang/utang yang mengaktifkan rekonsiliasi, lalu buka tombol pintar **Payments** untuk memverifikasi pencocokannya.

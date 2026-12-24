@@ -121,13 +121,15 @@ superuser mode) and write access to every entry, and is atomic: a refusal leaves
 
 - `action_post` ([`post_moves`]) posts draft entries. It collects every refusal of the batch and raises them together
   as one `UserError`, one line each: an entry not in draft, an entry without an accountable line, an archived journal, an inactive currency, an archived account, an account none of whose
-  companies is the entry's company or one of its parents, an unbalanced entry. An entry dated where a lock date
-  refuses it is re-dated to the day after the latest violated lock, adjusted to the journal's numbering reset (ADR
-  0147 D4, the reference's rule); the new date is checked again and a period that is not open refuses it. A
-  missing fiscal period is refused naming `ensure_periods`. Then one statement sets the entries and their items to
-  `posted` with the final date, and the entries take the next numbers of their journals (`numbering`, ADR 0048 D2.3
-  step 7): a credit note in the refund chain of a journal that keeps one (`R` before the code), everything else in
-  the document chain. For plain entries the number of statements does not depend on the batch size.
+  companies is the entry's company or one of its parents, an unbalanced entry. An entry dated on or
+  before the fiscal-year, sales, purchase or tax lock date is re-dated to the day after the latest violated lock,
+  adjusted to the journal's numbering reset (ADR 0147 D4, the reference's rule); the new date is checked again and a
+  period that is not open refuses it. The hard lock date refuses the entry, unless nobody chose its date
+  ([generated entries](accounting-fiscal-periods.md#generated-entries)). A missing fiscal period is refused naming
+  `ensure_periods`. Then one statement sets the entries and their items to `posted` with the final date, and the
+  entries take the next numbers of their journals (`numbering`, ADR 0048 D2.3 step 7): a credit note in the refund
+  chain of a journal that keeps one (`R` before the code), everything else in the document chain. For plain entries
+  the number of statements does not depend on the batch size.
   - The lock check holds the rows of the checked companies and their parents shared until the transaction ends:
     a lock date committed after the posting transaction began fails the posting with a serialization error
     (`40001`) and the unit of work is retried under the new date, and a lock-date change waits for postings in
@@ -146,7 +148,7 @@ superuser mode) and write access to every entry, and is atomic: a refusal leaves
 - `button_cancel` ([`cancel_moves`]) cancels draft entries; a posted one is refused for the same reason.
 
 An entry with a line that carries taxes, or with a tax line, reaches the tax report: the tax lock date binds it at
-posting and re-dates it like the other locks.
+posting and re-dates it like the other lock dates.
 
 A posted or cancelled entry keeps everything but its reference (`moves::post::POSTED_MOVE_WRITABLE`), and its items
 everything but their label and due date (`POSTED_LINE_WRITABLE`, both lists from ADR 0048 D3 R1b). Any other field

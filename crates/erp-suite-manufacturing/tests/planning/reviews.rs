@@ -144,19 +144,20 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
         .await
         .unwrap();
         tx.invalidate_all().await.unwrap();
-        tx.env()
+        let old = tx
+            .env()
             .records("stock.posting.book")
             .unwrap()
             .browse([ledger])
-            .unwrap()
-            .write(
-                &mut tx,
-                RawVals::new()
-                    .set_cell("effective_to", Cell::Date(first))
-                    .set_cell("change_reason", Cell::Str("Retire the old book".into())),
-            )
-            .await
             .unwrap();
+        old.write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("effective_to", Cell::Date(first))
+                .set_cell("change_reason", Cell::Str("Retire the old book".into())),
+        )
+        .await
+        .unwrap();
 
         let next = Date::from_ymd(2024, 2, 1).unwrap();
         // The rule comes before the checks of a primary book's opening balance.
@@ -183,9 +184,19 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
             .await
             .unwrap_err();
         assert!(
-            refused.to_string().contains("price variance account"),
+            refused.to_string().contains("Cost variance account"),
             "{refused}"
         );
+        // The older book names the account it lacks. A draft cannot do without it, so its hint about
+        // optional accounts leaves it out.
+        for (book, lacks) in [(&old, true), (&live, false)] {
+            let guidance = book.cell(&mut tx, "account_guidance").await.unwrap();
+            assert!(
+                matches!(&guidance, Cell::Str(text)
+                    if text.contains("Vendor returns need Cost variance.") == lacks),
+                "{guidance:?}"
+            );
+        }
         for method in [
             "standard",
             "average",
@@ -218,7 +229,7 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
                 .unwrap_err();
             // Standard cost was already guarded by the table constraint, with its own message.
             assert!(
-                method == "standard" || refused.to_string().contains("price variance account"),
+                method == "standard" || refused.to_string().contains("Cost variance account"),
                 "{method}: {refused}"
             );
             assert_eq!(
@@ -254,7 +265,7 @@ fn a_new_book_needs_a_variance_account_under_every_costing_method() {
                 .await
                 .unwrap_err();
             assert!(
-                refused.to_string().contains("price variance account"),
+                refused.to_string().contains("Cost variance account"),
                 "{method}: {refused}"
             );
         }

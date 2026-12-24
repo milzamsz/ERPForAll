@@ -68,8 +68,13 @@ async fn member_user(
     (uid, contact)
 }
 
-async fn start_in(orm: &Orm, uid: i64, company: Option<i64>) -> Transaction {
-    let context = company.map_or_else(Context::new, |c| Context::new().with_company_id(c));
+/// A session that selected `companies`, current first; empty as the content route opens it.
+async fn start_in(orm: &Orm, uid: i64, companies: &[i64]) -> Transaction {
+    let mut context = Context::new();
+    if !companies.is_empty() {
+        let selected = companies.iter().copied().map(Value::Int);
+        context.set("allowed_company_ids", Value::list(selected));
+    }
     orm.begin_opts(
         BeginOptions::new(UserId::new(uid).unwrap())
             .context(context)
@@ -87,7 +92,7 @@ async fn restore_with_file(
     company: i64,
     source: &serde_json::Value,
 ) -> (i64, i64) {
-    let mut tx = start_in(orm, manager, Some(company)).await;
+    let mut tx = start_in(orm, manager, &[company]).await;
     let ticket = call(
         &mut tx,
         "restore_closed_history",
@@ -109,7 +114,7 @@ async fn restore_with_file(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let mut tx = start_in(orm, manager, Some(company)).await;
+        let mut tx = start_in(orm, manager, &[company]).await;
         let restored = tx
             .env()
             .records("helpdesk.ticket")
@@ -137,7 +142,7 @@ async fn restore_with_file(
         }
     }
 
-    let mut tx = start_in(orm, manager, Some(company)).await;
+    let mut tx = start_in(orm, manager, &[company]).await;
     let file: i64 = tx
         .query(
             "SELECT f.attachment_id FROM helpdesk_public_file f JOIN helpdesk_update u ON u.id=f.update_id
@@ -224,7 +229,7 @@ fn route_download_of_a_second_company_ticket_file_follows_the_ticket_company() {
         let (ticket, file) = restore_with_file(&orm, manager, second, &source).await;
 
         // The selected-company read of the ticket lists the original file.
-        let mut tx = start_in(&orm, customer, Some(second)).await;
+        let mut tx = start_in(&orm, customer, &[second]).await;
         let detail = call(
             &mut tx,
             "portal_detail",
@@ -242,14 +247,24 @@ fn route_download_of_a_second_company_ticket_file_follows_the_ticket_company() {
         drop(tx);
 
         // The content route: no selected company, the same options as `/erp/content/<id>`.
-        let mut tx = start_in(&orm, customer, None).await;
+        let mut tx = start_in(&orm, customer, &[]).await;
         assert!(
             matches!(lookup_route(&mut tx, file).await.unwrap(), ContentLookup::Found(f) if f.size() == 0),
             "a member of company B downloads the original file of its B ticket"
         );
         drop(tx);
 
-        let mut tx = start_in(&orm, main_only, None).await;
+        let mut tx = start_in(&orm, customer, &[main, second]).await;
+        assert!(
+            matches!(
+                lookup_route(&mut tx, file).await.unwrap(),
+                ContentLookup::Found(_)
+            ),
+            "a session that selected both companies downloads it too, whichever is current"
+        );
+        drop(tx);
+
+        let mut tx = start_in(&orm, main_only, &[]).await;
         assert!(
             matches!(
                 lookup_route(&mut tx, file).await.unwrap(),
@@ -259,7 +274,7 @@ fn route_download_of_a_second_company_ticket_file_follows_the_ticket_company() {
         );
         drop(tx);
 
-        let mut tx = start_in(&orm, customer, Some(main)).await;
+        let mut tx = start_in(&orm, customer, &[main]).await;
         assert!(
             matches!(
                 lookup_route(&mut tx, file).await.unwrap(),
@@ -360,7 +375,7 @@ fn revoking_a_second_company_denies_its_portal_paths() {
             ("before_id", Value::Int(i64::MAX)),
         ];
 
-        let mut tx = start_in(&orm, customer, Some(second)).await;
+        let mut tx = start_in(&orm, customer, &[second]).await;
         let listed = call(&mut tx, "portal_index", &[("before_id", 0.into())])
             .await
             .unwrap();
@@ -382,7 +397,7 @@ fn revoking_a_second_company_denies_its_portal_paths() {
             "before revocation the B file is served to a session in company B"
         );
         drop(tx);
-        let mut tx = start_in(&orm, customer, None).await;
+        let mut tx = start_in(&orm, customer, &[]).await;
         for id in [file, kept_file] {
             assert!(
                 matches!(
@@ -415,7 +430,7 @@ fn revoking_a_second_company_denies_its_portal_paths() {
         drop(tx);
 
         // The node that served the customer before the revocation refuses the file as well.
-        let mut tx = start_in(&orm, customer, None).await;
+        let mut tx = start_in(&orm, customer, &[]).await;
         assert!(
             matches!(
                 lookup_route(&mut tx, file).await.unwrap(),
@@ -427,7 +442,7 @@ fn revoking_a_second_company_denies_its_portal_paths() {
 
         let orm = with_files(&common::policy_orm(&db, &installed).await);
         // A session that still names company B is refused as a whole.
-        let mut tx = start_in(&orm, customer, Some(second)).await;
+        let mut tx = start_in(&orm, customer, &[second]).await;
         for (method, args) in [
             ("portal_index", &[("before_id", Value::Int(0))][..]),
             ("portal_detail", &detail[..]),
@@ -444,7 +459,7 @@ fn revoking_a_second_company_denies_its_portal_paths() {
         drop(tx);
 
         // The download address names no company: the B file is gone and the A file stays.
-        let mut tx = start_in(&orm, customer, None).await;
+        let mut tx = start_in(&orm, customer, &[]).await;
         let index = call(&mut tx, "portal_index", &[("before_id", 0.into())])
             .await
             .unwrap();

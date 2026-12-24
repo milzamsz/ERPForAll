@@ -247,11 +247,16 @@ and `?download=true` for the download link. What the route does (SPEC-BASE-175):
 
 - it needs a signed-in browser session (`401` without one; an `Authorization` header is `401` for
   now, bearer reads come later); only `GET` and `HEAD` (`405` with `Allow: GET, HEAD`);
-- only internal users are served: a portal or public caller gets the `404` (SPEC-BASE-150; portal reads
-  come with link principals). The read check is the one of "Who may see a file" below, run under the
+- an internal user is served after the read check of "Who may see a file" below, run under the
   caller's principal in the session's transaction before anything else. No company selection is needed in the URL: a session
   reads with all of the user's allowed companies. A missing id, a refused read, a record of another
   company, a URL attachment and one without stored content all answer the same `404`;
+- a portal user is served only when the model of the parent record opts in with the private method
+  `_can_read_portal_attachment(attachment_id)` and it returns true for this file; any other portal or
+  public caller gets the `404` (SPEC-BASE-150). The method decides in the record's own company, if
+  that is one of the session's companies, and not in the first of them: a customer of two companies
+  would otherwise lose the files of the second. `addons/helpdesk/src/portal/original_files.rs` is an
+  example;
 - the transaction ends before any byte is read; one byte range is `206`, several, malformed or
   unsatisfiable ranges are `416` naming the reason, and `If-Range` returns the whole file (there is
   no `ETag` yet);

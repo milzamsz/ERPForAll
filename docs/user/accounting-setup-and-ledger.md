@@ -62,6 +62,7 @@ Choose the customer or vendor before adding products. Purchase orders and invoic
 1. Open **Accounting → More → Configuration → Fiscal Periods** to verify open accounting periods for the current fiscal year.
 2. When month-end or year-end review finishes, close or lock completed periods (or set lock dates in **Accounting → More → Configuration → Settings**) to prevent backdated postings from altering audited financial statements.
 3. Only authorized Accounting Administrators can adjust lock dates or reopen a closed period if a statutory adjustment is required.
+4. When you post an entry dated in a locked month, ERPForAll moves it to the first open month. The **Hard Lock Date** refuses it instead, until you choose a later date. Entries that ERPForAll dates itself (schedules, payroll, expenses, bank transactions and point of sale) still move to the first open month.
 
 <a id="currency-revaluation"></a>
 ## Period-End Currency Revaluation

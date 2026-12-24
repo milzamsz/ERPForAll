@@ -631,6 +631,25 @@ impl AccountMove {
         recompute_move_totals(tx, env, entry).await
     }
 
+    /// Live `onchange` when `invoice_date` changes on an invoice: the accounting date follows it, as
+    /// on create and write. The form sends both dates, so the server no longer derives this one.
+    #[onchange("invoice_date")]
+    async fn _onchange_invoice_date(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let entry = this.as_records();
+        if let Some(head) = move_head_for_onchange(tx, this.env(), entry).await?
+            && head.move_type.as_deref().is_some_and(is_invoice)
+            && let Some(date) = head.invoice_date
+        {
+            entry
+                .write_base(tx, RawVals::new().set_cell("date", Cell::Date(date)))
+                .await?;
+        }
+        Ok(OnchangeResult::none())
+    }
+
     /// Live `onchange` for `account.move`: recomputes draft invoice line amounts, tax totals
     /// (with repartition rounding), `amount_untaxed`, `amount_tax`, `amount_total`,
     /// `amount_residual` and `invoice_date_due` (and `amount_total` on plain entries) before Save.

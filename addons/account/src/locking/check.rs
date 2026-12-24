@@ -92,15 +92,18 @@ pub async fn check_lock_dates(
             let state = states
                 .get(&input.company)
                 .ok_or_else(|| Error::access(crate::fiscal::ensure::NOT_ALLOWED))?;
-            // An in-flight hard lock has not published its company date; it still binds every check
-            // that asks for the hard lock.
+            // A hard-locked period is refused by the company date it published, so that the caller
+            // sees every date that binds the entry. An in-flight hard lock has not published that
+            // date; its period still binds every check that asks for the hard lock.
             let hard_period = matches!(period, PeriodVerdict::HardLock { .. });
-            if matches!(period, PeriodVerdict::NoPeriod { .. }) || (hard_period && input.hard) {
+            let EffectiveDates([.., hard_date]) = state;
+            let in_flight = hard_period && input.hard && *hard_date < Some(input.date);
+            if matches!(period, PeriodVerdict::NoPeriod { .. }) || in_flight {
                 return Ok(LockVerdict::Refused(LockRefusal::Period(period)));
             }
-            // here a hard-locked period means a check without the hard lock (unmatching): the
-            // fiscal-year date cannot be lowered across that period, so it does not bind either
-            let scalar = if hard_period {
+            // A check without the hard lock (unmatching): the fiscal-year date cannot be lowered
+            // across a hard-locked period, so it does not bind either.
+            let scalar = if hard_period && !input.hard {
                 state.without_fiscal_year().check(input)
             } else {
                 state.check(input)

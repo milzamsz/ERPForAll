@@ -88,5 +88,6 @@ Posting checks the remaining quantities and amounts again after approval, includ
 ## Troubleshooting AR/AP Posting
 
 * **Missing Bill Date**: Vendor bills require an explicit **Bill Date** before posting (especially when generated from a Purchase Order). Fill **Bill Date** on the form header before clicking **Confirm**.
+* **Bill From a Locked Month**: If the **Hard Lock Date** refuses a late bill, keep its **Bill Date**, move the **Accounting Date** to an open month and click **Confirm** again.
 * **Reopening or Fixing a Posted Document**: Posted invoices and bills are immutable for audit integrity. Use **Credit Note** / **Refund** to reverse mistakes rather than deleting posted documents.
 * **Invoice Still Open After Payment**: Confirm that the payment was posted to a reconcilable receivable/payable partner account and open the **Payments** smart button to verify reconciliation.

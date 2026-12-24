@@ -192,10 +192,11 @@ Sale, purchase and tax changes do not close fiscal periods. Company dates, perio
 change record in the audit trail commit together; audit failure rolls everything back. A no-op records no change event.
 The operation uses a savepoint, so a caught refusal does not leave partial dates or audit events.
 
-Hard activation is explicitly unavailable until the maintenance drain, ledger/bank checks, activation
-audit and applicable valuation-close checks are proven. The status primitives above are low-level
-building blocks, not a safe user-facing activation coordinator. Draft/unreconciled-line checks,
-exceptions, automatic date shifting and the lock-date wizard remain incomplete. Existing repeatable-read
+`LockField::Hard` only moves later and is refused while a draft entry is dated on or before it. The date binds
+postings but does not harden the fiscal periods it covers. That operation is explicitly unavailable to users until the
+maintenance drain, ledger/bank checks, activation audit and applicable valuation-close checks are proven: the status
+primitives above are low-level building blocks, not a safe user-facing coordinator. Unreconciled-line checks,
+exceptions and the lock-date wizard remain incomplete. Existing repeatable-read
 writers retain their snapshots; this foundation adds no soft-lock drain.
 
 The multi-company foundation verifies the native policy across root, branch, grandchild and
@@ -204,3 +205,13 @@ own later cutoff does not restrict its parent or sibling. Diagnostics retain all
 cutoffs in date order. These are native-policy guarantees only: the ACCMC tests remain partial
 until the entry owners integrate posting, reset and editing paths. User lock exceptions remain
 unimplemented under ADR 0206.
+
+<a id="generated-entries"></a>
+### Generated entries
+
+`action_post` moves an entry dated on or before a fiscal-year, sales, purchase or tax lock date to the first open
+month. It refuses an entry dated on or before the hard lock date, and the whole batch with it: the user chooses a
+later date. Nobody chooses the date of a generated entry: a deferral, recurring or depreciation schedule sets it, or
+a source document does (payroll, expense, bank transaction, point of sale, membership settlement). The hard lock date
+moves such an entry like the other lock dates. An addon posts it through `_post_generated` instead of
+`_post_required`. A deferral run, which closes a month, reports a hard-locked period instead of posting it later.
