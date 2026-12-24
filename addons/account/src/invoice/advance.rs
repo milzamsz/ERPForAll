@@ -1090,6 +1090,7 @@ impl Policy {
             .iter()
             .map(|r| r.try_get::<_, i64>(0).map_err(decode))
             .collect::<Result<Vec<_>>>()?;
+        self.check_restored_refund(tx, &ids).await?;
         self.check_choice(tx, &ids, &orders).await?;
         self.check_goods(tx, &ids, &orders).await?;
         self.check_proportion(tx, &ids, &orders).await?;
@@ -1183,6 +1184,32 @@ impl Policy {
 type Given = (i64, i64, i64, Vec<i64>);
 
 impl Policy {
+    /// The refund of a foreign advance realised its rate difference. Reversing it would bring the
+    /// advance back at the rate of that day, under the name of the old one.
+    async fn check_restored_refund(&self, tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+        let restored = tx
+            .query(
+                &format!(
+                    "SELECT 1 FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
+                     JOIN account_move m ON m.id=l.move_id
+                     JOIN res_company c ON c.id=m.company_id
+                     WHERE l.move_id=ANY($1) AND l.price_total>0
+                       AND l.analytic_reversal_line_id IS NOT NULL
+                       AND m.move_type IN ('out_invoice','in_invoice')
+                       AND m.currency_id<>c.currency_id LIMIT 1",
+                    self.links
+                ),
+                &[&moves],
+            )
+            .await?;
+        if restored.is_empty() {
+            return Ok(());
+        }
+        Err(Error::user(
+            "The refund of a foreign advance cannot be reversed. Create a new advance from the order.",
+        ))
+    }
+
     /// Each deduction or refund among `moves` names a posted advance of its order, with its taxes
     /// and account. Advances in the same batch count as posted.
     async fn check_choice(

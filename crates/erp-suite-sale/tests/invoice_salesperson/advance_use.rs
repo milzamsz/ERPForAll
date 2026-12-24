@@ -378,6 +378,22 @@ fn a_refund_takes_the_advance_it_names() {
         let [_, newer] = two_advances(tx, t, &order).await;
         credit(tx, t, &newer, DELIVERY_DAY).await;
         assert_eq!(balance(tx, account).await, dec("-480000"));
+        let refund: i64 = tx
+            .query(
+                "SELECT move_id::int8 FROM account_move_line WHERE advance_move_id = $1 LIMIT 1",
+                &[&newer.ids()[0]],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let refund = newer.browse([refund]).unwrap();
+        let again = returned(tx, t, &refund).await;
+        let refused = post(tx, &again, DELIVERY_DAY).await.unwrap_err();
+        assert!(
+            refused.message().contains("cannot be reversed"),
+            "{refused}"
+        );
+        again.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
         let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
         post(tx, &last, DELIVERY_DAY).await.unwrap();
         assert_eq!(balance(tx, account).await, Decimal::ZERO);

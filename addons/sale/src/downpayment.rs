@@ -45,6 +45,14 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
 /// `UserError` for an advance of another order or with other taxes.
 pub(super) async fn follow_advance(tx: &mut Transaction, items: &Records) -> Result<()> {
     POLICY.check_chosen(tx, &items.ids()).await?;
+    // one after the other: the next one sees what this one took
+    for item in items.ids() {
+        follow_one(tx, items, item).await?;
+    }
+    Ok(())
+}
+
+async fn follow_one(tx: &mut Transaction, items: &Records, item: i64) -> Result<()> {
     let rows = tx
         .query(
             "SELECT DISTINCT ON (l.id) l.id, s2.id
@@ -67,7 +75,7 @@ pub(super) async fn follow_advance(tx: &mut Transaction, items: &Records) -> Res
                  = ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
                          WHERE r.account_move_line_id=a.id ORDER BY 1)
              ORDER BY l.id, left_.open+l.price_total>=0 DESC, s2.id=s.id DESC, left_.open, a.id",
-            &[&items.ids()],
+            &[&vec![item]],
         )
         .await?;
     let mut ids = Vec::new();
