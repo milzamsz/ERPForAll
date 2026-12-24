@@ -199,12 +199,24 @@ impl DirectBillItem {
         if matches!(vals.get("advance_move_id"), Some(Cell::Id(_))) {
             return tx
                 .savepoint(async |tx| {
-                    sup.call(tx, items, (vals,)).await?;
+                    Self::write_source(tx, items, vals, sup).await?;
                     tx.flush().await?;
                     crate::deposit::POLICY.check_chosen(tx, &items.ids()).await
                 })
                 .await;
         }
+        Self::write_source(tx, items, vals, sup).await
+    }
+}
+
+impl DirectBillItem {
+    /// Writes `vals` and keeps the purchase source of the items.
+    async fn write_source(
+        tx: &mut Transaction,
+        items: &Records,
+        vals: RawVals,
+        sup: Super<(RawVals,), ()>,
+    ) -> Result<()> {
         let identity = ["move_id", "product_id", "product_uom_id", "display_type"];
         let commercial = ["quantity", "price_unit", "discount", "tax_ids"];
         if !identity.iter().any(|f| vals.contains(f)) &&

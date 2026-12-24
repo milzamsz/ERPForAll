@@ -14,6 +14,7 @@ required_migrations = [
     "migrations/1.49/post-flag_unposted_exchange_differences.sql",
     "migrations/1.50/post-mark_period_end_consolidations.sql",
     "migrations/1.51/post-hide_unconfirmed_consolidations.sql",
+    "migrations/1.54/post-note_advance_payment_dates.sql",
 ]
 depends = ["base", "web", "product", "analytic"]
 application = true

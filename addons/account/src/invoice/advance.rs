@@ -547,6 +547,9 @@ impl Policy {
             )?;
         }
         for row in tx.query(&self.delivered(), &[&vec![document]]).await? {
+            if row.try_get::<_, i64>(3).map_err(decode)? != order {
+                continue;
+            }
             add(
                 &mut goods,
                 row.try_get(1).map_err(decode)?,
@@ -572,18 +575,17 @@ impl Policy {
             .collect()
     }
 
-    /// Rows (move_id, tax_ids, gross) of what the documents $1 deliver, for any order.
+    /// Rows (move_id, tax_ids, gross, order_id) of what the documents $1 deliver for each order.
     fn delivered(&self) -> String {
         format!(
-            "SELECT i.move_id, i.taxes, SUM(i.price_total)::text FROM (
-                SELECT l.move_id, l.price_total,
+            "SELECT i.move_id, i.taxes, SUM(i.price_total)::text, i.order_id FROM (
+                SELECT l.move_id, l.price_total, g.order_id,
                        ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
                              WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes
-                FROM account_move_line l
+                FROM ({}) g JOIN account_move_line l ON l.id=g.item_id
                 WHERE l.move_id=ANY($1::bigint[]) AND l.display_type='product'
-                  AND NOT EXISTS (SELECT 1 FROM ({}) k WHERE k.item_id=l.id)
-             ) i GROUP BY i.move_id, i.taxes",
-            self.links
+             ) i GROUP BY i.move_id, i.taxes, i.order_id",
+            self.goods
         )
     }
 
@@ -617,7 +619,8 @@ impl Policy {
             }
         } else {
             for pool in balance.pools {
-                parts.push((pool.key, pool.open, Some(pool.base)));
+                let left = Some([pool.open, pool.base]);
+                parts.push((pool.key, pool.open, left));
             }
         }
         let gross = parts.iter().try_fold(Decimal::ZERO, |sum, (_, part, _)| {
@@ -698,9 +701,9 @@ fn split(
         .collect())
 }
 
-/// A part of an advance to deduct or refund: its gross amount, and its amount before tax when it
-/// takes all that is left.
-type Part = (Key, Decimal, Option<Decimal>);
+/// A part of an advance to deduct or refund: its amount including tax, and what is left of the
+/// advance, including and before tax.
+type Part = (Key, Decimal, Option<[Decimal; 2]>);
 
 /// Takes `amount` from the pools with `taxes`, in their order.
 fn draw(pools: &[Pool], taxes: &[i64], amount: Decimal, parts: &mut Vec<Part>) -> Result<()> {
@@ -710,11 +713,7 @@ fn draw(pools: &[Pool], taxes: &[i64], amount: Decimal, parts: &mut Vec<Part>) -
         if part <= Decimal::ZERO {
             continue;
         }
-        parts.push((
-            pool.key.clone(),
-            part,
-            (part == pool.open).then_some(pool.base),
-        ));
+        parts.push((pool.key.clone(), part, Some([pool.open, pool.base])));
         left = left.checked_sub(part).ok_or_else(range)?;
     }
     if left.is_zero() {
@@ -785,7 +784,7 @@ async fn portions(
     .await?;
     let (taxes, _, _) = super::sync::load_taxes(tx, env, &ids).await?;
     let mut output = Vec::new();
-    for (key, share, base) in parts {
+    for (key, share, left) in parts {
         if share.is_zero() {
             continue;
         }
@@ -799,7 +798,7 @@ async fn portions(
                     .ok_or_else(|| Error::validation("A source tax is missing."))
             })
             .collect::<Result<Vec<_>>>()?;
-        for price in prices(share, base, &defs, inc)? {
+        for price in prices(share, left, &defs, inc)? {
             output.push(Portion {
                 key: key.clone(),
                 price,
@@ -819,24 +818,9 @@ fn line(price: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<compute::Li
     })
 }
 
-/// Invert the same rounded computation used by invoice synchronization. With
-/// excluded tax the gross sometimes skips a cent. In that case split off a
-/// small second item with the same taxes, never an untaxed adjustment. The last part of an advance
-/// prefers a split that also uses up `base`, its amount before tax.
-fn prices(
-    gross: Decimal,
-    base: Option<Decimal>,
-    taxes: &[TaxDef],
-    inc: &Increment,
-) -> Result<Vec<Decimal>> {
-    if taxes
-        .iter()
-        .any(|t| matches!(t.kind, TaxKind::Simple(AmountType::Fixed)))
-    {
-        return Err(Error::user(
-            "A fixed tax per unit cannot be apportioned to a monetary advance.",
-        ));
-    }
+/// The prices whose tax makes them `gross`: one, or two when the rounding of an excluded tax skips
+/// that amount. The second one is a small item with the same taxes, never an untaxed adjustment.
+fn splits(gross: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<Vec<Vec<Decimal>>> {
     let solve = |target: Decimal| -> Result<Option<Decimal>> {
         let mut price = target;
         for _ in 0..8 {
@@ -855,22 +839,7 @@ fn prices(
         }
         Ok(None)
     };
-    let exact = |prices: &[Decimal]| -> Result<bool> {
-        let Some(base) = base else {
-            return Ok(true);
-        };
-        let sum = prices.iter().try_fold(Decimal::ZERO, |sum, price| {
-            sum.checked_add(line(*price, taxes, inc)?.total_excluded)
-                .ok_or_else(range)
-        })?;
-        Ok(sum == base)
-    };
-    let mut found = solve(gross)?.map(|price| vec![price]);
-    if let Some(prices) = &found
-        && exact(prices)?
-    {
-        return Ok(prices.clone());
-    }
+    let mut found: Vec<_> = solve(gross)?.map(|price| vec![price]).into_iter().collect();
     for n in 1..=16 {
         let small = inc
             .as_decimal()
@@ -882,18 +851,64 @@ fn prices(
         if let Some(a) = solve(small)?
             && let Some(b) = solve(gross - small)?
         {
-            let prices = vec![b, a];
-            if exact(&prices)? {
-                return Ok(prices);
-            }
-            found.get_or_insert(prices);
+            found.push(vec![b, a]);
         }
     }
-    if let Some(prices) = found {
-        return Ok(prices);
+    Ok(found)
+}
+
+/// Invert the same rounded computation used by invoice synchronization. `left` is what the advance
+/// has before this part, including and before tax: the last part uses up both, and an earlier one
+/// leaves a rest that a last part can use up.
+fn prices(
+    gross: Decimal,
+    left: Option<[Decimal; 2]>,
+    taxes: &[TaxDef],
+    inc: &Increment,
+) -> Result<Vec<Decimal>> {
+    if taxes
+        .iter()
+        .any(|t| matches!(t.kind, TaxKind::Simple(AmountType::Fixed)))
+    {
+        return Err(Error::user(
+            "A fixed tax per unit cannot be apportioned to a monetary advance.",
+        ));
     }
-    Err(Error::validation(
-        "This advance cannot be represented with these taxes at the order currency precision.",
+    let base = |prices: &[Decimal]| -> Result<Decimal> {
+        prices.iter().try_fold(Decimal::ZERO, |sum, price| {
+            sum.checked_add(line(*price, taxes, inc)?.total_excluded)
+                .ok_or_else(range)
+        })
+    };
+    let mut found = splits(gross, taxes, inc)?;
+    if found.is_empty() {
+        return Err(Error::validation(
+            "This advance cannot be represented with these taxes at the order currency precision.",
+        ));
+    }
+    let Some([open, before]) = left else {
+        return Ok(found.swap_remove(0));
+    };
+    let rest = open.checked_sub(gross).ok_or_else(range)?;
+    let mut bases = BTreeSet::new();
+    if rest.is_zero() {
+        bases.insert(Decimal::ZERO);
+    } else {
+        for split in splits(rest, taxes, inc)? {
+            bases.insert(base(&split)?);
+        }
+    }
+    for split in &found {
+        if bases.contains(&before.checked_sub(base(split)?).ok_or_else(range)?) {
+            return Ok(split.clone());
+        }
+    }
+    if rest.is_zero() {
+        // an amount that was edited by hand before: posting names the problem
+        return Ok(found.swap_remove(0));
+    }
+    Err(Error::user(
+        "The tax rounding of this deduction leaves a rest that cannot be deducted later. Change the deduction by one unit of the smallest amount.",
     ))
 }
 
@@ -1189,15 +1204,17 @@ impl Policy {
         }))
     }
 
-    /// An advance covers goods with its own taxes, up to their value.
+    /// An advance covers goods of its order with its own taxes, up to their value. A credit note
+    /// gives back an advance only for such goods.
     async fn check_goods(&self, tx: &mut Transaction, moves: &[i64], orders: &[i64]) -> Result<()> {
-        let mut goods = BTreeMap::<(i64, Vec<i64>), Decimal>::new();
+        let mut goods = BTreeMap::<(i64, Vec<i64>, i64), Decimal>::new();
         for row in tx.query(&self.delivered(), &[&moves]).await? {
             let gross: String = row.try_get(2).map_err(decode)?;
             goods.insert(
                 (
                     row.try_get(0).map_err(decode)?,
                     row.try_get(1).map_err(decode)?,
+                    row.try_get(3).map_err(decode)?,
                 ),
                 gross.parse().map_err(decode)?,
             );
@@ -1205,15 +1222,13 @@ impl Policy {
         let rows = tx
             .query(
                 &format!(
-                    "SELECT x.move_id, x.taxes, -SUM(x.price_total) FROM (
-                        SELECT l.move_id, l.price_total, ARRAY(
+                    "SELECT x.move_id, x.taxes, x.order_id, -SUM(x.price_total) FROM (
+                        SELECT l.move_id, l.price_total, k.order_id, ARRAY(
                             SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
                             WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes
                         FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
-                        JOIN account_move m ON m.id=l.move_id
                         WHERE l.move_id=ANY($1) AND l.price_total<0 AND NOT k.legacy
-                          AND m.move_type IN ('out_invoice','in_invoice')
-                     ) x GROUP BY x.move_id, x.taxes",
+                     ) x GROUP BY x.move_id, x.taxes, x.order_id",
                     self.items("$2::bigint[]")
                 ),
                 &[&moves, &orders],
@@ -1223,11 +1238,12 @@ impl Policy {
             let key = (
                 row.try_get(0).map_err(decode)?,
                 row.try_get(1).map_err(decode)?,
+                row.try_get(2).map_err(decode)?,
             );
-            let deducted: Decimal = row.try_get(2).map_err(decode)?;
+            let deducted: Decimal = row.try_get(3).map_err(decode)?;
             if deducted > goods.get(&key).copied().unwrap_or_default() {
                 return Err(Error::user(
-                    "An advance covers only goods with the same taxes, up to their value. Reduce the deduction or choose another advance.",
+                    "An advance covers only goods of its order with the same taxes, up to their value. Change the deduction or the goods.",
                 ));
             }
         }
@@ -1246,7 +1262,7 @@ impl Policy {
             .query(
                 &format!(
                     "WITH items AS (
-                        SELECT k.order_id, l.id, l.move_id, l.price_total,
+                        SELECT k.order_id, k.advance_id, l.id, l.move_id, l.price_total,
                                l.analytic_reversal_line_id AS origin
                         FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
                         WHERE NOT k.legacy AND l.price_total<0),
@@ -1260,7 +1276,7 @@ impl Policy {
                             o.price_total,
                             COALESCE((SELECT SUM(c.price_total) FROM credited c
                                       WHERE c.move_id=d.move_id AND c.id=o.id),0),
-                            cur.rounding
+                            cur.rounding, o.advance_id
                      FROM (SELECT DISTINCT move_id, origin_id, order_id FROM credited) d
                      JOIN items o ON o.move_id=d.origin_id AND o.order_id=d.order_id
                      JOIN account_move m ON m.id=d.move_id
@@ -1272,8 +1288,7 @@ impl Policy {
                 &[&moves, &orders],
             )
             .await?;
-        let mut groups = BTreeMap::<Given, Vec<(Decimal, Decimal)>>::new();
-        let mut unit = Decimal::ZERO;
+        let mut groups = BTreeMap::<Given, (Decimal, BTreeMap<i64, (Decimal, Decimal)>)>::new();
         for row in rows {
             let key = (
                 row.try_get(0).map_err(decode)?,
@@ -1281,13 +1296,20 @@ impl Policy {
                 row.try_get(2).map_err(decode)?,
                 row.try_get(3).map_err(decode)?,
             );
-            groups.entry(key).or_default().push((
-                row.try_get(4).map_err(decode)?,
-                row.try_get(5).map_err(decode)?,
-            ));
-            unit = unit.max(row.try_get(6).map_err(decode)?);
+            let (unit, parts) = groups.entry(key).or_default();
+            *unit = row.try_get(6).map_err(decode)?;
+            // an advance can have a second item for a cent of tax
+            let part = parts.entry(row.try_get(7).map_err(decode)?).or_default();
+            for (sum, column) in [(&mut part.0, 4), (&mut part.1, 5)] {
+                *sum = sum
+                    .checked_add(row.try_get(column).map_err(decode)?)
+                    .ok_or_else(range)?;
+            }
         }
-        if groups.into_values().all(|parts| proportional(&parts, unit)) {
+        let equal = |(unit, parts): &(Decimal, BTreeMap<i64, (Decimal, Decimal)>)| {
+            proportional(&parts.values().copied().collect::<Vec<_>>(), *unit)
+        };
+        if groups.values().all(equal) {
             return Ok(());
         }
         Err(Error::user(
@@ -1345,28 +1367,14 @@ fn proportional(parts: &[(Decimal, Decimal)], unit: Decimal) -> bool {
     })
 }
 
+/// The first payment of the foreign advances $1 on another day than their accounting date.
+const PAYMENT_DATES: &str = include_str!("advance_payment_dates.sql");
+
 /// Notes on the advances among `moves` in a foreign currency the first payment on another day than
 /// their accounting date. The advance keeps the rate of its document, so such a payment had
 /// another rate.
 pub(crate) async fn refresh_payment_dates(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE account_move m SET advance_paid_date=v.paid
-             FROM (SELECT a.id, (
-                        SELECT MIN(cm.date) FROM account_move_line l
-                        JOIN account_partial_reconcile p ON l.id IN (p.debit_move_id, p.credit_move_id)
-                        JOIN account_move_line cl ON cl.id=CASE WHEN l.id=p.debit_move_id
-                             THEN p.credit_move_id ELSE p.debit_move_id END
-                        JOIN account_move cm ON cm.id=cl.move_id
-                        WHERE l.move_id=a.id AND l.display_type='payment_term'
-                          AND cm.move_type='entry' AND cm.date<>a.date) AS paid
-                   FROM account_advance_request r JOIN account_move a ON a.id=r.move_id
-                   JOIN res_company c ON c.id=a.company_id
-                   WHERE a.id=ANY($1::bigint[]) AND a.currency_id<>c.currency_id) v
-             WHERE m.id=v.id AND m.advance_paid_date IS DISTINCT FROM v.paid",
-            &[&moves],
-        )
-        .await?;
+    let changed = tx.execute(PAYMENT_DATES, &[&moves]).await?;
     if changed > 0 {
         let records = tx
             .env()
@@ -1474,12 +1482,12 @@ fn spread(delta: Decimal, carriers: &[Carrier], inc: &Increment) -> Result<Vec<(
 }
 
 /// The items of `document` that take `delta`, a rate difference of the advance of `order`: what it
-/// delivers for that order, by untaxed amount. An unedited reversal keeps the original value of its item (`bill_ledger`), so the
+/// delivers for that order with the `taxes` of the advance, by untaxed amount. An unedited reversal keeps the original value of its item (`bill_ledger`), so the
 /// payable or receivable takes the share of that item. `None` when the document delivers nothing for
 /// the order.
 async fn carried(
     tx: &mut Transaction,
-    goods_of: &str,
+    (goods_of, taxes): (&str, Option<&[i64]>),
     order: i64,
     document: i64,
     delta: Decimal,
@@ -1492,13 +1500,16 @@ async fn carried(
                 "WITH goods AS (SELECT g.item_id FROM ({goods_of}) g
                      JOIN account_move_line i ON i.id=g.item_id
                      WHERE i.move_id=$1 AND g.order_id=$2)
-                 SELECT id, display_type='product', amount_currency, balance FROM account_move_line
+                 SELECT id, display_type='product', amount_currency, balance FROM account_move_line l
                  WHERE move_id=$1 AND order_advance IS NOT TRUE
                    AND (display_type='payment_term' OR (display_type='product'
-                       AND amount_currency<>0 AND id IN (SELECT item_id FROM goods)))
+                       AND amount_currency<>0 AND id IN (SELECT item_id FROM goods)
+                       AND ($3::bigint[] IS NULL OR $3=ARRAY(
+                           SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
+                           WHERE r.account_move_line_id=l.id ORDER BY 1))))
                  ORDER BY id"
             ),
-            &[&document, &order],
+            &[&document, &order, &taxes],
         )
         .await?;
     let (mut goods, mut terms) = (Vec::new(), Vec::new());
@@ -1646,6 +1657,7 @@ impl Policy {
                 account,
                 taxes: row.try_get(15).map_err(decode)?,
             };
+            let taxes = key.advance.is_some().then(|| key.taxes.clone());
             let (open, carrying) = running.entry((order, key)).or_default();
             let adjustment = if posted {
                 prior
@@ -1670,8 +1682,15 @@ impl Policy {
             changed = true;
             if delivery {
                 let document: i64 = row.try_get(12).map_err(decode)?;
-                if let Some(mut parts) =
-                    carried(tx, self.goods, order, document, -adjustment, &inc).await?
+                if let Some(mut parts) = carried(
+                    tx,
+                    (self.goods, taxes.as_deref()),
+                    order,
+                    document,
+                    -adjustment,
+                    &inc,
+                )
+                .await?
                 {
                     parts.push((source, adjustment));
                     revalue(tx, &parts).await?;
@@ -1948,13 +1967,13 @@ mod tests {
         draw(&pools, &[], Decimal::from(45), &mut parts).unwrap();
         let used: Vec<_> = parts
             .iter()
-            .map(|(key, part, base)| (key.advance, *part, base.is_some()))
+            .map(|(key, part, left)| (key.advance, *part, left.map(|[open, _]| open)))
             .collect();
         assert_eq!(
             used,
             [
-                (Some(9), Decimal::from(30), true),
-                (Some(5), Decimal::from(15), false)
+                (Some(9), Decimal::from(30), Some(Decimal::from(30))),
+                (Some(5), Decimal::from(15), Some(Decimal::from(30)))
             ]
         );
         assert!(draw(&pools, &[7], Decimal::from(21), &mut Vec::new()).is_err());
@@ -1996,25 +2015,33 @@ mod tests {
         assert!(!proportional(&parts([["-30", "0"], ["-15", "-15"]]), unit));
     }
 
-    /// 100.00 with 11% splits in two parts whose bases do not add up to the base of the whole; the
-    /// last part takes a second item, so nothing stays on the account of the advance.
+    /// Whatever part of an advance is deducted first, the rest uses up its tax and its base, so
+    /// nothing stays on the account of the advance.
     #[test]
-    fn the_last_part_of_an_advance_uses_up_its_base() {
+    fn a_partial_deduction_leaves_a_rest_that_can_be_deducted() {
         let inc = Increment::from_places(2).unwrap();
-        let tax = [vat(false)];
-        let base = |prices: &[Decimal]| -> Decimal {
-            prices
-                .iter()
-                .map(|price| line(*price, &tax, &inc).unwrap().total_excluded)
-                .sum()
-        };
-        let whole = Decimal::from(100);
-        let all = base(&prices(whole, None, &tax, &inc).unwrap());
-        for cents in (1..9999).step_by(37) {
-            let first = Decimal::new(cents, 2);
-            let left = all - base(&prices(first, None, &tax, &inc).unwrap());
-            let last = prices(whole - first, Some(left), &tax, &inc).unwrap();
-            assert_eq!(base(&last), left, "after {first}");
+        for percentage in [10, 11] {
+            let tax = [TaxDef {
+                amount: Decimal::from(percentage),
+                ..vat(false)
+            }];
+            let base = |prices: &[Decimal]| -> Decimal {
+                prices
+                    .iter()
+                    .map(|price| line(*price, &tax, &inc).unwrap().total_excluded)
+                    .sum()
+            };
+            for cents in [1106, 10000, 3330] {
+                let whole = Decimal::new(cents, 2);
+                let all = base(&prices(whole, None, &tax, &inc).unwrap());
+                for part in (1..cents).step_by(7) {
+                    let part = Decimal::new(part, 2);
+                    let first = prices(part, Some([whole, all]), &tax, &inc).unwrap();
+                    let left = [whole - part, all - base(&first)];
+                    let last = prices(whole - part, Some(left), &tax, &inc).unwrap();
+                    assert_eq!(base(&last), left[1], "{percentage}%: {part} of {whole}");
+                }
+            }
         }
     }
 }

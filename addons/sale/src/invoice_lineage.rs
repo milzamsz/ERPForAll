@@ -309,34 +309,30 @@ impl SalesInvoiceItem {
                 "A package invoice item keeps the original sales component.",
             ));
         }
-        if matches!(vals.get("advance_move_id"), Some(Cell::Id(_))) {
-            return tx
-                .savepoint(async |tx| {
-                    sup.call(tx, this.as_records(), (vals,)).await?;
-                    tx.flush().await?;
-                    crate::downpayment::follow_advance(tx, this.as_records()).await
-                })
-                .await;
-        }
         // Check the persisted component allocation after accounting's write, inside
         // the same savepoint. A deferred price recomputation must not leave an
         // incompatible draft behind, even when posting has not happened yet.
-        if [
-            "price_unit",
-            "quantity",
-            "discount",
-            "tax_ids",
-            "product_id",
-            "product_uom_id",
-        ]
-        .iter()
-        .any(|field| vals.contains(field))
+        let advance = matches!(vals.get("advance_move_id"), Some(Cell::Id(_)));
+        if advance
+            || [
+                "price_unit",
+                "quantity",
+                "discount",
+                "tax_ids",
+                "product_id",
+                "product_uom_id",
+            ]
+            .iter()
+            .any(|field| vals.contains(field))
         {
             let ids = this.ids();
             return tx
                 .savepoint(async |tx| {
                     sup.call(tx, this.as_records(), (vals,)).await?;
                     tx.flush().await?;
+                    if advance {
+                        crate::downpayment::follow_advance(tx, this.as_records()).await?;
+                    }
                     check_links(tx, ids, "l.id").await
                 })
                 .await;

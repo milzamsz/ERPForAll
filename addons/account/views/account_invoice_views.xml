@@ -51,7 +51,7 @@
         <field name="tax_ids" widget="many2many_tags"/>
         <field name="service_start_date" feature_company_field="deferral_from_lines"/>
         <field name="service_end_date" feature_company_field="deferral_from_lines"/>
-        <field name="advance_move_id" invisible="not advance_move_id" optional="hide" domain="[('state', '=', 'posted'), ('partner_id', '=', partner_id), ('line_ids.order_advance', '=', True)]"/>
+        <field name="advance_move_id" invisible="not advance_move_id and price_subtotal &gt;= 0" optional="hide" domain="[('state', '=', 'posted'), ('partner_id', '=', partner_id), ('line_ids.order_advance', '=', True)]"/>
         <field name="partner_id" invisible="1"/>
         <field name="currency_id" invisible="1"/>
         <field name="price_subtotal"/>
@@ -92,7 +92,7 @@
               <field name="service_start_date" feature_company_field="deferral_from_lines" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="service_end_date" feature_company_field="deferral_from_lines" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="partner_id" invisible="1" readonly="1"/>
-              <field name="advance_move_id" invisible="not advance_move_id" readonly="parent_state in ('posted', 'cancel')" domain="[('state', '=', 'posted'), ('partner_id', '=', partner_id), ('line_ids.order_advance', '=', True)]"/>
+              <field name="advance_move_id" invisible="not advance_move_id and price_subtotal &gt;= 0" readonly="parent_state in ('posted', 'cancel')" domain="[('state', '=', 'posted'), ('partner_id', '=', partner_id), ('line_ids.order_advance', '=', True)]"/>
               <field name="currency_id" invisible="1" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="price_subtotal" readonly="1"/>
             </group>

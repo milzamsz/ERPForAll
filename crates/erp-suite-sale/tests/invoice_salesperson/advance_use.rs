@@ -421,6 +421,118 @@ fn an_advance_covers_only_goods_with_its_taxes() {
     });
 }
 
+/// The product items of `document` with an untaxed amount.
+async fn goods(tx: &mut Transaction, document: &Records) -> Vec<(i64, Decimal, Decimal)> {
+    tx.flush().await.unwrap();
+    tx.query(
+        "SELECT id::int8, price_subtotal, balance FROM account_move_line \
+         WHERE move_id = $1 AND display_type = 'product' ORDER BY price_subtotal, id",
+        &[&document.ids()[0]],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.get(0),
+            row.get::<_, Decimal>(1).normalize(),
+            row.get::<_, Decimal>(2).normalize(),
+        )
+    })
+    .collect()
+}
+
+async fn delete(tx: &mut Transaction, document: &Records, items: &[i64]) {
+    let commands = items.iter().map(|item| Command::delete(id(*item)));
+    let commands = commands.collect::<Vec<_>>();
+    document
+        .write(
+            tx,
+            RawVals::new().set_commands("invoice_line_ids", commands),
+        )
+        .await
+        .unwrap();
+}
+
+/// 30 dollars without tax and 100 with tax, 30% paid in advance. Only the advance without tax is
+/// deducted: the goods with tax keep the rate of the invoice. A credit note cannot give back the
+/// advance with tax for goods without.
+#[test]
+fn the_rate_of_an_advance_reaches_only_goods_with_its_taxes() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, _) = vat(tx, t).await;
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        order
+            .write(
+                tx,
+                RawVals::new().set_commands(
+                    "order_line",
+                    [Command::create(
+                        RawVals::new()
+                            .set_cell("product_id", Cell::Id(t.f.desk))
+                            .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE))
+                            .set_cell("price_unit", Cell::Decimal(dec("30")))
+                            .set_commands("tax_ids", [Command::set([])]),
+                    )],
+                ),
+            )
+            .await
+            .unwrap();
+        let advance = invoice(tx, t, &order, "percentage", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-624000"));
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        let rows = goods(tx, &last).await;
+        let amounts: Vec<Decimal> = rows.iter().map(|row| row.1).collect();
+        assert_eq!(amounts, ["-30", "-9", "30", "100"].map(dec));
+        delete(tx, &last, &[rows[0].0]).await;
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        let values: Vec<Decimal> = goods(tx, &last).await.iter().map(|row| row.2).collect();
+        // 9 at 16,000 and 21 at 16,500, and 100 at 16,500
+        assert_eq!(values, ["144000", "-490500", "-1650000"].map(dec));
+
+        let note = returned(tx, t, &last).await;
+        let rows = goods(tx, &note).await;
+        let exempt = rows.iter().find(|row| row.1 == dec("30")).unwrap().0;
+        delete(tx, &note, &[exempt]).await;
+        let refused = post(tx, &note, FINAL_DAY).await.unwrap_err();
+        assert!(refused.message().contains("same taxes"), "{refused}");
+    });
+}
+
+/// Goods that were added by hand belong to no order, so they make no room for its advance.
+#[test]
+fn an_advance_covers_only_goods_of_its_order() {
+    traded(async |tx, t| {
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        let sold = goods(tx, &last).await.last().unwrap().0;
+        let part = RawVals::new().set_cell("quantity", Cell::Decimal(dec("0.2")));
+        let freight = RawVals::new()
+            .set_cell("name", text("Freight"))
+            .set_cell("account_id", Cell::Id(t.revenue))
+            .set_cell("quantity", Cell::Decimal(Decimal::ONE))
+            .set_cell("price_unit", Cell::Decimal(dec("100")));
+        last.write(
+            tx,
+            RawVals::new().set_commands(
+                "invoice_line_ids",
+                [Command::update(id(sold), part), Command::create(freight)],
+            ),
+        )
+        .await
+        .unwrap();
+        let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
+        assert!(
+            refused.message().contains("goods of its order"),
+            "{refused}"
+        );
+    });
+}
+
 /// A deduction whose goods left the draft has nothing to cover.
 #[test]
 fn a_deduction_without_goods_of_its_taxes_is_refused() {
@@ -453,7 +565,7 @@ fn a_deduction_without_goods_of_its_taxes_is_refused() {
         .unwrap();
         let refused = post(tx, &last, FINAL_DAY).await.unwrap_err();
         assert!(
-            refused.message().contains("goods with the same"),
+            refused.message().contains("goods of its order"),
             "{refused}"
         );
     });
@@ -545,9 +657,12 @@ async fn bank(tx: &mut Transaction, company: i64) -> i64 {
 }
 
 /// The standard asks for the day of the payment, and the document gives the rate: the list shows
-/// the advances where the two differ.
+/// the advances where the two differ, also those from before the upgrade.
 #[test]
 fn an_advance_paid_on_another_day_is_listed() {
+    const UPGRADE: &str = include_str!(
+        "../../../../addons/account/migrations/1.54/post-note_advance_payment_dates.sql"
+    );
     traded(async |tx, t| {
         let order = order(tx, t, true, &["100"]).await;
         let company = t.f.company;
@@ -573,10 +688,14 @@ fn an_advance_paid_on_another_day_is_listed() {
                 .call(tx, "action_create_payments", ())
                 .await
                 .unwrap();
-            assert_eq!(
-                advance.cell(tx, "advance_paid_date").await.unwrap(),
-                listed.map_or(Cell::Null, |date| Cell::Date(day(date)))
-            );
+            let listed = listed.map_or(Cell::Null, |date| Cell::Date(day(date)));
+            assert_eq!(advance.cell(tx, "advance_paid_date").await.unwrap(), listed);
+            tx.execute("UPDATE account_move SET advance_paid_date = NULL", &[])
+                .await
+                .unwrap();
+            tx.execute(UPGRADE, &[]).await.unwrap();
+            tx.invalidate_model("account.move", None).await.unwrap();
+            assert_eq!(advance.cell(tx, "advance_paid_date").await.unwrap(), listed);
         }
     });
 }
