@@ -116,7 +116,8 @@ async fn scenario() {
             .unwrap()
             .parse::<Decimal>()
             .unwrap();
-    // The shift and its receipts carry the business day. A hard lock on that day moves their entries.
+    // A sale and the closing of its shift carry the business day. A hard lock on that day moves
+    // their entries past it.
     let undone = tx
         .savepoint(async |tx| {
             let day = sale.cell(tx, "business_date").await?;
@@ -130,12 +131,16 @@ async fn scenario() {
             )
             .await?;
             tx.invalidate_all().await?;
+            let mut late = payload.clone();
+            late["key"] = json!("shop-locked");
+            let late = call(&shift, tx, "submit_v1", &late).await;
+            let late = receipts.browse([late["order_id"].as_i64().unwrap()])?;
             shift
-                .call::<_, ()>(tx, "close_v1", (net.to_string(), String::new()))
+                .call::<_, ()>(tx, "close_v1", ((net + total).to_string(), String::new()))
                 .await?;
             for entry in [
                 shift.related(tx, "move_id").await?,
-                sale.related(tx, "invoice_id").await?,
+                late.related(tx, "invoice_id").await?,
             ] {
                 assert_eq!(entry.cell(tx, "state").await?, Cell::Str("posted".into()));
                 assert!(matches!(entry.cell(tx, "date").await?, Cell::Date(date) if date > day));
