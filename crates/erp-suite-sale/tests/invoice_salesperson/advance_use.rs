@@ -251,6 +251,16 @@ fn a_credit_note_gives_back_every_advance_in_proportion() {
         assert_eq!(row[0].1, Some(older.ids()[0]), "the draft shows it");
         let refused = choose(tx, &part, row[0].0, &newer).await.unwrap_err();
         assert!(refused.message().contains("it credits"), "{refused}");
+        let line = part.env().records("account.move.line").unwrap();
+        let line = line.browse([row[0].0]).unwrap();
+        let refused = tx
+            .savepoint(async |tx| {
+                line.write(tx, RawVals::new().set_cell("advance_move_id", Cell::Null))
+                    .await
+            })
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("it credits"), "{refused}");
         let changes = [
             ("-30", "-0.5", "20"),
             ("-15", "-0.5", "10"),

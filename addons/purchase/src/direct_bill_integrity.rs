@@ -196,7 +196,7 @@ impl DirectBillItem {
         sup: Super,
     ) -> Result<()> {
         let items = this.as_records();
-        if matches!(vals.get("advance_move_id"), Some(Cell::Id(_))) {
+        if vals.contains("advance_move_id") {
             return tx
                 .savepoint(async |tx| {
                     Self::write_source(tx, items, vals, sup).await?;

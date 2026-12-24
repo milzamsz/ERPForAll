@@ -55,12 +55,18 @@ pub(super) async fn follow_advance(tx: &mut Transaction, items: &Records) -> Res
              JOIN sale_invoice_item k2 ON k2.invoice_item_id=a.id
              JOIN sale_order_line s2 ON s2.id=k2.sale_line_id AND s2.is_downpayment
                   AND s2.order_id=s.order_id
+             CROSS JOIN LATERAL (
+                 SELECT SUM(CASE WHEN m.move_type='out_refund' THEN -u.price_total
+                                 ELSE u.price_total END) AS open
+                 FROM sale_invoice_item ku JOIN account_move_line u ON u.id=ku.invoice_item_id
+                 JOIN account_move m ON m.id=u.move_id
+                 WHERE ku.sale_line_id=s2.id AND u.id<>l.id AND m.state IN ('draft','posted')) left_
              WHERE l.id=ANY($1) AND l.parent_state='draft' AND a.account_id=l.account_id
                AND ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
                          WHERE r.account_move_line_id=l.id ORDER BY 1)
                  = ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
                          WHERE r.account_move_line_id=a.id ORDER BY 1)
-             ORDER BY l.id, s2.id=s.id DESC, a.price_total+l.price_total>=0 DESC, a.price_total, a.id",
+             ORDER BY l.id, left_.open+l.price_total>=0 DESC, s2.id=s.id DESC, left_.open, a.id",
             &[&items.ids()],
         )
         .await?;

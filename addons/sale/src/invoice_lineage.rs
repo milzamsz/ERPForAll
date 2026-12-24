@@ -312,7 +312,7 @@ impl SalesInvoiceItem {
         // Check the persisted component allocation after accounting's write, inside
         // the same savepoint. A deferred price recomputation must not leave an
         // incompatible draft behind, even when posting has not happened yet.
-        let advance = matches!(vals.get("advance_move_id"), Some(Cell::Id(_)));
+        let advance = vals.contains("advance_move_id");
         if advance
             || [
                 "price_unit",

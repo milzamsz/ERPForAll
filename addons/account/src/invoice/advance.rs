@@ -1385,7 +1385,8 @@ impl Policy {
                             cur.rounding, o.advance_id,
                             COALESCE((SELECT SUM(e.price_total) FROM account_move_line e
                                       WHERE e.analytic_reversal_line_id=o.id AND e.move_id<>d.move_id
-                                        AND (e.parent_state='posted' OR e.move_id=ANY($1))),0)
+                                        AND (e.parent_state='posted'
+                                             OR (e.move_id=ANY($1) AND e.move_id<d.move_id))),0)
                      FROM (SELECT DISTINCT move_id, origin_id, order_id FROM credited) d
                      JOIN items o ON o.move_id=d.origin_id AND o.order_id=d.order_id
                      JOIN account_move m ON m.id=d.move_id
@@ -1465,8 +1466,10 @@ impl Policy {
                 &format!(
                     "SELECT 1 FROM ({links}) k JOIN account_move_line l ON l.id=k.item_id
                      JOIN account_move_line o ON o.id=l.analytic_reversal_line_id
-                     WHERE l.id=ANY($1) AND l.advance_move_id IS NOT NULL
-                       AND l.advance_move_id<>COALESCE(o.advance_move_id,o.move_id) LIMIT 1"
+                     WHERE l.id=ANY($1) AND o.order_advance
+                       AND l.advance_move_id IS DISTINCT FROM COALESCE(o.advance_move_id, CASE
+                           WHEN o.price_total>0 AND o.analytic_reversal_line_id IS NULL
+                           THEN o.move_id END) LIMIT 1"
                 ),
                 &[&items],
             )
@@ -1480,20 +1483,16 @@ impl Policy {
     }
 }
 
-/// Whether each part credits the same share of its original, up to the rounding of base and tax, or
-/// all that earlier credit notes left. `parts` holds the original, credited and earlier amounts.
+/// Whether each part has given back the same share of its original, up to the rounding of base and
+/// tax. `parts` holds the original, credited and earlier amounts: the share counts all credit notes
+/// so far, so their rounding does not add up, and the last one takes what is left.
 fn proportional(parts: &[[Decimal; 3]], unit: Decimal) -> bool {
-    if parts
-        .iter()
-        .all(|[original, now, earlier]| now + earlier == *original)
-    {
-        return true;
-    }
     let original: Decimal = parts.iter().map(|part| part[0]).sum();
-    let credited: Decimal = parts.iter().map(|part| part[1]).sum();
+    let credited: Decimal = parts.iter().map(|part| part[1] + part[2]).sum();
     let slack = unit * Decimal::from(3);
-    parts.iter().all(|[part, given, _]| {
-        ratio(credited, *part, original).is_ok_and(|expected| (given - expected).abs() <= slack)
+    parts.iter().all(|[part, now, earlier]| {
+        ratio(credited, *part, original)
+            .is_ok_and(|expected| (now + earlier - expected).abs() <= slack)
     })
 }
 
@@ -2146,7 +2145,12 @@ mod tests {
             ["-30", "-9.94", "-20.06"],
             ["-15", "-5.06", "-9.94"]
         ]));
-        assert!(!equal([["-30", "-9.94", "-10"], ["-15", "-5.06", "-5"]]));
+        // and before that their rounding does not add up
+        assert!(equal([["-30", "-10.03", "0"], ["-15", "-4.97", "0"]]));
+        assert!(!equal([
+            ["-30", "-10.03", "-10.03"],
+            ["-15", "-4.97", "-4.97"]
+        ]));
     }
 
     /// Whatever part of an advance is deducted first, the rest uses up its tax and its base, so

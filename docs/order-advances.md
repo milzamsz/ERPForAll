@@ -67,7 +67,7 @@ every deduction with the same taxes: reduce their quantity, not only their price
 the advance it credits.
 
 An order with a deduction posted before this rule keeps its advances as one balance at their
-average, until they are used up.
+average, also those that are added later.
 
 The accounting date of the advance document gives the rate, so it should be the day of the
 payment. **Accounting → More → Accounting → Advances Paid on Another Day** lists the foreign
