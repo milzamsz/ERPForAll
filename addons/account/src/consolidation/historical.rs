@@ -311,7 +311,8 @@ pub(super) async fn capitalised(
 /// Refuses a closing of the result of `company` in the fiscal year it was bought in, when the run
 /// from `from` to `to` holds it: it takes back the result from before `day` too, and does not say
 /// how much. That is an entry that brings accounts of the result to zero against equity, or, in
-/// any number of entries, no result left at the end although there was one before `day`.
+/// any number of entries that reach equity, no result left at the end although there was one before
+/// `day`.
 pub(super) async fn refuse_closing(
     tx: &mut Transaction,
     company: i64,
@@ -350,6 +351,11 @@ pub(super) async fn refuse_closing(
              (SELECT c.date FROM closing c ORDER BY c.date LIMIT 1) \
              UNION ALL \
              (SELECT $5::date WHERE EXISTS (SELECT 1 FROM result WHERE date >= $4) \
+                 AND EXISTS (SELECT 1 FROM account_move_line l \
+                     JOIN account_account a ON a.id = l.account_id \
+                     WHERE l.company_id = $1 AND l.parent_state = 'posted' AND l.balance <> 0 \
+                       AND a.account_type IN ('equity', 'equity_unaffected') \
+                       AND l.date BETWEEN $4 AND $5) \
                  AND EXISTS (SELECT 1 FROM result WHERE date BETWEEN $2 AND $3::date - 1 \
                              GROUP BY account_id HAVING SUM(balance) <> 0) \
                  AND NOT EXISTS (SELECT 1 FROM result GROUP BY account_id \

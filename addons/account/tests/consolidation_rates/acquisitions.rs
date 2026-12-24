@@ -779,6 +779,34 @@ async fn a_closing_entry_in_the_year_of_the_acquisition_is_refused() {
     h.cleanup().await.unwrap();
 }
 
+/// An accrual from before the acquisition that is reversed after it closes nothing.
+#[tokio::test]
+async fn a_reversed_accrual_is_no_closing() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let g = group_with(&mut tx, "full", "80", false, false).await;
+    let bought = d(2024, 7, 1);
+    entry(
+        &mut tx,
+        &g,
+        (g.parent, "1000", "3000"),
+        d(2023, 1, 2),
+        "2000",
+    )
+    .await;
+    entry(&mut tx, &g, (g.parent, "1500", "1000"), bought, "1000").await;
+    entry(&mut tx, &g, (g.sub, "1000", "3000"), d(2023, 1, 10), "500").await;
+    entry(&mut tx, &g, (g.sub, "5000", "1000"), d(2024, 6, 30), "100").await;
+    entry(&mut tx, &g, (g.sub, "1000", "5000"), bought, "100").await;
+    buy(&mut tx, &g, bought).await;
+    let (_, whole) = executed(&mut tx, &g, 2024).await;
+    // equity of 400 at the acquisition
+    assert_eq!(whole["goodwill"], dec("680"));
+    assert_eq!(whole["nci_profit"], dec("20"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// A changed date does not lock a run that was executed with another one, and an adjustment for a
 /// company that is not in the group yet is refused.
 #[tokio::test]
