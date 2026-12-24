@@ -184,7 +184,7 @@
               </group>
             </page>
             <page string="Taxes in Company Currency" name="tax_amounts" invisible="not own_tax_rate">
-              <field name="tax_amount_ids" readonly="1"/>
+              <field name="tax_amount_ids" readonly="1" context="{'list_view_ref': 'account.view_move_tax_amount_invoice_list'}"/>
             </page>
             <page string="Journal Items" name="journal_items">
               <field name="line_ids" readonly="1" invisible="state != 'draft'"/>
