@@ -20,6 +20,15 @@ async fn import(
     method: &str,
     lines: impl FnOnce(&World) -> Vec<(i64, &'static str, &'static str)>,
 ) -> Import {
+    import_with(tx, method, "30", lines).await
+}
+
+async fn import_with(
+    tx: &mut Transaction,
+    method: &str,
+    percentage: &str,
+    lines: impl FnOnce(&World) -> Vec<(i64, &'static str, &'static str)>,
+) -> Import {
     let world = world_with(tx, method).await;
     let su = tx.env().with_company(world.company).unwrap();
     let idr = xmlid(tx, "base", "IDR").await;
@@ -103,7 +112,7 @@ async fn import(
         RawVals::new()
             .set_cell("order_id", Cell::Id(order.ids()[0]))
             .set_cell("method", text("percentage"))
-            .set_cell("amount", Cell::Decimal(dec("30"))),
+            .set_cell("amount", Cell::Decimal(dec(percentage))),
     )
     .await;
     let paid = document(tx, &wizard, "action_create_bill", "account.move").await;
@@ -116,7 +125,10 @@ async fn import(
     .await
     .unwrap();
     paid.call::<(), ()>(tx, "action_post", ()).await.unwrap();
-    assert_eq!(balance(tx, world.company, prepaid).await, dec("480000"));
+    assert_eq!(
+        balance(tx, world.company, prepaid).await,
+        dec(percentage) * dec("16000")
+    );
 
     if !stocked {
         return Import {
@@ -739,109 +751,170 @@ fn a_bill_before_the_receipt_settles_after_it() {
     });
 }
 
+/// The bill of the order 5 days ago, its service on a cost center, posted with native dimensions.
+async fn with_center(tx: &mut Transaction, i: &Import) -> Records {
+    let company = i.world.company;
+    let su = tx.env().with_company(company).unwrap();
+    rec(&su, "res.company", company)
+        .write(
+            tx,
+            RawVals::new().set_cell("native_bill_dimensions", Cell::Bool(true)),
+        )
+        .await
+        .unwrap();
+    let plan = create(
+        tx,
+        &su,
+        "account.analytic.plan",
+        RawVals::new().set_cell("name", text("Departments")),
+    )
+    .await;
+    let center = create(
+        tx,
+        &su,
+        "account.analytic.account",
+        RawVals::new()
+            .set_cell("name", text("Workshop"))
+            .set_cell("code", text("ADVC"))
+            .set_cell("plan_id", Cell::Id(plan.ids()[0]))
+            .set_cell("company_id", Cell::Id(company)),
+    )
+    .await;
+    let bill = document(tx, &i.order, "action_create_vendor_bill", "account.move").await;
+    bill.write(
+        tx,
+        RawVals::new()
+            .set_cell("invoice_date", Cell::Date(ago(&i.world, 5)))
+            .set_cell("date", Cell::Date(ago(&i.world, 5))),
+    )
+    .await
+    .unwrap();
+    let item: i64 = scalar(
+        tx,
+        "SELECT id FROM account_move_line WHERE move_id=$1 AND product_id=$2",
+        &[&bill.ids()[0], &i.world.service],
+    )
+    .await;
+    rec(&su, "account.move.line", item)
+        .write(
+            tx,
+            RawVals::new().set_cell("analytic_account_id", Cell::Id(center.ids()[0])),
+        )
+        .await
+        .unwrap();
+    bill.call::<(), ()>(tx, "action_post", ()).await.unwrap();
+    bill
+}
+
+/// A new rate before the credit note of today.
+async fn rate_of_17000(tx: &mut Transaction, i: &Import) {
+    let company = i.world.company;
+    let su = tx.env().with_company(company).unwrap();
+    for (code, rate) in [("IDR", "17000"), ("USD", "1")] {
+        let currency = xmlid(tx, "base", code).await;
+        let spot = xmlid(tx, "base", "rate_type_spot").await;
+        create(
+            tx,
+            &su,
+            "res.currency.rate",
+            RawVals::new()
+                .set_cell("name", Cell::Date(ago(&i.world, 2)))
+                .set_cell("rate", Cell::Decimal(dec(rate)))
+                .set_cell("currency_id", Cell::Id(currency))
+                .set_cell("rate_type_id", Cell::Id(spot))
+                .set_cell("company_id", Cell::Id(company)),
+        )
+        .await;
+    }
+}
+
 /// With native dimensions a credit note keeps the original value of the cost. The advance returns
 /// at its own value too, and the payable takes what is left.
 #[test]
 fn an_unedited_credit_note_with_dimensions_restores_both_original_values() {
+    dimensions("30", ["1635000", "480000", "1155000"]);
+}
+
+/// The advance covers the whole bill: the credit note owes nothing, in no currency.
+#[test]
+fn a_credit_note_of_a_fully_covered_bill_leaves_no_payable() {
+    dimensions("100", ["1600000", "1600000", "0"]);
+}
+
+fn dimensions(percentage: &'static str, [cost, advance, owed]: [&'static str; 3]) {
+    run(async move {
+        let (db, orm) = installed().await;
+        let mut tx = begin(&orm).await;
+        set_finance_features(&mut tx, true).await;
+        let i = import_with(&mut tx, "fifo", percentage, |world| {
+            vec![(world.service, "1", "100")]
+        })
+        .await;
+        let (company, books) = (i.world.company, &i.world.books);
+        let bill = with_center(&mut tx, &i).await;
+        assert_eq!(balance(&mut tx, company, books.expense).await, dec(cost));
+        assert_eq!(balance(&mut tx, company, i.prepaid).await, Decimal::ZERO);
+        rate_of_17000(&mut tx, &i).await;
+        credited(&mut tx, &i, &bill).await;
+        assert_eq!(
+            balance(&mut tx, company, books.expense).await,
+            Decimal::ZERO
+        );
+        assert_eq!(balance(&mut tx, company, i.prepaid).await, dec(advance));
+        let payable: Decimal = scalar(
+            &mut tx,
+            "SELECT COALESCE(SUM(l.balance),0) FROM account_move_line l JOIN account_move m ON m.id=l.move_id
+             WHERE m.company_id=$1 AND m.move_type='in_refund' AND l.display_type='payment_term'",
+            &[&company],
+        )
+        .await;
+        assert_eq!(payable, dec(owed), "the original payable");
+        let exchange: i64 = scalar(
+            &mut tx,
+            "SELECT count(*) FROM account_move_line WHERE company_id=$1 AND display_type='advance_exchange'",
+            &[&company],
+        )
+        .await;
+        assert_eq!(exchange, 0);
+        entries_balance(&mut tx, company).await;
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// Half of the bill keeps its original value and half does not. Each takes its own share of the
+/// difference: the payable for the first, the line itself for the second.
+#[test]
+fn a_mixed_credit_note_shares_the_difference() {
     run(async {
         let (db, orm) = installed().await;
         let mut tx = begin(&orm).await;
         set_finance_features(&mut tx, true).await;
-        let i = import(&mut tx, "fifo", |world| vec![(world.service, "1", "100")]).await;
+        let i = import(&mut tx, "fifo", |world| {
+            vec![(world.goods, "10", "5"), (world.service, "1", "50")]
+        })
+        .await;
+        arrived(&mut tx, &i).await;
         let (company, books) = (i.world.company, &i.world.books);
-        let su = tx.env().with_company(company).unwrap();
-        rec(&su, "res.company", company)
-            .write(
-                &mut tx,
-                RawVals::new().set_cell("native_bill_dimensions", Cell::Bool(true)),
-            )
-            .await
-            .unwrap();
-        let plan = create(
-            &mut tx,
-            &su,
-            "account.analytic.plan",
-            RawVals::new().set_cell("name", text("Departments")),
-        )
-        .await;
-        let center = create(
-            &mut tx,
-            &su,
-            "account.analytic.account",
-            RawVals::new()
-                .set_cell("name", text("Workshop"))
-                .set_cell("code", text("ADVC"))
-                .set_cell("plan_id", Cell::Id(plan.ids()[0]))
-                .set_cell("company_id", Cell::Id(company)),
-        )
-        .await;
-        let bill = document(
-            &mut tx,
-            &i.order,
-            "action_create_vendor_bill",
-            "account.move",
-        )
-        .await;
-        bill.write(
-            &mut tx,
-            RawVals::new()
-                .set_cell("invoice_date", Cell::Date(ago(&i.world, 5)))
-                .set_cell("date", Cell::Date(ago(&i.world, 5))),
-        )
-        .await
-        .unwrap();
-        let item: i64 = scalar(
-            &mut tx,
-            "SELECT id FROM account_move_line WHERE move_id=$1 AND product_id IS NOT NULL",
-            &[&bill.ids()[0]],
-        )
-        .await;
-        rec(&su, "account.move.line", item)
-            .write(
-                &mut tx,
-                RawVals::new().set_cell("analytic_account_id", Cell::Id(center.ids()[0])),
-            )
-            .await
-            .unwrap();
-        bill.call::<(), ()>(&mut tx, "action_post", ())
-            .await
-            .unwrap();
+        let bill = with_center(&mut tx, &i).await;
         assert_eq!(
             balance(&mut tx, company, books.expense).await,
-            dec("1635000")
+            dec("817500")
         );
-        assert_eq!(balance(&mut tx, company, i.prepaid).await, Decimal::ZERO);
-        // the credit note is posted at 17,000
-        for (code, rate) in [("IDR", "17000"), ("USD", "1")] {
-            let currency = xmlid(&mut tx, "base", code).await;
-            let spot = xmlid(&mut tx, "base", "rate_type_spot").await;
-            create(
-                &mut tx,
-                &su,
-                "res.currency.rate",
-                RawVals::new()
-                    .set_cell("name", Cell::Date(ago(&i.world, 2)))
-                    .set_cell("rate", Cell::Decimal(dec(rate)))
-                    .set_cell("currency_id", Cell::Id(currency))
-                    .set_cell("rate_type_id", Cell::Id(spot))
-                    .set_cell("company_id", Cell::Id(company)),
-            )
-            .await;
-        }
+        let before = balance(&mut tx, company, books.grni).await;
+        rate_of_17000(&mut tx, &i).await;
         credited(&mut tx, &i, &bill).await;
         assert_eq!(
             balance(&mut tx, company, books.expense).await,
             Decimal::ZERO
         );
         assert_eq!(balance(&mut tx, company, i.prepaid).await, dec("480000"));
-        let payable: Decimal = scalar(
-            &mut tx,
-            "SELECT SUM(l.balance) FROM account_move_line l JOIN account_move m ON m.id=l.move_id
-             WHERE m.company_id=$1 AND m.move_type='in_refund' AND l.display_type='payment_term'",
-            &[&company],
-        )
-        .await;
-        assert_eq!(payable, dec("1155000"), "the original payable");
+        assert_eq!(
+            before - balance(&mut tx, company, books.grni).await,
+            dec("835000"),
+            "15 at 16,000 and 35 at 17,000"
+        );
         entries_balance(&mut tx, company).await;
         drop(tx);
         drop(orm);

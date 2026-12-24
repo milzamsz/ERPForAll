@@ -382,6 +382,53 @@ fn several_advances_are_released_at_their_average() {
     });
 }
 
+/// Two credit notes of one half each give the advance back in two halves, and nothing is left over.
+#[test]
+fn partial_credit_notes_restore_the_advance_in_proportion() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let order = order(tx, t, true, &["100"]).await;
+        let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        for left in ["-240000", "-480000"] {
+            let env = env_of(tx, t.f.company);
+            let wizard = env
+                .records("account.move.reversal")
+                .unwrap()
+                .create(
+                    tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("move_id", Cell::Id(last.ids()[0]))
+                            .set_cell("refund_method", text("refund"))
+                            .set_cell("date", Cell::Date(day((2024, 3, 5)))),
+                    ],
+                )
+                .await
+                .unwrap();
+            let action: Value = wizard.call(tx, "reverse_moves", ()).await.unwrap();
+            let note = opened(&env, action, "account.move");
+            let lines = note.related(tx, "invoice_line_ids").await.unwrap();
+            for line in lines.iter() {
+                let half = match line.cell(tx, "price_total").await.unwrap() {
+                    Cell::Decimal(total) if total.is_sign_negative() => "-0.5",
+                    _ => "0.5",
+                };
+                line.write(
+                    tx,
+                    RawVals::new().set_cell("quantity", Cell::Decimal(dec(half))),
+                )
+                .await
+                .unwrap();
+            }
+            post(tx, &note, (2024, 3, 5)).await.unwrap();
+            assert_eq!(balance(tx, account).await, dec(left));
+        }
+    });
+}
+
 /// Nothing is delivered for an advance that is paid back, so its difference is realised.
 #[test]
 fn a_refunded_advance_realises_its_difference() {

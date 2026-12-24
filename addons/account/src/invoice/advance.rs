@@ -859,7 +859,9 @@ impl Policy {
                         OR (o.state <> '{order_state}' AND NOT
                             (o.state='cancel' AND m.move_type='{refund}' AND i.price_total>0))
                         OR i.product_id IS NOT NULL OR i.display_type IS DISTINCT FROM 'product'
-                        OR i.price_unit<=0 OR i.quantity NOT IN (-1,1) OR COALESCE(i.discount,0)<>0
+                        OR i.price_unit<=0 OR COALESCE(i.discount,0)<>0
+                        OR (i.quantity NOT IN (-1,1) AND (i.analytic_reversal_line_id IS NULL
+                            OR i.quantity=0 OR ABS(i.quantity)>1))
                         OR m.amount_total<0
                         OR (i.price_total>0 AND m.move_type='{invoice}'
                             AND i.analytic_reversal_line_id IS NULL AND NOT EXISTS (
@@ -994,11 +996,15 @@ struct Carrier {
     weight: Decimal,
 }
 
+fn weigh(carriers: &[Carrier]) -> Result<Decimal> {
+    carriers.iter().try_fold(Decimal::ZERO, |sum, c| {
+        sum.checked_add(c.weight).ok_or_else(range)
+    })
+}
+
 /// Spread `delta` over `carriers` by weight. The last one takes the rounding remainder.
 fn spread(delta: Decimal, carriers: &[Carrier], inc: &Increment) -> Result<Vec<(i64, Decimal)>> {
-    let total = carriers.iter().try_fold(Decimal::ZERO, |sum, c| {
-        sum.checked_add(c.weight).ok_or_else(range)
-    })?;
+    let total = weigh(carriers)?;
     let mut parts = Vec::with_capacity(carriers.len());
     let (mut seen, mut given) = (Decimal::ZERO, Decimal::ZERO);
     for (index, carrier) in carriers.iter().enumerate() {
@@ -1014,43 +1020,65 @@ fn spread(delta: Decimal, carriers: &[Carrier], inc: &Increment) -> Result<Vec<(
     Ok(parts)
 }
 
-/// The items of `document` that take a rate difference: what it delivers, by untaxed amount. An
-/// unedited reversal keeps the original value of its items (`bill_ledger`), so there the payable
-/// or receivable takes it. Empty when the document has neither.
-async fn carriers(tx: &mut Transaction, document: i64) -> Result<Vec<Carrier>> {
+/// The items of `document` that take `delta`, a rate difference of its advance: what it delivers, by
+/// untaxed amount. An unedited reversal keeps the original value of its item (`bill_ledger`), so the
+/// payable or receivable takes the share of that item. `None` when the document has neither.
+async fn carried(
+    tx: &mut Transaction,
+    document: i64,
+    delta: Decimal,
+    inc: &Increment,
+) -> Result<Option<Vec<(i64, Decimal)>>> {
     let kept = crate::moves::bill_ledger::original_amounts(tx, &[document]).await?;
     let rows = tx
         .query(
             "SELECT id, display_type='product', amount_currency, balance FROM account_move_line
-             WHERE move_id=$1 AND order_advance IS NOT TRUE AND amount_currency<>0
-               AND display_type IN ('product','payment_term') ORDER BY id",
+             WHERE move_id=$1 AND order_advance IS NOT TRUE
+               AND (display_type='product' AND amount_currency<>0 OR display_type='payment_term')
+             ORDER BY id",
             &[&document],
         )
         .await?;
     let (mut goods, mut terms) = (Vec::new(), Vec::new());
+    let mut fixed = BTreeSet::new();
     for row in rows {
         let id: i64 = row.try_get(0).map_err(decode)?;
         let weight: Decimal = row.try_get(2).map_err(decode)?;
         let balance: Decimal = row.try_get(3).map_err(decode)?;
-        let carrier = Carrier { id, weight };
         if !row.try_get::<_, bool>(1).map_err(decode)? {
-            terms.push(carrier);
-        } else if !kept
+            terms.push(Carrier { id, weight });
+            continue;
+        }
+        if kept
             .get(&id)
             .is_some_and(|k| k.same_item && k.document == weight && k.balance == balance)
         {
-            goods.push(carrier);
+            fixed.insert(id);
+        }
+        goods.push(Carrier { id, weight });
+    }
+    let mut rest = delta;
+    let mut parts = Vec::new();
+    if !weigh(&goods)?.is_zero() {
+        for (id, part) in spread(delta, &goods, inc)? {
+            if !fixed.contains(&id) {
+                rest = rest.checked_sub(part).ok_or_else(range)?;
+                parts.push((id, part));
+            }
         }
     }
-    for carriers in [goods, terms] {
-        let total = carriers.iter().try_fold(Decimal::ZERO, |sum, c| {
-            sum.checked_add(c.weight).ok_or_else(range)
-        })?;
-        if !total.is_zero() {
-            return Ok(carriers);
-        }
+    if rest.is_zero() {
+        return Ok(Some(parts));
     }
-    Ok(Vec::new())
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    // An advance that covers the whole document leaves a settlement item without a foreign amount.
+    if weigh(&terms)?.is_zero() {
+        terms.truncate(1);
+    }
+    parts.extend(spread(rest, &terms, inc)?);
+    Ok(Some(parts))
 }
 
 /// What the reversal `line` must be booked at: the value the reversed deduction released, in
@@ -1149,9 +1177,7 @@ impl Policy {
             changed = true;
             if delivery {
                 let document: i64 = row.try_get(12).map_err(decode)?;
-                let carriers = carriers(tx, document).await?;
-                if !carriers.is_empty() {
-                    let mut parts = spread(-adjustment, &carriers, &inc)?;
+                if let Some(mut parts) = carried(tx, document, -adjustment, &inc).await? {
                     parts.push((source, adjustment));
                     revalue(tx, &parts).await?;
                     continue;
