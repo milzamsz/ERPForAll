@@ -245,15 +245,9 @@ async fn compute_dashboard_cards(
                 let comp = RecId::from_real(comp_id)
                     .ok_or_else(|| Error::invariant("Invalid company id."))?;
                 // Use a single snapshot for all three amounts, with the same date rule as convert.
-                let rates = RateBook::load(
-                    &env,
-                    tx,
-                    comp,
-                    today,
-                    RateDateRule::OnOrBefore,
-                    &[from, to],
-                )
-                .await?;
+                let rates =
+                    RateBook::load(&env, tx, comp, today, RateDateRule::OnOrBefore, &[from, to])
+                        .await?;
                 let rate = match rates.snapshot(from, to) {
                     Ok(snapshot) => Some(snapshot),
                     // snapshot reports UserError only for an absent rate. Propagate all other errors.
