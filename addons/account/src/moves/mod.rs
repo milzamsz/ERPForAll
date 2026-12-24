@@ -288,14 +288,23 @@ pub struct AccountMove {
         help = "The tax the vendor's tax invoice shows, in company currency. Posting stops when it differs from the calculated tax and nobody confirmed the difference."
     )]
     pub tax_invoice_amount: Decimal,
-    /// An accountant accepted that the vendor's tax invoice shows another amount.
+    /// Whether the vendor's tax invoice is here, so its tax is compared, a tax of zero too.
     #[field(
         boolean,
         default = false,
         copy = false,
-        string = "Difference Confirmed"
+        string = "Tax Invoice Received"
     )]
-    pub tax_difference_confirmed: bool,
+    pub tax_invoice_received: bool,
+    /// The difference an accountant accepted (`action_confirm_tax_difference`).
+    #[field(
+        monetary,
+        currency_field = "company_currency_id",
+        readonly = true,
+        copy = false,
+        string = "Confirmed Difference"
+    )]
+    pub tax_confirmed_difference: Decimal,
     /// The taxes with a rate of their own, in company currency.
     #[field(
         one2many,
@@ -767,7 +776,7 @@ impl AccountMove {
 /// base write): the totals, the amount due and the payment status. A caller value for one of them
 /// is refused on create and on write, drafts included: posting does not recompute them, so a
 /// draft written with a paid status or another total would keep it once posted.
-pub(crate) const SYNC_OWNED_FIELDS: [&str; 7] = [
+pub(crate) const SYNC_OWNED_FIELDS: [&str; 8] = [
     "amount_untaxed",
     "amount_tax",
     "amount_total",
@@ -775,6 +784,7 @@ pub(crate) const SYNC_OWNED_FIELDS: [&str; 7] = [
     "payment_state",
     "own_tax_rate",
     "tax_rate_note",
+    "tax_confirmed_difference",
 ];
 
 /// Refuses a caller value for one of [`SYNC_OWNED_FIELDS`], naming the field.

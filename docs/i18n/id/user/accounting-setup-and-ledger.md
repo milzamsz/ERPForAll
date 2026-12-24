@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "25afe92bd90af08610ff95266c3057b94f551a5ead337dbf4c7cb030040a4cb3"
+source_hash: "8066b6fb76e69bf8e4d15eab5569bf127bbe05bc66b082cb4cc040b0e29ae665"
 models: []
 rpc: []
 spec_ids: []
@@ -99,7 +99,7 @@ Pada faktur atau tagihan dalam valuta asing:
 * Tab **Taxes in Company Currency** menampilkan kurs, harga dalam rupiah, dasar pengenaan pajak, dan pajaknya.
 * Piutang atau utang serta pendapatan atau biaya tetap memakai kurs pembukuan. Selisihnya menjadi item **Tax exchange difference** pada akun laba atau rugi selisih kurs.
 * Tanpa kurs yang berlaku, draf menjelaskan kekurangannya pada **Tax Rate Missing** dan tidak dapat diposting. Kurs lain tidak dipakai sebagai pengganti.
-* Pada tagihan pemasok, isi pajak yang tertera di faktur pajak pemasok pada **Tax on Tax Invoice**. Posting berhenti jika nilainya berbeda. Perbaiki tanggal pajaknya, atau centang **Difference Confirmed**.
+* Pada tagihan pemasok, centang **Tax Invoice Received** setelah faktur pajaknya diterima, lalu isi pajaknya pada **Tax on Tax Invoice**. Posting berhenti jika nilainya berbeda. Perbaiki tanggal pajaknya, atau klik **Confirm Tax Difference**. Konfirmasi hanya berlaku untuk selisih itu.
 * Nota kredit mengembalikan pajak dengan kurs dokumen asalnya.
 * Tanggal pajak di periode yang sudah dikunci untuk pajak akan ditolak.
 

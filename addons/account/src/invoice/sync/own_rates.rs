@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The tax items of one invoice whose taxes have an exchange rate of their own.
 use super::{Allocation, Invoice, InvoiceTaxKey, Line, Repartition, distribute, total};
-use crate::invoice::tax_rate::{self, Document, Part, Rates};
+use crate::invoice::tax_rate::{self, Document, Given, Part, Rates};
 use crate::tax::compute::{AmountType, BaseLine, LineTaxes, TaxDef, TaxKind};
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
@@ -47,6 +47,7 @@ impl<'a> OwnRates<'a> {
         own: &'a BTreeMap<i64, Option<Decimal>>,
         increments: &'a BTreeMap<i64, Increment>,
         refund: bool,
+        given: &Given,
     ) -> Result<Option<Self>> {
         let taxed: Vec<i64> = lines
             .iter()
@@ -66,7 +67,7 @@ impl<'a> OwnRates<'a> {
         };
         Ok(Some(Self {
             document,
-            rates: Rates::load(tx, env, document, &taxed).await?,
+            rates: Rates::load(tx, env, document, &taxed, given).await?,
             own,
             company: increment(invoice.company_currency)?,
             foreign: increment(invoice.currency)?,
@@ -130,8 +131,9 @@ impl<'a> OwnRates<'a> {
         invoice: &Invoice,
         setup: &Setup<'_>,
         sign: Decimal,
+        given: &mut Given,
     ) -> Result<Booked> {
-        tax_rate::settle(&self.rates, &mut self.parts)?;
+        tax_rate::settle(&self.rates, &mut self.parts, given)?;
         let mut taxes: BTreeMap<InvoiceTaxKey, Decimal> = BTreeMap::new();
         let mut documents: BTreeMap<InvoiceTaxKey, BTreeMap<Option<Decimal>, Decimal>> =
             BTreeMap::new();
@@ -166,15 +168,6 @@ impl<'a> OwnRates<'a> {
                 *slot = total(*slot, document)?;
                 let slot = taxes.entry(key).or_default();
                 *slot = total(*slot, amount)?;
-            }
-        }
-        // a tax that rounds to nothing in the document currency has no item
-        for (key, amounts) in &documents {
-            let whole = amounts
-                .values()
-                .try_fold(Decimal::ZERO, |sum, v| total(sum, *v))?;
-            if whole.is_zero() {
-                taxes.remove(key);
             }
         }
         let mut booked = Booked {

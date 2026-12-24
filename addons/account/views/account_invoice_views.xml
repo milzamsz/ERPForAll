@@ -110,6 +110,7 @@
                   feature_group="account.group_budget_avc" invisible="state != 'draft' or move_type not in ('in_invoice', 'in_refund')"/>
           <button name="action_preview_bill_dimensions" type="object" string="Preview Journal"
                   invisible="not native_bill_dimensions or state != 'draft' or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
+          <button name="action_confirm_tax_difference" type="object" string="Confirm Tax Difference" invisible="state != 'draft' or not own_tax_rate or not tax_invoice_received"/>
           <button name="action_register_payment" type="object" string="Register Payment" class="btn-primary"
                   invisible="state != 'posted' or payment_state not in ('not_paid', 'partial')"/>
           <button name="action_open_reversal_wizard" type="object" string="Credit Note"
@@ -158,8 +159,9 @@
               <field name="own_tax_rate" invisible="1"/>
               <field name="tax_date" readonly="state != 'draft'" invisible="not own_tax_rate"/>
               <field name="tax_rate_note" readonly="1" invisible="not tax_rate_note"/>
-              <field name="tax_invoice_amount" readonly="state != 'draft'" invisible="not own_tax_rate or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
-              <field name="tax_difference_confirmed" readonly="state != 'draft'" invisible="not own_tax_rate or not tax_invoice_amount"/>
+              <field name="tax_invoice_received" readonly="state != 'draft'" invisible="not own_tax_rate or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
+              <field name="tax_invoice_amount" readonly="state != 'draft'" invisible="not own_tax_rate or not tax_invoice_received"/>
+              <field name="tax_confirmed_difference" readonly="1" invisible="not own_tax_rate or not tax_confirmed_difference"/>
               <field name="invoice_date_due" readonly="state != 'draft'"/>
               <field name="invoice_payment_term_id" readonly="state != 'draft'"/>
               <field name="issued_installments" groups="account.group_account_manager" invisible="not issued_installments" readonly="1"/>

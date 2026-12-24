@@ -729,6 +729,7 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
     let mut creates = Vec::new();
     let mut deletes = Vec::new();
     let mut totals = Vec::with_capacity(invoices.len());
+    let mut given = super::tax_rate::Given::new();
     for invoice in &invoices {
         let ledger_partner = issued
             .filter(|(id, _)| *id == invoice.id)
@@ -744,8 +745,17 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
         let mut rated = if mode == SyncMode::ValidateIssuedTax || invoice.issued_tax.is_some() {
             None
         } else {
-            own_rates::OwnRates::load(tx, env, invoice, &own, &own_taxes, &increments, refund)
-                .await?
+            own_rates::OwnRates::load(
+                tx,
+                env,
+                invoice,
+                &own,
+                &own_taxes,
+                &increments,
+                refund,
+                &given,
+            )
+            .await?
         };
         // a tax that lost its own rate is converted at the rate of the document again
         let reconvert_tax = reconvert || invoice.own_tax_rate;
@@ -904,7 +914,11 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
             analytic: &analytic_taxes,
         };
         let booked = match rated {
-            Some(rated) => rated.book(tx, env, invoice, &setup, sign).await?,
+            Some(rated) => {
+                rated
+                    .book(tx, env, invoice, &setup, sign, &mut given)
+                    .await?
+            }
             None => {
                 if invoice.own_tax_rate {
                     own_rates::forget(tx, env, invoice, refund).await?;
@@ -917,7 +931,8 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
         let mut kept = BTreeSet::new();
         for (key, (amount, label, dimension_source)) in &by_key {
             let (rep, account, _) = key;
-            if amount.is_zero() {
+            // a small tax can round to nothing in the document currency only
+            if amount.is_zero() && booked.taxes.get(key).is_none_or(Decimal::is_zero) {
                 continue;
             }
             tax_total = total(tax_total, *amount)?;

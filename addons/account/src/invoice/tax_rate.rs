@@ -7,10 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook};
-use erp_sdk::ErrorKind;
 use erp_sdk::money::{FxSnapshot, Increment, RateDateRule};
 use erp_sdk::prelude::*;
+use erp_sdk::{ErrorKind, Operation};
 
+use crate::moves::AccountMove;
 use crate::tax::compute::{self, AmountType, BaseLine, LineTaxes, TaxDef, TaxKind};
 
 /// The rate type of these taxes. No other type stands in for it.
@@ -260,11 +261,14 @@ struct Credited {
     rate: Decimal,
     document_rate: Decimal,
     tax_date: Date,
-    document_tax: Decimal,
     document_base: Decimal,
     converted_price: Decimal,
     tax_amount: Decimal,
 }
+
+/// What the documents of one batch give back of each tax of an original: they are posted together,
+/// so none of them sees the others as posted.
+pub(super) type Given = BTreeMap<(i64, i64), [Decimal; 3]>;
 
 /// The rate of a tax on one line.
 #[derive(Clone, Copy)]
@@ -294,6 +298,7 @@ impl Rates {
         env: &Env,
         document: Document,
         lines: &[i64],
+        given: &Given,
     ) -> Result<Self> {
         let mut origins = BTreeMap::new();
         let mut credited = BTreeMap::new();
@@ -301,7 +306,7 @@ impl Rates {
         for row in &tx
             .query(
                 "SELECT l.id::int8, o.move_id::int8, r.tax_id::int8, r.rate, r.document_rate, \
-                        r.tax_date, r.document_tax + COALESCE(c.document_tax, 0), \
+                        r.tax_date, r.document_tax, \
                         r.document_base + COALESCE(c.document_base, 0), \
                         r.converted_price + COALESCE(c.converted_price, 0), \
                         r.tax_amount + COALESCE(c.tax_amount, 0) \
@@ -310,8 +315,7 @@ impl Rates {
                  JOIN account_move om ON om.id = o.move_id AND om.state = 'posted' \
                      AND om.move_type <> 'entry' \
                  LEFT JOIN account_move_tax_amount r ON r.move_id = o.move_id \
-                 LEFT JOIN LATERAL (SELECT SUM(c.document_tax) AS document_tax, \
-                         SUM(c.document_base) AS document_base, \
+                 LEFT JOIN LATERAL (SELECT SUM(c.document_base) AS document_base, \
                          SUM(c.converted_price) AS converted_price, SUM(c.tax_amount) AS tax_amount \
                      FROM account_move_tax_amount c JOIN account_move cm ON cm.id = c.move_id \
                      WHERE c.origin_move_id = o.move_id AND c.tax_id = r.tax_id \
@@ -324,16 +328,19 @@ impl Rates {
             let origin: i64 = row.try_get(1).map_err(db)?;
             origins.insert(row.try_get(0).map_err(db)?, origin);
             if let Some(tax) = row.try_get::<_, Option<i64>>(2).map_err(db)? {
+                let batch = given.get(&(origin, tax)).copied().unwrap_or_default();
+                let left = |index: usize, batch: Decimal| -> Result<Decimal> {
+                    plus(row.try_get(index).map_err(db)?, batch)
+                };
                 credited.insert(
                     (origin, tax),
                     Credited {
                         rate: row.try_get(3).map_err(db)?,
                         document_rate: row.try_get(4).map_err(db)?,
                         tax_date: row.try_get(5).map_err(db)?,
-                        document_tax: row.try_get(6).map_err(db)?,
-                        document_base: row.try_get(7).map_err(db)?,
-                        converted_price: row.try_get(8).map_err(db)?,
-                        tax_amount: row.try_get(9).map_err(db)?,
+                        document_base: left(7, batch[0])?,
+                        converted_price: left(8, batch[1])?,
+                        tax_amount: left(9, batch[2])?,
                     },
                 );
             }
@@ -537,8 +544,9 @@ struct Stored {
 }
 
 /// Gives the last credit note of a tax what is left of it, so that nothing remains of the
-/// original amounts.
-pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>]) -> Result<()> {
+/// original amounts. The price decides which one is the last: a small tax can round to its whole
+/// in the document currency before the price is credited. Adds the document to `given`.
+pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>], given: &mut Given) -> Result<()> {
     let sign = if rates.document.refund {
         -Decimal::ONE
     } else {
@@ -554,22 +562,27 @@ pub(super) fn settle<K>(rates: &Rates, parts: &mut [Part<K>]) -> Result<()> {
         let Some(last) = own.last().copied() else {
             continue;
         };
-        let sum = |value: fn(&Part<K>) -> Decimal| {
+        let sum = |parts: &[Part<K>], value: fn(&Part<K>) -> Decimal| {
             own.iter()
                 .filter_map(|index| parts.get(*index))
                 .try_fold(Decimal::ZERO, |sum, part| plus(sum, value(part)))
         };
-        let (base, taxed) = (sum(|p| p.document_base)?, sum(|p| p.document_tax)?);
-        let (price, amount) = (sum(|p| p.price)?, sum(|p| p.amount)?);
-        let whole = left.document_tax == -sign * taxed;
-        let part = parts
-            .get_mut(last)
-            .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
-        if whole && !taxed.is_zero() {
+        let base = sum(parts, |p| p.document_base)?;
+        if !base.is_zero() && left.document_base == -sign * base {
+            let (price, amount) = (sum(parts, |p| p.price)?, sum(parts, |p| p.amount)?);
+            let part = parts
+                .get_mut(last)
+                .ok_or_else(|| Error::invariant("a tax of a credit note is out of range"))?;
+            part.price = plus(part.price, -sign * left.converted_price - price)?;
             part.amount = plus(part.amount, -sign * left.tax_amount - amount)?;
         }
-        if whole && left.document_base == -sign * base {
-            part.price = plus(part.price, -sign * left.converted_price - price)?;
+        let batch = given.entry((*origin, *tax)).or_default();
+        for (slot, value) in
+            batch
+                .iter_mut()
+                .zip([base, sum(parts, |p| p.price)?, sum(parts, |p| p.amount)?])
+        {
+            *slot = plus(*slot, sign * value)?;
         }
     }
     Ok(())
@@ -695,15 +708,23 @@ pub(super) async fn store(
 ) -> Result<()> {
     let mut stored = BTreeMap::new();
     let mut ids = Vec::new();
+    let mut same = true;
     for row in &tx
         .query(
             "SELECT id::int8, tax_id::int8, origin_move_id::int8, tax_date, rate, document_rate, \
-                    document_base, document_tax, converted_price, tax_base, tax_amount \
+                    document_base, document_tax, converted_price, tax_base, tax_amount, \
+                    company_id = $2 AND currency_id = $3 AND company_currency_id = $4 \
              FROM account_move_tax_amount WHERE move_id = $1",
-            &[&document.id],
+            &[
+                &document.id,
+                &document.company,
+                &document.currency,
+                &document.company_currency,
+            ],
         )
         .await?
     {
+        same &= row.try_get::<_, bool>(11).map_err(db)?;
         ids.push(row.try_get::<_, i64>(0).map_err(db)?);
         stored.insert(
             (row.try_get(1).map_err(db)?, row.try_get(2).map_err(db)?),
@@ -719,7 +740,7 @@ pub(super) async fn store(
             },
         );
     }
-    if stored == wanted.0 {
+    if same && stored == wanted.0 {
         return Ok(());
     }
     let model = crate::moves::post::strip_default_context(env)
@@ -769,10 +790,7 @@ pub(crate) async fn before_post(tx: &mut Transaction, env: &Env, moves: &[i64]) 
     let rows = tx
         .query(
             "SELECT m.id::int8, m.company_id::int8, m.tax_rate_note, \
-                    COALESCE(m.tax_date, m.invoice_date, m.date), \
-                    COALESCE(m.tax_invoice_amount, 0), COALESCE(m.tax_difference_confirmed, false), \
-                    COALESCE((SELECT SUM(a.tax_amount) FROM account_move_tax_amount a \
-                              WHERE a.move_id = m.id), 0), m.tax_date IS NULL \
+                    COALESCE(m.tax_date, m.invoice_date, m.date), m.tax_date IS NULL \
              FROM account_move m WHERE m.id = ANY($1::int8[]) AND m.own_tax_rate \
              ORDER BY m.id",
             &[&moves],
@@ -792,24 +810,21 @@ pub(crate) async fn before_post(tx: &mut Transaction, env: &Env, moves: &[i64]) 
             row.try_get::<_, i64>(1).map_err(db)?,
             row.try_get::<_, Date>(3).map_err(db)?,
         ));
-        let (entered, booked): (Decimal, Decimal) =
-            (row.try_get(4).map_err(db)?, row.try_get(6).map_err(db)?);
-        if !entered.is_zero()
-            && entered.abs() != booked.abs()
-            && !row.try_get::<_, bool>(5).map_err(db)?
-        {
+    }
+    for unconfirmed in vendor_differences(tx, moves).await? {
+        if unconfirmed.difference != unconfirmed.confirmed {
             return Err(Error::user(format!(
                 "The vendor's tax invoice shows a tax of {}, and the tax date gives {}. Correct \
                  the tax date, or confirm the difference.",
-                entered.abs().normalize(),
-                booked.abs().normalize()
+                unconfirmed.shown.normalize(),
+                unconfirmed.calculated.normalize()
             )));
         }
     }
     crate::moves::post::refuse_locked_tax_dates(tx, env, &dates).await?;
     let records = env.records("account.move")?;
     for row in &rows {
-        if row.try_get(7).map_err(db)? {
+        if row.try_get(4).map_err(db)? {
             records
                 .browse([row.try_get::<_, i64>(0).map_err(db)?])?
                 .write_base(
@@ -820,4 +835,70 @@ pub(crate) async fn before_post(tx: &mut Transaction, env: &Env, moves: &[i64]) 
         }
     }
     Ok(())
+}
+
+/// A vendor's tax invoice next to the calculated tax of its bill.
+struct VendorDifference {
+    id: i64,
+    shown: Decimal,
+    calculated: Decimal,
+    difference: Decimal,
+    confirmed: Decimal,
+}
+
+async fn vendor_differences(tx: &mut Transaction, moves: &[i64]) -> Result<Vec<VendorDifference>> {
+    tx.query(
+        "SELECT m.id::int8, abs(COALESCE(m.tax_invoice_amount, 0)), a.tax, \
+                COALESCE(m.tax_confirmed_difference, 0) \
+         FROM account_move m \
+         CROSS JOIN LATERAL (SELECT abs(COALESCE(SUM(t.tax_amount), 0)) AS tax \
+             FROM account_move_tax_amount t WHERE t.move_id = m.id) a \
+         WHERE m.id = ANY($1::int8[]) AND m.own_tax_rate AND m.tax_invoice_received \
+         ORDER BY m.id",
+        &[&moves],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        let (shown, calculated): (Decimal, Decimal) =
+            (row.try_get(1).map_err(db)?, row.try_get(2).map_err(db)?);
+        Ok(VendorDifference {
+            id: row.try_get(0).map_err(db)?,
+            shown,
+            calculated,
+            difference: plus(shown, -calculated)?,
+            confirmed: row.try_get(3).map_err(db)?,
+        })
+    })
+    .collect()
+}
+
+#[methods(AccountMove, addon = "account")]
+impl AccountMove {
+    /// Accepts that the vendor's tax invoice shows another tax than the calculated one. It holds
+    /// for this difference only: another amount, rate or price needs another confirmation.
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn action_confirm_tax_difference(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let bill = this.ensure_one()?;
+        bill.as_records().check_access(tx, Operation::Write).await?;
+        if bill.get(tx, AccountMove::STATE).await?.as_deref() != Some("draft") {
+            return Err(Error::user("Confirm the difference before posting."));
+        }
+        tx.flush().await?;
+        for found in vendor_differences(tx, &bill.as_records().ids()).await? {
+            bill.as_records()
+                .browse([found.id])?
+                .write_base(
+                    tx,
+                    RawVals::new()
+                        .set_cell("tax_confirmed_difference", Cell::Decimal(found.difference)),
+                )
+                .await?;
+        }
+        Ok(())
+    }
 }

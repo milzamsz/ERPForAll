@@ -1139,6 +1139,145 @@ async fn partial_credit_notes_give_back_the_exact_tax() {
     h.cleanup().await.unwrap();
 }
 
+/// The posted balance of `account`.
+async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
+    tx.query(
+        "SELECT COALESCE(SUM(balance), 0) FROM account_move_line \
+         WHERE account_id = $1 AND parent_state = 'posted'",
+        &[&account],
+    )
+    .await
+    .unwrap()[0]
+        .get::<_, Decimal>(0)
+        .normalize()
+}
+
+/// Small amounts: a tax that rounds to nothing in dollars is still owed in rupiah, and one that
+/// rounds up in dollars is not given back twice.
+#[tokio::test]
+async fn small_amounts_keep_their_tax_in_company_currency() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    let tiny = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Tiny", "0.04", &[b.sale_vat])],
+    )
+    .await;
+    post(&mut tx, &tiny).await.unwrap();
+    assert_eq!(
+        items(&mut tx, &tiny).await,
+        listed([
+            ("payment_term", "0.04", "660"),
+            ("product", "-0.04", "-660"),
+            ("tax", "0", "-71.72"),
+            ("tax_exchange", "0", "71.72"),
+        ])
+    );
+
+    // two halves in one batch: neither sees the other as posted
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(7, 3),
+        vec![line("Service", "1000.05", &[b.sale_vat])],
+    )
+    .await;
+    post(&mut tx, &sale).await.unwrap();
+    let before = balance(&mut tx, b.vat_out).await;
+    assert_eq!(before, dec("-1793161.37"));
+    let mut halves = Vec::new();
+    for _ in 0..2 {
+        let half = credit(&mut tx, &b, &sale, on(8, 20)).await;
+        let id: i64 = tx
+            .query(
+                "SELECT id::int8 FROM account_move_line \
+                 WHERE move_id = $1 AND display_type = 'product'",
+                &[&half.ids()[0]],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        half.write(
+            &mut tx,
+            RawVals::new().set_commands(
+                "invoice_line_ids",
+                vec![Command::update(
+                    RecId::from_real(id).unwrap(),
+                    RawVals::new()
+                        .set_cell("quantity", Cell::Decimal(Decimal::ONE))
+                        .set_cell(
+                            "price_unit",
+                            Cell::Decimal(dec(if halves.is_empty() {
+                                "500.02"
+                            } else {
+                                "500.03"
+                            })),
+                        ),
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+        halves.push(half.ids()[0]);
+    }
+    let both = env(&tx, &b)
+        .records("account.move")
+        .unwrap()
+        .browse(halves)
+        .unwrap();
+    // the quantity of the line is credited once in total, so the check on units is met by halves
+    tx.execute(
+        "UPDATE account_move_line SET quantity = 0.5, price_unit = price_unit * 2 \
+         WHERE move_id = ANY($1::int8[]) AND display_type = 'product'",
+        &[&both.ids()],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.move.line", None)
+        .await
+        .unwrap();
+    post(&mut tx, &both).await.unwrap();
+    assert_eq!(balance(&mut tx, b.vat_out).await, dec("-71.72"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// A draft that moves to the company currency at the same figures is no foreign document any more.
+#[tokio::test]
+async fn the_stored_tax_follows_the_currency_of_the_draft() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    for kind in ["spot", "tax"] {
+        rate(&mut tx, &b, kind, on(9, 1), "1").await;
+    }
+    let sale = draft(
+        &mut tx,
+        &b,
+        "out_invoice",
+        on(9, 2),
+        vec![line("Service", "100", &[b.sale_vat])],
+    )
+    .await;
+    write(&mut tx, &sale, "currency_id", Cell::Id(b.home)).await;
+    let currency: i64 = tx
+        .query(
+            "SELECT currency_id::int8 FROM account_move_tax_amount WHERE move_id = $1",
+            &[&sale.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(currency, b.home);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// The return of a locked period is filed. A lock date that only moves the accounting date leaves
 /// the tax date alone.
 #[tokio::test]
@@ -1190,29 +1329,29 @@ async fn a_different_tax_on_the_vendors_tax_invoice_needs_a_confirmation() {
     let b = books(&mut tx).await;
     let lines = || vec![line("Service", "1000", &[b.purchase_vat])];
     let bill = draft(&mut tx, &b, "in_invoice", on(7, 7), lines()).await;
-    write(
-        &mut tx,
-        &bill,
-        "tax_invoice_amount",
-        Cell::Decimal(dec("1804000")),
-    )
-    .await;
+    write(&mut tx, &bill, "tax_invoice_received", Cell::Bool(true)).await;
+    // a tax invoice without tax is a difference too
+    let refused = post(&mut tx, &bill).await.unwrap_err().to_string();
+    assert!(refused.contains("a tax of 0,"), "{refused}");
+    let show = |amount: &str| Cell::Decimal(dec(amount));
+    write(&mut tx, &bill, "tax_invoice_amount", show("2804000")).await;
+    bill.call::<(), ()>(&mut tx, "action_confirm_tax_difference", ())
+        .await
+        .unwrap();
+    write(&mut tx, &bill, "tax_invoice_amount", show("1804000")).await;
     let refused = post(&mut tx, &bill).await.unwrap_err().to_string();
     assert!(
         refused.contains("1804000") && refused.contains("1793000"),
         "{refused}"
     );
-    write(&mut tx, &bill, "tax_difference_confirmed", Cell::Bool(true)).await;
+    bill.call::<(), ()>(&mut tx, "action_confirm_tax_difference", ())
+        .await
+        .unwrap();
     post(&mut tx, &bill).await.unwrap();
 
     let same = draft(&mut tx, &b, "in_invoice", on(7, 7), lines()).await;
-    write(
-        &mut tx,
-        &same,
-        "tax_invoice_amount",
-        Cell::Decimal(dec("1793000")),
-    )
-    .await;
+    write(&mut tx, &same, "tax_invoice_received", Cell::Bool(true)).await;
+    write(&mut tx, &same, "tax_invoice_amount", show("1793000")).await;
     post(&mut tx, &same).await.unwrap();
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
