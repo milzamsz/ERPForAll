@@ -514,9 +514,9 @@ pub(crate) struct Ask {
 }
 
 /// The judgement about a claim decided at which rate its advances were booked, so it has to fit the
-/// ones that stand: a payment after the due date of a claim without condition, and a claim that was
-/// posted.
-async fn check_judgement(tx: &mut Transaction, requests: &[i64]) -> Result<()> {
+/// ones that stand: a payment after the due date needs a claim with a condition, and a claim that was
+/// posted needs one without. With `any`, every such advance counts, also one that fits.
+async fn check_judgement(tx: &mut Transaction, requests: &[i64], any: bool) -> Result<()> {
     tx.flush().await?;
     let booked = tx
         .query(
@@ -524,12 +524,12 @@ async fn check_judgement(tx: &mut Transaction, requests: &[i64]) -> Result<()> {
              WHERE r.id=ANY($1::bigint[]) AND m.state='posted' AND m.request_undo_date IS NULL
                AND m.request_undone IS NOT TRUE AND r.customer
                AND CASE WHEN m.request_payment_date IS NULL
-                        THEN r.claim IS DISTINCT FROM 'unconditional'
+                        THEN $2 OR r.claim IS DISTINCT FROM 'unconditional'
                              OR r.due_date IS DISTINCT FROM m.invoice_date
-                        ELSE r.claim IS DISTINCT FROM 'conditional'
+                        ELSE ($2 OR r.claim IS DISTINCT FROM 'conditional')
                              AND m.request_payment_date>r.due_date END
              LIMIT 1",
-            &[&requests],
+            &[&requests, &any],
         )
         .await?;
     if booked.is_empty() {
@@ -795,12 +795,21 @@ impl PaymentRequest {
         {
             return Err(due_date_missing());
         }
-        if !vals.contains("due_date") && !vals.contains("claim") {
+        let mut changed = false;
+        for field in ["due_date", "claim"] {
+            if let Some(new) = vals.get(field) {
+                let held = this.as_records().cells(tx, field).await?;
+                changed |= held.iter().any(|held| held != new);
+            }
+        }
+        if !changed {
             return sup.call(tx, this.as_records(), (vals,)).await;
         }
+        // before: what an advance was booked under stays; after: the new values fit the others
+        check_judgement(tx, &this.ids(), true).await?;
         tx.savepoint(async |tx| {
             sup.call(tx, this.as_records(), (vals,)).await?;
-            check_judgement(tx, &this.ids()).await
+            check_judgement(tx, &this.ids(), false).await
         })
         .await
     }

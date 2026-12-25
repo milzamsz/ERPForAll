@@ -547,23 +547,42 @@ fn an_unconditional_claim_is_an_advance_on_its_due_date() {
                 "Undo it first",
             );
         }
-        // nor can the judgement go, or the due date move before the payment without one
+        // nor can the judgement go, or the due date move past the payment to do without it
+        for vals in [
+            RawVals::new().set_cell("claim", Cell::Null),
+            RawVals::new().set_cell("due_date", Cell::Date(day((2024, 3, 11)))),
+        ] {
+            refused(
+                tx.savepoint(async |tx| request_2.write(tx, vals).await)
+                    .await,
+                "Undo it first",
+            );
+        }
+        // a payment in time has no judgement, and the due date cannot move before it
+        let (in_time, _) = {
+            let order = order(tx, t, true, &["100"]).await;
+            paid(tx, t, &order, bank, "30", PAID).await
+        };
         refused(
             tx.savepoint(async |tx| {
-                request_2
-                    .write(tx, RawVals::new().set_cell("claim", Cell::Null))
+                in_time
+                    .write(
+                        tx,
+                        RawVals::new().set_cell("due_date", Cell::Date(day((2024, 2, 1)))),
+                    )
                     .await
             })
             .await,
             "Undo it first",
         );
+        assert_eq!(balance(tx, account).await, dec("-984000"));
         undo(tx, t, &late, LATE).await.unwrap();
         assert_eq!(
             late.cell(tx, "request_undone").await.unwrap(),
             Cell::Bool(true)
         );
         request_2.write(tx, judge("unconditional")).await.unwrap();
-        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, account).await, dec("-495000"));
 
         let order_3 = taxed_order(tx, t, true, &["100"], &[tax]).await;
         let request_3 = request(tx, t, &order_3, "33").await.unwrap();
