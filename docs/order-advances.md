@@ -81,6 +81,54 @@ with an account of their own.
 
 The period-end revaluation leaves advances out on every account type.
 
+## Advances that take effect when they are paid
+
+By default an advance is booked when its invoice or bill is posted, paid or not. Where the tax on an
+advance is due at its payment, and where the customer can still cancel, that is too early: the rate
+and the month are those of the document, not of the payment.
+
+In company accounting settings choose **Advances Take Effect: On payment**. It holds for new advances
+in every currency. Each advance keeps the way it was made, also when the setting changes. The setting
+lists the taxes that use the rate of the document: set a tax that follows the rate of the tax
+authority to **Tax rate** first. It is refused while an approval rule covers the entries of payments,
+because the payment of an advance is booked in one step with its document.
+
+1. **Payment request.** The wizards of the order now make a payment request with its own number. It
+   books nothing and prints as a payment request, not as an invoice. It counts for the order limit.
+   For a customer, enter the day until which you ask for the payment.
+2. **Prepare Payment** on the request makes the draft invoice or bill. Its date is the day of the
+   payment, which gives the exchange rate and, by default, the tax date. Approvals and the comparison
+   with the vendor's tax invoice work on this draft.
+3. **Confirm** on the draft posts it, books the payment and matches both, or nothing at all. Cancelling
+   the draft gives the amount back to the request.
+
+Example: 30 dollars asked for on 30 January at 16,000 and paid on 5 February at 16,500 are an advance
+of 495,000 in February. Nothing is booked in January and there is no exchange result.
+
+The requests, drafts and open advances of an order can never exceed the goods that are still to bill
+with the same taxes. A document that would leave too little cannot be posted: cancel the rest of the request
+or deduct more of the paid advance.
+
+**Undo Payment** on the advance corrects a payment on the wrong order, or one that the bank returned.
+It posts a credit note at the original values and opens the request again. The money stays open on the
+account of the partner, and the entries of the bank do not change. It needs the whole advance, and
+its tax month must be open. After a deduction, book returned money as a new open amount of the
+partner. The match of such an advance cannot be removed in another way.
+
+**A claim without condition.** Nobody owes a payment request, so a later payment day needs an answer
+when a customer's due date has passed: could the customer still cancel on that day? If not, mark the
+claim as **Due without condition**, give the reason and choose **Post the Claim**. The advance then
+exists from the due date and the payment settles it. A contract that cannot be cancelled is not enough
+by itself; an accountant decides. It is not available with taxes or for a vendor.
+
+**Accounting → More → Accounting** has two lists: **Open Payment Requests**, and **Advances without Tax
+Invoice** for paid vendor advances. Choose **Tax Invoice Arrived** on the bill to take it off the list.
+
+When the books of the payment day are closed, the entries move to the first open month and keep the
+amounts of that day. A hard lock refuses the payment, and a tax lock refuses an advance with taxes.
+
+Do not go back to an older version of Accounting once a company has used payment requests.
+
 ## Cancellation and correction
 
 Where normal cancellation controls permit it, choose **Cancel and refund** to draft a credit

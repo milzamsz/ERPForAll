@@ -2,6 +2,7 @@
 //! Down-payment and invoicing wizard (`sale.advance.payment.inv`) for confirmed sales orders.
 
 use erp_addon_account::invoice::advance;
+use erp_addon_account::invoice::payment_request::{self, PaymentRequest};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
 use erp_sdk::{Command, Operation, ValueMap};
@@ -27,7 +28,8 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
     billed: "SELECT ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
                           WHERE r.account_move_line_id=i.id ORDER BY 1),
                     (CASE WHEN m.move_type='out_refund' THEN -i.price_total
-                          ELSE i.price_total END)::text
+                          ELSE i.price_total END)::text,
+                    CASE WHEN m.state='draft' THEN m.id END
              FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
              JOIN account_move_line i ON i.id=k.invoice_item_id
              JOIN account_move m ON m.id=i.move_id
@@ -124,6 +126,12 @@ impl SaleOrder {
                 Some(order) => POLICY.balance(tx, this.env(), order.get(), false).await?,
                 None => advance::Balance::default(),
             };
+            let requests = match id.as_real().or(id.origin()) {
+                Some(order) => payment_request::count(tx, true, order.get()).await?,
+                None => 0,
+            };
+            out.set(index, SaleOrder::PAYMENT_REQUEST_COUNT, requests)?;
+            out.set(index, SaleOrder::ADVANCE_REQUESTED, balance.requested)?;
             out.set(index, SaleOrder::ADVANCE_INVOICED, balance.invoiced)?;
             out.set(index, SaleOrder::ADVANCE_PAID, balance.paid)?;
             out.set(index, SaleOrder::ADVANCE_DEDUCTED, balance.deducted)?;
@@ -240,6 +248,18 @@ pub struct SaleAdvancePaymentInv {
         string = "Allow total advances above the order total"
     )]
     pub confirm_excess: bool,
+    /// When the advances of the company take effect.
+    #[field(
+        selection,
+        selection = [("document", "On the document"), ("payment", "On payment")],
+        related = "company_id.advance_recognition",
+        readonly = true,
+        string = "Advances Take Effect"
+    )]
+    pub advance_recognition: Option<Arc<str>>,
+    /// Until when the payment is asked for, on a payment request.
+    #[field(date, string = "Due Date")]
+    pub due_date: Option<Date>,
     /// Optional, including an explicit zero to leave the whole advance open.
     #[field(boolean, default = false, string = "Change proportional deduction")]
     pub override_deduction: bool,
@@ -251,6 +271,146 @@ pub struct SaleAdvancePaymentInv {
         string = "Deduct (including tax)"
     )]
     pub deduction: Decimal,
+}
+
+/// What the wizard made: an invoice, or a request whose payment will make it.
+enum Made {
+    Invoice(i64),
+    Request(i64),
+}
+
+/// The draft invoice of an advance of `gross`, with a line without quantity on the order for each of
+/// its items. The caller has locked the order. An advance that is `paid` on a known day takes that day.
+async fn create_advance(
+    tx: &mut Transaction,
+    env: &Env,
+    order: &Records,
+    portions: Vec<advance::Portion>,
+    gross: Decimal,
+    desc: &str,
+    paid: Option<Date>,
+) -> Result<i64> {
+    let order_id = order.ensure_one()?.int()?;
+    let uom_id = default_unit_uom_id(tx).await?;
+    let locked = match order.cell(tx, "locked").await? {
+        Cell::Bool(locked) => locked,
+        other => {
+            return Err(Error::invariant(format!(
+                "sale.order.locked returned {other:?}"
+            )));
+        }
+    };
+    // a confirmed order can be locked; its tracking lines are added all the same
+    if locked {
+        order
+            .write_base(tx, RawVals::new().set_cell("locked", Cell::Bool(false)))
+            .await?;
+    }
+    let mut items = Vec::new();
+    for portion in portions {
+        let vals = portion.priced(
+            RawVals::new()
+                .set_cell("order_id", Cell::Id(order_id))
+                .set_cell("name", Cell::Str(desc.into()))
+                .set_cell("product_uom_qty", Cell::Decimal(Decimal::ZERO))
+                .set_cell("product_uom_id", Cell::Id(uom_id)),
+        );
+        let line = env
+            .records("sale.order.line")?
+            .create(tx, vec![vals])
+            .await?;
+        line.write_base(
+            tx,
+            RawVals::new().set_cell("is_downpayment", Cell::Bool(true)),
+        )
+        .await?;
+        let item = portion
+            .item(desc, false)
+            .set_cell("sale_line_id", Cell::Id(line.ensure_one()?.int()?))
+            .set_cell("product_uom_id", Cell::Id(uom_id));
+        items.push(Command::create(item));
+    }
+    if locked {
+        order
+            .write_base(tx, RawVals::new().set_cell("locked", Cell::Bool(true)))
+            .await?;
+    }
+    let name = order.cell(tx, "name").await?;
+    let mut vals = RawVals::new()
+        .set_cell("move_type", Cell::Str("out_invoice".into()))
+        .set_cell("company_id", order.cell(tx, "company_id").await?)
+        .set_cell("ref", name.clone())
+        .set_cell("invoice_origin", name)
+        .set_cell("partner_id", order.cell(tx, "partner_invoice_id").await?)
+        .set_cell("currency_id", order.cell(tx, "currency_id").await?)
+        .set_commands("invoice_line_ids", items);
+    if let Some(paid) = paid {
+        vals.insert("invoice_date".into(), Cell::Date(paid));
+        vals.insert("date".into(), Cell::Date(paid));
+        vals.insert("invoice_payment_term_id".into(), Cell::Null);
+    } else if let term @ Cell::Id(_) = order.cell(tx, "payment_term_id").await? {
+        vals.insert("invoice_payment_term_id".into(), term);
+    }
+    // without an order salesperson the invoice takes Accounting's default
+    if let salesperson @ Cell::Id(_) = order.cell(tx, "user_id").await? {
+        vals.insert("invoice_user_id".into(), salesperson);
+    }
+    let invoice = env.records("account.move")?.create(tx, vec![vals]).await?;
+    invoice.check_access(tx, Operation::Read).await?;
+    advance::check_total(tx, &invoice, gross).await?;
+    let id = invoice.ensure_one()?.int()?;
+    POLICY.reserve(tx, order, id, gross).await?;
+    Ok(id)
+}
+
+#[extend(PaymentRequest, addon = "sale")]
+struct SalesPaymentRequest {}
+
+#[methods(PaymentRequest, addon = "sale")]
+impl SalesPaymentRequest {
+    /// The invoice of a customer's payment, with its lines on the sales order.
+    #[method(override)]
+    async fn _make_document(
+        this: &RecordSet<PaymentRequest>,
+        tx: &mut Transaction,
+        date: Date,
+        gross: Decimal,
+        sup: Super,
+    ) -> Result<i64> {
+        let request = this.as_records().ensure_one()?;
+        if request.cell(tx, "customer").await? != Cell::Bool(true) {
+            return sup.call(tx, this.as_records(), (date, gross)).await;
+        }
+        let (order, company) = payment_request::order(tx, request, "sale.order").await?;
+        let order_id = order.int()?;
+        order.lock_for_update(tx, true).await?;
+        if order.cell(tx, "state").await? != Cell::Str("sale".into()) {
+            return Err(Error::user(
+                "The sales order of this payment request is not confirmed.",
+            ));
+        }
+        if order.cell(tx, "invoicing_closed").await? == Cell::Bool(true) {
+            return Err(Error::user("Reopen invoicing on the sales order first."));
+        }
+        tx.execute(
+            "UPDATE sale_order SET write_date=write_date WHERE id=$1",
+            &[&order_id],
+        )
+        .await?;
+        let env = order.env().clone();
+        let account = POLICY.account(tx, &env, company).await?;
+        let inc = advance::rounding(tx, &order).await?;
+        let portions = POLICY
+            .requested(tx, &env, request.int()?, account, &inc, gross)
+            .await?;
+        let desc = match request.cell(tx, "description").await? {
+            Cell::Str(desc) => desc.to_string(),
+            _ => "Down payment".to_owned(),
+        };
+        // the order may have changed since; the request still counts for this document
+        POLICY.check_room(tx, &order).await?;
+        create_advance(tx, &env, &order, portions, gross, &desc, Some(date)).await
+    }
 }
 
 #[methods(SaleAdvancePaymentInv, addon = "sale")]
@@ -289,6 +449,7 @@ impl SaleAdvancePaymentInv {
         let confirmed = wizard
             .get(tx, SaleAdvancePaymentInv::CONFIRM_EXCESS)
             .await?;
+        let due = wizard.get(tx, SaleAdvancePaymentInv::DUE_DATE).await?;
         let clean_env = strip_default_context(wizard.env());
         let order_raw = clean_env.records("sale.order")?.browse([order_id])?;
         order_raw.check_access(tx, Operation::Write).await?;
@@ -315,7 +476,7 @@ impl SaleAdvancePaymentInv {
                 .await;
         }
 
-        let inv_id = tx
+        let made = tx
             .savepoint(async |tx| {
                 tx.flush().await?;
                 order_raw.lock_for_update(tx, true).await?;
@@ -328,8 +489,7 @@ impl SaleAdvancePaymentInv {
                 if order_raw.cell(tx, "invoicing_closed").await? == Cell::Bool(true) {
                     return Err(Error::user("Reopen invoicing on the sales order first."));
                 }
-                let company = order_raw.cell(tx, "company_id").await?;
-                let Cell::Id(company_id) = company else {
+                let Cell::Id(company_id) = order_raw.cell(tx, "company_id").await? else {
                     return Err(Error::invariant("The sales order requires a company."));
                 };
                 if !clean_env.su()
@@ -367,19 +527,6 @@ impl SaleAdvancePaymentInv {
                         )));
                     }
                 };
-                let currency_cell = order_raw.cell(tx, "currency_id").await?;
-                let Cell::Id(_) = currency_cell else {
-                    return Err(Error::invariant("The sales order requires a currency."));
-                };
-                let was_locked = match order_raw.cell(tx, "locked").await? {
-                    Cell::Bool(b) => b,
-                    other => {
-                        return Err(Error::invariant(format!(
-                            "sale.order.locked returned {other:?}"
-                        )));
-                    }
-                };
-
                 let env = clean_env.with_company(company_id)?;
                 let invoices = env.records("account.move")?;
                 invoices.check_access(tx, Operation::Create).await?;
@@ -392,82 +539,41 @@ impl SaleAdvancePaymentInv {
                 let account = POLICY.account(tx, &env, company_id).await?;
                 let inc = advance::rounding(tx, &order_raw).await?;
                 let balance = POLICY.balance(tx, &env, order_id, false).await?;
+                // a request above the goods could never be deducted, so nobody can confirm one
+                let on_payment = payment_request::on_payment(tx, &env, company_id).await?;
                 let dp_amount = balance.request(
                     &inc,
                     order_total,
                     (method.as_ref() == "percentage").then_some(pct),
                     fixed,
-                    confirmed,
+                    confirmed && !on_payment,
                 )?;
-                let portions = POLICY.deposit(tx, &env, order_id, account, &inc, dp_amount).await?;
-                let uom_id = default_unit_uom_id(tx).await?;
                 let desc = if method.as_ref() == "percentage" {
                     format!("Down payment of {pct}% ({order_name})")
                 } else {
                     format!("Down payment ({order_name})")
                 };
-
-                // Record a 0-qty down-payment tracking line on the sales order (including on locked
-                // confirmed orders, atomically inside this savepoint under FOR UPDATE).
-                if was_locked {
-                    order_raw
-                        .write_base(tx, RawVals::new().set_cell("locked", Cell::Bool(false)))
+                if on_payment {
+                    let order = env.records("sale.order")?.browse([order_id])?;
+                    let request = POLICY
+                        .request(tx, &order, &inc, dp_amount, &desc, due)
                         .await?;
+                    wizard.as_records().unlink(tx).await?;
+                    return Ok(Made::Request(request));
                 }
-                let mut items = Vec::new();
-                for portion in portions {
-                    let vals = portion.priced(
-                        RawVals::new()
-                            .set_cell("order_id", Cell::Id(order_id))
-                            .set_cell("name", Cell::Str(desc.clone().into()))
-                            .set_cell("product_uom_qty", Cell::Decimal(Decimal::ZERO))
-                            .set_cell("product_uom_id", Cell::Id(uom_id)),
-                    );
-                    let line = env.records("sale.order.line")?.create(tx, vec![vals]).await?;
-                    line.write_base(
-                        tx,
-                        RawVals::new().set_cell("is_downpayment", Cell::Bool(true)),
-                    )
+                let portions = POLICY
+                    .deposit(tx, &env, order_id, account, &inc, dp_amount)
                     .await?;
-                    let item = portion.item(&desc, false)
-                        .set_cell("sale_line_id", Cell::Id(line.ensure_one()?.int()?))
-                        .set_cell("product_uom_id", Cell::Id(uom_id));
-                    items.push(Command::create(item));
-                }
-                if was_locked {
-                    order_raw
-                        .write_base(tx, RawVals::new().set_cell("locked", Cell::Bool(true)))
-                        .await?;
-                }
-
-                let mut inv_vals = RawVals::new()
-                    .set_cell("move_type", Cell::Str("out_invoice".into()))
-                    .set_cell("company_id", company)
-                    .set_cell("ref", Cell::Str(order_name.as_str().into()))
-                    .set_cell("invoice_origin", Cell::Str(order_name.into()))
-                    .set_cell(
-                        "partner_id",
-                        order_raw.cell(tx, "partner_invoice_id").await?,
-                    )
-                    .set_cell("currency_id", currency_cell)
-                    .set_commands("invoice_line_ids", items);
-                if let term @ Cell::Id(_) = order_raw.cell(tx, "payment_term_id").await? {
-                    inv_vals.insert("invoice_payment_term_id".into(), term);
-                }
-                // without an order salesperson the invoice takes Accounting's default
-                if let salesperson @ Cell::Id(_) = order_raw.cell(tx, "user_id").await? {
-                    inv_vals.insert("invoice_user_id".into(), salesperson);
-                }
-
-                let invoice = invoices.create(tx, vec![inv_vals]).await?;
-                invoice.check_access(tx, Operation::Read).await?;
-                advance::check_total(tx, &invoice, dp_amount).await?;
-                let inv_id = invoice.ensure_one()?.int()?;
-                POLICY.reserve(tx, &order_raw, inv_id, dp_amount).await?;
+                let inv_id =
+                    create_advance(tx, &env, &order_raw, portions, dp_amount, &desc, None).await?;
                 wizard.as_records().unlink(tx).await?;
-                Ok(inv_id)
+                Ok(Made::Invoice(inv_id))
             })
             .await?;
+        let inv_id = match made {
+            Made::Invoice(id) => id,
+            Made::Request(id) => return Ok(payment_request::open_request(id)),
+        };
 
         let views = tx
             .query(
@@ -502,6 +608,18 @@ impl SaleAdvancePaymentInv {
 
 #[methods(SaleOrder, addon = "sale")]
 impl SaleOrder {
+    /// Opens the payment requests of the order.
+    #[method]
+    #[rpc(effect = read)]
+    pub async fn action_view_payment_requests(
+        this: &RecordSet<SaleOrder>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let order = this.as_records().ensure_one()?;
+        order.check_access(tx, Operation::Read).await?;
+        Ok(payment_request::open_requests(true, order.int()?))
+    }
+
     /// Opens the Create Invoice / Down Payment wizard for a confirmed order.
     #[method]
     #[rpc(effect = read)]

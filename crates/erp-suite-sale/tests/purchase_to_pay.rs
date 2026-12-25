@@ -23,6 +23,8 @@ use erp_testkit::{TemplateDb, TestDb};
 
 #[path = "purchase_to_pay/advances.rs"]
 mod advances;
+#[path = "purchase_to_pay/advances_on_payment.rs"]
+mod advances_on_payment;
 #[path = "purchase_to_pay/controls.rs"]
 mod controls;
 #[path = "purchase_to_pay/golden.rs"]

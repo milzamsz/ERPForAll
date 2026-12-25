@@ -678,28 +678,12 @@ impl AccountPaymentRegister {
     ) -> Result<()> {
         let companies = this.mapped(tx, AccountPaymentRegister::COMPANY_ID).await?;
         let held = this.mapped(tx, AccountPaymentRegister::JOURNAL_ID).await?;
-        let journals = this.env().records("account.journal")?;
         for (i, company) in companies.into_iter().enumerate() {
-            let mut found = held[i];
-            if found.is_none()
-                && let Some(company) = company
-            {
-                for kind in ["bank", "cash"] {
-                    let hits = journals
-                        .search(
-                            tx,
-                            &Domain::and([
-                                Domain::condition("company_id", Operator::Eq, company.get())?,
-                                Domain::condition("type", Operator::Eq, kind)?,
-                            ]),
-                        )
-                        .await?;
-                    if let Some(first) = hits.ids().first() {
-                        found = RecId::from_real(*first);
-                        break;
-                    }
-                }
-            }
+            let found = match (held[i], company) {
+                (Some(journal), _) => Some(journal),
+                (None, Some(company)) => first_journal(tx, this.env(), company.get()).await?,
+                (None, None) => None,
+            };
             out.set(i, AccountPaymentRegister::JOURNAL_ID, found)?;
         }
         Ok(())
@@ -720,25 +704,14 @@ impl AccountPaymentRegister {
         let held = this
             .mapped(tx, AccountPaymentRegister::PAYMENT_METHOD_LINE_ID)
             .await?;
-        let lines = this.env().records("account.payment.method.line")?;
         for (i, (journal, kind)) in journals.into_iter().zip(kinds).enumerate() {
-            let mut found = None;
-            if let Some(journal) = journal {
-                let direction = kind.as_deref().unwrap_or("inbound");
-                let hits = lines
-                    .search(
-                        tx,
-                        &Domain::and([
-                            Domain::condition("journal_id", Operator::Eq, journal.get())?,
-                            Domain::condition("payment_type", Operator::Eq, direction)?,
-                        ]),
-                    )
-                    .await?;
-                let ids = hits.ids();
-                found = held[i]
-                    .filter(|line| ids.contains(&line.get()))
-                    .or_else(|| ids.first().and_then(|id| RecId::from_real(*id)));
-            }
+            let found = match journal {
+                Some(journal) => {
+                    let direction = kind.as_deref().unwrap_or("inbound");
+                    method_line(tx, this.env(), journal.get(), direction, held[i]).await?
+                }
+                None => None,
+            };
             out.set(i, AccountPaymentRegister::PAYMENT_METHOD_LINE_ID, found)?;
         }
         Ok(())
@@ -1063,6 +1036,54 @@ impl AccountPaymentRegister {
             },
         })))
     }
+}
+
+/// The first bank journal of `company`, else its first cash journal.
+pub(crate) async fn first_journal(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+) -> Result<Option<RecId>> {
+    let journals = env.records("account.journal")?;
+    for kind in ["bank", "cash"] {
+        let hits = journals
+            .search(
+                tx,
+                &Domain::and([
+                    Domain::condition("company_id", Operator::Eq, company)?,
+                    Domain::condition("type", Operator::Eq, kind)?,
+                ]),
+            )
+            .await?;
+        if let Some(first) = hits.ids().first() {
+            return Ok(RecId::from_real(*first));
+        }
+    }
+    Ok(None)
+}
+
+/// `held` while it is a method line of `journal` in `direction`, else the first such line.
+pub(crate) async fn method_line(
+    tx: &mut Transaction,
+    env: &Env,
+    journal: i64,
+    direction: &str,
+    held: Option<RecId>,
+) -> Result<Option<RecId>> {
+    let hits = env
+        .records("account.payment.method.line")?
+        .search(
+            tx,
+            &Domain::and([
+                Domain::condition("journal_id", Operator::Eq, journal)?,
+                Domain::condition("payment_type", Operator::Eq, direction)?,
+            ]),
+        )
+        .await?;
+    let ids = hits.ids();
+    Ok(held
+        .filter(|line| ids.contains(&line.get()))
+        .or_else(|| ids.first().and_then(|id| RecId::from_real(*id))))
 }
 
 /// The display name of `id` of `model` as the caller reads it.

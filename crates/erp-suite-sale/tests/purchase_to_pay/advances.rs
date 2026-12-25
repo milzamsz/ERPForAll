@@ -15,20 +15,9 @@ struct Import {
     movement: i64,
 }
 
-async fn import(
-    tx: &mut Transaction,
-    method: &str,
-    lines: impl FnOnce(&World) -> Vec<(i64, &'static str, &'static str)>,
-) -> Import {
-    import_with(tx, method, "30", lines).await
-}
-
-async fn import_with(
-    tx: &mut Transaction,
-    method: &str,
-    percentage: &str,
-    lines: impl FnOnce(&World) -> Vec<(i64, &'static str, &'static str)>,
-) -> Import {
+/// A company in rupiah that buys in dollars: at 16,200 for 60 days, 16,000 for 40 and 16,500 for 10.
+/// Returns its prepayment account and the dollar too.
+pub(super) async fn importer(tx: &mut Transaction, method: &str) -> (World, i64, i64) {
     let world = world_with(tx, method).await;
     let su = tx.env().with_company(world.company).unwrap();
     let idr = xmlid(tx, "base", "IDR").await;
@@ -76,6 +65,25 @@ async fn import_with(
             .await;
         }
     }
+    (world, prepaid, usd)
+}
+
+async fn import(
+    tx: &mut Transaction,
+    method: &str,
+    lines: impl FnOnce(&World) -> Vec<(i64, &'static str, &'static str)>,
+) -> Import {
+    import_with(tx, method, "30", lines).await
+}
+
+async fn import_with(
+    tx: &mut Transaction,
+    method: &str,
+    percentage: &str,
+    lines: impl FnOnce(&World) -> Vec<(i64, &'static str, &'static str)>,
+) -> Import {
+    let (world, prepaid, usd) = importer(tx, method).await;
+    let su = tx.env().with_company(world.company).unwrap();
     let team = team(tx, world.company).await;
     let lines = lines(&world);
     let stocked = lines.iter().any(|(product, ..)| *product == world.goods);
@@ -174,7 +182,7 @@ async fn arrived(tx: &mut Transaction, i: &Import) {
     receive(tx, &stocker, i.movement, "10").await;
 }
 
-fn ago(world: &World, days: i32) -> Date {
+pub(super) fn ago(world: &World, days: i32) -> Date {
     Date::from_days(world.today.days() - days)
 }
 

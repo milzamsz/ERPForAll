@@ -1,0 +1,291 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- Payment requests: order advances that take effect when they are paid. -->
+<erp>
+  <record id="view_payment_request_list" model="ir.ui.view">
+    <field name="name">account.payment.request.list</field>
+    <field name="model">account.payment.request</field>
+    <field name="arch" type="xml">
+      <list string="Payment Requests" create="0" delete="0">
+        <field name="name"/>
+        <field name="date"/>
+        <field name="due_date"/>
+        <field name="partner_id"/>
+        <field name="origin"/>
+        <field name="amount_total"/>
+        <field name="amount_prepared"/>
+        <field name="amount_booked"/>
+        <field name="amount_left"/>
+        <field name="currency_id"/>
+        <field name="state" widget="badge" options="{'tone_success': ['done'], 'tone_warning': ['open'], 'tone_danger': ['cancel']}"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_payment_request_line_list" model="ir.ui.view">
+    <field name="name">account.payment.request.line.list</field>
+    <field name="model">account.payment.request.line</field>
+    <field name="arch" type="xml">
+      <list string="Amounts" create="0" edit="0" delete="0">
+        <field name="tax_ids" widget="many2many_tags"/>
+        <field name="amount_untaxed"/>
+        <field name="amount_total"/>
+        <field name="cancelled_total"/>
+        <field name="currency_id" invisible="1"/>
+      </list>
+    </field>
+  </record>
+  <record id="view_payment_request_line_form" model="ir.ui.view">
+    <field name="name">account.payment.request.line.form</field>
+    <field name="model">account.payment.request.line</field>
+    <field name="arch" type="xml">
+      <form string="Amount" create="0" edit="0" delete="0">
+        <group>
+          <field name="tax_ids" widget="many2many_tags" readonly="1"/>
+          <field name="amount_untaxed" readonly="1"/>
+          <field name="amount_total" readonly="1"/>
+          <field name="cancelled_total" readonly="1"/>
+          <field name="currency_id" invisible="1"/>
+        </group>
+      </form>
+    </field>
+  </record>
+  <record id="view_payment_request_form" model="ir.ui.view">
+    <field name="name">account.payment.request.form</field>
+    <field name="model">account.payment.request</field>
+    <field name="arch" type="xml">
+      <form string="Payment Request" create="0" delete="0">
+        <header>
+          <button name="action_open_prepare" type="object" string="Prepare Payment" class="btn-primary" groups="account.group_account_user" invisible="state != 'open' or amount_left == 0"/>
+          <button name="action_post_claim" type="object" string="Post the Claim" groups="account.group_account_user"
+                  invisible="state != 'open' or not customer or claim != 'unconditional' or amount_left == 0"
+                  confirm="Post what is left as an unpaid invoice on the due date?"/>
+          <button name="action_cancel_rest" type="object" string="Cancel the Rest" groups="account.group_account_user"
+                  invisible="state != 'open' or amount_left == 0" confirm="Stop asking for the amount that is left?"/>
+          <field name="state" widget="statusbar" statusbar_visible="open,done" readonly="1"/>
+        </header>
+        <sheet>
+          <div class="oe_button_box" name="button_box">
+            <button name="action_view_documents" type="object" class="oe_stat_button" icon="lucide:receipt-text" string="Documents" invisible="amount_prepared == 0 and amount_booked == 0"/>
+          </div>
+          <div class="oe_title">
+            <h1><field name="name" readonly="1"/></h1>
+          </div>
+          <group>
+            <group>
+              <field name="partner_id" readonly="1"/>
+              <field name="origin" readonly="1"/>
+              <field name="description" readonly="1"/>
+              <field name="customer" invisible="1"/>
+              <field name="company_id" readonly="1"/>
+            </group>
+            <group>
+              <field name="date" readonly="1"/>
+              <field name="due_date" readonly="state != 'open'"/>
+              <field name="claim" readonly="state != 'open'" invisible="not customer or not due_date"/>
+              <field name="claim_reason" readonly="state != 'open'" invisible="claim != 'unconditional'"/>
+            </group>
+          </group>
+          <group>
+            <group>
+              <field name="amount_untaxed" readonly="1"/>
+              <field name="amount_total" readonly="1"/>
+              <field name="currency_id" readonly="1"/>
+            </group>
+            <group>
+              <field name="amount_prepared" readonly="1"/>
+              <field name="amount_booked" readonly="1"/>
+              <field name="amount_left" readonly="1"/>
+            </group>
+          </group>
+          <notebook>
+            <page string="Amounts by Tax" name="amounts">
+              <field name="line_ids" readonly="1"/>
+            </page>
+          </notebook>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="view_payment_request_search" model="ir.ui.view">
+    <field name="name">account.payment.request.search</field>
+    <field name="model">account.payment.request</field>
+    <field name="arch" type="xml">
+      <search string="Payment Requests">
+        <field name="name"/>
+        <field name="partner_id"/>
+        <field name="origin"/>
+        <filter name="open" string="Open" domain="[('state', '=', 'open')]"/>
+        <separator/>
+        <filter name="customers" string="Customers" domain="[('customer', '=', True)]"/>
+        <filter name="vendors" string="Vendors" domain="[('customer', '=', False)]"/>
+        <group>
+          <filter name="groupby_partner" string="Partner" context="{'group_by': 'partner_id'}"/>
+          <filter name="groupby_due_month" string="Due Date" context="{'group_by': 'due_date:month'}"/>
+        </group>
+      </search>
+    </field>
+  </record>
+  <record id="view_payment_request_prepare_form" model="ir.ui.view">
+    <field name="name">account.payment.request.prepare.form</field>
+    <field name="model">account.payment.request.prepare</field>
+    <field name="arch" type="xml">
+      <form string="Prepare Payment" record_mode="record">
+        <group>
+          <field name="request_id" readonly="1"/>
+          <field name="payment_date"/>
+          <field name="amount" readonly="1"/>
+          <field name="journal_id" domain="[('type', 'in', ['bank', 'cash', 'credit']), ('company_id', 'parent_of', company_id)]"/>
+          <field name="payment_method_line_id" domain="[('journal_id', '=', journal_id), ('payment_type', '=', payment_type)]"/>
+          <field name="payment_type" invisible="1"/>
+          <field name="currency_id" invisible="1"/>
+          <field name="company_id" invisible="1"/>
+        </group>
+        <footer>
+          <button name="action_prepare" type="object" string="Prepare Draft" class="btn-primary"/>
+          <button special="cancel" string="Cancel" data-hotkey="x"/>
+        </footer>
+      </form>
+    </field>
+  </record>
+  <record id="view_payment_request_undo_form" model="ir.ui.view">
+    <field name="name">account.payment.request.undo.form</field>
+    <field name="model">account.payment.request.undo</field>
+    <field name="arch" type="xml">
+      <form string="Undo Payment" record_mode="record">
+        <group>
+          <field name="move_id" readonly="1"/>
+          <field name="date"/>
+          <field name="reason"/>
+          <field name="company_id" invisible="1"/>
+        </group>
+        <footer>
+          <button name="action_undo" type="object" string="Undo Payment" class="btn-primary"/>
+          <button special="cancel" string="Cancel" data-hotkey="x"/>
+        </footer>
+      </form>
+    </field>
+  </record>
+
+  <record id="action_payment_request" model="ir.actions.act_window">
+    <field name="name">Open Payment Requests</field>
+    <field name="res_model">account.payment.request</field>
+    <field name="view_mode">list,form</field>
+    <field name="view_id" ref="view_payment_request_list"/>
+    <field name="search_view_id" ref="view_payment_request_search"/>
+    <field name="context">{'search_default_open': 1}</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_readonly'))]"/>
+  </record>
+  <menuitem id="menu_payment_request" name="Open Payment Requests" parent="menu_finance_entries" action="action_payment_request" groups="account.group_account_readonly" sequence="63"/>
+  <record id="menu_payment_request" model="ir.ui.menu"><field name="web_icon">lucide:hand-coins</field></record>
+
+  <!-- Paid vendor advances whose tax invoice has not arrived: their input VAT may have to wait. -->
+  <record id="view_advance_tax_invoice_list" model="ir.ui.view">
+    <field name="name">account.move.advance.tax.invoice.list</field>
+    <field name="model">account.move</field>
+    <field name="priority" eval="30"/>
+    <field name="arch" type="xml">
+      <list string="Advances without Tax Invoice" create="0" edit="0" delete="0">
+        <field name="name"/>
+        <field name="partner_id"/>
+        <field name="invoice_origin"/>
+        <field name="request_payment_date"/>
+        <field name="tax_date"/>
+        <field name="amount_tax"/>
+        <field name="amount_total"/>
+        <field name="currency_id"/>
+      </list>
+    </field>
+  </record>
+  <record id="action_advance_tax_invoice" model="ir.actions.act_window">
+    <field name="name">Advances without Tax Invoice</field>
+    <field name="res_model">account.move</field>
+    <field name="view_mode">list,form</field>
+    <field name="view_id" ref="view_advance_tax_invoice_list"/>
+    <field name="search_view_id" ref="view_invoice_search"/>
+    <field name="domain">[('move_type', '=', 'in_invoice'), ('state', '=', 'posted'), ('request_payment_date', '!=', False), ('tax_invoice_received', '=', False), ('request_undone', '=', False), ('amount_tax', '!=', 0)]</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_readonly'))]"/>
+  </record>
+  <record id="action_advance_tax_invoice_list" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="action_advance_tax_invoice"/>
+    <field name="view_id" ref="view_advance_tax_invoice_list"/>
+    <field name="view_mode">list</field>
+    <field name="sequence" eval="10"/>
+  </record>
+  <record id="action_advance_tax_invoice_form" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="action_advance_tax_invoice"/>
+    <field name="view_id" ref="view_invoice_form"/>
+    <field name="view_mode">form</field>
+    <field name="sequence" eval="20"/>
+  </record>
+  <menuitem id="menu_advance_tax_invoice" name="Advances without Tax Invoice" parent="menu_finance_entries" action="action_advance_tax_invoice" groups="account.group_account_readonly" sequence="64"/>
+  <record id="menu_advance_tax_invoice" model="ir.ui.menu"><field name="web_icon">lucide:receipt-text</field></record>
+
+  <template id="report_payment_request_document">
+    <div class="page">
+      <t t-set="status" t-value="False"/>
+      <t t-if="o.state == 'cancel'" t-set="status">Cancelled</t>
+      <t t-set="party">Customer</t>
+      <t t-if="not o.customer" t-set="party">Vendor</t>
+      <t t-call="web.document_title" title.translate="Payment Request" number="o.name" status="status"/>
+      <t t-call="web.document_addresses">
+        <t t-call="web.document_address" address="o.partner_id" label="party"/>
+      </t>
+      <t t-call="web.document_info">
+        <t t-call="web.document_info_item" label.translate="Request Date"><span t-field="o.date"/></t>
+        <t t-if="o.due_date" t-call="web.document_info_item" label.translate="Due Date"><span t-field="o.due_date"/></t>
+        <t t-if="o.origin" t-call="web.document_info_item" label.translate="Order"><span t-field="o.origin"/></t>
+        <t t-call="web.document_info_item" label.translate="Currency"><span t-field="o.currency_id.name"/></t>
+      </t>
+      <t t-call="web.document_lines">
+        <thead>
+          <tr>
+            <th>Description</th>
+            <th>Taxes</th>
+            <th class="text-end">Untaxed Amount</th>
+            <th class="text-end">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr t-foreach="o.line_ids" t-as="line">
+            <td><span t-field="o.description"/></td>
+            <td><t t-foreach="line.tax_ids" t-as="tax"><t t-out="tax.tax_label or tax.name"/><br t-if="not tax_last"/></t></td>
+            <td class="text-end"><span t-out="line.amount_untaxed - line.cancelled_untaxed" t-options="{'widget': 'monetary', 'display_currency': o.currency_id}"/></td>
+            <td class="text-end"><span t-out="line.amount_total - line.cancelled_total" t-options="{'widget': 'monetary', 'display_currency': o.currency_id}"/></td>
+          </tr>
+        </tbody>
+      </t>
+      <t t-call="web.document_totals">
+        <t t-call="web.document_total_row" label.translate="Untaxed Amount"><span t-field="o.amount_untaxed"/></t>
+        <t t-call="web.document_total_grand" label.translate="Total"><span t-field="o.amount_total"/></t>
+        <t t-if="o.amount_booked" t-call="web.document_total_row" label.translate="Booked"><span t-field="o.amount_booked"/></t>
+        <t t-if="o.amount_booked" t-call="web.document_total_grand" label.translate="Amount Left"><span t-out="o.amount_total - o.amount_booked" t-options="{'widget': 'monetary', 'display_currency': o.currency_id}"/></t>
+      </t>
+      <t t-if="o.customer" t-call="web.document_note" label.translate="Payment">
+        Please quote <strong t-out="o.name"/> as the reference of your payment.
+      </t>
+      <t t-call="web.document_note" label.translate="Note">
+        This is a payment request. It is neither a sales invoice nor a tax invoice. An invoice follows after the payment.
+      </t>
+    </div>
+  </template>
+  <template id="report_payment_request">
+    <t t-call="web.html_container">
+      <t t-call="web.external_layout">
+        <t t-foreach="docs" t-as="o">
+          <div t-att-class="None if o_first else 'page-break-before'">
+            <t t-call="account.report_payment_request_document"/>
+          </div>
+        </t>
+      </t>
+    </t>
+  </template>
+  <record id="action_report_payment_request" model="ir.actions.report">
+    <field name="name">Payment Request</field>
+    <field name="model">account.payment.request</field>
+    <field name="report_type">qweb-pdf</field>
+    <field name="report_name">account.report_payment_request</field>
+    <field name="print_report_name">'Payment Request - ' + object.name</field>
+    <field name="binding_model_id" ref="account.model_account_payment_request"/>
+    <field name="binding_type">report</field>
+  </record>
+</erp>

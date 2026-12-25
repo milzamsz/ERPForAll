@@ -210,6 +210,9 @@ The total with taxes and
         </header>
         <sheet>
           <div class="oe_button_box" name="button_box">
+            <button name="action_view_payment_requests" type="object" class="oe_stat_button" icon="lucide:hand-coins" groups="account.group_account_user" invisible="payment_request_count == 0">
+              <field name="payment_request_count" widget="statinfo" string="Payment Requests"/>
+            </button>
             <button name="action_view_invoice" type="object" class="oe_stat_button" icon="lucide:receipt-text" invisible="invoice_count == 0">
               <field name="invoice_count" widget="statinfo" string="Invoices"/>
             </button>
@@ -259,6 +262,7 @@ The total with taxes and
             <page string="Down payments" name="advances" groups="account.group_account_user" invisible="state not in ('sale', 'cancel')">
               <group>
                 <group>
+                  <field name="advance_requested" readonly="1" invisible="advance_requested == 0"/>
                   <field name="advance_invoiced" readonly="1"/>
                   <field name="advance_paid" readonly="1"/>
                 </group>

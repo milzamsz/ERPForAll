@@ -277,6 +277,61 @@ pub struct AccountMove {
         string = "Paid on Another Day"
     )]
     pub advance_paid_date: Option<Date>,
+    /// The payment request this document was made for (`crate::invoice::payment_request`).
+    #[field(
+        many2one,
+        comodel = "account.payment.request",
+        readonly = true,
+        copy = false,
+        ondelete = "restrict",
+        index = "btree_not_null",
+        string = "Payment Request"
+    )]
+    pub payment_request_id: Option<RecId>,
+    /// The day of the payment that makes this advance. Empty for a claim that fell due unpaid.
+    #[field(
+        date,
+        readonly = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Payment Day"
+    )]
+    pub request_payment_date: Option<Date>,
+    /// The journal of the payment that is booked with this draft.
+    #[field(
+        many2one,
+        comodel = "account.journal",
+        readonly = true,
+        copy = false,
+        ondelete = "set null",
+        string = "Payment Journal"
+    )]
+    pub request_journal_id: Option<RecId>,
+    /// Its payment method.
+    #[field(
+        many2one,
+        comodel = "account.payment.method.line",
+        readonly = true,
+        copy = false,
+        ondelete = "set null",
+        string = "Payment Method"
+    )]
+    pub request_method_line_id: Option<RecId>,
+    /// The amounts per tax combination that were prepared. The draft can be edited, but not these.
+    #[field(json, readonly = true, copy = false, string = "Prepared Amounts")]
+    pub request_split: Option<erp_sdk::serde_json::Value>,
+    /// On the credit note of an undo: the day it is booked.
+    #[field(date, readonly = true, copy = false, string = "Undone On")]
+    pub request_undo_date: Option<Date>,
+    /// On an advance: a credit note has undone it.
+    #[field(
+        boolean,
+        default = false,
+        readonly = true,
+        copy = false,
+        string = "Undone"
+    )]
+    pub request_undone: bool,
     /// Whether a tax of the document has an exchange rate of its own (`crate::invoice::tax_rate`).
     #[field(
         boolean,
@@ -777,6 +832,7 @@ impl AccountMove {
         )
         .await?;
         post::refuse_consequences(tx, &this.ids(), "delete").await?;
+        let requests = crate::invoice::payment_request::of_moves(tx, &this.ids()).await?;
         if this
             .as_records()
             .cells(tx, "issued_tax_items")
@@ -789,6 +845,7 @@ impl AccountMove {
             ));
         }
         sup.call(tx, &unchecked(this.as_records()), ()).await?;
+        crate::invoice::payment_request::refresh(tx, &requests).await?;
         tx.invalidate_model("account.move", Some(&["reset_blocked"]))
             .await
     }
@@ -826,6 +883,7 @@ pub(crate) fn refuse_sync_owned(vals: &RawVals) -> Result<()> {
 fn refuse_sync_owned_defaults(env: &Env) -> Result<()> {
     let named = SYNC_OWNED_FIELDS
         .iter()
+        .chain(&crate::invoice::payment_request::DOCUMENT_FIELDS)
         .find(|field| env.context().contains(&format!("default_{field}")));
     match named {
         None => Ok(()),
@@ -837,6 +895,14 @@ fn refuse_sync_owned_defaults(env: &Env) -> Result<()> {
 }
 
 fn refuse_service_owned_links(vals: &RawVals) -> Result<()> {
+    if crate::invoice::payment_request::DOCUMENT_FIELDS
+        .iter()
+        .any(|field| vals.contains(field))
+    {
+        return Err(Error::user(
+            "Only a payment request can set the payment of an advance.",
+        ));
+    }
     if vals.contains("price_only_credit") {
         return Err(Error::user(
             "Only the credit note wizard can choose a price-only credit.",

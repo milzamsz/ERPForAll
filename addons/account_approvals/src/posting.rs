@@ -66,6 +66,31 @@ impl PostingReview {
         sup.call(tx, this.as_records(), ()).await
     }
 
+    /// A rule covers the entries of payments unless each way to meet it needs another document type.
+    #[method(override)]
+    async fn _payment_entries_reviewed(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        company: i64,
+        sup: Super,
+    ) -> Result<bool> {
+        for row in tx
+            .query(
+                "SELECT applies_when::text FROM ir_approval_policy
+                 WHERE active AND model='account.move' AND method='action_post' AND company_id=$1
+                   AND review_mode IN ('workflow','additional')",
+                &[&company],
+            )
+            .await?
+        {
+            let when: Option<String> = row.try_get(0).map_err(db)?;
+            if !excludes_entries(when.as_deref().unwrap_or_default()) {
+                return Ok(true);
+            }
+        }
+        sup.call(tx, this.as_records(), (company,)).await
+    }
+
     #[method]
     async fn _check_cancel_review(
         this: &RecordSet<AccountMove>,
@@ -180,6 +205,24 @@ impl PostingReview {
     }
 }
 
+/// Whether an approval condition cannot hold for a plain journal entry. Alternatives (`|`) are not
+/// analysed: such a rule counts as covering entries.
+fn excludes_entries(when: &str) -> bool {
+    let Ok(erp_sdk::serde_json::Value::Array(terms)) = erp_sdk::serde_json::from_str(when) else {
+        return false;
+    };
+    !terms.iter().any(|term| term == "|")
+        && terms.iter().any(|term| {
+            let part = |index: usize| term.get(index).and_then(|part| part.as_str());
+            part(0) == Some("move_type")
+                && match part(1) {
+                    Some("=") => part(2).is_some_and(|kind| kind != "entry"),
+                    Some("!=") => part(2) == Some("entry"),
+                    _ => false,
+                }
+        })
+}
+
 fn currency_id(id: i64) -> Result<RecId> {
     RecId::from_real(id).ok_or_else(|| Error::invariant("Invalid accounting approval reference."))
 }
@@ -277,4 +320,29 @@ async fn require_closed(
         return Err(Error::validation("Withdraw the posting review before changing company or document type, cancelling or deleting the draft."));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::excludes_entries;
+
+    #[test]
+    fn a_rule_covers_payment_entries_unless_its_type_excludes_them() {
+        for covering in [
+            "",
+            "[]",
+            r#"[["amount_total",">",100]]"#,
+            r#"[["move_type","=","entry"]]"#,
+            r#"["|",["move_type","=","in_invoice"],["amount_total",">",100]]"#,
+        ] {
+            assert!(!excludes_entries(covering), "{covering}");
+        }
+        for excluding in [
+            r#"[["move_type","=","in_invoice"]]"#,
+            r#"[["move_type","!=","entry"],["amount_total",">",100]]"#,
+            r#"["&",["amount_total",">",100],["move_type","=","in_invoice"]]"#,
+        ] {
+            assert!(excludes_entries(excluding), "{excluding}");
+        }
+    }
 }

@@ -34,7 +34,12 @@ async fn two_advances(tx: &mut Transaction, t: &Trade, order: &Records) -> [Reco
 }
 
 /// A draft invoice of all goods left that deducts `amount`.
-async fn deducting(tx: &mut Transaction, t: &Trade, order: &Records, amount: &str) -> Records {
+pub(super) async fn deducting(
+    tx: &mut Transaction,
+    t: &Trade,
+    order: &Records,
+    amount: &str,
+) -> Records {
     let env = env_of(tx, t.f.company);
     let wizard = env
         .records("sale.advance.payment.inv")
@@ -71,7 +76,7 @@ async fn used(tx: &mut Transaction, document: &Records) -> Vec<(i64, Option<i64>
 }
 
 /// Deletes the goods with the untaxed amount `price`.
-async fn without(tx: &mut Transaction, document: &Records, price: &str) {
+pub(super) async fn without(tx: &mut Transaction, document: &Records, price: &str) {
     tx.flush().await.unwrap();
     let item: i64 = tx
         .query(
@@ -713,7 +718,7 @@ fn an_order_from_before_keeps_its_average() {
 }
 
 /// A bank journal that can pay.
-async fn bank(tx: &mut Transaction, company: i64) -> i64 {
+pub(super) async fn bank(tx: &mut Transaction, company: i64) -> i64 {
     let mut accounts = Vec::new();
     for (code, kind) in [("ISP101", "asset_cash"), ("ISP111", "asset_current")] {
         let vals = RawVals::new()

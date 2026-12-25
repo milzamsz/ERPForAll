@@ -10,5 +10,6 @@ FROM (SELECT a.id, (
             AND cm.move_type='entry' AND cm.date<>a.date) AS paid
       FROM account_advance_request r JOIN account_move a ON a.id=r.move_id
       JOIN res_company c ON c.id=a.company_id
-      WHERE a.id=ANY($1::bigint[]) AND a.currency_id<>c.currency_id) v
+      WHERE a.id=ANY($1::bigint[]) AND a.currency_id<>c.currency_id
+        AND a.payment_request_id IS NULL) v
 WHERE m.id=v.id AND m.advance_paid_date IS DISTINCT FROM v.paid

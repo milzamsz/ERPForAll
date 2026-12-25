@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Plain company accounting configuration. Property defaults use the separate mapping
 //! runtime; fiscal calendars, lock policies and taxes remain in their owning modules.
+mod advances;
 pub mod chart_activation;
 pub mod settings;
 pub(crate) mod validation;

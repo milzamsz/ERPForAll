@@ -134,6 +134,9 @@
             <button name="action_compare_alternatives" type="object" class="oe_stat_button" icon="lucide:layers" invisible="alternative_count == 0">
               <field name="alternative_count" widget="statinfo" string="Alternatives"/>
             </button>
+            <button name="action_view_payment_requests" type="object" class="oe_stat_button" icon="lucide:hand-coins" groups="account.group_account_user" invisible="payment_request_count == 0">
+              <field name="payment_request_count" widget="statinfo" string="Payment Requests"/>
+            </button>
             <button name="action_view_invoice" type="object" class="oe_stat_button" icon="lucide:receipt-text" invisible="invoice_count == 0">
               <field name="invoice_count" widget="statinfo" string="Vendor Bills"/>
             </button>
@@ -179,6 +182,7 @@
             <page string="Vendor deposits" name="advances" groups="account.group_account_user" invisible="state not in ('purchase', 'cancel')">
               <group>
                 <group>
+                  <field name="advance_requested" readonly="1" invisible="advance_requested == 0"/>
                   <field name="advance_invoiced" readonly="1"/>
                   <field name="advance_paid" readonly="1"/>
                 </group>
@@ -388,14 +392,17 @@
           <field name="method" widget="radio"/>
           <field name="amount" invisible="method != 'percentage'"/>
           <field name="fixed_amount" invisible="method != 'fixed'"/>
-          <field name="confirm_excess" invisible="method == 'regular'"/>
+          <field name="advance_recognition" invisible="1"/>
+          <field name="due_date" invisible="method == 'regular' or advance_recognition != 'payment'"/>
+          <field name="confirm_excess" invisible="method == 'regular' or advance_recognition == 'payment'"/>
           <field name="override_deduction" invisible="method != 'regular'"/>
           <field name="deduction" invisible="method != 'regular' or not override_deduction"/>
           <field name="currency_id" invisible="1"/>
           <field name="company_id" invisible="1"/>
         </group>
         <footer>
-          <button name="action_create_bill" type="object" string="Create Draft Bill" class="btn-primary"/>
+          <button name="action_create_bill" type="object" string="Create Draft Bill" class="btn-primary" invisible="method != 'regular' and advance_recognition == 'payment'"/>
+          <button name="action_create_bill" type="object" string="Create Payment Request" class="btn-primary" invisible="method == 'regular' or advance_recognition != 'payment'"/>
           <button special="cancel" string="Cancel" data-hotkey="x"/>
         </footer>
       </form>

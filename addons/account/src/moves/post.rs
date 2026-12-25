@@ -78,6 +78,10 @@ impl AccountMove {
     #[method]
     #[rpc(effect = write, assistant = offer)]
     pub async fn action_post(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
+        // the draft of a payment request is booked together with its payment
+        if crate::invoice::payment_request::confirm(tx, this.as_records()).await? {
+            return Ok(());
+        }
         post_or_submit(tx, this.as_records(), true).await
     }
 
@@ -464,6 +468,11 @@ pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) 
     post_moves(tx, moves).await
 }
 
+/// Posts one draft as [`AccountMove::action_post`] does: it can stay a draft that waits for approval.
+pub(crate) async fn submit(tx: &mut Transaction, draft: &Records) -> Result<()> {
+    post_or_submit(tx, draft, true).await
+}
+
 // Only interactive confirmation and the full-refund wizard can leave a durable draft.
 // Services calling post_moves must never continue on the assumption that a pending entry posted.
 async fn post_or_submit(tx: &mut Transaction, moves: &Records, allow_pending: bool) -> Result<()> {
@@ -488,6 +497,7 @@ async fn post_authorized(
 ) -> Result<()> {
     tx.savepoint(async |tx| {
         tx.flush().await?;
+        crate::invoice::payment_request::check_posting(tx, ids).await?;
         // The draft invoices of the batch are rebuilt from their product lines first: a price,
         // quantity, discount or tax written on an invoice line directly did not run the sync, and
         // the checks below read the stored totals. Then the invoice checks and the invoice date
@@ -501,7 +511,14 @@ async fn post_authorized(
         tx.flush().await?;
         crate::invoice::tax_rate::before_post(tx, moves.env(), ids).await?;
         tx.flush().await?;
-        let headers = read_headers(tx, ids).await?;
+        let mut headers = read_headers(tx, ids).await?;
+        let drafted: Vec<Date> = headers.iter().map(|h| h.date).collect();
+        let undo = crate::invoice::payment_request::undo_dates(tx, ids).await?;
+        for header in &mut headers {
+            if let Some(date) = undo.get(&header.id) {
+                header.date = *date;
+            }
+        }
         let facts = line_facts(tx, &headers).await?;
         let mut messages = Vec::new();
         let mut account_ids = BTreeSet::new();
@@ -540,8 +557,11 @@ async fn post_authorized(
         let unchanged = headers.len() == locked.len()
             && headers
                 .iter()
+                .zip(&drafted)
                 .zip(&locked)
-                .all(|(h, (id, state, date))| h.id == *id && h.state == *state && h.date == *date);
+                .all(|((h, drafted), (id, state, date))| {
+                    h.id == *id && h.state == *state && drafted == date
+                });
         if !unchanged {
             return Err(Error::conflict(
                 "A journal entry changed while it was being posted; post it again.",
@@ -637,6 +657,7 @@ async fn post_authorized(
             crate::budget::avc::apply_move_avc(tx, moves.env(), &pairs, budgeting).await?;
 
         let inputs = set_state(tx, &pairs, "posted").await?;
+        crate::invoice::payment_request::undone(tx, &undo.into_keys().collect::<Vec<_>>()).await?;
         let recognition: Vec<i64> = headers
             .iter()
             .filter(|h| h.issued_recognition)
@@ -985,6 +1006,7 @@ pub async fn cancel_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
         refuse_consequences(tx, &ids, "cancel").await?;
         let pairs: Vec<(i64, Date)> = states.iter().map(|(id, _, date)| (*id, *date)).collect();
         set_state(tx, &pairs, "cancel").await?;
+        crate::invoice::payment_request::refresh_moves(tx, &ids).await?;
         tx.invalidate_model("account.move", Some(&["reset_blocked"])).await?;
         tx.track_external(
             moves,

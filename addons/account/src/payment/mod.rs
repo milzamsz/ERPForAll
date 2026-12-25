@@ -18,6 +18,7 @@ pub mod batch;
 mod register;
 mod service;
 
+pub(crate) use register::{first_journal, method_line};
 pub use service::{cancel_payments, draft_payments, post_payments, refresh_payments};
 
 use erp_sdk::prelude::*;

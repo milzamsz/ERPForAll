@@ -157,3 +157,9 @@ access_account_dimension_set_readonly,account.dimension.set.readonly,model_accou
 access_account_dimension_set_user,account.dimension.set.user,model_account_dimension_set,account.group_account_user,r,
 access_account_dimension_member_readonly,account.dimension.member.readonly,model_account_dimension_member,account.group_account_readonly,r,
 access_account_dimension_member_user,account.dimension.member.user,model_account_dimension_member,account.group_account_user,r,
+access_account_payment_request_readonly,account.payment.request.readonly,model_account_payment_request,account.group_account_readonly,r,
+access_account_payment_request_user,account.payment.request.user,model_account_payment_request,account.group_account_user,ru,
+access_account_payment_request_line_readonly,account.payment.request.line.readonly,model_account_payment_request_line,account.group_account_readonly,r,
+access_account_payment_request_line_user,account.payment.request.line.user,model_account_payment_request_line,account.group_account_user,r,
+access_account_payment_request_prepare_user,account.payment.request.prepare.user,model_account_payment_request_prepare,account.group_account_user,crud,"[('create_uid', '=', user.id)]"
+access_account_payment_request_undo_user,account.payment.request.undo.user,model_account_payment_request_undo,account.group_account_user,crud,"[('create_uid', '=', user.id)]"
