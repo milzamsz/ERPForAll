@@ -13,7 +13,7 @@
           <field name="amount" invisible="advance_payment_method != 'percentage'"/>
           <field name="fixed_amount" invisible="advance_payment_method != 'fixed'"/>
           <field name="advance_recognition" invisible="1"/>
-          <field name="due_date" invisible="advance_payment_method == 'delivered' or advance_recognition != 'payment'"/>
+          <field name="due_date" required="advance_payment_method != 'delivered' and advance_recognition == 'payment'" invisible="advance_payment_method == 'delivered' or advance_recognition != 'payment'"/>
           <field name="confirm_excess" invisible="advance_payment_method == 'delivered' or advance_recognition == 'payment'"/>
           <field name="override_deduction" invisible="advance_payment_method != 'delivered'"/>
           <field name="deduction" invisible="advance_payment_method != 'delivered' or not override_deduction"/>
