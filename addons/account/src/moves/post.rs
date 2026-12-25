@@ -2713,8 +2713,11 @@ async fn invalidate(tx: &mut Transaction, moves: &Records) -> Result<()> {
     // the display name is computed from the state and the number, which change here by SQL
     tx.invalidate_records(moves, Some(&["state", "date", "name", "display_name"]))
         .await?;
-    tx.invalidate_model("account.move.line", Some(&["parent_state", "date"]))
-        .await
+    tx.invalidate_model(
+        "account.move.line",
+        Some(&["parent_state", "date", "move_name", "display_name"]),
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -1323,6 +1323,27 @@ fn an_approval_does_not_replace_the_checks_of_the_confirmation() {
     });
 }
 
+/// The label of a journal item follows its entry through the posting, also in one transaction.
+#[test]
+fn a_journal_item_is_named_after_the_number_of_its_entry() {
+    traded(async |tx, t| {
+        let sold = order(tx, t, true, &["40"]).await;
+        let goods = invoice(tx, t, &sold, "delivered", "0").await.unwrap();
+        let line = goods.related(tx, "invoice_line_ids").await.unwrap();
+        let label = async |tx: &mut Transaction| match line.cell(tx, "display_name").await {
+            Ok(Cell::Str(label)) => label.to_string(),
+            other => panic!("no label: {other:?}"),
+        };
+        assert!(label(tx).await.starts_with("Draft"));
+        post(tx, &goods, PAID).await.unwrap();
+        let Cell::Str(number) = goods.cell(tx, "name").await.unwrap() else {
+            panic!("no number");
+        };
+        let shown = label(tx).await;
+        assert!(shown.starts_with(&*number), "{shown}");
+    });
+}
+
 /// Two payments that a lock date moved to one day: the one that was made first is used first.
 #[test]
 fn the_payment_day_decides_which_advance_is_used_first() {

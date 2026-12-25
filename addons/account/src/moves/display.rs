@@ -81,7 +81,9 @@ impl AccountMoveLine {
             .collect();
         let ids = this.as_records().rec_ids().to_vec();
         for (index, id) in ids.into_iter().enumerate() {
-            if id.as_real().is_some_and(|id| hidden.contains(&id.get())) {
+            // a copy that a form edits hides what its original hides
+            let id = id.as_real().or(id.origin());
+            if id.is_some_and(|id| hidden.contains(&id.get())) {
                 out.set(index, AccountMoveLine::DISPLAY_NAME, labels[index].clone())?;
                 continue;
             }
