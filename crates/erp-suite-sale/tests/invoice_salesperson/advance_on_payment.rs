@@ -646,6 +646,15 @@ fn a_draft_is_checked_again_when_it_is_confirmed() {
             .unwrap();
         let all = invoice(tx, t, &order_3, "delivered", "0").await.unwrap();
         refused(post(tx, &all, MARCH).await, "are left to bill");
+
+        // a draft of goods does not stop the payment that its deduction waits for
+        let order_5 = order(tx, t, true, &["70", "30"]).await;
+        let request_5 = request(tx, t, &order_5, "60").await.unwrap();
+        let goods = invoice(tx, t, &order_5, "delivered", "0").await.unwrap();
+        without(tx, &goods, "30").await;
+        refused(post(tx, &goods, MARCH).await, "are left to bill");
+        let draft = prepare(tx, t, &request_5, bank, PAID).await.unwrap();
+        confirm(tx, &draft).await.unwrap();
     });
 }
 

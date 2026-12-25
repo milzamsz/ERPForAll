@@ -174,8 +174,8 @@ pub struct Policy {
     pub links: &'static str,
     /// Rows (order_id, item_id) of what an order delivers, excluding advance items.
     pub goods: &'static str,
-    /// Rows (tax_ids, gross, pending) of what order $1 already invoiced outside document $2,
-    /// excluding advance items. `pending` marks the items of a draft credit note.
+    /// Rows (tax_ids, gross, draft) of what order $1 already invoiced outside document $2,
+    /// excluding advance items. `draft` is the document while it is not posted.
     pub billed: &'static str,
 }
 
@@ -246,8 +246,6 @@ pub struct Balance {
     pub invoiced: Decimal,
     // A cancellable refund reserves funds for deductions but cannot free the order limit.
     pending_refunds: Decimal,
-    /// The same per tax combination.
-    pending: BTreeMap<Vec<i64>, Decimal>,
     /// Settled amounts, counting a document only once across all tax groups.
     pub paid: Decimal,
     /// Gross deductions less reversed deductions.
@@ -456,8 +454,6 @@ impl Policy {
                         .pending_refunds
                         .checked_add(gross)
                         .ok_or_else(range)?;
-                    let pending = balance.pending.entry(key.taxes.clone()).or_default();
-                    *pending = pending.checked_add(gross).ok_or_else(range)?;
                 }
                 if counted.insert(document)
                     && let Some(paid) = row.try_get::<_, Option<Decimal>>(8).map_err(decode)?
@@ -771,6 +767,20 @@ impl Policy {
             ));
         }
         let shares = allocate(&weights, gross, inc)?;
+        // a cancelled part can leave a rest that no document has: its tax would not add up
+        let ids: BTreeSet<_> = left
+            .iter()
+            .flat_map(|(taxes, _)| taxes.iter().copied())
+            .collect();
+        let (defs, _, _) = super::sync::load_taxes(tx, env, &ids).await?;
+        for ((taxes, left), share) in left.iter().zip(&shares) {
+            if *share == left[0]
+                && !share.is_zero()
+                && !bases(*share, &definitions(&defs, taxes)?, inc)?.contains(&left[1])
+            {
+                return Err(unusable_rest());
+            }
+        }
         let parts = left
             .into_iter()
             .zip(shares)
@@ -788,33 +798,58 @@ impl Policy {
 
     /// Refuses more advances than the goods that are still to bill, per tax combination: what
     /// payment requests ask for and what is prepared or paid could never be deducted otherwise.
-    /// Orders without a payment request keep their own limit. A draft of goods is not checked before
-    /// its posting: it starts with all that is left to bill, and the user takes out what is not
-    /// billed yet.
+    /// Orders without a payment request keep their own limit. A draft of goods counts when it is
+    /// posted: it starts with all that is left to bill, and the user takes out what is not billed
+    /// yet.
     pub async fn check_room(&self, tx: &mut Transaction, order: &Records) -> Result<()> {
         let id = order.ensure_one()?.int()?;
-        self.room(tx, order.env(), id).await
+        self.room(tx, id, &[]).await
     }
 
-    async fn room(&self, tx: &mut Transaction, env: &Env, id: i64) -> Result<()> {
+    async fn room(&self, tx: &mut Transaction, id: i64, documents: &[i64]) -> Result<()> {
         let Some(asked) = payment_request::asked(tx, self.customer, id).await? else {
             return Ok(());
         };
+        tx.flush().await?;
+        // Drafts can still change, so only what is posted counts, and the `documents` that are being
+        // posted. A draft advance without a request reserves its amount; a draft refund frees
+        // nothing. The drafts of requests are in `asked`.
+        let open = tx
+            .query(
+                &format!(
+                    "SELECT i.taxes, SUM(i.amount) FROM (
+                        SELECT ARRAY(SELECT r.account_tax_id::bigint
+                                     FROM account_move_line_account_tax_rel r
+                                     WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes,
+                               CASE WHEN m.move_type IN ('out_refund','in_refund')
+                                    THEN -l.price_total ELSE l.price_total END AS amount
+                        FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
+                        JOIN account_move m ON m.id=l.move_id
+                        WHERE k.order_id=$1 AND (m.state='posted' OR (
+                            m.state='draft' AND m.payment_request_id IS NULL
+                            AND (m.id=ANY($2::bigint[]) OR (l.price_total>0
+                                 AND m.move_type IN ('out_invoice','in_invoice')))))
+                     ) i GROUP BY 1",
+                    self.links
+                ),
+                &[&id, &documents],
+            )
+            .await?;
         let mut used = BTreeMap::<Vec<i64>, Decimal>::new();
-        // the caller may post the document without access to the order
-        let balance = self.balance(tx, &env.sudo(true), id, false).await?;
-        let open = balance
-            .pools
-            .into_iter()
-            .map(|pool| (pool.key.taxes, pool.open));
-        for (taxes, amount) in asked.into_iter().chain(open).chain(balance.pending) {
+        for row in &open {
+            used.insert(
+                row.try_get(0).map_err(decode)?,
+                row.try_get(1).map_err(decode)?,
+            );
+        }
+        for (taxes, amount) in asked {
             let sum = used.entry(taxes).or_default();
             *sum = sum.checked_add(amount).ok_or_else(range)?;
         }
         let (mut goods, _) = self.ordered(tx, id).await?;
         for row in &tx.query(self.billed, &[&id, &0_i64]).await? {
-            // a draft credit note can still be cancelled: its goods are not back yet
-            if row.try_get::<_, bool>(2).map_err(decode)? {
+            let draft: Option<i64> = row.try_get(2).map_err(decode)?;
+            if draft.is_some_and(|draft| !documents.contains(&draft)) {
                 continue;
             }
             let gross: Decimal = row
@@ -867,9 +902,9 @@ impl Policy {
                 &[&moves, &self.customer],
             )
             .await?;
-        let env = tx.env();
         for row in orders {
-            self.room(tx, &env, row.try_get(0).map_err(decode)?).await?;
+            self.room(tx, row.try_get(0).map_err(decode)?, moves)
+                .await?;
         }
         Ok(())
     }
