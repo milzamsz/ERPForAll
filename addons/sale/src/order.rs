@@ -352,6 +352,13 @@ pub struct SaleOrder {
     )]
     pub advance_requested: Decimal,
     #[field(
+        integer,
+        compute = "_compute_advance_amounts",
+        readonly = true,
+        string = "Payment Requests"
+    )]
+    pub payment_request_count: i32,
+    #[field(
         monetary,
         currency_field = "currency_id",
         compute = "_compute_advance_amounts",

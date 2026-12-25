@@ -608,6 +608,17 @@ pub fn open_request(id: i64) -> Value {
     })))
 }
 
+/// How many requests `order` has, cancelled ones too.
+pub async fn count(tx: &mut Transaction, customer: bool, order: i64) -> Result<i32> {
+    tx.query(
+        "SELECT count(*)::int4 FROM account_payment_request WHERE customer=$1 AND source_order=$2",
+        &[&customer, &order],
+    )
+    .await?
+    .first()
+    .map_or(Ok(0), |row| row.try_get(0).map_err(db))
+}
+
 /// Opens the requests of `order`.
 pub fn open_requests(customer: bool, order: i64) -> Value {
     Value::Json(Arc::new(json!({

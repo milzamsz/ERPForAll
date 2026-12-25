@@ -134,8 +134,8 @@
             <button name="action_compare_alternatives" type="object" class="oe_stat_button" icon="lucide:layers" invisible="alternative_count == 0">
               <field name="alternative_count" widget="statinfo" string="Alternatives"/>
             </button>
-            <button name="action_view_payment_requests" type="object" class="oe_stat_button" icon="lucide:hand-coins" groups="account.group_account_user" invisible="advance_requested == 0 and advance_invoiced == 0">
-              <field name="advance_requested" widget="statinfo" string="Requested Advance"/>
+            <button name="action_view_payment_requests" type="object" class="oe_stat_button" icon="lucide:hand-coins" groups="account.group_account_user" invisible="payment_request_count == 0">
+              <field name="payment_request_count" widget="statinfo" string="Payment Requests"/>
             </button>
             <button name="action_view_invoice" type="object" class="oe_stat_button" icon="lucide:receipt-text" invisible="invoice_count == 0">
               <field name="invoice_count" widget="statinfo" string="Vendor Bills"/>
