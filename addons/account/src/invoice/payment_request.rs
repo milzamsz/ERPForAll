@@ -316,6 +316,35 @@ impl Share {
     }
 }
 
+fn unreadable() -> Error {
+    Error::invariant("The amounts of a payment request do not fit its documents.")
+}
+
+/// Reads back what [`split`] stored: the taxes, and the amounts including and before them.
+fn prepared(stored: Option<erp_sdk::serde_json::Value>) -> Result<Vec<(Vec<i64>, Pair)>> {
+    let stored = stored.ok_or_else(unreadable)?;
+    stored
+        .as_array()
+        .ok_or_else(unreadable)?
+        .iter()
+        .map(|part| {
+            let taxes = part[0]
+                .as_array()
+                .ok_or_else(unreadable)?
+                .iter()
+                .map(|tax| tax.as_i64().ok_or_else(unreadable))
+                .collect::<Result<_>>()?;
+            let amount = |index: usize| {
+                part[index]
+                    .as_str()
+                    .and_then(|amount| amount.parse::<Decimal>().ok())
+                    .ok_or_else(unreadable)
+            };
+            Ok((taxes, [amount(1)?, amount(2)?]))
+        })
+        .collect()
+}
+
 /// The amounts of `requests`, read from their documents: a cancelled draft gives its amount back by
 /// itself, and so does the credit note of an undo.
 pub(crate) async fn shares(
@@ -346,11 +375,30 @@ pub(crate) async fn shares(
                 ..Share::default()
             });
     }
+    // a draft counts for what was prepared, whatever its lines say now
+    for row in tx
+        .query(
+            "SELECT payment_request_id, request_split FROM account_move
+             WHERE payment_request_id=ANY($1::bigint[]) AND state='draft'
+               AND request_undo_date IS NULL ORDER BY id",
+            &[&requests],
+        )
+        .await?
+    {
+        let shares = found.entry(row.try_get(0).map_err(db)?).or_default();
+        for (taxes, part) in prepared(row.try_get(1).map_err(db)?)? {
+            let share = shares
+                .iter_mut()
+                .find(|share| share.taxes == taxes)
+                .ok_or_else(unreadable)?;
+            share.prepared = plus(share.prepared, part)?;
+        }
+    }
     // an undo counts once it is posted: until then the advance stands
     for row in tx
         .query(
-            "SELECT i.request, i.taxes, i.draft, SUM(i.total), SUM(i.untaxed) FROM (
-                SELECT m.payment_request_id AS request, m.state='draft' AS draft,
+            "SELECT i.request, i.taxes, SUM(i.total), SUM(i.untaxed) FROM (
+                SELECT m.payment_request_id AS request,
                        ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
                              WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes,
                        CASE WHEN m.request_undo_date IS NULL THEN l.price_total
@@ -359,28 +407,20 @@ pub(crate) async fn shares(
                             ELSE -l.price_subtotal END AS untaxed
                 FROM account_move m JOIN account_move_line l ON l.move_id=m.id
                 WHERE m.payment_request_id=ANY($1::bigint[]) AND l.display_type='product'
-                  AND (m.state='posted' OR (m.state='draft' AND m.request_undo_date IS NULL))
-             ) i GROUP BY 1,2,3",
+                  AND m.state='posted'
+             ) i GROUP BY 1,2",
             &[&requests],
         )
         .await?
     {
         let request: i64 = row.try_get(0).map_err(db)?;
         let taxes: Vec<i64> = row.try_get(1).map_err(db)?;
-        let used = [row.try_get(3).map_err(db)?, row.try_get(4).map_err(db)?];
+        let used = [row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?];
         let share = found
             .get_mut(&request)
             .and_then(|shares| shares.iter_mut().find(|share| share.taxes == taxes))
-            .ok_or_else(|| {
-                Error::user(
-                    "The taxes of this document differ from its payment request. Cancel the draft and prepare the payment again.",
-                )
-            })?;
-        if row.try_get(2).map_err(db)? {
-            share.prepared = plus(share.prepared, used)?;
-        } else {
-            share.booked = plus(share.booked, used)?;
-        }
+            .ok_or_else(unreadable)?;
+        share.booked = plus(share.booked, used)?;
     }
     Ok(found)
 }
@@ -473,6 +513,10 @@ pub(crate) struct Ask {
     pub untaxed: Decimal,
 }
 
+fn due_date_missing() -> Error {
+    Error::user("Enter the day until which the customer is asked to pay.")
+}
+
 /// Stores a request for `order`, which the caller has locked and may change.
 pub(crate) async fn create(
     tx: &mut Transaction,
@@ -485,6 +529,9 @@ pub(crate) async fn create(
     let Cell::Id(company) = order.cell(tx, "company_id").await? else {
         return Err(Error::validation("The order requires a company."));
     };
+    if customer && due.is_none() {
+        return Err(due_date_missing());
+    }
     let currency = order.cell(tx, "currency_id").await?;
     let partner = order
         .cell(
@@ -711,6 +758,15 @@ impl PaymentRequest {
                 || vals.iter_commands().next().is_some())
         {
             return Err(refuse_hand());
+        }
+        // without it nobody would have to judge the claim when a payment comes late
+        if matches!(vals.get("due_date"), Some(Cell::Null | Cell::Bool(false)))
+            && this
+                .mapped(tx, PaymentRequest::CUSTOMER)
+                .await?
+                .contains(&true)
+        {
+            return Err(due_date_missing());
         }
         sup.call(tx, this.as_records(), (vals,)).await
     }

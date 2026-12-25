@@ -768,11 +768,10 @@ impl Policy {
     /// Orders without a payment request keep their own limit.
     pub async fn check_room(&self, tx: &mut Transaction, order: &Records) -> Result<()> {
         let id = order.ensure_one()?.int()?;
-        let inc = rounding(tx, order).await?;
-        self.room(tx, order.env(), id, &inc).await
+        self.room(tx, order.env(), id).await
     }
 
-    async fn room(&self, tx: &mut Transaction, env: &Env, id: i64, inc: &Increment) -> Result<()> {
+    async fn room(&self, tx: &mut Transaction, env: &Env, id: i64) -> Result<()> {
         let Some(asked) = payment_request::asked(tx, self.customer, id).await? else {
             return Ok(());
         };
@@ -788,16 +787,11 @@ impl Policy {
             *sum = sum.checked_add(amount).ok_or_else(range)?;
         }
         let (mut goods, _) = self.ordered(tx, id).await?;
-        // every billed line rounds its own taxes
-        let mut slack = BTreeMap::<Vec<i64>, Decimal>::new();
         for row in &tx.query(self.billed, &[&id, &0_i64]).await? {
             // a draft credit note can still be cancelled: its goods are not back yet
             if row.try_get::<_, bool>(2).map_err(decode)? {
                 continue;
             }
-            let taxes: Vec<i64> = row.try_get(0).map_err(decode)?;
-            let rounded = slack.entry(taxes).or_default();
-            *rounded = rounded.checked_add(inc.as_decimal()).ok_or_else(range)?;
             let gross: Decimal = row
                 .try_get::<_, String>(1)
                 .map_err(decode)?
@@ -812,8 +806,7 @@ impl Policy {
                 .copied()
                 .unwrap_or_default()
                 .max(Decimal::ZERO);
-            let slack = slack.get(&taxes).copied().unwrap_or_default();
-            if amount > left.checked_add(slack).ok_or_else(range)? {
+            if amount > left {
                 return Err(Error::user(format!(
                     "The advances and payment requests of this order come to {}, but goods for only {} with the same taxes are left to bill. Cancel or reduce the payment request, or deduct more of the paid advance.",
                     amount.normalize(),
@@ -837,14 +830,13 @@ impl Policy {
         let orders = tx
             .query(
                 &format!(
-                    "UPDATE {table} o SET write_date=o.write_date FROM res_currency c
-                     WHERE c.id=o.currency_id AND o.id IN (
+                    "UPDATE {table} o SET write_date=o.write_date WHERE o.id IN (
                         SELECT g.order_id FROM ({} UNION ALL SELECT k.order_id, k.item_id FROM ({}) k) g
                         JOIN account_move_line l ON l.id=g.item_id
                         JOIN account_move m ON m.id=l.move_id
                         JOIN account_payment_request r ON r.source_order=g.order_id
                         WHERE m.id=ANY($1) AND m.move_type='{invoice}' AND r.customer=$2)
-                     RETURNING o.id, c.rounding",
+                     RETURNING o.id",
                     self.goods, self.links
                 ),
                 &[&moves, &self.customer],
@@ -852,9 +844,7 @@ impl Policy {
             .await?;
         let env = tx.env();
         for row in orders {
-            let inc = Increment::new(row.try_get(1).map_err(decode)?)?;
-            self.room(tx, &env, row.try_get(0).map_err(decode)?, &inc)
-                .await?;
+            self.room(tx, &env, row.try_get(0).map_err(decode)?).await?;
         }
         Ok(())
     }
