@@ -317,6 +317,16 @@ pub struct AccountMove {
         string = "Payment Method"
     )]
     pub request_method_line_id: Option<RecId>,
+    /// The open item of money that was booked before this draft. It takes the place of a new payment.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        readonly = true,
+        copy = false,
+        ondelete = "set null",
+        string = "Booked Money"
+    )]
+    pub request_item_id: Option<RecId>,
     /// On the credit note of an undo: the day it is booked.
     #[field(date, readonly = true, copy = false, string = "Undone On")]
     pub request_undo_date: Option<Date>,

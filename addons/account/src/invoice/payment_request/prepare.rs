@@ -40,18 +40,36 @@ pub struct PrepareAdvancePayment {
         string = "Currency"
     )]
     pub currency_id: Option<RecId>,
+    /// Who pays or is paid: the booked money can be on any contact of it.
+    #[field(
+        many2one,
+        comodel = "res.partner",
+        related = "request_id.partner_id.commercial_partner_id",
+        string = "Partner"
+    )]
+    pub commercial_partner_id: Option<RecId>,
     /// The day the money moves. It gives the exchange rate and the month of the taxes.
     #[field(date, required = true, string = "Payment Day")]
     pub payment_date: Option<Date>,
-    /// The amount to pay: all that is left on the request.
+    /// The amount to pay, at most what is left on the request. Each payment has a document of its own.
     #[field(
         monetary,
         currency_field = "currency_id",
-        related = "request_id.amount_left",
-        readonly = true,
+        compute = "_compute_amount",
+        store = true,
+        readonly = false,
         string = "Amount"
     )]
     pub amount: Decimal,
+    /// Money that is booked already. It gives the payment day, and no new payment is made.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        ondelete = "cascade",
+        string = "Booked Money",
+        help = "An open payment or bank transaction of the partner on the receivable or payable account. Leave empty to book the payment now."
+    )]
+    pub item_id: Option<RecId>,
     /// Whether the money comes in or goes out.
     #[field(
         selection,
@@ -87,6 +105,38 @@ pub struct PrepareAdvancePayment {
 
 #[methods(PrepareAdvancePayment, addon = "account")]
 impl PrepareAdvancePayment {
+    /// All that is left, or as much of it as the booked money pays. An amount the row already holds
+    /// is kept.
+    #[compute(depends = ["request_id", "item_id"])]
+    async fn _compute_amount(
+        this: &RecordSet<PrepareAdvancePayment>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, PrepareAdvancePayment>,
+    ) -> Result<()> {
+        let requests = this.mapped(tx, PrepareAdvancePayment::REQUEST_ID).await?;
+        let items = this.mapped(tx, PrepareAdvancePayment::ITEM_ID).await?;
+        let held = this.mapped(tx, PrepareAdvancePayment::AMOUNT).await?;
+        for (index, (request, item)) in requests.into_iter().zip(items).enumerate() {
+            let mut amount = held[index];
+            if amount.is_zero()
+                && let Some(request) = request
+            {
+                let request = this
+                    .env()
+                    .records("account.payment.request")?
+                    .browse([request.get()])?;
+                if let Cell::Decimal(left) = request.cell(tx, "amount_left").await? {
+                    amount = left;
+                }
+                if let Some(item) = item {
+                    amount = amount.min(source::read(tx, &request, item.get()).await?.open);
+                }
+            }
+            out.set(index, PrepareAdvancePayment::AMOUNT, amount)?;
+        }
+        Ok(())
+    }
+
     #[compute(depends = ["request_id"])]
     async fn _compute_direction(
         this: &RecordSet<PrepareAdvancePayment>,
@@ -184,32 +234,48 @@ impl PrepareAdvancePayment {
         if wizard.as_records().exists(tx).await?.is_empty() {
             return Err(Error::user("This dialog has already been used."));
         }
-        let date = wizard
-            .get(tx, PrepareAdvancePayment::PAYMENT_DATE)
-            .await?
-            .ok_or_else(|| Error::user("Enter the day of the payment."))?;
-        let journal = wizard
-            .get(tx, PrepareAdvancePayment::JOURNAL_ID)
-            .await?
-            .ok_or_else(|| Error::user("Choose the bank or cash journal of the payment."))?;
-        let method = wizard
-            .get(tx, PrepareAdvancePayment::PAYMENT_METHOD_LINE_ID)
-            .await?
-            .ok_or_else(|| Error::user("Choose the payment method."))?;
         let request = wizard.as_records().related(tx, "request_id").await?;
+        let amount = wizard.get(tx, PrepareAdvancePayment::AMOUNT).await?;
+        let item = wizard.get(tx, PrepareAdvancePayment::ITEM_ID).await?;
+        let (date, payment) = if let Some(item) = item {
+            let source = source::read(tx, &request, item.get()).await?;
+            if amount > source.open {
+                return Err(Error::user(format!(
+                    "Only {} of the booked money is still open.",
+                    source.open.normalize()
+                )));
+            }
+            let vals = RawVals::new().set_cell("request_item_id", Cell::Id(item.get()));
+            (source.date, vals)
+        } else {
+            let date = wizard
+                .get(tx, PrepareAdvancePayment::PAYMENT_DATE)
+                .await?
+                .ok_or_else(|| Error::user("Enter the day of the payment."))?;
+            let journal = wizard
+                .get(tx, PrepareAdvancePayment::JOURNAL_ID)
+                .await?
+                .ok_or_else(|| Error::user("Choose the bank or cash journal of the payment."))?;
+            let method = wizard
+                .get(tx, PrepareAdvancePayment::PAYMENT_METHOD_LINE_ID)
+                .await?
+                .ok_or_else(|| Error::user("Choose the payment method."))?;
+            let vals = RawVals::new()
+                .set_cell("request_journal_id", Cell::Id(journal.get()))
+                .set_cell("request_method_line_id", Cell::Id(method.get()));
+            (date, vals)
+        };
         let id = tx
             .savepoint(async |tx| {
                 lock(tx, &request).await?;
                 check_claim(tx, &request, date).await?;
-                let left = left(tx, &request).await?;
+                left(tx, &request).await?;
                 wizard.as_records().unlink(tx).await?;
-                let document: i64 = request.call(tx, "_make_document", (date, left)).await?;
+                let document: i64 = request.call(tx, "_make_document", (date, amount)).await?;
                 let draft = request.env().records("account.move")?.browse([document])?;
-                let vals = RawVals::new()
+                let vals = payment
                     .set_cell("payment_request_id", Cell::Id(request.int()?))
-                    .set_cell("request_payment_date", Cell::Date(date))
-                    .set_cell("request_journal_id", Cell::Id(journal.get()))
-                    .set_cell("request_method_line_id", Cell::Id(method.get()));
+                    .set_cell("request_payment_date", Cell::Date(date));
                 stamp(tx, &draft, vals).await?;
                 // the day that decides about the taxes; a vendor may name another one
                 draft

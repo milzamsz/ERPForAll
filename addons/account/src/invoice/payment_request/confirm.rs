@@ -91,6 +91,8 @@ struct Draft {
     journal: Option<i64>,
     method: Option<i64>,
     undo: Option<Date>,
+    request: i64,
+    item: Option<i64>,
 }
 
 async fn read(tx: &mut Transaction, id: i64) -> Result<Option<Draft>> {
@@ -104,7 +106,8 @@ async fn read(tx: &mut Transaction, id: i64) -> Result<Option<Draft>> {
                             JOIN account_move_line_account_tax_rel r ON r.account_move_line_id=l.id
                             WHERE l.move_id=m.id),
                     m.amount_total, COALESCE(q.name, ''), m.request_payment_date,
-                    m.request_journal_id, m.request_method_line_id, m.request_undo_date
+                    m.request_journal_id, m.request_method_line_id, m.request_undo_date,
+                    q.id, m.request_item_id
              FROM account_move m JOIN account_payment_request q ON q.id=m.payment_request_id
              LEFT JOIN res_partner p ON p.id=m.partner_id
              WHERE m.id=$1 AND m.state='draft' FOR UPDATE OF m",
@@ -129,6 +132,8 @@ async fn read(tx: &mut Transaction, id: i64) -> Result<Option<Draft>> {
         journal: row.try_get(11).map_err(db)?,
         method: row.try_get(12).map_err(db)?,
         undo: row.try_get(13).map_err(db)?,
+        request: row.try_get(14).map_err(db)?,
+        item: row.try_get(15).map_err(db)?,
     }))
 }
 
@@ -168,7 +173,7 @@ pub(crate) async fn confirm(tx: &mut Transaction, moves: &Records) -> Result<boo
             undo::check_whole(tx, id).await?;
         }
         tx.mark_scoped_id::<Confirmed>(id);
-        crate::moves::post::submit(tx, moves).await?;
+        crate::moves::post::submit(tx, moves, draft.item.is_some()).await?;
         tx.flush().await?;
         if moves.cell(tx, "state").await? != Cell::Str("posted".into()) {
             // the approval rules wait for a reviewer; confirming it again continues
@@ -227,6 +232,22 @@ async fn pay(tx: &mut Transaction, document: &Records, draft: &Draft) -> Result<
     }
     let account =
         account.ok_or_else(|| Error::invariant("The advance has no receivable or payable."))?;
+    let env = document.env().with_company(draft.company)?;
+    let lines = env.records("account.move.line")?;
+    if let Some(item) = draft.item {
+        let request = env
+            .records("account.payment.request")?
+            .browse([draft.request])?;
+        let source = source::read(tx, &request, item).await?;
+        if source.account != account || source.open < draft.total || Some(source.date) != draft.paid
+        {
+            return Err(Error::user(
+                "The booked money changed or is on another account than this advance. Cancel the draft and prepare the payment again.",
+            ));
+        }
+        items.push(item);
+        return crate::reconcile::reconcile_lines(tx, &lines.browse(items)?).await;
+    }
     let (Some(date), Some(journal), Some(method)) = (draft.paid, draft.journal, draft.method)
     else {
         return Err(Error::user(
@@ -253,7 +274,6 @@ async fn pay(tx: &mut Transaction, document: &Records, draft: &Draft) -> Result<
     if let Some(partner) = draft.partner {
         vals.insert("partner_id".into(), Cell::Id(partner));
     }
-    let env = document.env().with_company(draft.company)?;
     let payment = env
         .records("account.payment")?
         .create(tx, vec![vals])
@@ -269,7 +289,7 @@ async fn pay(tx: &mut Transaction, document: &Records, draft: &Draft) -> Result<
     {
         items.push(row.try_get(0).map_err(db)?);
     }
-    crate::reconcile::reconcile_lines(tx, &env.records("account.move.line")?.browse(items)?).await
+    crate::reconcile::reconcile_lines(tx, &lines.browse(items)?).await
 }
 
 /// Refuses to remove the match of a confirmed advance: it would leave an advance nobody paid.

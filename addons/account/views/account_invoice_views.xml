@@ -169,6 +169,7 @@
               <field name="request_payment_date" invisible="not request_payment_date" readonly="1"/>
               <field name="request_journal_id" invisible="not request_payment_date or not request_journal_id" readonly="1"/>
               <field name="request_method_line_id" invisible="not request_payment_date or not request_method_line_id" readonly="1"/>
+              <field name="request_item_id" invisible="not request_item_id" readonly="1"/>
               <field name="request_undo_date" invisible="not request_undo_date" readonly="1"/>
               <field name="tax_date" readonly="state != 'draft'" invisible="not own_tax_rate and not request_payment_date"/>
               <field name="tax_rate_note" readonly="1" invisible="not tax_rate_note"/>

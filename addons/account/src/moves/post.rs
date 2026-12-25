@@ -469,7 +469,11 @@ pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) 
 }
 
 /// Posts one draft as [`AccountMove::action_post`] does: it can stay a draft that waits for approval.
-pub(crate) async fn submit(tx: &mut Transaction, draft: &Records) -> Result<()> {
+/// The date of a `generated` one comes from another entry, so a hard lock moves it.
+pub(crate) async fn submit(tx: &mut Transaction, draft: &Records, generated: bool) -> Result<()> {
+    if generated {
+        mark_generated(tx, draft);
+    }
     post_or_submit(tx, draft, true).await
 }
 
