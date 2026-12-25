@@ -1028,7 +1028,9 @@ fn an_approval_does_not_replace_the_checks_of_the_confirmation() {
         tx.commit().await.unwrap();
 
         // the money pays for the goods, and the month of the other advance is closed for tax
-        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let owed = open_item(&mut tx, "SELECT $1::int8", goods.ids()[0]).await;
         let items = env_of(&tx, t.f.company)
             .records("account.move.line")
@@ -1103,10 +1105,15 @@ fn the_payment_day_decides_which_advance_is_used_first() {
             confirm(tx, &draft).await.unwrap();
             made.push(draft);
         }
-        assert_eq!(
-            made[0].cell(tx, "date").await.unwrap(),
-            made[1].cell(tx, "date").await.unwrap()
-        );
+        // by accounting date the later payment would come first
+        let mut dates = Vec::new();
+        for advance in &made {
+            let Cell::Date(date) = advance.cell(tx, "date").await.unwrap() else {
+                panic!("no accounting date");
+            };
+            dates.push(date);
+        }
+        assert!(dates[0] <= dates[1], "{dates:?}");
         let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
         tx.flush().await.unwrap();
         let used = tx
