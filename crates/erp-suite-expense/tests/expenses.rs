@@ -1375,10 +1375,17 @@ async fn verify_separate_roles(
         .get::<_, String>(0);
     tx.commit().await.unwrap();
     drop(tx);
-    for (reader, sees) in [(people.accountant, true), (people.claimant, false)] {
-        let mut tx = actor(reader).await.unwrap();
+    // one transaction shares its cache between the readers
+    let mut tx = actor(SUPERUSER_ID.get()).await.unwrap();
+    for (reader, sees) in [
+        (people.accountant, true),
+        (people.claimant, false),
+        (people.accountant, true),
+        (people.claimant, false),
+    ] {
         let claim = tx
             .env()
+            .with_user(reader)
             .records("hr.expense")
             .unwrap()
             .browse([id])

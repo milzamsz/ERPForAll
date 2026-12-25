@@ -57,6 +57,8 @@ impl AccountMoveLine {
     /// A journal item by its entry, day and amount: that is what tells the open items of one partner
     /// apart in a list to choose from. A label is computed for everybody who reads a link to the
     /// item, so a reader who may not read the item itself sees its own label only.
+    /// It does not follow a new code of the currency within one transaction: that needs an index on
+    /// the currency of every item of the ledger.
     #[compute(
         depends = ["name", "move_name", "date", "amount_currency", "currency_id"],
         depends_context = ["label_reader"]
