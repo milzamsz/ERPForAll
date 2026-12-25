@@ -535,7 +535,21 @@ fn an_unconditional_claim_is_an_advance_on_its_due_date() {
                 "Undo it first",
             );
         }
+        // nor can the judgement go, or the due date move before the payment without one
+        refused(
+            tx.savepoint(async |tx| {
+                request_2
+                    .write(tx, RawVals::new().set_cell("claim", Cell::Null))
+                    .await
+            })
+            .await,
+            "Undo it first",
+        );
         undo(tx, t, &late, LATE).await.unwrap();
+        assert_eq!(
+            late.cell(tx, "request_undone").await.unwrap(),
+            Cell::Bool(true)
+        );
         request_2.write(tx, judge("unconditional")).await.unwrap();
         assert_eq!(balance(tx, account).await, Decimal::ZERO);
 

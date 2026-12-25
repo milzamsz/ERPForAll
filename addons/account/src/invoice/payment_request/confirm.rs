@@ -53,6 +53,16 @@ pub(crate) async fn undone(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
         &[&moves],
     )
     .await?;
+    // the advance no longer waits for anything, such as the tax invoice of its vendor
+    tx.execute(
+        "UPDATE account_move m SET request_undone=true FROM account_move_line c
+         JOIN account_move_line o ON o.id=c.analytic_reversal_line_id
+         WHERE c.move_id=ANY($1::bigint[]) AND m.id=o.move_id",
+        &[&moves],
+    )
+    .await?;
+    tx.invalidate_model("account.move", Some(&["request_undone"]))
+        .await?;
     // the difference between the rates of the taxes is a gain on one side and a loss on the other
     let changed = tx
         .query(
@@ -204,7 +214,7 @@ async fn check(tx: &mut Transaction, moves: &Records, draft: &Draft) -> Result<(
         }
         None => Some(prepare::unconditional(tx, &request).await?),
     };
-    if !same || due.is_some_and(|due| due != draft.date) {
+    if !same || due.is_some_and(|due| draft.date != due || draft.invoice_date != Some(due)) {
         return Err(Error::user(
             "The amounts or the date of this draft are no longer those that were prepared. Cancel it and prepare it again.",
         ));

@@ -329,6 +329,7 @@ fn guarded() -> Vec<Guarded> {
             ("request_journal_id", ExprValue::Bool(true)),
             ("request_method_line_id", ExprValue::Bool(true)),
             ("request_undo_date", ExprValue::Bool(false)),
+            ("request_undone", ExprValue::Bool(false)),
             ("amount_tax", ExprValue::Int(1)),
         ]
     };
