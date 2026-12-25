@@ -6,7 +6,7 @@ use super::advance_rates::{
     Trade, balance, credit, day, dec, holder, invoice, order, post, realised, settlement,
     taxed_order, trade, traded, vat,
 };
-use super::advance_use::bank;
+use super::advance_use::{bank, deducting, without};
 use erp_fields::Date;
 
 use super::*;
@@ -357,11 +357,12 @@ fn a_request_leaves_room_for_its_deduction() {
         let request_60 = request(tx, t, &order, "60").await.unwrap();
         refused(request(tx, t, &order, "41").await, "exceed the order");
 
-        // billing everything would leave a request that nothing can use
-        refused(
-            invoice(tx, t, &order, "delivered", "0").await,
-            "are left to bill",
-        );
+        // billing everything would leave a request that nothing can use, billing 30 does not
+        let all = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        refused(post(tx, &all, PAID).await, "are left to bill");
+        without(tx, &all, "70").await;
+        post(tx, &all, PAID).await.unwrap();
+        assert_eq!(amount(tx, &all, "amount_total").await, dec("30"));
         request_60
             .call::<(), ()>(tx, "action_cancel_rest", ())
             .await
@@ -895,6 +896,19 @@ fn a_draft_is_checked_again_when_it_is_confirmed() {
         draft.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
         assert_eq!(amount(tx, &request_2, "amount_left").await, dec("33"));
 
+        // an edited draft does not free the order either
+        let order_4 = order(tx, t, true, &["100"]).await;
+        let request_4 = request(tx, t, &order_4, "60").await.unwrap();
+        let draft = prepare(tx, t, &request_4, bank, PAID).await.unwrap();
+        let line = draft.related(tx, "invoice_line_ids").await.unwrap();
+        line.write(
+            tx,
+            RawVals::new().set_cell("price_unit", Cell::Decimal(dec("10"))),
+        )
+        .await
+        .unwrap();
+        refused(request(tx, t, &order_4, "90").await, "exceed the order");
+
         // a refund that is only a draft gives no room to bill the goods it was for
         let order_3 = order(tx, t, true, &["100"]).await;
         let (_, advance) = paid(tx, t, &order_3, bank, "60", PAID).await;
@@ -902,10 +916,74 @@ fn a_draft_is_checked_again_when_it_is_confirmed() {
             .call::<_, Value>(tx, "action_reverse", ())
             .await
             .unwrap();
-        refused(
-            invoice(tx, t, &order_3, "delivered", "0").await,
-            "are left to bill",
-        );
+        let all = invoice(tx, t, &order_3, "delivered", "0").await.unwrap();
+        refused(post(tx, &all, MARCH).await, "are left to bill");
+    });
+}
+
+/// Two invoices of one unit round their tax down and together miss the order by a cent: the last one
+/// still deducts all of the advance.
+#[test]
+fn the_last_invoice_deducts_the_cent_of_its_rounding() {
+    traded(async |tx, t| {
+        let (tax, _) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let line = RawVals::new()
+            .set_cell("product_id", Cell::Id(t.f.desk))
+            .set_cell("product_uom_qty", Cell::Decimal(dec("2")))
+            .set_cell("price_unit", Cell::Decimal(dec("10.04")))
+            .set_commands("tax_ids", [Command::set([id(tax)])]);
+        let order = create(
+            tx,
+            t.f.company,
+            "sale.order",
+            RawVals::new()
+                .set_cell("partner_id", Cell::Id(t.f.customer))
+                .set_cell("company_id", Cell::Id(t.f.company))
+                .set_cell("user_id", Cell::Id(t.f.seller))
+                .set_cell("pricelist_id", Cell::Id(t.pricelist))
+                .set_commands("order_line", [Command::create(line)]),
+        )
+        .await;
+        let order = env_of(tx, t.f.company)
+            .records("sale.order")
+            .unwrap()
+            .browse([order])
+            .unwrap();
+        order
+            .call::<(), ()>(tx, "action_confirm", ())
+            .await
+            .unwrap();
+        assert_eq!(amount(tx, &order, "amount_total").await, dec("22.09"));
+        paid(tx, t, &order, bank, "11.05", PAID).await;
+        // the share of one unit
+        let first = deducting(tx, t, &order, "5.52").await;
+        tx.flush().await.unwrap();
+        let goods = tx
+            .query(
+                "SELECT id::int8 FROM account_move_line WHERE move_id = $1 AND price_total > 0 \
+                 AND display_type = 'product'",
+                &[&first.ids()[0]],
+            )
+            .await
+            .unwrap()[0]
+            .get::<_, i64>(0);
+        let one = RawVals::new().set_cell("quantity", Cell::Decimal(Decimal::ONE));
+        first
+            .write(
+                tx,
+                RawVals::new().set_commands("invoice_line_ids", [Command::update(id(goods), one)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(amount(tx, &first, "amount_total").await, dec("5.52"));
+        post(tx, &first, MARCH).await.unwrap();
+        assert_eq!(amount(tx, &order, "advance_open").await, dec("5.53"));
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        assert_eq!(amount(tx, &last, "amount_total").await, dec("5.51"));
+        post(tx, &last, MARCH).await.unwrap();
+        assert_eq!(amount(tx, &order, "advance_open").await, Decimal::ZERO);
     });
 }
 

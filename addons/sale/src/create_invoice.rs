@@ -120,7 +120,6 @@ pub(super) async fn create_draft(
         crate::downpayment::POLICY
             .deduct(tx, order, &invoice, requested)
             .await?;
-        crate::downpayment::POLICY.check_room(tx, order).await?;
     }
     let views = tx.query(
         "SELECT res_id::int8 FROM ir_model_data WHERE module='account' AND name='view_invoice_form' AND model='ir.ui.view'",

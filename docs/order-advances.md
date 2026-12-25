@@ -110,7 +110,7 @@ Example: 30 dollars asked for on 30 January at 16,000 and paid on 5 February at 
 of 495,000 in February. Nothing is booked in January and there is no exchange result.
 
 The requests, drafts and open advances of an order can never exceed the goods that are still to bill
-with the same taxes. A document that would leave too little is refused: cancel the rest of the request
+with the same taxes. A document that would leave too little cannot be posted: cancel the rest of the request
 or deduct more of the paid advance.
 
 **Undo Payment** on the advance corrects a payment on the wrong order, or one that the bank returned.

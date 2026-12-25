@@ -477,7 +477,7 @@ pub(crate) async fn of_moves(tx: &mut Transaction, moves: &[i64]) -> Result<Vec<
     .collect()
 }
 
-/// What the requests of an order still ask for, per combination of taxes. `None` without a request
+/// What the requests of an order ask for and have prepared, per combination of taxes. `None` without a request
 /// that is or was in use: such an order keeps the rules of ordinary advances.
 pub(crate) async fn asked(
     tx: &mut Transaction,
@@ -500,8 +500,8 @@ pub(crate) async fn asked(
     }
     let mut asked = Vec::new();
     for share in shares(tx, &ids).await?.into_values().flatten() {
-        let [left, _] = share.left()?;
-        asked.push((share.taxes, left));
+        let [open, _] = plus(share.left()?, share.prepared)?;
+        asked.push((share.taxes, open));
     }
     Ok(Some(asked))
 }
