@@ -512,6 +512,36 @@ pub(crate) struct Ask {
     pub untaxed: Decimal,
 }
 
+/// The judgement about a claim decided at which rate its advances were booked, so it has to fit the
+/// ones that stand: a payment after the due date of a claim without condition, and a claim that was
+/// posted.
+async fn check_judgement(tx: &mut Transaction, requests: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    let booked = tx
+        .query(
+            "SELECT 1 FROM account_payment_request r JOIN account_move m ON m.payment_request_id=r.id
+             WHERE r.id=ANY($1::bigint[]) AND m.state='posted' AND m.request_undo_date IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM account_move_line l
+                   JOIN account_move_line c ON c.analytic_reversal_line_id=l.id
+                   JOIN account_move u ON u.id=c.move_id
+                   WHERE l.move_id=m.id AND u.state='posted' AND u.request_undo_date IS NOT NULL)
+               AND CASE WHEN m.request_payment_date IS NULL
+                        THEN r.claim IS DISTINCT FROM 'unconditional'
+                             OR r.due_date IS DISTINCT FROM m.invoice_date
+                        ELSE r.claim='unconditional' AND m.request_payment_date>r.due_date END
+             LIMIT 1",
+            &[&requests],
+        )
+        .await?;
+    if booked.is_empty() {
+        return Ok(());
+    }
+    Err(Error::user(
+        "An advance of this request is already booked under the present judgement about its claim and due date. Undo it first.",
+    ))
+}
+
 fn due_date_missing() -> Error {
     Error::user("Enter the day until which the customer is asked to pay.")
 }
@@ -767,7 +797,14 @@ impl PaymentRequest {
         {
             return Err(due_date_missing());
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        if !vals.contains("due_date") && !vals.contains("claim") {
+            return sup.call(tx, this.as_records(), (vals,)).await;
+        }
+        tx.savepoint(async |tx| {
+            sup.call(tx, this.as_records(), (vals,)).await?;
+            check_judgement(tx, &this.ids()).await
+        })
+        .await
     }
 
     #[compute(depends = [

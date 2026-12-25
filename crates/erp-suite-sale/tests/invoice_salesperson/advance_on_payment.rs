@@ -527,6 +527,17 @@ fn an_unconditional_claim_is_an_advance_on_its_due_date() {
         let late = prepare(tx, t, &request_2, bank, LATE).await.unwrap();
         confirm(tx, &late).await.unwrap();
         assert_eq!(balance(tx, account).await, dec("-489000"));
+        // what is booked fits the judgement, so neither of them can change alone
+        for (request, claim) in [(&request_1, "conditional"), (&request_2, "unconditional")] {
+            refused(
+                tx.savepoint(async |tx| request.write(tx, judge(claim)).await)
+                    .await,
+                "Undo it first",
+            );
+        }
+        undo(tx, t, &late, LATE).await.unwrap();
+        request_2.write(tx, judge("unconditional")).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
 
         let order_3 = taxed_order(tx, t, true, &["100"], &[tax]).await;
         let request_3 = request(tx, t, &order_3, "33").await.unwrap();
