@@ -852,6 +852,16 @@ fn money_that_is_already_booked_gives_the_day() {
         let bank = bank(tx, t.f.company).await;
         switch(tx, t, "payment").await;
         let item = received(tx, t, bank, "50", PAID).await;
+        // the list to choose from shows the entry, its day and its amount
+        let choice = env_of(tx, t.f.company)
+            .records("account.move.line")
+            .unwrap()
+            .browse([item])
+            .unwrap();
+        let Cell::Str(shown) = choice.cell(tx, "display_name").await.unwrap() else {
+            panic!("no display name");
+        };
+        assert!(shown.contains(" 2024-02-05 50 "), "{shown}");
         let order_1 = order(tx, t, true, &["100"]).await;
         let request_1 = request(tx, t, &order_1, "30").await.unwrap();
         env_of(tx, t.f.company)
