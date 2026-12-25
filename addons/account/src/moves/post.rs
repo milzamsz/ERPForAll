@@ -499,6 +499,8 @@ async fn post_authorized(
         crate::invoice::post::check_and_snapshot(tx, moves.env(), ids).await?;
         crate::invoice::post::before_post(tx, moves.env(), ids).await?;
         tx.flush().await?;
+        crate::invoice::tax_rate::before_post(tx, moves.env(), ids).await?;
+        tx.flush().await?;
         let headers = read_headers(tx, ids).await?;
         let facts = line_facts(tx, &headers).await?;
         let mut messages = Vec::new();
@@ -890,6 +892,7 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             }
             let closed = read_closed(tx, &posted).await?;
             refuse_locked(tx, &closed, "reset to draft", LockScope::Tax, None).await?;
+            crate::invoice::tax_rate::before_reset(tx, moves.env(), &posted).await?;
             refuse_consequences(tx, &posted, "reset to draft").await?;
             crate::asset::cip::remove_cip_lines_for_moves(tx, &posted).await?;
             crate::recurring::origin::remove_drafts_for_moves(tx, moves.env(), &posted).await?;
@@ -2328,6 +2331,43 @@ async fn accounting_dates(
         verdict.into_result()?;
     }
     Ok(dates)
+}
+
+/// Refuses a tax date of a period that is locked for tax or for good: the return of that period
+/// is filed, and only an accountant can decide how to correct it. A closed fiscal period does not
+/// matter, because the tax date is not the accounting date.
+pub(crate) async fn refuse_locked_tax_dates(
+    tx: &mut Transaction,
+    env: &Env,
+    dates: &[(i64, Date)],
+) -> Result<()> {
+    let checks: Vec<LockCheck> = dates
+        .iter()
+        .map(|(company, date)| {
+            LockCheck::new(*company, *date, JournalClass::Other, TaxImpact::Report)
+        })
+        .collect::<Result<_>>()?;
+    ensure_periods_for(tx, env, &checks).await?;
+    for ((_, date), verdict) in dates.iter().zip(check_lock_dates(tx, &checks).await?) {
+        let through = match verdict {
+            LockVerdict::Refused(LockRefusal::Dates { violations, .. }) => violations
+                .iter()
+                .filter(|v| matches!(v.field(), LockField::Tax | LockField::Hard))
+                .map(|v| v.through())
+                .max(),
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. })) => {
+                Some(*date)
+            }
+            _ => None,
+        };
+        if let Some(through) = through {
+            return Err(Error::user(format!(
+                "The tax date {date} is in a period that is locked for tax up to {through}. \
+                 Correct the tax return of that period first."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The first day from `date` on that takes an entry of a general journal of `company`.

@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "aac732889e1f752f62835ec2a9b0077552ef3c2a47d9d6749bacc2b1122cc6fc"
+source_hash: "fa0b99fc7e11728f12c65679234e0b61031211f62accd1cd8e037f341304ad55"
 models: []
 rpc: []
 spec_ids: []
@@ -79,6 +79,32 @@ Sebelum menjalankannya pertama kali, buka **Settings → Users & Companies → C
 5. Klik **Post**. Jurnal bertanggal akhir periode dan pembaliknya bertanggal hari berikutnya.
 
 Run bertanda **Out of Date** tidak lagi cocok dengan pembukuan, misalnya setelah ada pembayaran bertanggal mundur. Klik **Cancel Revaluation**, lalu posting run baru. Akun lain, seperti pinjaman valas, ikut serta jika Anda mengisi **Revaluation Account** pada akun tersebut.
+
+<a id="tax-exchange-rate"></a>
+## Pajak dengan Kurs Sendiri
+
+Beberapa peraturan mewajibkan kurs resmi untuk pajak, bukan kurs pembukuan. Di Indonesia, PPN atas faktur dalam valuta asing memakai kurs Menteri Keuangan pada hari faktur pajak seharusnya dibuat.
+
+Atur satu kali:
+
+1. Buka **Accounting → More → Configuration → Taxes**, lalu pajaknya. Isi **Exchange Rate** dengan **Tax rate**. Biarkan pajak lain pada **Rate of the document**.
+2. Jika pajak dihitung dari sebagian harga dengan tarif lebih tinggi, misalnya 12% dari 11/12 harga, biarkan tarifnya 11% dan isi 12 pada **Rate on Tax Invoice (%)**. Dokumen kemudian menampilkan dasar pengenaan pajak yang sudah dikurangi.
+3. Periksa akun **exchange gain** dan **exchange loss** perusahaan.
+
+Masukkan kurs resmi setiap minggu di **Settings → Reference Data → Currencies**: buka mata uangnya, tambahkan kurs dengan **Rate Type** *Tax*, hari pertamanya, dan nilainya pada **Company Currency per Unit** (16.300 untuk satu dolar). Kurs pajak berlaku 7 hari. Isi **Valid Until** hanya jika keputusan menteri menyebut hari terakhir yang lain.
+
+Pada faktur atau tagihan dalam valuta asing:
+
+* **Tax Date** menentukan kursnya. Kosongkan untuk memakai tanggal faktur. Ubah jika faktur pajak seharusnya dibuat pada hari lain.
+* Tab **Taxes in Company Currency** menampilkan kurs, harga dalam rupiah, dasar pengenaan pajak, dan pajaknya.
+* Piutang atau utang serta pendapatan atau biaya tetap memakai kurs pembukuan. Selisihnya menjadi item **Tax exchange difference** pada akun laba atau rugi selisih kurs.
+* Tanpa kurs yang berlaku, draf menjelaskan kekurangannya pada **Tax Rate Missing** dan tidak dapat diposting. Kurs lain tidak dipakai sebagai pengganti.
+* Pada tagihan pemasok, centang **Tax Invoice Received** setelah faktur pajaknya diterima, lalu isi pajaknya pada **Tax on Tax Invoice**. Posting berhenti jika nilainya berbeda. Perbaiki tanggal pajaknya, atau klik **Confirm Tax Difference**. Konfirmasi hanya berlaku untuk selisih itu.
+* Nota kredit mengembalikan pajak dengan kurs dokumen asalnya, dan dilaporkan pada masa pajak menurut tanggal pajaknya sendiri.
+* Tanggal pajak di periode yang sudah dikunci untuk pajak akan ditolak.
+* Faktur yang sudah terbit dari sistem lain mempertahankan item pajaknya sendiri. Biarkan pajaknya memakai kurs dokumen selama impor.
+
+**Accounting → More → Accounting → Taxes by Tax Date** menampilkan pajak ini per bulan, termasuk untuk dokumen dalam rupiah. Gunakan untuk menyiapkan SPT Masa. **Tax Report** mengikuti tanggal akuntansi.
 
 <a id="manual-journal-entries"></a>
 ## Memposting dan Membalik Entri Jurnal Manual

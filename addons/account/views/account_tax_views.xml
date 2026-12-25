@@ -26,7 +26,7 @@
       <notebook>
         <page name="definition" string="Definition">
           <group><group><field name="price_include_override"/><field name="company_price_include"/><field name="include_base_amount"/><field name="is_base_affected"/></group>
-          <group><field name="invoice_label"/><field name="sequence"/><field name="analytic"/></group></group>
+          <group><field name="exchange_rate"/><field name="statutory_rate" invisible="amount_type != 'percent'"/><field name="invoice_label"/><field name="sequence"/><field name="analytic"/></group></group>
           <group string="Invoice distribution"><field name="invoice_repartition_line_ids" nolabel="1" context="{'default_document_type': 'invoice'}"/></group>
           <group string="Refund distribution"><field name="refund_repartition_line_ids" nolabel="1" context="{'default_document_type': 'refund'}"/></group>
         </page>

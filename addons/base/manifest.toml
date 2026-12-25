@@ -5,7 +5,7 @@ summary = "The kernel of ERPForAll, needed for every installation"
 category = "Hidden"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.37.0"
+version = "1.38.0"
 auto_install = true
 depends = []
 # Loaded by the data loader. ir.capability: which groups hold the core capabilities.

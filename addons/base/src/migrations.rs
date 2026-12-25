@@ -757,3 +757,19 @@ pub async fn rates_apply_on_their_day(tx: &mut Transaction, _from: &SemverVersio
     .await?;
     tx.invalidate_model("res.currency.rate.type", None).await
 }
+
+/// A rate of type `tax` is valid for a week, as the data file says for a new database.
+///
+/// # Errors
+///
+/// Database errors.
+#[erp_sdk::migration(addon = "base", version = "1.38", stage = post)]
+pub async fn tax_rates_expire(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.execute(
+        "UPDATE res_currency_rate_type SET validity_days = 7 \
+         WHERE code = 'tax' AND COALESCE(validity_days, 0) = 0",
+        &[],
+    )
+    .await?;
+    tx.invalidate_model("res.currency.rate.type", None).await
+}

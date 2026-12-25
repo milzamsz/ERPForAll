@@ -140,10 +140,28 @@ async fn currency_and_rate_open_with_their_default_views() {
     let rate = default_views(&orm, "res.currency.rate", &["list", "form"]).await;
     let views = rate["views"].as_array().unwrap();
     assert_eq!(views.len(), 2, "{rate}");
-    assert_eq!(field_names(&views[0]), ["name", "rate", "company_id"]);
+    assert_eq!(
+        field_names(&views[0]),
+        [
+            "name",
+            "rate_type_id",
+            "inverse_rate",
+            "rate",
+            "valid_until",
+            "company_id"
+        ]
+    );
     assert_eq!(
         field_names(&views[1]),
-        ["name", "rate", "currency_id", "company_id"]
+        [
+            "name",
+            "rate_type_id",
+            "inverse_rate",
+            "rate",
+            "valid_until",
+            "currency_id",
+            "company_id"
+        ]
     );
 }
 

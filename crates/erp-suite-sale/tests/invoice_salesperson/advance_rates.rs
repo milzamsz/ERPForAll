@@ -541,61 +541,67 @@ fn an_advance_in_the_company_currency_changes_no_value() {
     });
 }
 
+/// A sales tax of 10% on an account of its own.
+async fn vat(tx: &mut Transaction, t: &Trade) -> (i64, i64) {
+    let country: i64 = tx
+        .query("SELECT min(id)::int8 FROM res_country", &[])
+        .await
+        .unwrap()[0]
+        .get(0);
+    let kind = create(
+        tx,
+        t.f.company,
+        "account.tax.group",
+        RawVals::new()
+            .set_cell("name", text("ISP taxes"))
+            .set_cell("company_id", Cell::Id(t.f.company)),
+    )
+    .await;
+    let tax = create(
+        tx,
+        t.f.company,
+        "account.tax",
+        RawVals::new()
+            .set_cell("name", text("ISP 10%"))
+            .set_cell("type_tax_use", text("sale"))
+            .set_cell("country_id", Cell::Id(country))
+            .set_cell("tax_group_id", Cell::Id(kind))
+            .set_cell("amount_type", text("percent"))
+            .set_cell("amount", Cell::Decimal(Decimal::TEN))
+            .set_cell("company_id", Cell::Id(t.f.company)),
+    )
+    .await;
+    let owed = create(
+        tx,
+        t.f.company,
+        "account.account",
+        RawVals::new()
+            .set_cell("code", text("ISP240"))
+            .set_cell("name", text("Tax payable"))
+            .set_cell("account_type", text("liability_current")),
+    )
+    .await;
+    tx.flush().await.unwrap();
+    tx.execute(
+        "UPDATE account_tax_repartition_line SET account_id = $2 \
+         WHERE tax_id = $1 AND repartition_type = 'tax'",
+        &[&tax, &owed],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax.repartition.line", None)
+        .await
+        .unwrap();
+    (tax, owed)
+}
+
 /// Taxes keep the rule of the invoice: the tax of the part already invoiced is taken back at the
 /// rate of the last invoice, and the net amounts follow the down payment.
 #[test]
 fn a_taxed_down_payment_changes_no_tax() {
     traded(async |tx, t| {
         let account = holder(tx, t, "customer_deposit_account_id").await;
-        let country: i64 = tx
-            .query("SELECT min(id)::int8 FROM res_country", &[])
-            .await
-            .unwrap()[0]
-            .get(0);
-        let kind = create(
-            tx,
-            t.f.company,
-            "account.tax.group",
-            RawVals::new()
-                .set_cell("name", text("ISP taxes"))
-                .set_cell("company_id", Cell::Id(t.f.company)),
-        )
-        .await;
-        let tax = create(
-            tx,
-            t.f.company,
-            "account.tax",
-            RawVals::new()
-                .set_cell("name", text("ISP 10%"))
-                .set_cell("type_tax_use", text("sale"))
-                .set_cell("country_id", Cell::Id(country))
-                .set_cell("tax_group_id", Cell::Id(kind))
-                .set_cell("amount_type", text("percent"))
-                .set_cell("amount", Cell::Decimal(Decimal::TEN))
-                .set_cell("company_id", Cell::Id(t.f.company)),
-        )
-        .await;
-        let owed = create(
-            tx,
-            t.f.company,
-            "account.account",
-            RawVals::new()
-                .set_cell("code", text("ISP240"))
-                .set_cell("name", text("Tax payable"))
-                .set_cell("account_type", text("liability_current")),
-        )
-        .await;
-        tx.flush().await.unwrap();
-        tx.execute(
-            "UPDATE account_tax_repartition_line SET account_id = $2 \
-             WHERE tax_id = $1 AND repartition_type = 'tax'",
-            &[&tax, &owed],
-        )
-        .await
-        .unwrap();
-        tx.invalidate_model("account.tax.repartition.line", None)
-            .await
-            .unwrap();
+        let (tax, _) = vat(tx, t).await;
         let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
         let advance = invoice(tx, t, &order, "fixed", "33").await.unwrap();
         post(tx, &advance, ADVANCE_DAY).await.unwrap();
@@ -782,5 +788,70 @@ fn the_upgrade_stops_for_an_advance_that_is_already_posted() {
             .await
             .unwrap_err();
         assert!(format!("{stopped:?}").contains("P0001"), "{stopped:?}");
+    });
+}
+
+/// Each document takes the tax rate of its own week, and the advance keeps the rate of its own day:
+/// the two rules do not touch each other. A credit note gives both back.
+#[test]
+fn a_tax_with_its_own_rate_does_not_touch_the_rate_of_the_advance() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, owed) = vat(tx, t).await;
+        tx.execute(
+            "UPDATE account_tax SET exchange_rate = 'tax' WHERE id = $1",
+            &[&tax],
+        )
+        .await
+        .unwrap();
+        tx.invalidate_model("account.tax", None).await.unwrap();
+        let kind = xmlid(tx, "base", "rate_type_tax").await;
+        let foreign: i64 = tx
+            .query(
+                "SELECT currency_id::int8 FROM product_pricelist WHERE id = $1",
+                &[&t.pricelist],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let home: i64 = tx
+            .query(
+                "SELECT currency_id::int8 FROM res_company WHERE id = $1",
+                &[&t.f.company],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        for (date, rate) in [((2024, 1, 8), "15800"), ((2024, 2, 5), "16200")] {
+            for (currency, value) in [(home, dec(rate)), (foreign, Decimal::ONE)] {
+                tx.execute(
+                    "INSERT INTO res_currency_rate \
+                         (name, currency_id, company_id, rate, rate_type_id) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                    &[&day(date), &currency, &t.f.company, &value, &kind],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let advance = invoice(tx, t, &order, "fixed", "33").await.unwrap();
+        post(tx, &advance, ADVANCE_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-480000"));
+        assert_eq!(balance(tx, owed).await, dec("-47400"));
+        assert_eq!(settlement(tx, &advance).await, dec("528000"));
+
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, FINAL_DAY).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, t.revenue).await, dec("-1635000"));
+        // tax on the remaining 70 dollars only, at the rate of February
+        assert_eq!(balance(tx, owed).await, dec("-160800"));
+        assert_eq!(settlement(tx, &last).await, dec("1270500"));
+        assert_eq!(realised(tx, t).await, dec("-2700"));
+
+        credit(tx, t, &last, (2024, 3, 10)).await;
+        assert_eq!(balance(tx, owed).await, dec("-47400"));
+        assert_eq!(balance(tx, account).await, dec("-480000"));
     });
 }

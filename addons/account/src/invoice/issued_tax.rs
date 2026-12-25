@@ -92,7 +92,7 @@ async fn adopt(
         crate::history_entry::resolve_and_lock(tx, doc, "account.move", refs, refs).await?;
     let mid = ids[0];
     let header=tx.query("SELECT state,move_type,company_id::bigint,currency_id::bigint,issued_tax_items,
-        (SELECT count(*) FROM account_move_line l WHERE l.move_id=m.id AND l.display_type='tax') FROM account_move m WHERE m.id=$1",&[&mid]).await?;
+        (SELECT count(*) FROM account_move_line l WHERE l.move_id=m.id AND l.display_type='tax'),COALESCE(m.own_tax_rate,false) OR EXISTS (SELECT 1 FROM account_move_line p JOIN account_move_line_account_tax_rel r ON r.account_move_line_id=p.id JOIN account_tax t ON t.id=r.account_tax_id WHERE p.move_id=m.id AND p.display_type='product' AND t.exchange_rate='tax') FROM account_move m WHERE m.id=$1",&[&mid]).await?;
     let h = &header[0];
     let state = h.get::<_, String>(0);
     let kind = h.get::<_, String>(1);
@@ -104,6 +104,11 @@ async fn adopt(
     {
         return Err(Error::validation(
             "Supply every tax item on the original staged draft; a posted document only accepts its recorded evidence.",
+        ));
+    }
+    if previous.is_none() && h.get::<_, bool>(6) {
+        return Err(Error::validation(
+            "A tax of this document has its own exchange rate, so the issued tax items cannot be adopted. Set the tax to the rate of the document while issued documents are imported.",
         ));
     }
     let payload = Json::Array(originals);

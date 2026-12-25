@@ -284,6 +284,7 @@ pub struct AccountMoveLine {
             ("product", "Product"),
             ("dimension_expense", "Allocated expense"),
             ("advance_exchange", "Advance exchange difference"),
+            ("tax_exchange", "Tax exchange difference"),
             ("tax", "Tax"),
             ("payment_term", "Payment Term"),
             ("line_section", "Section"),
@@ -1203,7 +1204,7 @@ impl AccountMoveLine {
                 "matched_credit_ids",
             ],
         )?;
-        if matches!(env.context().get("default_display_type"), Some(Value::Str(kind)) if matches!(kind.as_ref(), "dimension_expense" | "advance_exchange"))
+        if matches!(env.context().get("default_display_type"), Some(Value::Str(kind)) if matches!(kind.as_ref(), "dimension_expense" | "advance_exchange" | "tax_exchange"))
         {
             return Err(Error::access(
                 "Allocated expenses can only be created by posting a bill.",
@@ -1215,6 +1216,14 @@ impl AccountMoveLine {
             entry_input(vals, None)?;
             clear_replaced_allocation(vals);
             refuse_line_inputs(vals)?;
+            // only the invoice line sync, which skips the balance check, adds this item
+            if !skip
+                && matches!(vals.get("display_type"), Some(Cell::Str(kind)) if kind.as_ref() == "tax_exchange")
+            {
+                return Err(Error::access(
+                    "The exchange difference of a tax follows the tax date of its document.",
+                ));
+            }
             if let Some(id) = id_cell(vals.get("move_id"), "move_id")? {
                 move_ids.push(id);
                 if matches!(vals.get("is_storno"), Some(Cell::Bool(true))) {

@@ -44,6 +44,15 @@ pub struct ResCurrencyRateType {
     /// Only `spot` allows it; any other type reports a missing rate.
     #[field(boolean, default = false)]
     pub later_fallback: bool,
+    /// How many days a rate of this type is valid; zero for until the next rate. A rate can name
+    /// another last day. A lookup does not check it: the caller decides what an expired rate means.
+    #[field(
+        integer,
+        default = 0,
+        string = "Validity (Days)",
+        help = "Zero: a rate is valid until the next one. The taxes of an invoice refuse an expired rate."
+    )]
+    pub validity_days: i32,
     /// Display order.
     #[field(integer, default = 10)]
     pub sequence: i32,

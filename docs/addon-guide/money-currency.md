@@ -126,6 +126,10 @@ let snapshot = book.snapshot(usd, idr)?; // a missing tax rate is a UserError na
 # }
 ```
 
+A rate of type `tax` is valid for a time: `validity_days` of its type (7 for `tax`, zero for the others) or `valid_until`
+of the rate. `RateBook` does not check it, because the caller decides what an expired rate means; the taxes of an invoice
+refuse it. `inverse_rate` shows and takes the same rate as company currency per unit, as official rates are published.
+
 Lookups never leave their type: a missing `tax` rate is an error, never a `spot` rate. An unknown type code is `Missing`; an archived type is
 still read. `FxSnapshot` does not carry the type; the booking that freezes evidence records
 `book.rate_type().id()` itself. Upgrading a database that predates rate types gives every

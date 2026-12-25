@@ -230,6 +230,62 @@ fn the_currency_revaluation_and_its_settings_render() -> Result<(), Box<dyn std:
     )
 }
 
+/// A tax with an exchange rate of its own: its setting, the amounts on the invoice and their list.
+#[test]
+fn the_tax_rate_fields_and_the_taxes_by_tax_date_render() -> Result<(), Box<dyn std::error::Error>>
+{
+    let registry = erp_sdk::RegistryBuilder::new([
+        &erp_addon_base::ADDON,
+        &erp_addon_web::ADDON,
+        &erp_addon_uom::ADDON,
+        &erp_addon_product::ADDON,
+        &erp_addon_analytic::ADDON,
+        &erp_addon_account::ADDON,
+    ])
+    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
+    .build()?;
+    let views = [
+        "account.view_invoice_form",
+        "account.view_tax_form",
+        "account.view_move_tax_amount_list",
+        "account.view_move_tax_amount_invoice_list",
+        "account.view_move_tax_amount_form",
+        "account.view_move_tax_amount_search",
+    ];
+    native_view_layouts::check_matching(
+        registry,
+        &[
+            (
+                "base",
+                "data/bootstrap_groups.xml",
+                include_str!("../../../addons/base/data/bootstrap_groups.xml"),
+            ),
+            (
+                "account",
+                "security/account_security.xml",
+                include_str!("../../../addons/account/security/account_security.xml"),
+            ),
+            (
+                "account",
+                "views/account_tax_views.xml",
+                include_str!("../../../addons/account/views/account_tax_views.xml"),
+            ),
+            (
+                "account",
+                "views/account_invoice_views.xml",
+                include_str!("../../../addons/account/views/account_invoice_views.xml"),
+            ),
+            (
+                "account",
+                "views/account_tax_amount_views.xml",
+                include_str!("../../../addons/account/views/account_tax_amount_views.xml"),
+            ),
+        ],
+        views.len(),
+        |name| views.contains(&name),
+    )
+}
+
 /// A view that names an icon the web client does not ship keeps the whole form from opening
 /// ("Unknown button icon"), which no server-side view check notices.
 #[test]

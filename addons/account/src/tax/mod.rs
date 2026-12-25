@@ -79,6 +79,25 @@ pub struct AccountTax {
     /// Exact decimal configuration amount (not binary floating point).
     #[field(float, digits = (16,4), default = 0, required = true, tracking = true)]
     pub amount: Decimal,
+    /// Which exchange rate converts the tax on a document in another currency.
+    #[field(
+        selection,
+        selection = [("document", "Rate of the document"), ("tax", "Tax rate")],
+        default = "document",
+        tracking = true,
+        string = "Exchange Rate",
+        help = "Tax rate: the rate of type Tax that is valid on the tax date of the document, such as a rate set by the tax authority. The difference to the rate of the document is an exchange result."
+    )]
+    pub exchange_rate: Option<Arc<str>>,
+    /// The rate on the tax invoice when the law taxes a part of the price at a higher rate.
+    #[field(
+        float,
+        digits = (16, 4),
+        tracking = true,
+        string = "Rate on Tax Invoice (%)",
+        help = "For a tax on a part of the price, such as 12% on 11/12 of it, entered as an amount of 11%. The tax base of the document is then 11/12 of the price. Leave empty when the base is the whole price."
+    )]
+    pub statutory_rate: Decimal,
     /// Sanitized rich description.
     #[field(html, translate = true)]
     pub description: Option<Arc<str>>,

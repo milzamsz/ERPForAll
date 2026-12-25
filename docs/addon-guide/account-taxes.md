@@ -49,6 +49,23 @@ Extend `_is_used` as a batch method returning one boolean for each input record,
 
 The plain tax form exposes the two distributions through the existing relation widget. Each grid passes its document side (`default_document_type`) to new lines, and the line views hide the document side and the owning tax. Complete side-by-side inline editing is outside this foundation. Configure custom splits atomically through a parent write until that editor is delivered.
 
+<a id="exchange-rate"></a>
+## Taxes with their own exchange rate
+
+`account.tax.exchange_rate` is `document` (default) or `tax`. With `tax`, the invoice line sync (`invoice/tax_rate.rs`,
+`invoice/sync/own_rates.rs`) converts the price of each line at the rate of type `tax` that is valid on `account.move.tax_date`,
+or on the invoice date, and computes the tax in company currency from that price. The tax items get that balance and keep
+their amount in the document currency. One item of display type `tax_exchange` carries the difference to the `spot` value,
+before the payment terms are computed, so the receivable or payable keeps its `spot` value in every instalment.
+
+- `account.move.tax.amount` stores rate, converted price, tax base and tax per document and tax, also for documents in company
+  currency. A credit note refers to the document it credits, uses its rate, and its last part takes the remainder.
+- `account.move.tax_rate_note` says on a draft why there is no valid rate. The draft then keeps the rate of the document, and
+  posting refuses it.
+- A tax of a line that credits a document from before the tax had its own rate keeps the rate of the document.
+- These tax items are left out of the currency revaluation.
+- An imported document with its original tax items is not converted.
+
 <a id="default-tax-links"></a>
 ## Default tax links
 

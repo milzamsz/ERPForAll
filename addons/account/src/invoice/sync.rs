@@ -135,6 +135,9 @@ struct Invoice {
     due: Option<Date>,
     date: Option<Date>,
     issued_tax: Option<Arc<erp_sdk::serde_json::Value>>,
+    tax_date: Option<Date>,
+    own_tax_rate: bool,
+    tax_rate_note: Option<Arc<str>>,
     stored: Totals,
 }
 
@@ -239,6 +242,9 @@ async fn load_invoices(tx: &mut Transaction, env: &Env, move_ids: &[i64]) -> Res
     let untaxed = moves.cells(tx, "amount_untaxed").await?;
     let taxes = moves.cells(tx, "amount_tax").await?;
     let issued_tax = moves.cells(tx, "issued_tax_items").await?;
+    let tax_dates = moves.cells(tx, "tax_date").await?;
+    let own_rates = moves.cells(tx, "own_tax_rate").await?;
+    let notes = moves.cells(tx, "tax_rate_note").await?;
     let totals = moves.cells(tx, "amount_total").await?;
     let residuals = moves.cells(tx, "amount_residual").await?;
     let payment_states = moves.cells(tx, "payment_state").await?;
@@ -280,6 +286,9 @@ async fn load_invoices(tx: &mut Transaction, env: &Env, move_ids: &[i64]) -> Res
                 Cell::Null => None,
                 _ => return Err(Error::invariant("Invalid issued tax evidence.")),
             },
+            tax_date: date(nth(&tax_dates, i, "tax_date")?, "tax_date")?,
+            own_tax_rate: flag(nth(&own_rates, i, "own_tax_rate")?, "own_tax_rate")?,
+            tax_rate_note: text(nth(&notes, i, "tax_rate_note")?, "tax_rate_note")?,
             stored: Totals {
                 untaxed: stored_amount(nth(&untaxed, i, "amount_untaxed")?, "amount_untaxed")?,
                 tax: stored_amount(nth(&taxes, i, "amount_tax")?, "amount_tax")?,
@@ -642,6 +651,7 @@ pub(super) async fn verify_issued_tax(tx: &mut Transaction, env: &Env, mid: i64)
 type TaxGroups<'a> = BTreeMap<InvoiceTaxKey, (Decimal, Arc<str>, Option<&'a Line>)>;
 
 mod historical_tax;
+mod own_rates;
 
 /// A price correction uses the entire line adjustment as its tax base. Keep
 /// zero units on the item itself so linked orders retain their billed quantity.
@@ -707,6 +717,12 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
         .flat_map(|l| l.taxes.iter().copied())
         .collect();
     let (taxes, repartitions, analytic_taxes) = load_taxes(tx, env, &tax_ids).await?;
+    let taxed: Vec<i64> = lines
+        .iter()
+        .filter(|l| l.kind.as_ref() == "product" && !l.taxes.is_empty())
+        .map(|l| l.id)
+        .collect();
+    let own_taxes = super::tax_rate::own_rate_taxes(tx, env, &tax_ids, &taxed).await?;
     // The issued tax checks share the already loaded tax definitions across the batch.
     let issued_repartitions: BTreeMap<_, _> =
         if invoices.iter().any(|invoice| invoice.issued_tax.is_some()) {
@@ -718,6 +734,7 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
     let mut creates = Vec::new();
     let mut deletes = Vec::new();
     let mut totals = Vec::with_capacity(invoices.len());
+    let mut given = super::tax_rate::Given::new();
     for invoice in &invoices {
         let ledger_partner = issued
             .filter(|(id, _)| *id == invoice.id)
@@ -730,6 +747,22 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
             .get(&invoice.currency)
             .ok_or_else(|| Error::invariant("an invoice currency has no loaded rounding"))?;
         let own: Vec<&Line> = lines.iter().filter(|l| l.move_id == invoice.id).collect();
+        let mut rated = if mode == SyncMode::ValidateIssuedTax || invoice.issued_tax.is_some() {
+            None
+        } else {
+            own_rates::OwnRates::load(
+                tx,
+                env,
+                invoice,
+                &own,
+                (&own_taxes, &increments),
+                refund,
+                &given,
+            )
+            .await?
+        };
+        // a tax that lost its own rate is converted at the rate of the document again
+        let reconvert_tax = reconvert || invoice.own_tax_rate;
         let mut untaxed = Decimal::ZERO;
         let mut by_key = TaxGroups::new();
         let mut existing_taxes = BTreeMap::new();
@@ -751,16 +784,14 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
                         .ok_or_else(|| Error::invariant(format!("tax {t} was not loaded")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let result = compute_line(
-                invoice.price_only_credit,
-                BaseLine {
-                    price_unit: line.price_unit,
-                    quantity: line.quantity,
-                    discount: line.discount,
-                    taxes: &defs,
-                    increment,
-                },
-            )?;
+            let priced = BaseLine {
+                price_unit: line.price_unit,
+                quantity: line.quantity,
+                discount: line.discount,
+                taxes: &defs,
+                increment,
+            };
+            let result = compute_line(invoice.price_only_credit, priced.clone())?;
             untaxed = total(untaxed, result.total_excluded)?;
             let base_account = line.account.ok_or_else(|| {
                 Error::invariant(format!("invoice line {} has no account", line.id))
@@ -770,6 +801,25 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
             } else {
                 Vec::new()
             };
+            if let Some(rated) = &mut rated {
+                let kept = original_amounts
+                    .get(&line.id)
+                    .is_some_and(|h| h.same_item && h.document == sign * result.total_excluded);
+                rated.add(
+                    line.id,
+                    kept,
+                    &if invoice.price_only_credit {
+                        BaseLine {
+                            quantity: Decimal::ONE,
+                            ..priced.clone()
+                        }
+                    } else {
+                        priced.clone()
+                    },
+                    &result,
+                    &(base_account, allocation.clone()),
+                )?;
+            }
             let mut effective_line_tax = Decimal::ZERO;
             for tax in &result.taxes {
                 let label = taxes
@@ -862,23 +912,51 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
         if mode == SyncMode::ValidateIssuedTax {
             continue;
         }
+        let setup = own_rates::Setup {
+            repartitions: &repartitions,
+            analytic: &analytic_taxes,
+        };
+        let booked = match rated {
+            Some(rated) => {
+                rated
+                    .book(tx, env, invoice, &setup, sign, &mut given)
+                    .await?
+            }
+            None => {
+                if invoice.own_tax_rate {
+                    own_rates::forget(tx, env, invoice, refund).await?;
+                }
+                own_rates::Booked::default()
+            }
+        };
         // Repartition, account and effective analytic allocation identify generated tax items.
         let mut tax_total = Decimal::ZERO;
         let mut kept = BTreeSet::new();
         for (key, (amount, label, dimension_source)) in &by_key {
             let (rep, account, _) = key;
-            if amount.is_zero() {
+            // a small tax can round to nothing in the document currency only
+            if amount.is_zero() && booked.taxes.get(key).is_none_or(Decimal::is_zero) {
                 continue;
             }
             tax_total = total(tax_total, *amount)?;
             let amount_currency = sign * *amount;
+            let balance = booked.taxes.get(key).map(|amount| sign * *amount);
             let existing = existing_taxes.remove(key);
             match existing {
                 Some(line) => {
                     kept.insert(line.id);
                     let mut update = RawVals::new();
-                    if invoice.issued_tax.is_none() {
-                        amounts_in(&mut update, line, invoice, amount_currency, reconvert);
+                    if let Some(balance) = balance {
+                        if line.currency != Some(invoice.currency)
+                            || line.amount_currency != amount_currency
+                            || line.balance != balance
+                        {
+                            update.insert("currency_id".into(), Cell::Id(invoice.currency));
+                            update.insert("amount_currency".into(), Cell::Decimal(amount_currency));
+                            update.insert("balance".into(), Cell::Decimal(balance));
+                        }
+                    } else if invoice.issued_tax.is_none() {
+                        amounts_in(&mut update, line, invoice, amount_currency, reconvert_tax);
                     }
                     if line.partner != ledger_partner {
                         update.insert(
@@ -891,7 +969,12 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
                     }
                 }
                 None => creates.push(
-                    RawVals::new()
+                    balance
+                        .map_or_else(RawVals::new, |balance| {
+                            RawVals::new()
+                                .set_cell("currency_id", Cell::Id(invoice.currency))
+                                .set_cell("balance", Cell::Decimal(balance))
+                        })
                         .set_cell(
                             "analytic_account_id",
                             dimension_source
@@ -919,6 +1002,41 @@ async fn sync(tx: &mut Transaction, env: &Env, move_ids: &[i64], mode: SyncMode)
                 .filter(|l| l.kind.as_ref() == "tax" && !kept.contains(&l.id))
                 .map(|l| l.id),
         );
+        let mut difference = own
+            .iter()
+            .filter(|l| l.kind.as_ref() == "tax_exchange")
+            .copied();
+        if let Some((account, balance)) = booked.exchange {
+            match difference.next() {
+                Some(line) => {
+                    if line.account != Some(account)
+                        || line.balance != balance
+                        || line.currency != Some(invoice.currency)
+                        || line.partner != ledger_partner
+                    {
+                        let vals = RawVals::new()
+                            .set_cell("account_id", Cell::Id(account))
+                            .set_cell("currency_id", Cell::Id(invoice.currency))
+                            .set_cell("partner_id", ledger_partner.map_or(Cell::Null, Cell::Id))
+                            .set_cell("amount_currency", Cell::Decimal(Decimal::ZERO))
+                            .set_cell("balance", Cell::Decimal(balance));
+                        items.browse([line.id])?.write(tx, vals).await?;
+                    }
+                }
+                None => creates.push(
+                    RawVals::new()
+                        .set_cell("move_id", Cell::Id(invoice.id))
+                        .set_cell("display_type", Cell::Str("tax_exchange".into()))
+                        .set_cell("name", Cell::Str("Tax exchange difference".into()))
+                        .set_cell("account_id", Cell::Id(account))
+                        .set_cell("currency_id", Cell::Id(invoice.currency))
+                        .set_cell("partner_id", ledger_partner.map_or(Cell::Null, Cell::Id))
+                        .set_cell("amount_currency", Cell::Decimal(Decimal::ZERO))
+                        .set_cell("balance", Cell::Decimal(balance)),
+                ),
+            }
+        }
+        deletes.extend(difference.map(|l| l.id));
         totals.push((invoice, untaxed, tax_total));
     }
     if mode == SyncMode::ValidateIssuedTax {
