@@ -76,7 +76,7 @@ impl UndoAdvancePayment {
                 undo(tx, advance, date, &reason).await
             })
             .await?;
-        Ok(open_document(credit))
+        open_document(tx, credit).await
     }
 }
 
