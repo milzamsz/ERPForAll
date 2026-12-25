@@ -231,6 +231,7 @@ fn the_currency_revaluation_and_its_settings_render() -> Result<(), Box<dyn std:
 }
 
 /// A tax with an exchange rate of its own: its setting, the amounts on the invoice and their list.
+/// The advance a deduction uses, and the advances paid on another day.
 #[test]
 fn the_tax_rate_fields_and_the_taxes_by_tax_date_render() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -251,6 +252,9 @@ fn the_tax_rate_fields_and_the_taxes_by_tax_date_render() -> Result<(), Box<dyn 
         "account.view_move_tax_amount_invoice_list",
         "account.view_move_tax_amount_form",
         "account.view_move_tax_amount_search",
+        "account.view_invoice_line_list",
+        "account.view_invoice_line_form",
+        "account.view_advance_payment_list",
     ];
     native_view_layouts::check_matching(
         registry,
@@ -279,6 +283,11 @@ fn the_tax_rate_fields_and_the_taxes_by_tax_date_render() -> Result<(), Box<dyn 
                 "account",
                 "views/account_tax_amount_views.xml",
                 include_str!("../../../addons/account/views/account_tax_amount_views.xml"),
+            ),
+            (
+                "account",
+                "views/account_advance_views.xml",
+                include_str!("../../../addons/account/views/account_advance_views.xml"),
             ),
         ],
         views.len(),

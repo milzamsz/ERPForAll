@@ -21,12 +21,15 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
     links: "SELECT order_id, bill_line_id AS item_id, NULL::bigint AS source_id,
                    NULL::bigint AS unit_id FROM purchase_deposit_item",
     goods: "SELECT order_id, bill_line_id AS item_id FROM purchase_direct_bill_line",
-    billed: "SELECT COALESCE(SUM(CASE WHEN m.move_type='in_refund' THEN -i.price_total
-                                      ELSE i.price_total END),0)::text
+    billed: "SELECT ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
+                          WHERE r.account_move_line_id=i.id ORDER BY 1),
+                    (CASE WHEN m.move_type='in_refund' THEN -i.price_total
+                          ELSE i.price_total END)::text
              FROM purchase_direct_bill_line k JOIN account_move_line i ON i.id=k.bill_line_id
              JOIN account_move m ON m.id=i.move_id
              WHERE k.order_id=$1
-             AND m.id<>$2 AND m.state IN ('draft','posted') AND i.display_type='product'",
+             AND m.id<>$2 AND m.state IN ('draft','posted') AND i.display_type='product'
+             AND i.price_total IS NOT NULL",
 };
 
 #[model(

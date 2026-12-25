@@ -323,6 +323,7 @@ fn guarded() -> Vec<Guarded> {
             ("tax_rate_note", ExprValue::str("No rate")),
             ("tax_invoice_received", ExprValue::Bool(true)),
             ("tax_confirmed_difference", ExprValue::Int(1)),
+            ("advance_paid_date", ExprValue::Bool(true)),
         ]
     };
     let mut forms = vec![
@@ -401,6 +402,8 @@ fn guarded() -> Vec<Guarded> {
             status: "parent_state",
             names: vec![
                 ("purchase_source_line_id", no()),
+                ("advance_move_id", ExprValue::Int(1)),
+                ("price_subtotal", ExprValue::Int(-1)),
                 ("bill_dimension_eligible", ExprValue::Bool(eligible)),
                 ("bill_dimension_clear_only", no()),
                 // A sales invoice with delivered lots exposes the draft lot controls.

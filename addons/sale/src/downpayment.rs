@@ -24,14 +24,83 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
     goods: "SELECT s.order_id, k.invoice_item_id AS item_id
             FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
             WHERE NOT COALESCE(s.is_downpayment,false)",
-    billed: "SELECT COALESCE(SUM(CASE WHEN m.move_type='out_refund' THEN -i.price_total
-                                      ELSE i.price_total END),0)::text
+    billed: "SELECT ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
+                          WHERE r.account_move_line_id=i.id ORDER BY 1),
+                    (CASE WHEN m.move_type='out_refund' THEN -i.price_total
+                          ELSE i.price_total END)::text
              FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
              JOIN account_move_line i ON i.id=k.invoice_item_id
              JOIN account_move m ON m.id=i.move_id
              WHERE s.order_id=$1 AND NOT COALESCE(s.is_downpayment,false)
-             AND m.id<>$2 AND m.state IN ('draft','posted') AND i.display_type='product'",
+             AND m.id<>$2 AND m.state IN ('draft','posted') AND i.display_type='product'
+             AND i.price_total IS NOT NULL",
 };
+
+/// A deduction that names another advance of its order moves to the order line of that advance: to
+/// the smallest one that covers it, when a cent of tax gave the advance a second line.
+/// Whoever may edit the invoice may choose, without access to the order.
+///
+/// # Errors
+///
+/// `UserError` for an advance of another order or with other taxes.
+pub(super) async fn follow_advance(tx: &mut Transaction, items: &Records) -> Result<()> {
+    POLICY.check_chosen(tx, &items.ids()).await?;
+    // one after the other: the next one sees what this one took
+    for item in items.ids() {
+        follow_one(tx, items, item).await?;
+    }
+    Ok(())
+}
+
+async fn follow_one(tx: &mut Transaction, items: &Records, item: i64) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT DISTINCT ON (l.id) l.id, s2.id
+             FROM account_move_line l
+             JOIN sale_invoice_item k ON k.invoice_item_id=l.id
+             JOIN sale_order_line s ON s.id=k.sale_line_id AND s.is_downpayment
+             JOIN account_move_line a ON a.move_id=l.advance_move_id AND a.price_total>0
+             JOIN sale_invoice_item k2 ON k2.invoice_item_id=a.id
+             JOIN sale_order_line s2 ON s2.id=k2.sale_line_id AND s2.is_downpayment
+                  AND s2.order_id=s.order_id
+             CROSS JOIN LATERAL (
+                 SELECT SUM(CASE WHEN m.move_type='out_refund' THEN -u.price_total
+                                 ELSE u.price_total END) AS open
+                 FROM sale_invoice_item ku JOIN account_move_line u ON u.id=ku.invoice_item_id
+                 JOIN account_move m ON m.id=u.move_id
+                 WHERE ku.sale_line_id=s2.id AND u.id<>l.id AND m.state IN ('draft','posted')) left_
+             WHERE l.id=ANY($1) AND l.parent_state='draft' AND a.account_id=l.account_id
+               AND ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
+                         WHERE r.account_move_line_id=l.id ORDER BY 1)
+                 = ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
+                         WHERE r.account_move_line_id=a.id ORDER BY 1)
+             ORDER BY l.id, left_.open+l.price_total>=0 DESC, s2.id=s.id DESC, left_.open, a.id",
+            &[&vec![item]],
+        )
+        .await?;
+    let mut ids = Vec::new();
+    let mut sources = Vec::new();
+    for row in rows {
+        ids.push(row.try_get::<_, i64>(0).map_err(decode)?);
+        sources.push((RecId::from_real(row.try_get(1).map_err(decode)?), None));
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // the line stays with its order, so only the association is elevated
+    let items = items
+        .env()
+        .sudo(true)
+        .records("account.move.line")?
+        .browse(ids)?;
+    crate::invoice_lineage::assign_sources(tx, &items, sources).await?;
+    tx.invalidate_records(&items, Some(&["sale_line_id", "sale_bundle_slot"]))
+        .await
+}
+
+fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::db("Reading the advances of a sales order failed.").with_source(error)
+}
 
 #[methods(SaleOrder, addon = "sale")]
 impl SaleOrder {

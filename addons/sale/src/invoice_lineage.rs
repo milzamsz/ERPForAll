@@ -312,22 +312,27 @@ impl SalesInvoiceItem {
         // Check the persisted component allocation after accounting's write, inside
         // the same savepoint. A deferred price recomputation must not leave an
         // incompatible draft behind, even when posting has not happened yet.
-        if [
-            "price_unit",
-            "quantity",
-            "discount",
-            "tax_ids",
-            "product_id",
-            "product_uom_id",
-        ]
-        .iter()
-        .any(|field| vals.contains(field))
+        let advance = vals.contains("advance_move_id");
+        if advance
+            || [
+                "price_unit",
+                "quantity",
+                "discount",
+                "tax_ids",
+                "product_id",
+                "product_uom_id",
+            ]
+            .iter()
+            .any(|field| vals.contains(field))
         {
             let ids = this.ids();
             return tx
                 .savepoint(async |tx| {
                     sup.call(tx, this.as_records(), (vals,)).await?;
                     tx.flush().await?;
+                    if advance {
+                        crate::downpayment::follow_advance(tx, this.as_records()).await?;
+                    }
                     check_links(tx, ids, "l.id").await
                 })
                 .await;
@@ -601,7 +606,7 @@ impl SaleOrder {
     }
 }
 
-async fn assign_sources(
+pub(super) async fn assign_sources(
     tx: &mut Transaction,
     items: &Records,
     desired: Vec<(Option<RecId>, Option<BigInt>)>,

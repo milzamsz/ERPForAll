@@ -267,6 +267,16 @@ pub struct AccountMove {
         help = "The day the tax invoice has to be made. It gives the tax rate. Leave empty for the invoice date."
     )]
     pub tax_date: Option<Date>,
+    /// The first payment of a foreign order advance on another day than its accounting date, which
+    /// gives the rate of the advance. The reconciliation service keeps it.
+    #[field(
+        date,
+        readonly = true,
+        copy = false,
+        index = "btree_not_null",
+        string = "Paid on Another Day"
+    )]
+    pub advance_paid_date: Option<Date>,
     /// Whether a tax of the document has an exchange rate of its own (`crate::invoice::tax_rate`).
     #[field(
         boolean,
@@ -788,7 +798,7 @@ impl AccountMove {
 /// base write): the totals, the amount due and the payment status. A caller value for one of them
 /// is refused on create and on write, drafts included: posting does not recompute them, so a
 /// draft written with a paid status or another total would keep it once posted.
-pub(crate) const SYNC_OWNED_FIELDS: [&str; 8] = [
+pub(crate) const SYNC_OWNED_FIELDS: [&str; 9] = [
     "amount_untaxed",
     "amount_tax",
     "amount_total",
@@ -797,6 +807,7 @@ pub(crate) const SYNC_OWNED_FIELDS: [&str; 8] = [
     "own_tax_rate",
     "tax_rate_note",
     "tax_confirmed_difference",
+    "advance_paid_date",
 ];
 
 /// Refuses a caller value for one of [`SYNC_OWNED_FIELDS`], naming the field.

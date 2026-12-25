@@ -1027,6 +1027,7 @@ async fn refresh_invoices(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
         &[&ids, &residuals, &states],
     )
     .await?;
+    crate::invoice::advance::refresh_payment_dates(tx, &ids).await?;
     let records = tx
         .env()
         .records("account.move")?

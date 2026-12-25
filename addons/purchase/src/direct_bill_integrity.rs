@@ -196,6 +196,27 @@ impl DirectBillItem {
         sup: Super,
     ) -> Result<()> {
         let items = this.as_records();
+        if vals.contains("advance_move_id") {
+            return tx
+                .savepoint(async |tx| {
+                    Self::write_source(tx, items, vals, sup).await?;
+                    tx.flush().await?;
+                    crate::deposit::POLICY.check_chosen(tx, &items.ids()).await
+                })
+                .await;
+        }
+        Self::write_source(tx, items, vals, sup).await
+    }
+}
+
+impl DirectBillItem {
+    /// Writes `vals` and keeps the purchase source of the items.
+    async fn write_source(
+        tx: &mut Transaction,
+        items: &Records,
+        vals: RawVals,
+        sup: Super<(RawVals,), ()>,
+    ) -> Result<()> {
         let identity = ["move_id", "product_id", "product_uom_id", "display_type"];
         let commercial = ["quantity", "price_unit", "discount", "tax_ids"];
         if !identity.iter().any(|f| vals.contains(f)) &&

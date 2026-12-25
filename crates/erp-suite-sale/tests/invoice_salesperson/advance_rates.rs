@@ -5,28 +5,28 @@ use erp_fields::Date;
 
 use super::*;
 
-const ADVANCE_DAY: (i32, u32, u32) = (2024, 1, 10);
-const FINAL_DAY: (i32, u32, u32) = (2024, 2, 10);
+pub(super) const ADVANCE_DAY: (i32, u32, u32) = (2024, 1, 10);
+pub(super) const FINAL_DAY: (i32, u32, u32) = (2024, 2, 10);
 
-fn day((y, m, d): (i32, u32, u32)) -> Date {
+pub(super) fn day((y, m, d): (i32, u32, u32)) -> Date {
     Date::from_ymd(y, m, d).unwrap()
 }
 
-fn dec(value: &str) -> Decimal {
+pub(super) fn dec(value: &str) -> Decimal {
     value.parse().unwrap()
 }
 
-struct Trade {
-    f: Fixture,
-    pricelist: i64,
-    revenue: i64,
+pub(super) struct Trade {
+    pub(super) f: Fixture,
+    pub(super) pricelist: i64,
+    pub(super) revenue: i64,
     /// Realised exchange gains and losses.
-    exchange: [i64; 2],
+    pub(super) exchange: [i64; 2],
 }
 
 /// A company that sells at 16,000 of its currency per foreign unit in January and 16,500 in
 /// February.
-async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
+pub(super) async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
     let company = f.company;
     let home: i64 = tx
         .query(
@@ -138,11 +138,16 @@ async fn trade(tx: &mut Transaction, f: Fixture) -> Trade {
 }
 
 /// A confirmed order of one unit per price.
-async fn order(tx: &mut Transaction, t: &Trade, foreign: bool, prices: &[&str]) -> Records {
+pub(super) async fn order(
+    tx: &mut Transaction,
+    t: &Trade,
+    foreign: bool,
+    prices: &[&str],
+) -> Records {
     taxed_order(tx, t, foreign, prices, &[]).await
 }
 
-async fn taxed_order(
+pub(super) async fn taxed_order(
     tx: &mut Transaction,
     t: &Trade,
     foreign: bool,
@@ -180,7 +185,7 @@ async fn taxed_order(
 }
 
 /// The draft invoice of the wizard.
-async fn invoice(
+pub(super) async fn invoice(
     tx: &mut Transaction,
     t: &Trade,
     order: &Records,
@@ -211,7 +216,7 @@ async fn invoice(
     Ok(opened(&env, action, "account.move"))
 }
 
-async fn post(
+pub(super) async fn post(
     tx: &mut Transaction,
     invoice: &Records,
     date: (i32, u32, u32),
@@ -232,7 +237,7 @@ async fn post(
 }
 
 /// The posted balance of `account`.
-async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
+pub(super) async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
     tx.query(
         "SELECT COALESCE(SUM(balance), 0) FROM account_move_line \
          WHERE account_id = $1 AND parent_state = 'posted'",
@@ -245,12 +250,12 @@ async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
 }
 
 /// The realised exchange result; a loss is positive.
-async fn realised(tx: &mut Transaction, t: &Trade) -> Decimal {
+pub(super) async fn realised(tx: &mut Transaction, t: &Trade) -> Decimal {
     balance(tx, t.exchange[0]).await + balance(tx, t.exchange[1]).await
 }
 
 /// Starts a body with its trade on one audited transaction.
-fn traded(body: impl AsyncFnOnce(&mut Transaction, &Trade) + Send + 'static) {
+pub(super) fn traded(body: impl AsyncFnOnce(&mut Transaction, &Trade) + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
@@ -275,7 +280,7 @@ fn traded(body: impl AsyncFnOnce(&mut Transaction, &Trade) + Send + 'static) {
 }
 
 /// The account that holds the advances of the company.
-async fn holder(tx: &mut Transaction, t: &Trade, field: &str) -> i64 {
+pub(super) async fn holder(tx: &mut Transaction, t: &Trade, field: &str) -> i64 {
     tx.query(
         &format!("SELECT {field}::int8 FROM res_company WHERE id = $1"),
         &[&t.f.company],
@@ -286,7 +291,7 @@ async fn holder(tx: &mut Transaction, t: &Trade, field: &str) -> i64 {
 }
 
 /// The company value of the receivable or payable of `invoice`.
-async fn settlement(tx: &mut Transaction, invoice: &Records) -> Decimal {
+pub(super) async fn settlement(tx: &mut Transaction, invoice: &Records) -> Decimal {
     tx.query(
         "SELECT SUM(balance) FROM account_move_line \
          WHERE move_id = $1 AND display_type = 'payment_term'",
@@ -299,7 +304,12 @@ async fn settlement(tx: &mut Transaction, invoice: &Records) -> Decimal {
 }
 
 /// A full credit note, posted on `date`.
-async fn credit(tx: &mut Transaction, t: &Trade, invoice: &Records, date: (i32, u32, u32)) {
+pub(super) async fn credit(
+    tx: &mut Transaction,
+    t: &Trade,
+    invoice: &Records,
+    date: (i32, u32, u32),
+) {
     let wizard = env_of(tx, t.f.company)
         .records("account.move.reversal")
         .unwrap()
@@ -356,43 +366,6 @@ fn a_foreign_customer_advance_is_released_at_its_own_value() {
         let again = invoice(tx, t, &order, "delivered", "0").await.unwrap();
         post(tx, &again, (2024, 3, 6)).await.unwrap();
         assert_eq!(balance(tx, account).await, Decimal::ZERO);
-    });
-}
-
-/// 30 at 16,000 and 30 at 16,500: each deduction releases the average, and the last one the rest.
-#[test]
-fn several_advances_are_released_at_their_average() {
-    traded(async |tx, t| {
-        let account = holder(tx, t, "customer_deposit_account_id").await;
-        let order = order(tx, t, true, &["100"]).await;
-        for date in [ADVANCE_DAY, (2024, 2, 5)] {
-            let advance = invoice(tx, t, &order, "fixed", "30").await.unwrap();
-            post(tx, &advance, date).await.unwrap();
-        }
-        assert_eq!(balance(tx, account).await, dec("-975000"));
-        let env = env_of(tx, t.f.company);
-        let wizard = env
-            .records("sale.advance.payment.inv")
-            .unwrap()
-            .create(
-                tx,
-                vec![
-                    RawVals::new()
-                        .set_cell("sale_order_id", Cell::Id(order.ids()[0]))
-                        .set_cell("advance_payment_method", text("delivered"))
-                        .set_cell("override_deduction", Cell::Bool(true))
-                        .set_cell("deduction", Cell::Decimal(dec("30"))),
-                ],
-            )
-            .await
-            .unwrap();
-        let action: Value = wizard.call(tx, "action_create_invoices", ()).await.unwrap();
-        let part = opened(&env, action, "account.move");
-        post(tx, &part, (2024, 3, 5)).await.unwrap();
-        assert_eq!(balance(tx, account).await, dec("-487500"));
-        // 30 at the average of 16,250 and 70 at 16,300
-        assert_eq!(balance(tx, t.revenue).await, dec("-1628500"));
-        assert_eq!(realised(tx, t).await, Decimal::ZERO);
     });
 }
 
@@ -542,7 +515,7 @@ fn an_advance_in_the_company_currency_changes_no_value() {
 }
 
 /// A sales tax of 10% on an account of its own.
-async fn vat(tx: &mut Transaction, t: &Trade) -> (i64, i64) {
+pub(super) async fn vat(tx: &mut Transaction, t: &Trade) -> (i64, i64) {
     let country: i64 = tx
         .query("SELECT min(id)::int8 FROM res_country", &[])
         .await

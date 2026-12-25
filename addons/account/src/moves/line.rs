@@ -235,6 +235,18 @@ pub struct AccountMoveLine {
         string = "Order advance"
     )]
     pub order_advance: bool,
+    /// The invoice or bill of the advance that a deduction or refund uses: it gives the rate. The
+    /// oldest advance is proposed, and a draft may name another one of the same order and taxes.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        check_company = true,
+        copy = false,
+        ondelete = "set null",
+        index = "btree_not_null",
+        string = "Advance Used"
+    )]
+    pub advance_move_id: Option<RecId>,
     /// Optional CIP or Fixed Asset receiving construction costs from this line.
     #[field(
         many2one,
@@ -1195,6 +1207,7 @@ impl AccountMoveLine {
                 "analytic_reversal_line_id",
                 "advance_exchange_source_id",
                 "order_advance",
+                "advance_move_id",
                 "dimension_set_id",
                 "bill_source_line_id",
                 "bill_commercial_only",
