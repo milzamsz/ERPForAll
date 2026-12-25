@@ -29,7 +29,7 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
                           WHERE r.account_move_line_id=i.id ORDER BY 1),
                     (CASE WHEN m.move_type='out_refund' THEN -i.price_total
                           ELSE i.price_total END)::text,
-                    m.move_type='out_refund' AND m.state='draft'
+                    CASE WHEN m.state='draft' THEN m.id END
              FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
              JOIN account_move_line i ON i.id=k.invoice_item_id
              JOIN account_move m ON m.id=i.move_id
