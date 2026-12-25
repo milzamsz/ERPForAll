@@ -234,7 +234,7 @@ impl PrepareAdvancePayment {
         if wizard.as_records().exists(tx).await?.is_empty() {
             return Err(Error::user("This dialog has already been used."));
         }
-        let request = wizard.as_records().related(tx, "request_id").await?;
+        let request = of_dialog(tx, wizard.as_records(), "request_id").await?;
         let amount = wizard.get(tx, PrepareAdvancePayment::AMOUNT).await?;
         let item = wizard.get(tx, PrepareAdvancePayment::ITEM_ID).await?;
         let (date, payment) = if let Some(item) = item {
