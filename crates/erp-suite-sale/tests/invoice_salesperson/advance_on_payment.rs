@@ -611,6 +611,11 @@ fn each_part_payment_is_an_advance_of_its_own() {
         assert_eq!(balance(tx, account).await, dec("-330000"));
         assert_eq!(amount(tx, &request, "amount_left").await, dec("10"));
         assert_eq!(status(tx, &request).await, "open");
+        // the second part comes after the due date, when the customer could still cancel
+        request
+            .write(tx, RawVals::new().set_cell("claim", text("conditional")))
+            .await
+            .unwrap();
         let second = prepare_with(tx, t, &request, part("10", MARCH))
             .await
             .unwrap();
@@ -642,7 +647,7 @@ fn part_payments_leave_no_cent_of_tax() {
             .set_cell("amount", Cell::Decimal(dec("10.03")));
         let first = prepare_with(tx, t, &request, vals).await.unwrap();
         confirm(tx, &first).await.unwrap();
-        let second = prepare(tx, t, &request, bank, MARCH).await.unwrap();
+        let second = prepare(tx, t, &request, bank, DUE).await.unwrap();
         confirm(tx, &second).await.unwrap();
         assert_eq!(balance(tx, account).await, dec("-30"));
         assert_eq!(balance(tx, owed).await, dec("-3"));
@@ -740,13 +745,6 @@ fn money_that_is_already_booked_gives_the_day() {
         let item = received(tx, t, bank, "50", PAID).await;
         let order_1 = order(tx, t, true, &["100"]).await;
         let request_1 = request(tx, t, &order_1, "30").await.unwrap();
-        let draft = prepare_with(tx, t, &request_1, booked(item)).await.unwrap();
-        assert_eq!(amount(tx, &draft, "amount_total").await, dec("30"));
-        assert_eq!(
-            draft.cell(tx, "request_payment_date").await.unwrap(),
-            Cell::Date(day(PAID))
-        );
-        let before = posted(tx).await;
         env_of(tx, t.f.company)
             .records("res.company")
             .unwrap()
@@ -758,6 +756,13 @@ fn money_that_is_already_booked_gives_the_day() {
             )
             .await
             .unwrap();
+        let draft = prepare_with(tx, t, &request_1, booked(item)).await.unwrap();
+        assert_eq!(amount(tx, &draft, "amount_total").await, dec("30"));
+        assert_eq!(
+            draft.cell(tx, "request_payment_date").await.unwrap(),
+            Cell::Date(day(PAID))
+        );
+        let before = posted(tx).await;
         confirm(tx, &draft).await.unwrap();
         // the invoice only: no payment and no exchange entry
         assert_eq!(posted(tx).await, before + 1);
