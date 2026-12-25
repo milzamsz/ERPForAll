@@ -91,6 +91,16 @@ async fn request(
     Ok(opened(&env, action, "account.payment.request"))
 }
 
+/// A dialog as the web client calls it: with the defaults it was opened with.
+fn as_client(wizard: &Records, field: &str, record: &Records) -> Records {
+    let field = format!("default_{field}");
+    wizard.with_context([
+        (field.as_str(), Value::Int(record.ids()[0])),
+        ("default_date", Value::Date(day(MARCH))),
+        ("default_payment_date", Value::Date(day(MARCH))),
+    ])
+}
+
 /// The draft invoice for a payment on `paid`.
 async fn prepare(
     tx: &mut Transaction,
@@ -113,7 +123,11 @@ async fn prepare(
         )
         .await?;
     let action: Value = tx
-        .savepoint(async |tx| wizard.call(tx, "action_prepare", ()).await)
+        .savepoint(async |tx| {
+            as_client(&wizard, "request_id", request)
+                .call(tx, "action_prepare", ())
+                .await
+        })
         .await?;
     // the form of invoices, not the one of a plain journal entry
     let form = xmlid(tx, "account", "view_invoice_form").await;
@@ -168,7 +182,11 @@ async fn undo(
         )
         .await?;
     let action: Value = tx
-        .savepoint(async |tx| wizard.call(tx, "action_undo", ()).await)
+        .savepoint(async |tx| {
+            as_client(&wizard, "move_id", advance)
+                .call(tx, "action_undo", ())
+                .await
+        })
         .await?;
     Ok(opened(&env, action, "account.move"))
 }

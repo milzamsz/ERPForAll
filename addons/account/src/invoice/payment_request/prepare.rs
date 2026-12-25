@@ -196,7 +196,7 @@ impl PrepareAdvancePayment {
             .get(tx, PrepareAdvancePayment::PAYMENT_METHOD_LINE_ID)
             .await?
             .ok_or_else(|| Error::user("Choose the payment method."))?;
-        let request = wizard.as_records().related(tx, "request_id").await?;
+        let request = of_dialog(tx, wizard.as_records(), "request_id").await?;
         let id = tx
             .savepoint(async |tx| {
                 lock(tx, &request).await?;

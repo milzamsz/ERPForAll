@@ -67,7 +67,7 @@ impl UndoAdvancePayment {
             .await?
             .filter(|reason| !reason.trim().is_empty())
             .ok_or_else(|| Error::user("Enter the reason."))?;
-        let advance = wizard.as_records().related(tx, "move_id").await?;
+        let advance = of_dialog(tx, wizard.as_records(), "move_id").await?;
         let advance = advance.ensure_one()?;
         advance.check_access(tx, Operation::Write).await?;
         let credit = tx

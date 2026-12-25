@@ -957,6 +957,14 @@ async fn split(tx: &mut Transaction, document: i64) -> Result<erp_sdk::serde_jso
     Ok(erp_sdk::serde_json::Value::Array(parts))
 }
 
+/// The record that a dialog works on, without the default values of the dialog itself: the web
+/// client sends them along, and they mean nothing for the entries that are made.
+async fn of_dialog(tx: &mut Transaction, dialog: &Records, field: &str) -> Result<Records> {
+    let record = dialog.related(tx, field).await?;
+    let env = crate::moves::post::strip_default_context(record.env());
+    Ok(record.with_env(env))
+}
+
 /// The company of a document or request.
 async fn company_of(tx: &mut Transaction, record: &Records) -> Result<i64> {
     match record.cell(tx, "company_id").await? {
