@@ -883,6 +883,15 @@ fn a_draft_is_checked_again_when_it_is_confirmed() {
         .await
         .unwrap();
         refused(confirm(tx, &draft).await, "again");
+        // the request still counts what was prepared
+        assert_eq!(amount(tx, &request_2, "amount_prepared").await, dec("33"));
+        assert_eq!(amount(tx, &request_2, "amount_left").await, Decimal::ZERO);
+        refused(
+            request_2
+                .write(tx, RawVals::new().set_cell("due_date", Cell::Null))
+                .await,
+            "until which the customer",
+        );
         draft.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
         assert_eq!(amount(tx, &request_2, "amount_left").await, dec("33"));
 
