@@ -95,6 +95,7 @@ because the payment of an advance is booked in one step with its document.
 
 1. **Payment request.** The wizards of the order now make a payment request with its own number. It
    books nothing and prints as a payment request, not as an invoice. It counts for the order limit.
+   For a customer, enter the day until which you ask for the payment.
 2. **Prepare Payment** on the request makes the draft invoice or bill. Its date is the day of the
    payment, which gives the exchange rate and, by default, the tax date. Approvals and the comparison
    with the vendor's tax invoice work on this draft.
