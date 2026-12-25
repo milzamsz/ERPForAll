@@ -1126,7 +1126,7 @@ fn bases(gross: Decimal, taxes: &[TaxDef], inc: &Increment) -> Result<BTreeSet<D
 
 fn unusable_rest() -> Error {
     Error::user(
-        "The tax rounding of this deduction leaves a rest of the advance that cannot be used later. Change the deduction by one unit of the smallest amount.",
+        "The tax rounding of this amount leaves a rest of the advance that cannot be used later. Change it by one unit of the smallest amount.",
     )
 }
 

@@ -317,6 +317,16 @@ pub struct AccountMove {
         string = "Payment Method"
     )]
     pub request_method_line_id: Option<RecId>,
+    /// The open item of money that was booked before this draft. It takes the place of a new payment.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        readonly = true,
+        copy = false,
+        ondelete = "set null",
+        string = "Booked Money"
+    )]
+    pub request_item_id: Option<RecId>,
     /// The amounts per tax combination that were prepared. The draft can be edited, but not these.
     #[field(json, readonly = true, copy = false, string = "Prepared Amounts")]
     pub request_split: Option<erp_sdk::serde_json::Value>,

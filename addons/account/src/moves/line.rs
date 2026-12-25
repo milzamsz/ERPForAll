@@ -109,6 +109,9 @@ pub struct AccountMoveLine {
     /// The entry's number, read through the entry.
     #[field(char, related = "move_id.name", string = "Number")]
     pub move_name: Option<Arc<str>>,
+    /// The entry, day and amount (`super::display`).
+    #[field(char, compute = "_compute_display_name", string = "Display Name")]
+    pub display_name: Option<Arc<str>>,
     /// The entry's reference, read through the entry.
     #[field(char, related = "move_id.ref", string = "Reference")]
     pub r#ref: Option<Arc<str>>,

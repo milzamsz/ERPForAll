@@ -9,6 +9,7 @@
 
 mod confirm;
 mod prepare;
+mod source;
 mod undo;
 
 use std::collections::BTreeMap;
@@ -911,11 +912,12 @@ impl PaymentRequest {
 }
 
 /// The fields of a document that only this module writes.
-pub(crate) const DOCUMENT_FIELDS: [&str; 7] = [
+pub(crate) const DOCUMENT_FIELDS: [&str; 8] = [
     "payment_request_id",
     "request_payment_date",
     "request_journal_id",
     "request_method_line_id",
+    "request_item_id",
     "request_split",
     "request_undo_date",
     "request_undone",

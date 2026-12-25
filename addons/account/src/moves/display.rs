@@ -6,7 +6,7 @@
 
 use erp_sdk::prelude::*;
 
-use super::AccountMove;
+use super::{AccountMove, AccountMoveLine};
 
 /// The longest reference shown in a display name, in characters, before it is cut at a word.
 const REF_WIDTH: usize = 50;
@@ -43,6 +43,60 @@ impl AccountMove {
                 index,
                 AccountMove::DISPLAY_NAME,
                 label.map(Arc::<str>::from),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[methods(AccountMoveLine, addon = "account")]
+impl AccountMoveLine {
+    /// A journal item by its entry, day and amount: that is what tells the open items of one partner
+    /// apart in a list to choose from.
+    #[compute(depends = ["move_name", "date", "amount_currency", "currency_id"])]
+    async fn _compute_display_name(
+        this: &RecordSet<AccountMoveLine>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, AccountMoveLine>,
+    ) -> Result<()> {
+        let names = this.mapped(tx, AccountMoveLine::MOVE_NAME).await?;
+        let dates = this.mapped(tx, AccountMoveLine::DATE).await?;
+        let amounts = this.mapped(tx, AccountMoveLine::AMOUNT_CURRENCY).await?;
+        let currencies = this.mapped(tx, AccountMoveLine::CURRENCY_ID).await?;
+        let used: std::collections::BTreeSet<i64> =
+            currencies.iter().flatten().map(|id| id.get()).collect();
+        let used = this.env().records("res.currency")?.browse(used)?;
+        let codes: std::collections::BTreeMap<i64, Cell> = used
+            .ids()
+            .into_iter()
+            .zip(used.cells(tx, "name").await?)
+            .collect();
+        for (index, (((name, date), amount), currency)) in names
+            .into_iter()
+            .zip(dates)
+            .zip(amounts)
+            .zip(currencies)
+            .enumerate()
+        {
+            let mut label = name
+                .as_deref()
+                .filter(|name| !name.is_empty() && *name != "/")
+                .unwrap_or("Draft")
+                .to_owned();
+            if let Some(date) = date {
+                label.push_str(&format!(" {date}"));
+            }
+            if !amount.is_zero() {
+                label.push_str(&format!(" {}", amount.abs().normalize()));
+                if let Some(Cell::Str(code)) = currency.and_then(|id| codes.get(&id.get())) {
+                    label.push(' ');
+                    label.push_str(code);
+                }
+            }
+            out.set(
+                index,
+                AccountMoveLine::DISPLAY_NAME,
+                Some(Arc::<str>::from(label)),
             )?;
         }
         Ok(())

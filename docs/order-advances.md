@@ -99,6 +99,10 @@ because the payment of an advance is booked in one step with its document.
 2. **Prepare Payment** on the request makes the draft invoice or bill. Its date is the day of the
    payment, which gives the exchange rate and, by default, the tax date. Approvals and the comparison
    with the vendor's tax invoice work on this draft.
+   A part of the amount can be paid: each payment has a document of its own at its own rate, and the
+   request stays open for the rest. For money that is already booked, choose it under **Booked Money**
+   instead of a new payment: an open payment or bank transaction of the partner on the receivable or
+   payable account, or what an undo left there. Its day is the payment day.
 3. **Confirm** on the draft posts it, books the payment and matches both, or nothing at all. Cancelling
    the draft gives the amount back to the request.
 
