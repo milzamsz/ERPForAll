@@ -34,6 +34,21 @@
       </list>
     </field>
   </record>
+  <record id="view_payment_request_line_form" model="ir.ui.view">
+    <field name="name">account.payment.request.line.form</field>
+    <field name="model">account.payment.request.line</field>
+    <field name="arch" type="xml">
+      <form string="Amount" create="0" edit="0" delete="0">
+        <group>
+          <field name="tax_ids" widget="many2many_tags" readonly="1"/>
+          <field name="amount_untaxed" readonly="1"/>
+          <field name="amount_total" readonly="1"/>
+          <field name="cancelled_total" readonly="1"/>
+          <field name="currency_id" invisible="1"/>
+        </group>
+      </form>
+    </field>
+  </record>
   <record id="view_payment_request_form" model="ir.ui.view">
     <field name="name">account.payment.request.form</field>
     <field name="model">account.payment.request</field>

@@ -92,7 +92,7 @@ fn payment_request_views_render() -> Result<(), Box<dyn std::error::Error>> {
                 include_str!("../../../addons/account/views/account_payment_request_views.xml"),
             ),
         ],
-        7,
+        8,
     )
 }
 
