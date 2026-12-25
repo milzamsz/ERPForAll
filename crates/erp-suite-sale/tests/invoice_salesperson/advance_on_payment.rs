@@ -4,7 +4,7 @@
 
 use super::advance_rates::{
     Trade, balance, credit, day, dec, holder, invoice, order, post, realised, settlement,
-    taxed_order, traded, vat,
+    taxed_order, trade, traded, vat,
 };
 use super::advance_use::bank;
 use erp_fields::Date;
@@ -842,6 +842,292 @@ fn undone_money_keeps_its_day_for_the_right_order() {
             prepare_with(tx, t, &request, booked(item)).await,
             "Choose an open payment",
         );
+    });
+}
+
+/// What was decided at the preparation is looked at again when the draft is confirmed: the judgement
+/// about the claim, the amounts per tax and the goods that are left.
+#[test]
+fn a_draft_is_checked_again_when_it_is_confirmed() {
+    traded(async |tx, t| {
+        const LATE: Day = (2024, 3, 10);
+        let (tax, _) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let judge = |claim: &str| {
+            RawVals::new()
+                .set_cell("claim", text(claim))
+                .set_cell("claim_reason", text("Contract, article 7"))
+        };
+        let order_1 = order(tx, t, true, &["100"]).await;
+        let request_1 = request(tx, t, &order_1, "30").await.unwrap();
+        request_1.write(tx, judge("conditional")).await.unwrap();
+        let draft = prepare(tx, t, &request_1, bank, LATE).await.unwrap();
+        request_1.write(tx, judge("unconditional")).await.unwrap();
+        refused(
+            confirm(tx, &draft).await,
+            "Post the claim of that day first",
+        );
+
+        // the draft has the right total, but not the taxes that were asked for
+        let order_2 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let request_2 = request(tx, t, &order_2, "33").await.unwrap();
+        let draft = prepare(tx, t, &request_2, bank, PAID).await.unwrap();
+        let line = draft.related(tx, "invoice_line_ids").await.unwrap();
+        line.write(
+            tx,
+            RawVals::new()
+                .set_cell("price_unit", Cell::Decimal(dec("33")))
+                .set_commands("tax_ids", [Command::clear()]),
+        )
+        .await
+        .unwrap();
+        refused(confirm(tx, &draft).await, "again");
+        draft.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
+        assert_eq!(amount(tx, &request_2, "amount_left").await, dec("33"));
+
+        // a refund that is only a draft gives no room to bill the goods it was for
+        let order_3 = order(tx, t, true, &["100"]).await;
+        let (_, advance) = paid(tx, t, &order_3, bank, "60", PAID).await;
+        advance
+            .call::<_, Value>(tx, "action_reverse", ())
+            .await
+            .unwrap();
+        refused(
+            invoice(tx, t, &order_3, "delivered", "0").await,
+            "are left to bill",
+        );
+    });
+}
+
+/// Two users confirm one draft at the same time: one payment is booked, and the other user has to
+/// look again. Neither of them needs rights on the order.
+#[test]
+fn a_draft_is_confirmed_once() {
+    run(async {
+        let f = setup().await;
+        let installed = f.installed.clone();
+        let mut seed = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let t = trade(&mut seed, f).await;
+        let bank = bank(&mut seed, t.f.company).await;
+        switch(&mut seed, &t, "payment").await;
+        let order = order(&mut seed, &t, true, &["100"]).await;
+        let request = request(&mut seed, &t, &order, "30").await.unwrap();
+        let draft = prepare(&mut seed, &t, &request, bank, PAID).await.unwrap();
+        seed.commit().await.unwrap();
+        drop(seed);
+
+        let orm = policy_orm(&t.f.db, &installed).await;
+        let clerk = UserId::new(t.f.clerk).unwrap();
+        let mut both = Vec::new();
+        for _ in 0..2 {
+            let mut tx = orm.begin(clerk).await.unwrap();
+            let mine = env_of(&tx, t.f.company)
+                .records("account.move")
+                .unwrap()
+                .browse(draft.ids())
+                .unwrap();
+            assert_eq!(mine.cell(&mut tx, "state").await.unwrap(), text("draft"));
+            both.push(async move {
+                let result = mine.call::<_, ()>(&mut tx, "action_post", ()).await;
+                match result {
+                    Ok(()) => tx.commit().await,
+                    Err(error) => {
+                        tx.rollback().await.unwrap();
+                        Err(error)
+                    }
+                }
+            });
+        }
+        let second = both.pop().unwrap();
+        let (a, b) = tokio::join!(both.pop().unwrap(), second);
+        assert_eq!(
+            [&a, &b].iter().filter(|result| result.is_ok()).count(),
+            1,
+            "{a:?} {b:?}"
+        );
+        let mut check = installed.begin(SUPERUSER_ID).await.unwrap();
+        let payments = check
+            .query("SELECT count(*)::int8 FROM account_payment", &[])
+            .await
+            .unwrap()[0]
+            .get::<_, i64>(0);
+        assert_eq!(payments, 1);
+        check.rollback().await.unwrap();
+        drop(check);
+        drop(orm);
+        t.f.db.cleanup().await.unwrap();
+    });
+}
+
+/// While a draft waits for its approval, the money can be used and the tax month can be closed. The
+/// approval does not book the advance or its undo then, and nothing is left half done.
+#[test]
+fn an_approval_does_not_replace_the_checks_of_the_confirmation() {
+    run(async {
+        let f = setup_with(true).await;
+        let installed = f.installed.clone();
+        let mut seed = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let t = trade(&mut seed, f).await;
+        let tx = &mut seed;
+        let bank = bank(tx, t.f.company).await;
+        let (tax, _) = vat(tx, &t).await;
+        let sold = order(tx, &t, true, &["40"]).await;
+        let goods = invoice(tx, &t, &sold, "delivered", "0").await.unwrap();
+        post(tx, &goods, PAID).await.unwrap();
+        switch(tx, &t, "payment").await;
+        let item = received(tx, &t, bank, "30", PAID).await;
+        let order_1 = order(tx, &t, true, &["100"]).await;
+        let request_1 = request(tx, &t, &order_1, "30").await.unwrap();
+        let waiting = prepare_with(tx, &t, &request_1, booked(item))
+            .await
+            .unwrap();
+        let order_2 = taxed_order(tx, &t, false, &["100"], &[tax]).await;
+        let (_, advance) = paid(tx, &t, &order_2, bank, "33", PAID).await;
+        let managers = xmlid(tx, "account", "group_account_manager").await;
+        let internal = xmlid(tx, "base", "group_user").await;
+        let manager = user(tx, t.f.company, "advance-reviewer", &[internal, managers]).await;
+        let steps = erp_sdk::serde_json::json!([
+            {"name": "Accounting", "user_ids": [manager], "group_ids": []}
+        ]);
+        create(
+            tx,
+            t.f.company,
+            "ir.approval.policy",
+            RawVals::new()
+                .set_cell("name", text("Invoices and credit notes"))
+                .set_cell("company_id", Cell::Id(t.f.company))
+                .set_cell("principal_kind", text("user"))
+                .set_cell("effect", text("write"))
+                .set_cell("model", text("account.move"))
+                .set_cell("method", text("action_post"))
+                .set_cell("outcome", text("approve"))
+                .set_cell("review_mode", text("workflow"))
+                .set_cell("applies_when", text(r#"[["move_type","!=","entry"]]"#))
+                .set_cell("review_steps", Cell::Json(std::sync::Arc::new(steps))),
+        )
+        .await;
+        seed.commit().await.unwrap();
+        drop(seed);
+
+        let orm = policy_orm(&t.f.db, &installed).await;
+        let clerk = UserId::new(t.f.clerk).unwrap();
+        let moves = |tx: &Transaction| env_of(tx, t.f.company).records("account.move").unwrap();
+        let mut tx = orm.begin(clerk).await.unwrap();
+        let mine = moves(&tx).browse(waiting.ids()).unwrap();
+        mine.call::<_, ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        assert_eq!(status(&mut tx, &mine).await, "draft");
+        let note = undo(&mut tx, &t, &advance, MARCH).await.unwrap();
+        assert_eq!(status(&mut tx, &note).await, "draft");
+        tx.commit().await.unwrap();
+
+        // the money pays for the goods, and the month of the other advance is closed for tax
+        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        let owed = open_item(&mut tx, "SELECT $1::int8", goods.ids()[0]).await;
+        let items = env_of(&tx, t.f.company)
+            .records("account.move.line")
+            .unwrap()
+            .browse([owed, item])
+            .unwrap();
+        erp_addon_account::reconcile::reconcile_lines(&mut tx, &items)
+            .await
+            .unwrap();
+        env_of(&tx, t.f.company)
+            .records("res.company")
+            .unwrap()
+            .browse([t.f.company])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("tax_lock_date", Cell::Date(day((2024, 2, 29)))),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        for document in [&waiting, &note] {
+            let mut tx = orm.begin(UserId::new(manager).unwrap()).await.unwrap();
+            let theirs = moves(&tx).browse(document.ids()).unwrap();
+            erp_addon_approvals::documents::decide(&mut tx, &theirs, true, "Checked")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        for (document, reason) in [
+            (&waiting, "Choose an open payment"),
+            (&note, "tax return that is closed"),
+        ] {
+            let mut tx = orm.begin(clerk).await.unwrap();
+            let before = posted(&mut tx).await;
+            let mine = moves(&tx).browse(document.ids()).unwrap();
+            refused(confirm(&mut tx, &mine).await, reason);
+            assert_eq!(status(&mut tx, &mine).await, "draft");
+            assert_eq!(posted(&mut tx).await, before);
+            tx.rollback().await.unwrap();
+        }
+        drop(orm);
+        t.f.db.cleanup().await.unwrap();
+    });
+}
+
+/// Two payments that a lock date moved to one day: the one that was made first is used first.
+#[test]
+fn the_payment_day_decides_which_advance_is_used_first() {
+    traded(async |tx, t| {
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = order(tx, t, true, &["50", "50"]).await;
+        let later = received(tx, t, bank, "20", PAID).await;
+        let first = received(tx, t, bank, "20", (2024, 1, 15)).await;
+        env_of(tx, t.f.company)
+            .records("res.company")
+            .unwrap()
+            .browse([t.f.company])
+            .unwrap()
+            .write(
+                tx,
+                RawVals::new().set_cell("fiscalyear_lock_date", Cell::Date(day((2024, 2, 29)))),
+            )
+            .await
+            .unwrap();
+        let request = request(tx, t, &order, "40").await.unwrap();
+        let mut made = Vec::new();
+        for item in [later, first] {
+            let draft = prepare_with(tx, t, &request, booked(item)).await.unwrap();
+            confirm(tx, &draft).await.unwrap();
+            made.push(draft);
+        }
+        assert_eq!(
+            made[0].cell(tx, "date").await.unwrap(),
+            made[1].cell(tx, "date").await.unwrap()
+        );
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        tx.flush().await.unwrap();
+        let used = tx
+            .query(
+                "SELECT advance_move_id::int8 FROM account_move_line \
+                 WHERE move_id = $1 AND price_total < 0 ORDER BY id",
+                &[&last.ids()[0]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>();
+        assert_eq!(used, [made[1].ids()[0], made[0].ids()[0]]);
+        // neither of them is a payment on another day than its document
+        for advance in &made {
+            assert_eq!(
+                advance.cell(tx, "advance_paid_date").await.unwrap(),
+                Cell::Null
+            );
+        }
     });
 }
 

@@ -830,6 +830,7 @@ async fn advance_payment() {
                 (request_id, company_id, currency_id, amount_total, amount_untaxed)
             SELECT id, company_id, currency_id, 100, 100 FROM r)
          UPDATE account_move m SET payment_request_id=r.id, request_payment_date=$2,
+            request_split='[[[],\"100\",\"100\"]]',
             request_journal_id=$3,
             request_method_line_id=(SELECT min(id) FROM account_payment_method_line
                                     WHERE journal_id=$3 AND payment_type='inbound')

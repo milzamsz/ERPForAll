@@ -86,23 +86,55 @@ fn partly_used() -> Error {
     )
 }
 
-/// The draft of an undo can wait for approval while the advance is used.
-pub(super) async fn check_whole(tx: &mut Transaction, credit: i64) -> Result<()> {
-    let used = tx
+/// The draft of an undo can wait for approval while the advance is used or its tax month is closed.
+pub(super) async fn check_again(tx: &mut Transaction, env: &Env, credit: i64) -> Result<()> {
+    let rows = tx
         .query(
-            "SELECT 1 FROM account_move_line c
-             JOIN account_move_line o ON o.id=c.analytic_reversal_line_id
-             JOIN account_move_line l ON l.advance_move_id=o.move_id AND l.move_id<>c.move_id
-             JOIN account_move u ON u.id=l.move_id AND u.state IN ('draft','posted')
-             WHERE c.move_id=$1 LIMIT 1",
+            "SELECT DISTINCT m.id, m.company_id, COALESCE(m.tax_date, m.invoice_date, m.date),
+                    EXISTS (SELECT 1 FROM account_move_line t
+                            JOIN account_move_line_account_tax_rel r ON r.account_move_line_id=t.id
+                            WHERE t.move_id=m.id),
+                    EXISTS (SELECT 1 FROM account_move_line l JOIN account_move u ON u.id=l.move_id
+                            WHERE l.advance_move_id=m.id AND l.move_id<>$1
+                              AND u.state IN ('draft','posted'))
+             FROM account_move_line c JOIN account_move_line o ON o.id=c.analytic_reversal_line_id
+             JOIN account_move m ON m.id=o.move_id
+             WHERE c.move_id=$1",
             &[&credit],
         )
         .await?;
-    if used.is_empty() {
-        Ok(())
-    } else {
-        Err(partly_used())
+    for row in rows {
+        if row.try_get(4).map_err(db)? {
+            return Err(partly_used());
+        }
+        if row.try_get(3).map_err(db)? {
+            open_tax_month(
+                tx,
+                env,
+                row.try_get(1).map_err(db)?,
+                row.try_get(2).map_err(db)?,
+            )
+            .await?;
+        }
     }
+    Ok(())
+}
+
+/// The money of an undone advance is used again for its first day, so the tax return of that day has
+/// to be open.
+async fn open_tax_month(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    tax_date: Date,
+) -> Result<()> {
+    crate::moves::post::refuse_locked_tax_dates(tx, env, &[(company, tax_date)])
+        .await
+        .map_err(|error| {
+            Error::user(format!(
+                "This advance counts on a tax return that is closed, so the money could not be used again for its first day. Ask your accountant to correct it. {error}"
+            ))
+        })
 }
 
 async fn undo(tx: &mut Transaction, advance: &Records, date: Date, reason: &str) -> Result<i64> {
@@ -153,13 +185,7 @@ async fn undo(tx: &mut Transaction, advance: &Records, date: Date, reason: &str)
         ));
     }
     if row.try_get::<_, bool>(4).map_err(db)? {
-        crate::moves::post::refuse_locked_tax_dates(tx, advance.env(), &[(company, tax_date)])
-            .await
-            .map_err(|error| {
-                Error::user(format!(
-                    "This advance counts on a tax return that is closed, so the money could not be used again for its first day. Ask your accountant to correct it. {error}"
-                ))
-            })?;
+        open_tax_month(tx, advance.env(), company, tax_date).await?;
     }
     // dated as the payment, so that every amount takes its original rate; posting books it on `date`
     let credit =

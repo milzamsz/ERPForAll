@@ -305,7 +305,7 @@ async fn left(tx: &mut Transaction, request: &Records) -> Result<Decimal> {
 
 /// A claim that fell due without a condition was an advance on that day already, so a later payment
 /// only settles it.
-async fn check_claim(tx: &mut Transaction, request: &Records, paid: Date) -> Result<()> {
+pub(super) async fn check_claim(tx: &mut Transaction, request: &Records, paid: Date) -> Result<()> {
     if request.cell(tx, "customer").await? != Cell::Bool(true) {
         return Ok(());
     }
@@ -326,6 +326,41 @@ async fn check_claim(tx: &mut Transaction, request: &Records, paid: Date) -> Res
              the claim had no condition on that day."
         ))),
     }
+}
+
+/// The due date of a claim that has no condition and has fallen due.
+///
+/// # Errors
+///
+/// `UserError` for a vendor, another judgement, a missing reason or a day that has not come.
+pub(super) async fn unconditional(tx: &mut Transaction, request: &Records) -> Result<Date> {
+    if request.cell(tx, "customer").await? != Cell::Bool(true) {
+        return Err(Error::user(
+            "Only a claim on a customer can be posted before its payment. Ask your accountant about a vendor.",
+        ));
+    }
+    let judged = matches!(
+        request.cell(tx, "claim").await?,
+        Cell::Str(claim) if claim.as_ref() == "unconditional"
+    );
+    let reason = matches!(
+        request.cell(tx, "claim_reason").await?,
+        Cell::Str(reason) if !reason.trim().is_empty()
+    );
+    if !judged || !reason {
+        return Err(Error::user(
+            "Mark the claim as due without condition and give the reason first.",
+        ));
+    }
+    let Cell::Date(due) = request.cell(tx, "due_date").await? else {
+        return Err(Error::user("Enter the due date of the claim."));
+    };
+    if due > today(tx, request).await? {
+        return Err(Error::user(format!(
+            "The claim falls due on {due}. Before that day only a payment makes an advance."
+        )));
+    }
+    Ok(due)
 }
 
 #[methods(PaymentRequest, addon = "account")]
@@ -370,34 +405,7 @@ impl PaymentRequest {
         let id = tx
             .savepoint(async |tx| {
                 let id = lock(tx, &request).await?;
-                if request.cell(tx, "customer").await? != Cell::Bool(true) {
-                    return Err(Error::user(
-                        "Only a claim on a customer can be posted before its payment. Ask your accountant about a vendor.",
-                    ));
-                }
-                let unconditional = matches!(
-                    request.cell(tx, "claim").await?,
-                    Cell::Str(claim) if claim.as_ref() == "unconditional"
-                );
-                let reason = matches!(
-                    request.cell(tx, "claim_reason").await?,
-                    Cell::Str(reason) if !reason.trim().is_empty()
-                );
-                if !unconditional || !reason {
-                    return Err(Error::user(
-                        "Mark the claim as due without condition and give the reason first.",
-                    ));
-                }
-                let Cell::Date(due) = request.cell(tx, "due_date").await? else {
-                    return Err(Error::user("Enter the due date of the claim."));
-                };
-                let today = today(tx, &request)
-                .await?;
-                if due > today {
-                    return Err(Error::user(format!(
-                        "The claim falls due on {due}. Before that day only a payment makes an advance."
-                    )));
-                }
+                let due = unconditional(tx, &request).await?;
                 let shares: Vec<Share> =
                     shares(tx, &[id]).await?.into_values().flatten().collect();
                 if shares.iter().any(|share| !share.taxes.is_empty()) {

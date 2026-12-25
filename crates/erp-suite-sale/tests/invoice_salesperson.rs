@@ -98,6 +98,8 @@ fn build_system(pool: erp_testkit::deadpool_postgres::Pool, history: bool) -> Mo
             &erp_addon_sale::ADDON,
             &erp_addon_purchase::ADDON,
             &erp_addon_purchase_mail::ADDON,
+            &erp_addon_approvals::ADDON,
+            &erp_addon_account_approvals::ADDON,
         ])
         .build()
         .unwrap()
@@ -121,8 +123,13 @@ fn run(body: impl std::future::Future<Output = ()> + Send + 'static) {
 }
 
 /// Shares the template of `report_providers.rs`: the same addons and the same install.
-async fn installed() -> (TestDb, Orm) {
-    let db = TemplateDb::clone_or_init("erp-suite-sale:report-providers:v2", |pool| async move {
+async fn installed(approvals: bool) -> (TestDb, Orm) {
+    let template = if approvals {
+        "erp-suite-sale:advance-approvals:v1"
+    } else {
+        "erp-suite-sale:report-providers:v2"
+    };
+    let db = TemplateDb::clone_or_init(template, |pool| async move {
         let system = system_for_pool(pool);
         let initialized = Box::pin(system.initialize(InitOptions::new()))
             .await
@@ -130,7 +137,11 @@ async fn installed() -> (TestDb, Orm) {
         if !initialized.post_commit.is_clean() {
             return Err(format!("initialize: {:?}", initialized.post_commit));
         }
-        let modules = ["sale", "purchase"].map(|name| ModuleName::new(name).unwrap());
+        let modules: Vec<_> = ["sale", "purchase", "account_approvals"]
+            [..if approvals { 3 } else { 2 }]
+            .iter()
+            .map(|name| ModuleName::new(*name).unwrap())
+            .collect();
         let installed =
             Box::pin(system.button_immediate_install(&system.system_env(Context::new()), &modules))
                 .await
@@ -363,7 +374,12 @@ struct Fixture {
 }
 
 async fn setup() -> Fixture {
-    let (db, installed) = installed().await;
+    setup_with(false).await
+}
+
+/// `approvals` installs the approval of accounting entries too.
+async fn setup_with(approvals: bool) -> Fixture {
+    let (db, installed) = installed(approvals).await;
     let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
         .await
         .unwrap();
