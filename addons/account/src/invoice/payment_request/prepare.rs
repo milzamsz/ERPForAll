@@ -219,7 +219,7 @@ impl PrepareAdvancePayment {
                 Ok(document)
             })
             .await?;
-        Ok(open_document(id))
+        open_document(tx, id).await
     }
 }
 
@@ -366,6 +366,6 @@ impl PaymentRequest {
                 Ok(document)
             })
             .await?;
-        Ok(open_document(id))
+        open_document(tx, id).await
     }
 }

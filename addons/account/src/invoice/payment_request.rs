@@ -898,11 +898,12 @@ impl PaymentRequest {
     ) -> Result<Value> {
         let request = this.as_records().ensure_one()?;
         request.check_access(tx, Operation::Read).await?;
+        let [list, form] = invoice_views(tx).await?;
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.act_window",
             "name": "Documents",
             "res_model": "account.move",
-            "views": [[false, "list"], [false, "form"]],
+            "views": [[list, "list"], [form, "form"]],
             "domain": [["payment_request_id", "=", request.int()?]],
             "target": "current",
         }))))
@@ -970,16 +971,37 @@ async fn today(tx: &mut Transaction, record: &Records) -> Result<Date> {
     erp_addon_base::company_calendar::business_date(tx, company).await
 }
 
+/// The list and form of invoices: the default ones of the model show a plain journal entry.
+async fn invoice_views(tx: &mut Transaction) -> Result<[i64; 2]> {
+    let mut views = [0; 2];
+    for row in tx
+        .query(
+            "SELECT name, res_id::int8 FROM ir_model_data WHERE module='account'
+             AND model='ir.ui.view' AND name IN ('view_invoice_list','view_invoice_form')",
+            &[],
+        )
+        .await?
+    {
+        let form = row.try_get::<_, String>(0).map_err(db)? == "view_invoice_form";
+        views[usize::from(form)] = row.try_get(1).map_err(db)?;
+    }
+    if views.contains(&0) {
+        return Err(Error::invariant("The views of invoices are missing."));
+    }
+    Ok(views)
+}
+
 /// Opens the draft or posted document `id`.
-fn open_document(id: i64) -> Value {
-    Value::Json(Arc::new(json!({
+async fn open_document(tx: &mut Transaction, id: i64) -> Result<Value> {
+    let [_, form] = invoice_views(tx).await?;
+    Ok(Value::Json(Arc::new(json!({
         "type": "ir.actions.act_window",
         "name": "Advance",
         "res_model": "account.move",
         "res_id": id,
-        "views": [[false, "form"]],
+        "views": [[form, "form"]],
         "target": "current",
-    })))
+    }))))
 }
 
 /// Whether the company books its new order advances when they are paid.

@@ -115,6 +115,15 @@ async fn prepare(
     let action: Value = tx
         .savepoint(async |tx| wizard.call(tx, "action_prepare", ()).await)
         .await?;
+    // the form of invoices, not the one of a plain journal entry
+    let form = xmlid(tx, "account", "view_invoice_form").await;
+    let Value::Json(window) = &action else {
+        panic!("not a window: {action:?}");
+    };
+    assert_eq!(
+        window["views"],
+        erp_sdk::serde_json::json!([[form, "form"]])
+    );
     Ok(opened(&env, action, "account.move"))
 }
 
