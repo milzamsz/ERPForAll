@@ -91,6 +91,11 @@ impl PurchaseOrder {
                 Some(order) => POLICY.balance(tx, this.env(), order.get(), false).await?,
                 None => advance::Balance::default(),
             };
+            let requests = match id.as_real().or(id.origin()) {
+                Some(order) => payment_request::count(tx, false, order.get()).await?,
+                None => 0,
+            };
+            out.set(index, PurchaseOrder::PAYMENT_REQUEST_COUNT, requests)?;
             out.set(index, PurchaseOrder::ADVANCE_REQUESTED, balance.requested)?;
             out.set(index, PurchaseOrder::ADVANCE_INVOICED, balance.invoiced)?;
             out.set(index, PurchaseOrder::ADVANCE_PAID, balance.paid)?;
