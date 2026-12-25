@@ -73,7 +73,7 @@ impl UndoAdvancePayment {
         let credit = tx
             .savepoint(async |tx| {
                 wizard.as_records().unlink(tx).await?;
-                undo(tx, &advance, date, &reason).await
+                undo(tx, advance, date, &reason).await
             })
             .await?;
         Ok(open_document(credit))
@@ -216,7 +216,7 @@ impl AccountMove {
     ) -> Result<Value> {
         let advance = this.as_records().ensure_one()?;
         advance.check_access(tx, Operation::Write).await?;
-        let today = today(tx, &advance).await?;
+        let today = today(tx, advance).await?;
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.act_window",
             "name": "Undo Payment",

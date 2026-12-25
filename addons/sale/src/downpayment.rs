@@ -381,7 +381,7 @@ impl SalesPaymentRequest {
         if request.cell(tx, "customer").await? != Cell::Bool(true) {
             return sup.call(tx, this.as_records(), (date, gross)).await;
         }
-        let (order, company) = payment_request::order(tx, &request, "sale.order").await?;
+        let (order, company) = payment_request::order(tx, request, "sale.order").await?;
         let order_id = order.int()?;
         order.lock_for_update(tx, true).await?;
         if order.cell(tx, "state").await? != Cell::Str("sale".into()) {
