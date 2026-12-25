@@ -558,6 +558,20 @@ fn an_unconditional_claim_is_an_advance_on_its_due_date() {
                 "Undo it first",
             );
         }
+        // a value that does not change is not refused, also among requests that do change
+        let order_4 = order(tx, t, true, &["100"]).await;
+        let request_4 = request(tx, t, &order_4, "30").await.unwrap();
+        let earlier = RawVals::new().set_cell("due_date", Cell::Date(day((2024, 2, 19))));
+        request_4.write(tx, earlier).await.unwrap();
+        request_2
+            .browse([request_2.ids()[0], request_4.ids()[0]])
+            .unwrap()
+            .write(
+                tx,
+                RawVals::new().set_cell("due_date", Cell::Date(day(DUE))),
+            )
+            .await
+            .unwrap();
         // a payment in time has no judgement, and the due date cannot move before it
         let (in_time, _) = {
             let order = order(tx, t, true, &["100"]).await;

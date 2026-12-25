@@ -795,21 +795,23 @@ impl PaymentRequest {
         {
             return Err(due_date_missing());
         }
-        let mut changed = false;
+        let mut changed = std::collections::BTreeSet::new();
         for field in ["due_date", "claim"] {
             if let Some(new) = vals.get(field) {
                 let held = this.as_records().cells(tx, field).await?;
-                changed |= held.iter().any(|held| held != new);
+                let differ = this.ids().into_iter().zip(held);
+                changed.extend(differ.filter(|(_, held)| held != new).map(|(id, _)| id));
             }
         }
-        if !changed {
+        if changed.is_empty() {
             return sup.call(tx, this.as_records(), (vals,)).await;
         }
         // before: what an advance was booked under stays; after: the new values fit the others
-        check_judgement(tx, &this.ids(), true).await?;
+        let changed: Vec<i64> = changed.into_iter().collect();
+        check_judgement(tx, &changed, true).await?;
         tx.savepoint(async |tx| {
             sup.call(tx, this.as_records(), (vals,)).await?;
-            check_judgement(tx, &this.ids(), false).await
+            check_judgement(tx, &changed, false).await
         })
         .await
     }
