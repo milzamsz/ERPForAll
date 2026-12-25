@@ -522,15 +522,12 @@ async fn check_judgement(tx: &mut Transaction, requests: &[i64]) -> Result<()> {
         .query(
             "SELECT 1 FROM account_payment_request r JOIN account_move m ON m.payment_request_id=r.id
              WHERE r.id=ANY($1::bigint[]) AND m.state='posted' AND m.request_undo_date IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM account_move_line l
-                   JOIN account_move_line c ON c.analytic_reversal_line_id=l.id
-                   JOIN account_move u ON u.id=c.move_id
-                   WHERE l.move_id=m.id AND u.state='posted' AND u.request_undo_date IS NOT NULL)
+               AND m.request_undone IS NOT TRUE AND r.customer
                AND CASE WHEN m.request_payment_date IS NULL
                         THEN r.claim IS DISTINCT FROM 'unconditional'
                              OR r.due_date IS DISTINCT FROM m.invoice_date
-                        ELSE r.claim='unconditional' AND m.request_payment_date>r.due_date END
+                        ELSE r.claim IS DISTINCT FROM 'conditional'
+                             AND m.request_payment_date>r.due_date END
              LIMIT 1",
             &[&requests],
         )
@@ -903,7 +900,7 @@ impl PaymentRequest {
 }
 
 /// The fields of a document that only this module writes.
-pub(crate) const DOCUMENT_FIELDS: [&str; 7] = [
+pub(crate) const DOCUMENT_FIELDS: [&str; 8] = [
     "payment_request_id",
     "request_payment_date",
     "request_journal_id",
@@ -911,6 +908,7 @@ pub(crate) const DOCUMENT_FIELDS: [&str; 7] = [
     "request_item_id",
     "request_split",
     "request_undo_date",
+    "request_undone",
 ];
 
 /// Marks a draft that this module made, and keeps its amounts per tax combination.

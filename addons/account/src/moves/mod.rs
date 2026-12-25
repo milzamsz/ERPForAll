@@ -333,6 +333,15 @@ pub struct AccountMove {
     /// On the credit note of an undo: the day it is booked.
     #[field(date, readonly = true, copy = false, string = "Undone On")]
     pub request_undo_date: Option<Date>,
+    /// On an advance: a credit note has undone it.
+    #[field(
+        boolean,
+        default = false,
+        readonly = true,
+        copy = false,
+        string = "Undone"
+    )]
+    pub request_undone: bool,
     /// Whether a tax of the document has an exchange rate of its own (`crate::invoice::tax_rate`).
     #[field(
         boolean,
