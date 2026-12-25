@@ -317,6 +317,9 @@ pub struct AccountMove {
         string = "Payment Method"
     )]
     pub request_method_line_id: Option<RecId>,
+    /// The amounts per tax combination that were prepared. The draft can be edited, but not these.
+    #[field(json, readonly = true, copy = false, string = "Prepared Amounts")]
+    pub request_split: Option<erp_sdk::serde_json::Value>,
     /// On the credit note of an undo: the day it is booked.
     #[field(date, readonly = true, copy = false, string = "Undone On")]
     pub request_undo_date: Option<Date>,

@@ -91,6 +91,7 @@ struct Draft {
     journal: Option<i64>,
     method: Option<i64>,
     undo: Option<Date>,
+    request: i64,
 }
 
 async fn read(tx: &mut Transaction, id: i64) -> Result<Option<Draft>> {
@@ -104,7 +105,8 @@ async fn read(tx: &mut Transaction, id: i64) -> Result<Option<Draft>> {
                             JOIN account_move_line_account_tax_rel r ON r.account_move_line_id=l.id
                             WHERE l.move_id=m.id),
                     m.amount_total, COALESCE(q.name, ''), m.request_payment_date,
-                    m.request_journal_id, m.request_method_line_id, m.request_undo_date
+                    m.request_journal_id, m.request_method_line_id, m.request_undo_date,
+                    q.id
              FROM account_move m JOIN account_payment_request q ON q.id=m.payment_request_id
              LEFT JOIN res_partner p ON p.id=m.partner_id
              WHERE m.id=$1 AND m.state='draft' FOR UPDATE OF m",
@@ -129,6 +131,7 @@ async fn read(tx: &mut Transaction, id: i64) -> Result<Option<Draft>> {
         journal: row.try_get(11).map_err(db)?,
         method: row.try_get(12).map_err(db)?,
         undo: row.try_get(13).map_err(db)?,
+        request: row.try_get(14).map_err(db)?,
     }))
 }
 
@@ -165,7 +168,7 @@ pub(crate) async fn confirm(tx: &mut Transaction, moves: &Records) -> Result<boo
         if draft.undo.is_none() {
             check(tx, moves, &draft).await?;
         } else {
-            undo::check_whole(tx, id).await?;
+            undo::check_again(tx, moves.env(), id).await?;
         }
         tx.mark_scoped_id::<Confirmed>(id);
         crate::moves::post::submit(tx, moves).await?;
@@ -183,9 +186,29 @@ pub(crate) async fn confirm(tx: &mut Transaction, moves: &Records) -> Result<boo
     Ok(true)
 }
 
-/// The draft can be edited, for instance for the tax invoice of a vendor. What decides about its
-/// rate and month has to stay that of the payment.
+/// The draft can be edited, for instance for the tax invoice of a vendor, and it can wait for
+/// approval while its request changes. What decides about its rate, its month and its amounts has to
+/// be that of the payment still.
 async fn check(tx: &mut Transaction, moves: &Records, draft: &Draft) -> Result<()> {
+    let request = moves
+        .env()
+        .records("account.payment.request")?
+        .browse([draft.request])?;
+    lock(tx, &request).await?;
+    let kept = moves.cell(tx, "request_split").await?;
+    let same = matches!(&kept, Cell::Json(kept) if **kept == split(tx, moves.int()?).await?);
+    let due = match draft.paid {
+        Some(paid) => {
+            prepare::check_claim(tx, &request, paid).await?;
+            None
+        }
+        None => Some(prepare::unconditional(tx, &request).await?),
+    };
+    if !same || due.is_some_and(|due| due != draft.date) {
+        return Err(Error::user(
+            "The amounts or the date of this draft are no longer those that were prepared. Cancel it and prepare it again.",
+        ));
+    }
     if let Some(paid) = draft.paid {
         if draft.date != paid || (draft.sale && draft.invoice_date != Some(paid)) {
             return Err(Error::user(format!(

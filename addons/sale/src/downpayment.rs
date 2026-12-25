@@ -28,7 +28,8 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
     billed: "SELECT ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
                           WHERE r.account_move_line_id=i.id ORDER BY 1),
                     (CASE WHEN m.move_type='out_refund' THEN -i.price_total
-                          ELSE i.price_total END)::text
+                          ELSE i.price_total END)::text,
+                    m.move_type='out_refund' AND m.state='draft'
              FROM sale_invoice_item k JOIN sale_order_line s ON s.id=k.sale_line_id
              JOIN account_move_line i ON i.id=k.invoice_item_id
              JOIN account_move m ON m.id=i.move_id
@@ -406,6 +407,8 @@ impl SalesPaymentRequest {
             Cell::Str(desc) => desc.to_string(),
             _ => "Down payment".to_owned(),
         };
+        // the order may have changed since; the request still counts for this document
+        POLICY.check_room(tx, &order).await?;
         create_advance(tx, &env, &order, portions, gross, &desc, Some(date)).await
     }
 }

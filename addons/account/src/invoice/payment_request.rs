@@ -809,18 +809,49 @@ impl PaymentRequest {
 }
 
 /// The fields of a document that only this module writes.
-pub(crate) const DOCUMENT_FIELDS: [&str; 5] = [
+pub(crate) const DOCUMENT_FIELDS: [&str; 6] = [
     "payment_request_id",
     "request_payment_date",
     "request_journal_id",
     "request_method_line_id",
+    "request_split",
     "request_undo_date",
 ];
 
-/// Stamps a draft that this module made.
+/// Marks a draft that this module made, and keeps its amounts per tax combination.
 async fn stamp(tx: &mut Transaction, document: &Records, vals: RawVals) -> Result<()> {
+    let split = split(tx, document.int()?).await?;
+    let vals = vals.set_cell("request_split", Cell::Json(Arc::new(split)));
     document.write_base(tx, vals).await?;
     tx.flush().await
+}
+
+/// The amounts of `document` per tax combination, including and before taxes, as stored text.
+async fn split(tx: &mut Transaction, document: i64) -> Result<erp_sdk::serde_json::Value> {
+    tx.flush().await?;
+    let mut parts = Vec::new();
+    for row in tx
+        .query(
+            "SELECT i.taxes, SUM(i.price_total), SUM(i.price_subtotal) FROM (
+                SELECT l.price_total, l.price_subtotal,
+                       ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
+                             WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes
+                FROM account_move_line l WHERE l.move_id=$1 AND l.display_type='product'
+             ) i GROUP BY 1 ORDER BY 1",
+            &[&document],
+        )
+        .await?
+    {
+        let taxes: Vec<i64> = row.try_get(0).map_err(db)?;
+        let total: Decimal = row.try_get(1).map_err(db)?;
+        let untaxed: Decimal = row.try_get(2).map_err(db)?;
+        parts.push(json!([
+            taxes,
+            total.normalize().to_string(),
+            untaxed.normalize().to_string()
+        ]));
+    }
+    Ok(erp_sdk::serde_json::Value::Array(parts))
 }
 
 /// The company of a document or request.

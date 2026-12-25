@@ -4,7 +4,7 @@
 
 use super::advance_rates::{
     Trade, balance, credit, day, dec, holder, invoice, order, post, realised, settlement,
-    taxed_order, traded, vat,
+    taxed_order, trade, traded, vat,
 };
 use super::advance_use::bank;
 use erp_fields::Date;
@@ -570,6 +570,123 @@ fn a_closed_month_moves_the_entries_and_not_the_rate() {
         assert_eq!(balance(tx, account).await, dec("-495000"));
         assert_eq!(realised(tx, t).await, Decimal::ZERO);
         assert_eq!(amount(tx, &draft, "amount_residual").await, Decimal::ZERO);
+    });
+}
+
+/// What was decided at the preparation is looked at again when the draft is confirmed: the judgement
+/// about the claim, the amounts per tax and the goods that are left.
+#[test]
+fn a_draft_is_checked_again_when_it_is_confirmed() {
+    traded(async |tx, t| {
+        const LATE: Day = (2024, 3, 10);
+        let (tax, _) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let judge = |claim: &str| {
+            RawVals::new()
+                .set_cell("claim", text(claim))
+                .set_cell("claim_reason", text("Contract, article 7"))
+        };
+        let order_1 = order(tx, t, true, &["100"]).await;
+        let request_1 = request(tx, t, &order_1, "30").await.unwrap();
+        request_1.write(tx, judge("conditional")).await.unwrap();
+        let draft = prepare(tx, t, &request_1, bank, LATE).await.unwrap();
+        request_1.write(tx, judge("unconditional")).await.unwrap();
+        refused(
+            confirm(tx, &draft).await,
+            "Post the claim of that day first",
+        );
+
+        // the draft has the right total, but not the taxes that were asked for
+        let order_2 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let request_2 = request(tx, t, &order_2, "33").await.unwrap();
+        let draft = prepare(tx, t, &request_2, bank, PAID).await.unwrap();
+        let line = draft.related(tx, "invoice_line_ids").await.unwrap();
+        line.write(
+            tx,
+            RawVals::new()
+                .set_cell("price_unit", Cell::Decimal(dec("33")))
+                .set_commands("tax_ids", [Command::clear()]),
+        )
+        .await
+        .unwrap();
+        refused(confirm(tx, &draft).await, "again");
+        draft.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
+        assert_eq!(amount(tx, &request_2, "amount_left").await, dec("33"));
+
+        // a refund that is only a draft gives no room to bill the goods it was for
+        let order_3 = order(tx, t, true, &["100"]).await;
+        let (_, advance) = paid(tx, t, &order_3, bank, "60", PAID).await;
+        advance
+            .call::<_, Value>(tx, "action_reverse", ())
+            .await
+            .unwrap();
+        refused(
+            invoice(tx, t, &order_3, "delivered", "0").await,
+            "are left to bill",
+        );
+    });
+}
+
+/// Two users confirm one draft at the same time: one payment is booked, and the other user has to
+/// look again. Neither of them needs rights on the order.
+#[test]
+fn a_draft_is_confirmed_once() {
+    run(async {
+        let f = setup().await;
+        let installed = f.installed.clone();
+        let mut seed = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let t = trade(&mut seed, f).await;
+        let bank = bank(&mut seed, t.f.company).await;
+        switch(&mut seed, &t, "payment").await;
+        let order = order(&mut seed, &t, true, &["100"]).await;
+        let request = request(&mut seed, &t, &order, "30").await.unwrap();
+        let draft = prepare(&mut seed, &t, &request, bank, PAID).await.unwrap();
+        seed.commit().await.unwrap();
+        drop(seed);
+
+        let orm = policy_orm(&t.f.db, &installed).await;
+        let clerk = UserId::new(t.f.clerk).unwrap();
+        let mut both = Vec::new();
+        for _ in 0..2 {
+            let mut tx = orm.begin(clerk).await.unwrap();
+            let mine = env_of(&tx, t.f.company)
+                .records("account.move")
+                .unwrap()
+                .browse(draft.ids())
+                .unwrap();
+            assert_eq!(mine.cell(&mut tx, "state").await.unwrap(), text("draft"));
+            both.push(async move {
+                let result = mine.call::<_, ()>(&mut tx, "action_post", ()).await;
+                match result {
+                    Ok(()) => tx.commit().await,
+                    Err(error) => {
+                        tx.rollback().await.unwrap();
+                        Err(error)
+                    }
+                }
+            });
+        }
+        let second = both.pop().unwrap();
+        let (a, b) = tokio::join!(both.pop().unwrap(), second);
+        assert_eq!(
+            [&a, &b].iter().filter(|result| result.is_ok()).count(),
+            1,
+            "{a:?} {b:?}"
+        );
+        let mut check = installed.begin(SUPERUSER_ID).await.unwrap();
+        let payments = check
+            .query("SELECT count(*)::int8 FROM account_payment", &[])
+            .await
+            .unwrap()[0]
+            .get::<_, i64>(0);
+        assert_eq!(payments, 1);
+        check.rollback().await.unwrap();
+        drop(check);
+        drop(orm);
+        t.f.db.cleanup().await.unwrap();
     });
 }
 

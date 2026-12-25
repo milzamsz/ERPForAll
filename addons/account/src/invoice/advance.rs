@@ -174,8 +174,8 @@ pub struct Policy {
     pub links: &'static str,
     /// Rows (order_id, item_id) of what an order delivers, excluding advance items.
     pub goods: &'static str,
-    /// Rows (tax_ids, gross) of what order $1 already invoiced outside document $2, excluding
-    /// advance items.
+    /// Rows (tax_ids, gross, pending) of what order $1 already invoiced outside document $2,
+    /// excluding advance items. `pending` marks the items of a draft credit note.
     pub billed: &'static str,
 }
 
@@ -246,6 +246,8 @@ pub struct Balance {
     pub invoiced: Decimal,
     // A cancellable refund reserves funds for deductions but cannot free the order limit.
     pending_refunds: Decimal,
+    /// The same per tax combination.
+    pending: BTreeMap<Vec<i64>, Decimal>,
     /// Settled amounts, counting a document only once across all tax groups.
     pub paid: Decimal,
     /// Gross deductions less reversed deductions.
@@ -404,7 +406,11 @@ impl Policy {
              JOIN account_move m ON m.id=l.move_id
              LEFT JOIN account_move a ON a.id=k.advance_id
              WHERE m.state='posted' OR (NOT $2 AND m.state='draft')
-             ORDER BY COALESCE(a.state='posted',true) DESC, a.date, a.name, a.id, m.id, l.id",
+             ORDER BY COALESCE(a.state='posted',true) DESC,
+                      COALESCE(a.request_payment_date,
+                               CASE WHEN a.payment_request_id IS NOT NULL THEN a.invoice_date END,
+                               a.date),
+                      a.name, a.id, m.id, l.id",
             self.items("ARRAY[$1::bigint]")
         );
         let rows = tx.query(&sql, &[&order, &posted_only]).await?;
@@ -442,6 +448,8 @@ impl Policy {
                         .pending_refunds
                         .checked_add(gross)
                         .ok_or_else(range)?;
+                    let pending = balance.pending.entry(key.taxes.clone()).or_default();
+                    *pending = pending.checked_add(gross).ok_or_else(range)?;
                 }
                 if counted.insert(document)
                     && let Some(paid) = row.try_get::<_, Option<Decimal>>(8).map_err(decode)?
@@ -775,18 +783,21 @@ impl Policy {
             .pools
             .into_iter()
             .map(|pool| (pool.key.taxes, pool.open));
-        for (taxes, amount) in asked.into_iter().chain(open) {
+        for (taxes, amount) in asked.into_iter().chain(open).chain(balance.pending) {
             let sum = used.entry(taxes).or_default();
             *sum = sum.checked_add(amount).ok_or_else(range)?;
         }
         let (mut goods, _) = self.ordered(tx, id).await?;
-        let billed = tx.query(self.billed, &[&id, &0_i64]).await?;
-        // every document rounds its own taxes
-        let slack = inc
-            .as_decimal()
-            .checked_mul(Decimal::from(billed.len()))
-            .ok_or_else(range)?;
-        for row in &billed {
+        // every billed line rounds its own taxes
+        let mut slack = BTreeMap::<Vec<i64>, Decimal>::new();
+        for row in &tx.query(self.billed, &[&id, &0_i64]).await? {
+            // a draft credit note can still be cancelled: its goods are not back yet
+            if row.try_get::<_, bool>(2).map_err(decode)? {
+                continue;
+            }
+            let taxes: Vec<i64> = row.try_get(0).map_err(decode)?;
+            let rounded = slack.entry(taxes).or_default();
+            *rounded = rounded.checked_add(inc.as_decimal()).ok_or_else(range)?;
             let gross: Decimal = row
                 .try_get::<_, String>(1)
                 .map_err(decode)?
@@ -801,6 +812,7 @@ impl Policy {
                 .copied()
                 .unwrap_or_default()
                 .max(Decimal::ZERO);
+            let slack = slack.get(&taxes).copied().unwrap_or_default();
             if amount > left.checked_add(slack).ok_or_else(range)? {
                 return Err(Error::user(format!(
                     "The advances and payment requests of this order come to {}, but goods for only {} with the same taxes are left to bill. Cancel or reduce the payment request, or deduct more of the paid advance.",
@@ -813,7 +825,7 @@ impl Policy {
     }
 
     /// [`check_room`](Self::check_room) for the orders whose goods the invoices or bills among
-    /// `moves` deliver.
+    /// `moves` deliver, or whose advances they make.
     async fn check_rooms(
         &self,
         tx: &mut Transaction,
@@ -827,12 +839,13 @@ impl Policy {
                 &format!(
                     "UPDATE {table} o SET write_date=o.write_date FROM res_currency c
                      WHERE c.id=o.currency_id AND o.id IN (
-                        SELECT g.order_id FROM ({}) g JOIN account_move_line l ON l.id=g.item_id
+                        SELECT g.order_id FROM ({} UNION ALL SELECT k.order_id, k.item_id FROM ({}) k) g
+                        JOIN account_move_line l ON l.id=g.item_id
                         JOIN account_move m ON m.id=l.move_id
                         JOIN account_payment_request r ON r.source_order=g.order_id
                         WHERE m.id=ANY($1) AND m.move_type='{invoice}' AND r.customer=$2)
                      RETURNING o.id, c.rounding",
-                    self.goods
+                    self.goods, self.links
                 ),
                 &[&moves, &self.customer],
             )

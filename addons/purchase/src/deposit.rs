@@ -25,7 +25,8 @@ pub(super) const POLICY: advance::Policy = advance::Policy {
     billed: "SELECT ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
                           WHERE r.account_move_line_id=i.id ORDER BY 1),
                     (CASE WHEN m.move_type='in_refund' THEN -i.price_total
-                          ELSE i.price_total END)::text
+                          ELSE i.price_total END)::text,
+                    m.move_type='in_refund' AND m.state='draft'
              FROM purchase_direct_bill_line k JOIN account_move_line i ON i.id=k.bill_line_id
              JOIN account_move m ON m.id=i.move_id
              WHERE k.order_id=$1
@@ -390,6 +391,8 @@ impl PurchasePaymentRequest {
         let portions = POLICY
             .requested(tx, &env, request.int()?, account, &inc, gross)
             .await?;
+        // the order may have changed since; the request still counts for this document
+        POLICY.check_room(tx, &order).await?;
         create_advance(tx, &order, company, portions, gross, Some(date)).await
     }
 }
