@@ -300,16 +300,22 @@ impl Balance {
 }
 
 /// What a document deducts by default for goods of one tax combination worth `goods`: the share of
-/// the open advance that those goods have in what is still to invoice. All of it on the last one.
+/// the open advance that those goods have in what is still to invoice. All of it on the last one,
+/// which is also one that leaves no more of the order than `rounding`.
 fn share(
     inc: &Increment,
+    rounding: Decimal,
     open: Decimal,
     order: Decimal,
     prior: Decimal,
     goods: Decimal,
 ) -> Result<Decimal> {
     let limit = open.min(goods).max(Decimal::ZERO);
-    if limit.is_zero() || order <= prior.checked_add(goods).ok_or_else(range)? {
+    let billed = prior
+        .checked_add(goods)
+        .and_then(|billed| billed.checked_add(rounding))
+        .ok_or_else(range)?;
+    if limit.is_zero() || order <= billed {
         return Ok(limit);
     }
     let part = ratio(open, goods, order.checked_sub(prior).ok_or_else(range)?)?;
@@ -405,7 +411,8 @@ impl Policy {
              FROM ({}) k JOIN account_move_line l ON l.id=k.item_id
              JOIN account_move m ON m.id=l.move_id
              LEFT JOIN account_move a ON a.id=k.advance_id
-             WHERE m.state='posted' OR (NOT $2 AND m.state='draft')
+             WHERE m.state='posted' OR (NOT $2 AND m.state='draft'
+                 AND (m.payment_request_id IS NULL OR m.request_undo_date IS NOT NULL))
              ORDER BY COALESCE(a.state='posted',true) DESC,
                       COALESCE(a.request_payment_date,
                                CASE WHEN a.payment_request_id IS NOT NULL THEN a.invoice_date END,
@@ -416,6 +423,7 @@ impl Policy {
         let rows = tx.query(&sql, &[&order, &posted_only]).await?;
         let mut balance = Balance::default();
         if !posted_only {
+            // the drafts of a request count for what was prepared, not for their lines
             for (_, left) in payment_request::asked(tx, self.customer, order)
                 .await?
                 .into_iter()
@@ -560,7 +568,14 @@ impl Policy {
     ) -> Result<Vec<(Vec<i64>, Decimal, Decimal)>> {
         let (ordered, _) = self.ordered(tx, order).await?;
         let (mut prior, mut goods) = (BTreeMap::new(), BTreeMap::new());
+        // each invoice rounds its own taxes, so the last one can miss the total of the order by a
+        // few cents. An order with payment requests has no other goods left for that rest.
+        let asked = payment_request::asked(tx, self.customer, order)
+            .await?
+            .is_some();
+        let mut lines = BTreeMap::<Vec<i64>, i64>::new();
         for row in tx.query(self.billed, &[&order, &document]).await? {
+            *lines.entry(row.try_get(0).map_err(decode)?).or_default() += 1;
             add(
                 &mut prior,
                 row.try_get(0).map_err(decode)?,
@@ -590,7 +605,15 @@ impl Policy {
                 let goods = amount(&goods, &taxes);
                 let limit = open.min(goods).max(Decimal::ZERO);
                 let (ordered, prior) = (amount(&ordered, &taxes), amount(&prior, &taxes));
-                let default = share(inc, open, ordered, prior, goods)?;
+                let rounding = if asked {
+                    let lines = lines.get(&taxes).copied().unwrap_or_default() + 1;
+                    inc.as_decimal()
+                        .checked_mul(Decimal::from(lines))
+                        .ok_or_else(range)?
+                } else {
+                    Decimal::ZERO
+                };
+                let default = share(inc, rounding, open, ordered, prior, goods)?;
                 Ok((taxes, limit, default))
             })
             .collect()
@@ -765,7 +788,9 @@ impl Policy {
 
     /// Refuses more advances than the goods that are still to bill, per tax combination: what
     /// payment requests ask for and what is prepared or paid could never be deducted otherwise.
-    /// Orders without a payment request keep their own limit.
+    /// Orders without a payment request keep their own limit. A draft of goods is not checked before
+    /// its posting: it starts with all that is left to bill, and the user takes out what is not
+    /// billed yet.
     pub async fn check_room(&self, tx: &mut Transaction, order: &Records) -> Result<()> {
         let id = order.ensure_one()?.int()?;
         self.room(tx, order.env(), id).await
@@ -2294,10 +2319,10 @@ mod tests {
                 .is_ok()
         );
         let first = Decimal::from(50);
-        b.deducted = share(&inc, b.open(), order, Decimal::ZERO, first).unwrap();
+        b.deducted = share(&inc, Decimal::ZERO, b.open(), order, Decimal::ZERO, first).unwrap();
         assert_eq!(b.deducted, Decimal::from(30));
         assert_eq!(
-            share(&inc, b.open(), order, first, order - first).unwrap(),
+            share(&inc, Decimal::ZERO, b.open(), order, first, order - first).unwrap(),
             Decimal::from(90)
         );
         b.invoiced -= Decimal::from(20);
