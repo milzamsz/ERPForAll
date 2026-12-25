@@ -308,7 +308,7 @@ impl PaymentRequest {
     ) -> Result<Value> {
         let request = this.as_records().ensure_one()?;
         request.check_access(tx, Operation::Write).await?;
-        let today = today(tx, &request).await?;
+        let today = today(tx, request).await?;
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.act_window",
             "name": "Prepare Payment",
@@ -338,8 +338,8 @@ impl PaymentRequest {
         let request = this.as_records().ensure_one()?;
         let id = tx
             .savepoint(async |tx| {
-                let id = lock(tx, &request).await?;
-                let due = unconditional(tx, &request).await?;
+                let id = lock(tx, request).await?;
+                let due = unconditional(tx, request).await?;
                 let shares: Vec<Share> =
                     shares(tx, &[id]).await?.into_values().flatten().collect();
                 if shares.iter().any(|share| !share.taxes.is_empty()) {
@@ -352,7 +352,7 @@ impl PaymentRequest {
                         "Confirm or cancel the prepared payment of this request first.",
                     ));
                 }
-                let left = left(tx, &request).await?;
+                let left = left(tx, request).await?;
                 let document: i64 = request.call(tx, "_make_document", (due, left)).await?;
                 let draft = request.env().records("account.move")?.browse([document])?;
                 stamp(

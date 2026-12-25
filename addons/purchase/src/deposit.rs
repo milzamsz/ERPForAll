@@ -372,7 +372,7 @@ impl PurchasePaymentRequest {
         if request.cell(tx, "customer").await? == Cell::Bool(true) {
             return sup.call(tx, this.as_records(), (date, gross)).await;
         }
-        let (order, company) = payment_request::order(tx, &request, "purchase.order").await?;
+        let (order, company) = payment_request::order(tx, request, "purchase.order").await?;
         authorize_fields(tx, &order, &SOURCE_FIELDS).await?;
         order.lock_for_update(tx, true).await?;
         if order.cell(tx, "state").await? != Cell::Str("purchase".into()) {
