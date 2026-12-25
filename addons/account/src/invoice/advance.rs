@@ -9,6 +9,7 @@ use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
 use erp_sdk::{BigInt, Command, FieldOp, Operation};
 
+use crate::invoice::payment_request::{self, Ask};
 use crate::moves::AccountMove;
 use crate::tax::compute::{self, AmountType, BaseLine, TaxDef, TaxKind};
 
@@ -249,6 +250,8 @@ pub struct Balance {
     pub paid: Decimal,
     /// Gross deductions less reversed deductions.
     pub deducted: Decimal,
+    /// What payment requests still ask for: it counts for the order limit, and nothing else.
+    pub requested: Decimal,
     /// In the order they are used: posted advances first, the oldest before the others.
     pools: Vec<Pool>,
 }
@@ -283,6 +286,7 @@ impl Balance {
         let committed = self
             .invoiced
             .checked_add(self.pending_refunds)
+            .and_then(|sum| sum.checked_add(self.requested))
             .ok_or_else(range)?;
         if !confirmed && committed.checked_add(amount).ok_or_else(range)? > order {
             return Err(Error::user(
@@ -405,6 +409,15 @@ impl Policy {
         );
         let rows = tx.query(&sql, &[&order, &posted_only]).await?;
         let mut balance = Balance::default();
+        if !posted_only {
+            for (_, left) in payment_request::asked(tx, self.customer, order)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                balance.requested = balance.requested.checked_add(left).ok_or_else(range)?;
+            }
+        }
         let mut moves = BTreeSet::new();
         let mut items = Vec::new();
         let mut counted = BTreeSet::new();
@@ -658,6 +671,179 @@ impl Policy {
             check_total(tx, document, expected).await?;
         }
         Ok(count)
+    }
+}
+
+impl Policy {
+    /// Stores a payment request over `gross` for `order`, which the caller has locked, instead of an
+    /// invoice or bill. Each tax combination has the share it would have on the document.
+    pub async fn request(
+        &self,
+        tx: &mut Transaction,
+        order: &Records,
+        inc: &Increment,
+        gross: Decimal,
+        description: &str,
+        due: Option<Date>,
+    ) -> Result<i64> {
+        let id = order.ensure_one()?.int()?;
+        let env = order.env();
+        let (weights, _) = self.ordered(tx, id).await?;
+        let shares = allocate(&weights.values().copied().collect::<Vec<_>>(), gross, inc)?;
+        let ids: BTreeSet<_> = weights.keys().flatten().copied().collect();
+        let (defs, _, _) = super::sync::load_taxes(tx, env, &ids).await?;
+        let mut asks = Vec::new();
+        for (taxes, total) in weights.into_keys().zip(shares) {
+            if total.is_zero() {
+                continue;
+            }
+            let defs = definitions(&defs, &taxes)?;
+            let untaxed = untaxed(&prices(total, None, &defs, inc)?, &defs, inc)?;
+            asks.push(Ask {
+                taxes,
+                total,
+                untaxed,
+            });
+        }
+        let request =
+            payment_request::create(tx, order, self.customer, asks, description, due).await?;
+        self.check_room(tx, order).await?;
+        Ok(request)
+    }
+
+    /// The lines of a document over `gross` of `request`: every tax combination gives the same share
+    /// of what it has left, and the last document takes all of it.
+    pub async fn requested(
+        &self,
+        tx: &mut Transaction,
+        env: &Env,
+        request: i64,
+        account: i64,
+        inc: &Increment,
+        gross: Decimal,
+    ) -> Result<Vec<Portion>> {
+        let mut left = Vec::new();
+        for share in payment_request::shares(tx, &[request])
+            .await?
+            .into_values()
+            .flatten()
+        {
+            left.push((share.taxes.clone(), share.left()?));
+        }
+        let weights: Vec<Decimal> = left.iter().map(|(_, left)| left[0]).collect();
+        let whole = weights.iter().try_fold(Decimal::ZERO, |sum, weight| {
+            sum.checked_add(*weight).ok_or_else(range)
+        })?;
+        if gross <= Decimal::ZERO || gross > whole || round(inc, gross)? != gross {
+            return Err(Error::user(
+                "Enter an amount above zero, and not more than what is left on the payment request.",
+            ));
+        }
+        let shares = allocate(&weights, gross, inc)?;
+        let parts = left
+            .into_iter()
+            .zip(shares)
+            .map(|((taxes, left), share)| {
+                let key = Key {
+                    account,
+                    taxes,
+                    ..Key::default()
+                };
+                (key, share, Some(left))
+            })
+            .collect();
+        portions(tx, env, inc, parts).await
+    }
+
+    /// Refuses more advances than the goods that are still to bill, per tax combination: what
+    /// payment requests ask for and what is prepared or paid could never be deducted otherwise.
+    /// Orders without a payment request keep their own limit.
+    pub async fn check_room(&self, tx: &mut Transaction, order: &Records) -> Result<()> {
+        let id = order.ensure_one()?.int()?;
+        let inc = rounding(tx, order).await?;
+        self.room(tx, order.env(), id, &inc).await
+    }
+
+    async fn room(&self, tx: &mut Transaction, env: &Env, id: i64, inc: &Increment) -> Result<()> {
+        let Some(asked) = payment_request::asked(tx, self.customer, id).await? else {
+            return Ok(());
+        };
+        let mut used = BTreeMap::<Vec<i64>, Decimal>::new();
+        // the caller may post the document without access to the order
+        let balance = self.balance(tx, &env.sudo(true), id, false).await?;
+        let open = balance
+            .pools
+            .into_iter()
+            .map(|pool| (pool.key.taxes, pool.open));
+        for (taxes, amount) in asked.into_iter().chain(open) {
+            let sum = used.entry(taxes).or_default();
+            *sum = sum.checked_add(amount).ok_or_else(range)?;
+        }
+        let (mut goods, _) = self.ordered(tx, id).await?;
+        let billed = tx.query(self.billed, &[&id, &0_i64]).await?;
+        // every document rounds its own taxes
+        let slack = inc
+            .as_decimal()
+            .checked_mul(Decimal::from(billed.len()))
+            .ok_or_else(range)?;
+        for row in &billed {
+            let gross: Decimal = row
+                .try_get::<_, String>(1)
+                .map_err(decode)?
+                .parse()
+                .map_err(decode)?;
+            let left = goods.entry(row.try_get(0).map_err(decode)?).or_default();
+            *left = left.checked_sub(gross).ok_or_else(range)?;
+        }
+        for (taxes, amount) in used {
+            let left = goods
+                .get(&taxes)
+                .copied()
+                .unwrap_or_default()
+                .max(Decimal::ZERO);
+            if amount > left.checked_add(slack).ok_or_else(range)? {
+                return Err(Error::user(format!(
+                    "The advances and payment requests of this order come to {}, but goods for only {} with the same taxes are left to bill. Cancel or reduce the payment request, or deduct more of the paid advance.",
+                    amount.normalize(),
+                    left.normalize()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`check_room`](Self::check_room) for the orders whose goods the invoices or bills among
+    /// `moves` deliver.
+    async fn check_rooms(
+        &self,
+        tx: &mut Transaction,
+        table: &str,
+        invoice: &str,
+        moves: &[i64],
+    ) -> Result<()> {
+        // the same new version of the order as below, against a request made at the same time
+        let orders = tx
+            .query(
+                &format!(
+                    "UPDATE {table} o SET write_date=o.write_date FROM res_currency c
+                     WHERE c.id=o.currency_id AND o.id IN (
+                        SELECT g.order_id FROM ({}) g JOIN account_move_line l ON l.id=g.item_id
+                        JOIN account_move m ON m.id=l.move_id
+                        JOIN account_payment_request r ON r.source_order=g.order_id
+                        WHERE m.id=ANY($1) AND m.move_type='{invoice}' AND r.customer=$2)
+                     RETURNING o.id, c.rounding",
+                    self.goods
+                ),
+                &[&moves, &self.customer],
+            )
+            .await?;
+        let env = tx.env();
+        for row in orders {
+            let inc = Increment::new(row.try_get(1).map_err(decode)?)?;
+            self.room(tx, &env, row.try_get(0).map_err(decode)?, &inc)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -929,13 +1115,15 @@ fn prices(
 }
 
 /// Create through the native document model. Posting, approvals, reconciliation
-/// and conversion at the document date remain Accounting's responsibility.
+/// and conversion at the document date remain Accounting's responsibility. A document that is `paid`
+/// on a known day takes that day and is due at once.
 pub async fn document(
     tx: &mut Transaction,
     order: &Records,
     kind: &str,
     items: Vec<Command>,
     expected: Decimal,
+    paid: Option<Date>,
 ) -> Result<i64> {
     let Cell::Id(company) = order.cell(tx, "company_id").await? else {
         return Err(Error::validation("The order requires a company."));
@@ -964,12 +1152,18 @@ pub async fn document(
         .set_cell("currency_id", order.cell(tx, "currency_id").await?)
         .set_cell("ref", name.clone())
         .set_cell("invoice_origin", name)
-        .set_cell(
-            "invoice_date",
-            Cell::Date(erp_addon_base::company_calendar::business_date(tx, company).await?),
-        )
         .set_commands("invoice_line_ids", items);
-    if let term @ Cell::Id(_) = order.cell(tx, "payment_term_id").await? {
+    if let Some(paid) = paid {
+        vals.insert("invoice_date".into(), Cell::Date(paid));
+        vals.insert("date".into(), Cell::Date(paid));
+        vals.insert("invoice_payment_term_id".into(), Cell::Null);
+    } else {
+        let today = erp_addon_base::company_calendar::business_date(tx, company).await?;
+        vals.insert("invoice_date".into(), Cell::Date(today));
+    }
+    if paid.is_none()
+        && let term @ Cell::Id(_) = order.cell(tx, "payment_term_id").await?
+    {
         vals.insert("invoice_payment_term_id".into(), term);
     }
     if customer && let user @ Cell::Id(_) = order.cell(tx, "user_id").await? {
@@ -991,6 +1185,7 @@ impl Policy {
     ) -> Result<Option<(i64, usize)>> {
         let disposition = order.env().context().get("advance_disposition");
         let id = order.ensure_one()?.int()?;
+        payment_request::close_order(tx, self.customer, id).await?;
         let balance = self.balance(tx, order.env(), id, true).await?;
         if balance.open().is_zero() {
             return Ok(None);
@@ -1005,7 +1200,7 @@ impl Policy {
                 } else {
                     "in_refund"
                 };
-                let id = document(tx, order, kind, items, gross).await?;
+                let id = document(tx, order, kind, items, gross, None).await?;
                 Ok(Some((id, count)))
             }
             _ => Err(Error::user(
@@ -1043,6 +1238,9 @@ impl Policy {
                 "partner_id",
             )
         };
+        if !reset {
+            self.check_rooms(tx, table, invoice, &ids).await?;
+        }
         let links = self.links;
         let invalid = tx
             .query(

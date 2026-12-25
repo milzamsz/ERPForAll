@@ -33,7 +33,8 @@ const JOURNAL_FIELDS: [&str; 3] = [
     "automatic_entry_default_journal_id",
     "tax_cash_basis_journal_id",
 ];
-const OPTIONS: [&str; 20] = [
+const OPTIONS: [&str; 21] = [
+    "advance_recognition",
     "deferral_from_lines",
     "deferral_start",
     "deferral_method",
@@ -154,6 +155,7 @@ pub(crate) async fn prepare_write(
     authorize_company(records, tx).await?;
     validate_scalars(vals)?;
     targets_readable(records, tx, vals).await?;
+    super::advances::check(tx, records, vals).await?;
     Ok(true)
 }
 /// Called by account's existing company create override before the first mutation.

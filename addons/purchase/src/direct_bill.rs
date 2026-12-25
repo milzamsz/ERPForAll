@@ -272,6 +272,7 @@ pub(super) async fn draft_or_open(
     if count > 0 {
         crate::deposit::link(tx, company, order_id, bill, count).await?;
     }
+    crate::deposit::POLICY.check_room(tx, order).await?;
     document_action(tx, bill).await
 }
 

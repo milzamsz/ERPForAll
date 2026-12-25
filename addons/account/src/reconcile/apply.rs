@@ -824,6 +824,7 @@ pub async fn unreconcile_partials(tx: &mut Transaction, partials: &Records) -> R
     tx.savepoint(async |tx| {
         tx.flush().await?;
         let (ids, differences) = exchange::with_differences(tx, &ids).await?;
+        crate::invoice::payment_request::refuse_unmatching(tx, &ids).await?;
         let rows = tx
             .query(
                 "SELECT p.debit_move_id::int8, p.credit_move_id::int8, dl.company_id::int8, cl.company_id::int8 \

@@ -713,7 +713,7 @@ fn an_order_from_before_keeps_its_average() {
 }
 
 /// A bank journal that can pay.
-async fn bank(tx: &mut Transaction, company: i64) -> i64 {
+pub(super) async fn bank(tx: &mut Transaction, company: i64) -> i64 {
     let mut accounts = Vec::new();
     for (code, kind) in [("ISP101", "asset_cash"), ("ISP111", "asset_current")] {
         let vals = RawVals::new()

@@ -14,6 +14,7 @@ mod header;
 mod issued_schedule;
 pub(crate) mod issued_tax;
 mod onchange;
+pub mod payment_request;
 pub mod post;
 mod settings;
 mod sync;

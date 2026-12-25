@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- The numbers of payment requests, apart from those of invoices. An administrator may edit them. -->
+<erp>
+  <data noupdate="1">
+    <record id="seq_account_payment_request" model="ir.sequence">
+      <field name="name">Payment requests</field>
+      <field name="code">account.payment.request</field>
+      <field name="prefix">PAYREQ/%(year)s/</field>
+      <field name="padding">5</field>
+      <field name="company_id" eval="False"/>
+    </record>
+  </data>
+</erp>

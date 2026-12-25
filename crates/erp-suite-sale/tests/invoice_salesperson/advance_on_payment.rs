@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Advances that take effect when they are paid: a payment request books nothing, and its payment
+//! makes the invoice, at the rate and in the tax month of that day.
+
+use super::advance_rates::{
+    Trade, balance, credit, day, dec, holder, invoice, order, post, realised, settlement,
+    taxed_order, traded, vat,
+};
+use super::advance_use::bank;
+use erp_fields::Date;
+
+use super::*;
+
+type Day = (i32, u32, u32);
+
+/// Spot 16,500 from 1 February, tax rate 16,200 from 5 February.
+const PAID: Day = (2024, 2, 5);
+const DUE: Day = (2024, 2, 20);
+/// Spot 16,300.
+const MARCH: Day = (2024, 3, 5);
+
+async fn switch(tx: &mut Transaction, t: &Trade, way: &str) {
+    env_of(tx, t.f.company)
+        .records("res.company")
+        .unwrap()
+        .browse([t.f.company])
+        .unwrap()
+        .write(
+            tx,
+            RawVals::new().set_cell("advance_recognition", text(way)),
+        )
+        .await
+        .unwrap();
+}
+
+/// The rates of a tax that follows the tax authority: 15,800 from 8 January, 16,200 from
+/// 5 February and 16,100 from 4 March.
+async fn tax_rates(tx: &mut Transaction, t: &Trade, tax: i64) {
+    tx.execute(
+        "UPDATE account_tax SET exchange_rate = 'tax' WHERE id = $1",
+        &[&tax],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_model("account.tax", None).await.unwrap();
+    let kind = xmlid(tx, "base", "rate_type_tax").await;
+    for (date, rate) in [
+        ((2024, 1, 8), "15800"),
+        ((2024, 2, 5), "16200"),
+        ((2024, 3, 4), "16100"),
+    ] {
+        tx.execute(
+            "INSERT INTO res_currency_rate (name, currency_id, company_id, rate, rate_type_id) \
+             SELECT $1, v.id, c.id, v.rate, $4 FROM res_company c \
+             JOIN product_pricelist p ON p.id = $3 \
+             CROSS JOIN LATERAL (VALUES (c.currency_id, $5::numeric), (p.currency_id, 1)) v(id, rate) \
+             WHERE c.id = $2",
+            &[&day(date), &t.f.company, &t.pricelist, &kind, &dec(rate)],
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// The payment request of the wizard.
+async fn request(
+    tx: &mut Transaction,
+    t: &Trade,
+    order: &Records,
+    gross: &str,
+) -> erp_fields::Result<Records> {
+    let env = env_of(tx, t.f.company);
+    let wizard = env
+        .records("sale.advance.payment.inv")?
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("sale_order_id", Cell::Id(order.ids()[0]))
+                    .set_cell("advance_payment_method", text("fixed"))
+                    .set_cell("due_date", Cell::Date(day(DUE)))
+                    // it has no effect on a request
+                    .set_cell("confirm_excess", Cell::Bool(true))
+                    .set_cell("fixed_amount", Cell::Decimal(dec(gross))),
+            ],
+        )
+        .await?;
+    let action: Value = tx
+        .savepoint(async |tx| wizard.call(tx, "action_create_invoices", ()).await)
+        .await?;
+    Ok(opened(&env, action, "account.payment.request"))
+}
+
+/// The draft invoice for a payment on `paid`.
+async fn prepare(
+    tx: &mut Transaction,
+    t: &Trade,
+    request: &Records,
+    bank: i64,
+    paid: Day,
+) -> erp_fields::Result<Records> {
+    let env = env_of(tx, t.f.company);
+    let wizard = env
+        .records("account.payment.request.prepare")?
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("request_id", Cell::Id(request.ids()[0]))
+                    .set_cell("payment_date", Cell::Date(day(paid)))
+                    .set_cell("journal_id", Cell::Id(bank)),
+            ],
+        )
+        .await?;
+    let action: Value = tx
+        .savepoint(async |tx| wizard.call(tx, "action_prepare", ()).await)
+        .await?;
+    Ok(opened(&env, action, "account.move"))
+}
+
+async fn confirm(tx: &mut Transaction, draft: &Records) -> erp_fields::Result<()> {
+    let draft = draft.clone();
+    tx.savepoint(async |tx| draft.call::<(), ()>(tx, "action_post", ()).await)
+        .await
+}
+
+/// A request over `gross` that is paid on `paid`.
+async fn paid(
+    tx: &mut Transaction,
+    t: &Trade,
+    order: &Records,
+    bank: i64,
+    gross: &str,
+    date: Day,
+) -> (Records, Records) {
+    let request = request(tx, t, order, gross).await.unwrap();
+    let draft = prepare(tx, t, &request, bank, date).await.unwrap();
+    confirm(tx, &draft).await.unwrap();
+    (request, draft)
+}
+
+async fn undo(
+    tx: &mut Transaction,
+    t: &Trade,
+    advance: &Records,
+    date: Day,
+) -> erp_fields::Result<Records> {
+    let env = env_of(tx, t.f.company);
+    let wizard = env
+        .records("account.payment.request.undo")?
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("move_id", Cell::Id(advance.ids()[0]))
+                    .set_cell("date", Cell::Date(day(date)))
+                    .set_cell("reason", text("Wrong order")),
+            ],
+        )
+        .await?;
+    let action: Value = tx
+        .savepoint(async |tx| wizard.call(tx, "action_undo", ()).await)
+        .await?;
+    Ok(opened(&env, action, "account.move"))
+}
+
+async fn amount(tx: &mut Transaction, record: &Records, field: &str) -> Decimal {
+    match record.cell(tx, field).await.unwrap() {
+        Cell::Decimal(value) => value.normalize(),
+        other => panic!("{field} is {other:?}"),
+    }
+}
+
+async fn status(tx: &mut Transaction, record: &Records) -> String {
+    match record.cell(tx, "state").await.unwrap() {
+        Cell::Str(value) => value.to_string(),
+        other => panic!("the status is {other:?}"),
+    }
+}
+
+async fn posted(tx: &mut Transaction) -> i64 {
+    tx.query(
+        "SELECT count(*)::int8 FROM account_move WHERE state = 'posted'",
+        &[],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+fn refused<T>(result: erp_fields::Result<T>, part: &str) {
+    match result {
+        Ok(_) => panic!("accepted, although: {part}"),
+        Err(error) => assert!(error.to_string().contains(part), "{error}"),
+    }
+}
+
+/// The table of the RFC, without the payment on another day than the document.
+#[test]
+fn an_advance_takes_the_rates_of_its_payment() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, owed) = vat(tx, t).await;
+        tax_rates(tx, t, tax).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let before = posted(tx).await;
+        let request = request(tx, t, &order, "33").await.unwrap();
+        assert_eq!(posted(tx).await, before);
+        assert_eq!(amount(tx, &request, "amount_total").await, dec("33"));
+        assert_eq!(amount(tx, &request, "amount_untaxed").await, dec("30"));
+        assert_eq!(amount(tx, &order, "advance_requested").await, dec("33"));
+        assert_eq!(amount(tx, &order, "advance_invoiced").await, Decimal::ZERO);
+
+        let draft = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        assert_eq!(amount(tx, &request, "amount_prepared").await, dec("33"));
+        assert_eq!(amount(tx, &request, "amount_left").await, Decimal::ZERO);
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        confirm(tx, &draft).await.unwrap();
+
+        // 30 at 16,500, tax of 3 at 16,200, and the difference of the tax only
+        assert_eq!(balance(tx, account).await, dec("-495000"));
+        assert_eq!(balance(tx, owed).await, dec("-48600"));
+        assert_eq!(realised(tx, t).await, dec("-900"));
+        assert_eq!(settlement(tx, &draft).await, dec("544500"));
+        assert_eq!(amount(tx, &draft, "amount_residual").await, Decimal::ZERO);
+        assert_eq!(status(tx, &request).await, "done");
+        assert_eq!(amount(tx, &request, "amount_booked").await, dec("33"));
+        assert_eq!(amount(tx, &order, "advance_paid").await, dec("33"));
+
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, MARCH).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        // 30 at 16,500 and 70 at 16,300
+        assert_eq!(balance(tx, t.revenue).await, dec("-1636000"));
+    });
+}
+
+/// The month is what matters in the currency of the company, and an ordinary company keeps the way
+/// it had.
+#[test]
+fn an_advance_in_company_currency_waits_for_its_payment() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, owed) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        let order = taxed_order(tx, t, false, &["100"], &[tax]).await;
+        let old = invoice(tx, t, &order, "fixed", "11").await.unwrap();
+        assert_eq!(
+            old.cell(tx, "payment_request_id").await.unwrap(),
+            Cell::Null
+        );
+
+        switch(tx, t, "payment").await;
+        let request = request(tx, t, &order, "33").await.unwrap();
+        // the advance from before the change still goes its own way
+        post(tx, &old, (2024, 1, 10)).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-10"));
+        let draft = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        assert_eq!(balance(tx, owed).await, dec("-1"));
+        // and a request keeps its rules when the company goes back
+        switch(tx, t, "document").await;
+        confirm(tx, &draft).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-40"));
+        assert_eq!(balance(tx, owed).await, dec("-4"));
+        assert_eq!(draft.cell(tx, "date").await.unwrap(), Cell::Date(day(PAID)));
+        assert_eq!(amount(tx, &draft, "amount_residual").await, Decimal::ZERO);
+    });
+}
+
+/// Nobody can post the draft without its payment, or book one of both.
+#[test]
+fn a_draft_is_booked_with_its_payment_or_not_at_all() {
+    traded(async |tx, t| {
+        let (tax, _) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let request = request(tx, t, &order, "33").await.unwrap();
+        let draft = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        refused(
+            tx.savepoint(async |tx| erp_addon_account::moves::post_moves(tx, &draft).await)
+                .await,
+            "Confirm it on its own",
+        );
+        // another day needs another preparation
+        draft
+            .write(
+                tx,
+                RawVals::new().set_cell("invoice_date", Cell::Date(day(MARCH))),
+            )
+            .await
+            .unwrap();
+        refused(confirm(tx, &draft).await, "prepare the payment again");
+        draft
+            .write(
+                tx,
+                RawVals::new().set_cell("invoice_date", Cell::Date(day(PAID))),
+            )
+            .await
+            .unwrap();
+        // the payment cannot be booked: the document is not either
+        let before = posted(tx).await;
+        tx.execute(
+            "UPDATE account_payment_method_line SET payment_account_id = NULL WHERE journal_id = $1",
+            &[&bank],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE res_company SET transfer_account_id = NULL WHERE id = $1",
+            &[&t.f.company],
+        )
+        .await
+        .unwrap();
+        refused(confirm(tx, &draft).await, "No outstanding account");
+        assert_eq!(posted(tx).await, before);
+        assert_eq!(status(tx, &draft).await, "draft");
+        // cancelled, the draft gives its amount back
+        draft.call::<(), ()>(tx, "button_cancel", ()).await.unwrap();
+        assert_eq!(amount(tx, &request, "amount_left").await, dec("33"));
+        assert_eq!(status(tx, &request).await, "open");
+        request
+            .call::<(), ()>(tx, "action_cancel_rest", ())
+            .await
+            .unwrap();
+        assert_eq!(status(tx, &request).await, "cancel");
+        assert_eq!(amount(tx, &order, "advance_requested").await, Decimal::ZERO);
+        refused(
+            prepare(tx, t, &request, bank, PAID).await,
+            "Nothing is left",
+        );
+    });
+}
+
+/// Requests and advances together never exceed the goods that are still to bill.
+#[test]
+fn a_request_leaves_room_for_its_deduction() {
+    traded(async |tx, t| {
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = order(tx, t, true, &["70", "30"]).await;
+        refused(request(tx, t, &order, "101").await, "exceed the order");
+        let request_60 = request(tx, t, &order, "60").await.unwrap();
+        refused(request(tx, t, &order, "41").await, "exceed the order");
+
+        // billing everything would leave a request that nothing can use
+        refused(
+            invoice(tx, t, &order, "delivered", "0").await,
+            "are left to bill",
+        );
+        request_60
+            .call::<(), ()>(tx, "action_cancel_rest", ())
+            .await
+            .unwrap();
+        let (_, advance) = paid(tx, t, &order, bank, "30", PAID).await;
+        assert_eq!(amount(tx, &advance, "amount_total").await, dec("30"));
+        let last = invoice(tx, t, &order, "delivered", "0").await.unwrap();
+        post(tx, &last, MARCH).await.unwrap();
+        assert_eq!(amount(tx, &order, "advance_open").await, Decimal::ZERO);
+    });
+}
+
+/// A credit note takes the advance back at its original values and leaves the money open. The match
+/// of the payment stays, and nobody can remove it another way.
+#[test]
+fn an_undo_leaves_the_money_with_the_partner() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, owed) = vat(tx, t).await;
+        tax_rates(tx, t, tax).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let (request, advance) = paid(tx, t, &order, bank, "33", PAID).await;
+        let matches = tx
+            .query(
+                "SELECT p.id::int8 FROM account_partial_reconcile p \
+                 JOIN account_move_line l ON l.id IN (p.debit_move_id, p.credit_move_id) \
+                 WHERE l.move_id = $1",
+                &[&advance.ids()[0]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1);
+        let partials = env_of(tx, t.f.company)
+            .records("account.partial.reconcile")
+            .unwrap()
+            .browse(matches.clone())
+            .unwrap();
+        refused(
+            tx.savepoint(async |tx| {
+                erp_addon_account::reconcile::unreconcile_partials(tx, &partials).await
+            })
+            .await,
+            "Use Undo Payment",
+        );
+
+        let note = undo(tx, t, &advance, MARCH).await.unwrap();
+        assert_eq!(status(tx, &note).await, "posted");
+        assert_eq!(note.cell(tx, "date").await.unwrap(), Cell::Date(day(MARCH)));
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, owed).await, Decimal::ZERO);
+        assert_eq!(realised(tx, t).await, Decimal::ZERO);
+        // the receipt of 33 at 16,500 is owed to the customer
+        assert_eq!(settlement(tx, &note).await, dec("-544500"));
+        assert_eq!(amount(tx, &note, "amount_residual").await, dec("33"));
+        assert_eq!(status(tx, &request).await, "open");
+        assert_eq!(amount(tx, &request, "amount_left").await, dec("33"));
+        // its tax goes back in the month of the undo
+        let months = tx
+            .query(
+                "SELECT tax_date, sum(tax_amount) FROM account_move_tax_amount \
+                 WHERE move_id = ANY($1) GROUP BY 1 ORDER BY 1",
+                &[&vec![advance.ids()[0], note.ids()[0]]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get::<_, Date>(0), row.get::<_, Decimal>(1).normalize()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            months,
+            [(day(PAID), dec("48600")), (day(MARCH), dec("-48600"))]
+        );
+        refused(undo(tx, t, &advance, MARCH).await, "already deducted");
+        refused(undo(tx, t, &note, MARCH).await, "Only a confirmed advance");
+    });
+}
+
+/// A used or refunded advance cannot be undone, and neither can one on a closed tax return.
+#[test]
+fn an_undo_needs_the_whole_advance_and_an_open_tax_month() {
+    traded(async |tx, t| {
+        let (tax, _) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order_1 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let (_, used) = paid(tx, t, &order_1, bank, "33", PAID).await;
+        let last = invoice(tx, t, &order_1, "delivered", "0").await.unwrap();
+        refused(undo(tx, t, &used, MARCH).await, "already deducted");
+        post(tx, &last, MARCH).await.unwrap();
+        refused(undo(tx, t, &used, MARCH).await, "already deducted");
+
+        let order_2 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let (_, refunded) = paid(tx, t, &order_2, bank, "33", PAID).await;
+        credit(tx, t, &refunded, MARCH).await;
+        refused(undo(tx, t, &refunded, MARCH).await, "already deducted");
+
+        let order_3 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let (_, closed) = paid(tx, t, &order_3, bank, "33", PAID).await;
+        env_of(tx, t.f.company)
+            .records("res.company")
+            .unwrap()
+            .browse([t.f.company])
+            .unwrap()
+            .write(
+                tx,
+                RawVals::new().set_cell("tax_lock_date", Cell::Date(day((2024, 2, 29)))),
+            )
+            .await
+            .unwrap();
+        refused(
+            undo(tx, t, &closed, MARCH).await,
+            "tax return that is closed",
+        );
+        // a payment of that month cannot become an advance either
+        let order_4 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let request = request(tx, t, &order_4, "33").await.unwrap();
+        let draft = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        refused(confirm(tx, &draft).await, "locked for tax");
+    });
+}
+
+/// A claim without a condition is an advance on its due date, and a later payment settles it.
+#[test]
+fn an_unconditional_claim_is_an_advance_on_its_due_date() {
+    traded(async |tx, t| {
+        const LATE: Day = (2024, 3, 10);
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, _) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order_1 = order(tx, t, true, &["100"]).await;
+        let request_1 = request(tx, t, &order_1, "30").await.unwrap();
+        refused(
+            prepare(tx, t, &request_1, bank, LATE).await,
+            "whether the claim had no condition",
+        );
+        let judge = |claim: &str| {
+            RawVals::new()
+                .set_cell("claim", text(claim))
+                .set_cell("claim_reason", text("Contract, article 7"))
+        };
+        request_1.write(tx, judge("unconditional")).await.unwrap();
+        refused(
+            prepare(tx, t, &request_1, bank, LATE).await,
+            "Post the claim of that day first",
+        );
+        let action: Value = request_1.call(tx, "action_post_claim", ()).await.unwrap();
+        let claim = opened(&env_of(tx, t.f.company), action, "account.move");
+        assert_eq!(claim.cell(tx, "date").await.unwrap(), Cell::Date(day(DUE)));
+        assert_eq!(balance(tx, account).await, dec("-495000"));
+        assert_eq!(amount(tx, &claim, "amount_residual").await, dec("30"));
+        assert_eq!(status(tx, &request_1).await, "done");
+        // it can be deducted before it is paid
+        let last = invoice(tx, t, &order_1, "delivered", "0").await.unwrap();
+        post(tx, &last, LATE).await.unwrap();
+        assert_eq!(balance(tx, account).await, Decimal::ZERO);
+        assert_eq!(balance(tx, t.revenue).await, dec("-1636000"));
+        assert_eq!(amount(tx, &last, "amount_residual").await, dec("70"));
+
+        let order_2 = order(tx, t, true, &["100"]).await;
+        let request_2 = request(tx, t, &order_2, "30").await.unwrap();
+        request_2.write(tx, judge("conditional")).await.unwrap();
+        refused(
+            request_2
+                .call::<_, Value>(tx, "action_post_claim", ())
+                .await,
+            "Mark the claim",
+        );
+        let late = prepare(tx, t, &request_2, bank, LATE).await.unwrap();
+        confirm(tx, &late).await.unwrap();
+        assert_eq!(balance(tx, account).await, dec("-489000"));
+
+        let order_3 = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let request_3 = request(tx, t, &order_3, "33").await.unwrap();
+        request_3.write(tx, judge("unconditional")).await.unwrap();
+        refused(
+            request_3
+                .call::<_, Value>(tx, "action_post_claim", ())
+                .await,
+            "the day of its taxes is not settled",
+        );
+    });
+}
+
+/// The books of the month of the payment are closed, but not for tax: the entries move, and their
+/// amounts stay those of the payment day.
+#[test]
+fn a_closed_month_moves_the_entries_and_not_the_rate() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = order(tx, t, true, &["100"]).await;
+        let request = request(tx, t, &order, "30").await.unwrap();
+        let draft = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        let company = env_of(tx, t.f.company)
+            .records("res.company")
+            .unwrap()
+            .browse([t.f.company])
+            .unwrap();
+        company
+            .write(
+                tx,
+                RawVals::new().set_cell("fiscalyear_lock_date", Cell::Date(day((2024, 2, 29)))),
+            )
+            .await
+            .unwrap();
+        confirm(tx, &draft).await.unwrap();
+        let Cell::Date(moved) = draft.cell(tx, "date").await.unwrap() else {
+            panic!("no accounting date");
+        };
+        assert!(moved > day((2024, 2, 29)), "{moved}");
+        assert_eq!(balance(tx, account).await, dec("-495000"));
+        assert_eq!(realised(tx, t).await, Decimal::ZERO);
+        assert_eq!(amount(tx, &draft, "amount_residual").await, Decimal::ZERO);
+    });
+}
+
+/// The amounts and the payment of a request come from its order and its buttons only.
+#[test]
+fn nobody_edits_a_request_by_hand() {
+    traded(async |tx, t| {
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = order(tx, t, true, &["100"]).await;
+        let request = request(tx, t, &order, "30").await.unwrap();
+        let draft = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        let env = tx.env().with_user(t.f.clerk);
+        let env = env.with_company(t.f.company).unwrap();
+        let mine = env
+            .records("account.payment.request")
+            .unwrap()
+            .browse(request.ids())
+            .unwrap();
+        refused(
+            tx.savepoint(async |tx| {
+                mine.write(tx, RawVals::new().set_cell("state", text("done")))
+                    .await
+            })
+            .await,
+            "with its buttons",
+        );
+        refused(
+            tx.savepoint(async |tx| {
+                draft
+                    .write(
+                        tx,
+                        RawVals::new().set_cell("request_payment_date", Cell::Date(day(MARCH))),
+                    )
+                    .await
+            })
+            .await,
+            "Only a payment request",
+        );
+    });
+}

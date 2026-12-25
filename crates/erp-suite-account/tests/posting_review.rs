@@ -737,3 +737,141 @@ async fn budgets() {
     assert_eq!(amounts[0].get::<_, Decimal>(0), Decimal::from(125));
     tx.commit().await.unwrap();
 }
+
+#[test]
+fn an_advance_waits_for_its_review_before_its_payment_is_booked() {
+    big_stack(advance_payment);
+}
+
+async fn advance_payment() {
+    let (db, installed) = install("account_approvals").await;
+    let b = setup(&installed, false).await;
+    let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let env = tx.env().with_company(b.company).unwrap();
+    // the rule of the fixture covers credit notes only: payments are free
+    let company = env
+        .records("res.company")
+        .unwrap()
+        .browse([b.company])
+        .unwrap();
+    let on_payment = || RawVals::new().set_cell("advance_recognition", text("payment"));
+    company.write(&mut tx, on_payment()).await.unwrap();
+    company
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("advance_recognition", text("document")),
+        )
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+    for (when, covers) in [
+        (r#"[["company_amount",">",1]]"#, true),
+        (r#"[["move_type","=","out_invoice"]]"#, false),
+    ] {
+        tx.execute(
+            "UPDATE ir_approval_policy SET applies_when=$2 WHERE company_id=$1",
+            &[&b.company, &when],
+        )
+        .await
+        .unwrap();
+        let changed = tx
+            .savepoint(async |tx| company.write(tx, on_payment()).await)
+            .await;
+        assert_eq!(changed.is_err(), covers, "{when}");
+    }
+
+    let cash = account(&mut tx, b.company, "1010", "asset_cash").await;
+    let transit = account(&mut tx, b.company, "1110", "asset_current").await;
+    let bank = env
+        .records("account.journal")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Bank"))
+                    .set_cell("code", text("BNK"))
+                    .set_cell("type", text("bank"))
+                    .set_cell("company_id", Cell::Id(b.company))
+                    .set_cell("default_account_id", Cell::Id(cash)),
+            ],
+        )
+        .await
+        .unwrap();
+    let methods = bank
+        .related(&mut tx, "payment_method_line_ids")
+        .await
+        .unwrap();
+    methods
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("payment_account_id", Cell::Id(transit)),
+        )
+        .await
+        .unwrap();
+    let invoice = env
+        .records("account.move")
+        .unwrap()
+        .create(&mut tx, vec![document(&b, "out_invoice", 100)])
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+    // accounting has no orders: the draft of a request is made by hand here
+    tx.execute(
+        "WITH r AS (
+            INSERT INTO account_payment_request
+                (name, company_id, currency_id, partner_id, customer, source_order, date, state)
+            SELECT 'PAYREQ/1', m.company_id, m.currency_id, m.partner_id, true, 1, $2, 'open'
+            FROM account_move m WHERE m.id=$1 RETURNING id, company_id, currency_id),
+         l AS (
+            INSERT INTO account_payment_request_line
+                (request_id, company_id, currency_id, amount_total, amount_untaxed)
+            SELECT id, company_id, currency_id, 100, 100 FROM r)
+         UPDATE account_move m SET payment_request_id=r.id, request_payment_date=$2,
+            request_journal_id=$3,
+            request_method_line_id=(SELECT min(id) FROM account_payment_method_line
+                                    WHERE journal_id=$3 AND payment_type='inbound')
+         FROM r WHERE m.id=$1",
+        &[&invoice.int().unwrap(), &day(), &bank.int().unwrap()],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let orm = policy_orm(&db, &installed).await;
+    let payments = "SELECT count(*)::int8 FROM account_payment";
+    let mut tx = begin(&orm, b.accountant).await;
+    let draft = tx
+        .env()
+        .records("account.move")
+        .unwrap()
+        .browse(invoice.ids())
+        .unwrap();
+    submit(&mut tx, &draft).await.unwrap();
+    assert_eq!(draft.cell(&mut tx, "state").await.unwrap(), text("draft"));
+    assert_eq!(
+        tx.query(payments, &[]).await.unwrap()[0].get::<_, i64>(0),
+        0
+    );
+    tx.commit().await.unwrap();
+    decide(&orm, b.manager, invoice.int().unwrap(), true).await;
+    let mut tx = begin(&orm, b.accountant).await;
+    let draft = tx
+        .env()
+        .records("account.move")
+        .unwrap()
+        .browse(invoice.ids())
+        .unwrap();
+    submit(&mut tx, &draft).await.unwrap();
+    assert_eq!(draft.cell(&mut tx, "state").await.unwrap(), text("posted"));
+    assert_eq!(
+        draft.cell(&mut tx, "amount_residual").await.unwrap(),
+        Cell::Decimal(Decimal::ZERO)
+    );
+    assert_eq!(
+        tx.query(payments, &[]).await.unwrap()[0].get::<_, i64>(0),
+        1
+    );
+}

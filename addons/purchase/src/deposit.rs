@@ -3,6 +3,7 @@
 //! line, so an advance never consumes a receipt or changes inventory value.
 
 use erp_addon_account::invoice::advance;
+use erp_addon_account::invoice::payment_request::{self, PaymentRequest};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
 use erp_sdk::{Command, Context, Operation};
@@ -90,6 +91,7 @@ impl PurchaseOrder {
                 Some(order) => POLICY.balance(tx, this.env(), order.get(), false).await?,
                 None => advance::Balance::default(),
             };
+            out.set(index, PurchaseOrder::ADVANCE_REQUESTED, balance.requested)?;
             out.set(index, PurchaseOrder::ADVANCE_INVOICED, balance.invoiced)?;
             out.set(index, PurchaseOrder::ADVANCE_PAID, balance.paid)?;
             out.set(index, PurchaseOrder::ADVANCE_DEDUCTED, balance.deducted)?;
@@ -159,6 +161,18 @@ struct PurchaseDeposit {
         string = "Allow total advances above the order total"
     )]
     pub confirm_excess: bool,
+    /// When the advances of the company take effect.
+    #[field(
+        selection,
+        selection = [("document", "On the document"), ("payment", "On payment")],
+        related = "company_id.advance_recognition",
+        readonly = true,
+        string = "Advances Take Effect"
+    )]
+    advance_recognition: Option<Arc<str>>,
+    /// Until when the vendor asks for the payment, on a payment request.
+    #[field(date, string = "Due Date")]
+    due_date: Option<Date>,
     /// Optional, including an explicit zero to leave the whole advance open.
     #[field(boolean, default = false, string = "Change proportional deduction")]
     pub override_deduction: bool,
@@ -174,6 +188,18 @@ struct PurchaseDeposit {
 
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
+    /// Opens the payment requests of the order.
+    #[method]
+    #[rpc(effect = read)]
+    async fn action_view_payment_requests(
+        this: &RecordSet<PurchaseOrder>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let order = this.as_records().ensure_one()?;
+        order.check_access(tx, Operation::Read).await?;
+        Ok(payment_request::open_requests(false, order.int()?))
+    }
+
     #[method]
     #[rpc(effect = read)]
     async fn action_register_deposit(
@@ -226,22 +252,10 @@ impl PurchaseDeposit {
         } else {
             None
         };
+        let due = wizard.get(tx, PurchaseDeposit::DUE_DATE).await?;
         let order = this.env().records("purchase.order")?.browse([order_id])?;
         order.check_access(tx, Operation::Write).await?;
-        authorize_fields(
-            tx,
-            &order,
-            &[
-                "state",
-                "company_id",
-                "currency_id",
-                "partner_id",
-                "amount_total",
-                "name",
-                "payment_term_id",
-            ],
-        )
-        .await?;
+        authorize_fields(tx, &order, &SOURCE_FIELDS).await?;
         tx.savepoint(async |tx| {
             order.lock_for_update(tx, true).await?;
             if order.cell(tx, "state").await? != Cell::Str("purchase".into()) {
@@ -275,27 +289,103 @@ impl PurchaseDeposit {
             let inc = advance::rounding(tx, &order).await?;
             let account = POLICY.account(tx, &env, company).await?;
             let balance = POLICY.balance(tx, &env, order_id, false).await?;
+            // a request above the goods could never be deducted, so nobody can confirm one
+            let on_payment = payment_request::on_payment(tx, &env, company).await?;
             let gross = balance.request(
                 &inc,
                 advance::total(tx, &order).await?,
                 (method.as_ref() == "percentage").then_some(percentage),
                 fixed,
-                confirmed,
+                confirmed && !on_payment,
             )?;
+            if on_payment {
+                let request = POLICY
+                    .request(tx, &order, &inc, gross, DESCRIPTION, due)
+                    .await?;
+                return Ok(payment_request::open_request(request));
+            }
             let portions = POLICY
                 .deposit(tx, &env, order_id, account, &inc, gross)
                 .await?;
-            let items = portions
-                .into_iter()
-                .map(|part| Command::create(part.item("Vendor advance", false)))
-                .collect::<Vec<_>>();
-            let count = items.len();
-            let bill = advance::document(tx, &order, "in_invoice", items, gross).await?;
-            POLICY.reserve(tx, &order, bill, gross).await?;
-            link(tx, company, order_id, bill, count).await?;
+            let bill = create_advance(tx, &order, company, portions, gross, None).await?;
             document_action(tx, bill).await
         })
         .await
+    }
+}
+
+const DESCRIPTION: &str = "Vendor advance";
+
+/// What a deposit reads of its order.
+const SOURCE_FIELDS: [&str; 7] = [
+    "state",
+    "company_id",
+    "currency_id",
+    "partner_id",
+    "amount_total",
+    "name",
+    "payment_term_id",
+];
+
+/// The draft bill of an advance of `gross`. The caller has locked the order. An advance that is
+/// `paid` on a known day takes that day.
+async fn create_advance(
+    tx: &mut Transaction,
+    order: &Records,
+    company: i64,
+    portions: Vec<advance::Portion>,
+    gross: Decimal,
+    paid: Option<Date>,
+) -> Result<i64> {
+    let items = portions
+        .into_iter()
+        .map(|part| Command::create(part.item(DESCRIPTION, false)))
+        .collect::<Vec<_>>();
+    let count = items.len();
+    let bill = advance::document(tx, order, "in_invoice", items, gross, paid).await?;
+    POLICY.reserve(tx, order, bill, gross).await?;
+    link(tx, company, order.int()?, bill, count).await?;
+    Ok(bill)
+}
+
+#[extend(PaymentRequest, addon = "purchase")]
+struct PurchasePaymentRequest {}
+
+#[methods(PaymentRequest, addon = "purchase")]
+impl PurchasePaymentRequest {
+    /// The bill of a payment to a vendor.
+    #[method(override)]
+    async fn _make_document(
+        this: &RecordSet<PaymentRequest>,
+        tx: &mut Transaction,
+        date: Date,
+        gross: Decimal,
+        sup: Super,
+    ) -> Result<i64> {
+        let request = this.as_records().ensure_one()?;
+        if request.cell(tx, "customer").await? == Cell::Bool(true) {
+            return sup.call(tx, this.as_records(), (date, gross)).await;
+        }
+        let (order, company) = payment_request::order(tx, &request, "purchase.order").await?;
+        authorize_fields(tx, &order, &SOURCE_FIELDS).await?;
+        order.lock_for_update(tx, true).await?;
+        if order.cell(tx, "state").await? != Cell::Str("purchase".into()) {
+            return Err(Error::user(
+                "The purchase order of this payment request is not confirmed.",
+            ));
+        }
+        tx.execute(
+            "UPDATE purchase_order SET write_date=write_date WHERE id=$1",
+            &[&order.int()?],
+        )
+        .await?;
+        let env = order.env().clone();
+        let account = POLICY.account(tx, &env, company).await?;
+        let inc = advance::rounding(tx, &order).await?;
+        let portions = POLICY
+            .requested(tx, &env, request.int()?, account, &inc, gross)
+            .await?;
+        create_advance(tx, &order, company, portions, gross, Some(date)).await
     }
 }
 

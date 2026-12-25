@@ -342,6 +342,15 @@ pub struct SaleOrder {
         string = "Invoiced"
     )]
     pub advance_invoiced: Decimal,
+    /// What payment requests still ask for.
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        compute = "_compute_advance_amounts",
+        readonly = true,
+        string = "Requested"
+    )]
+    pub advance_requested: Decimal,
     #[field(
         monetary,
         currency_field = "currency_id",

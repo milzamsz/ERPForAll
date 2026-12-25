@@ -324,6 +324,12 @@ fn guarded() -> Vec<Guarded> {
             ("tax_invoice_received", ExprValue::Bool(true)),
             ("tax_confirmed_difference", ExprValue::Int(1)),
             ("advance_paid_date", ExprValue::Bool(true)),
+            ("payment_request_id", ExprValue::Bool(true)),
+            ("request_payment_date", ExprValue::Bool(true)),
+            ("request_journal_id", ExprValue::Bool(true)),
+            ("request_method_line_id", ExprValue::Bool(true)),
+            ("request_undo_date", ExprValue::Bool(false)),
+            ("amount_tax", ExprValue::Int(1)),
         ]
     };
     let mut forms = vec![

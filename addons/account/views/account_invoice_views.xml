@@ -115,6 +115,10 @@
           <button name="action_preview_bill_dimensions" type="object" string="Preview Journal"
                   invisible="not native_bill_dimensions or state != 'draft' or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
           <button name="action_confirm_tax_difference" type="object" string="Confirm Tax Difference" invisible="state != 'draft' or not own_tax_rate or not tax_invoice_received"/>
+          <button name="action_tax_invoice_arrived" type="object" string="Tax Invoice Arrived" groups="account.group_account_user"
+                  invisible="state != 'posted' or move_type != 'in_invoice' or not request_payment_date or tax_invoice_received or amount_tax == 0"/>
+          <button name="action_open_undo_payment" type="object" string="Undo Payment" groups="account.group_account_user"
+                  invisible="state != 'posted' or not request_payment_date or request_undo_date or move_type not in ('out_invoice', 'in_invoice')"/>
           <button name="action_register_payment" type="object" string="Register Payment" class="btn-primary"
                   invisible="state != 'posted' or payment_state not in ('not_paid', 'partial')"/>
           <button name="action_open_reversal_wizard" type="object" string="Credit Note"
@@ -161,7 +165,12 @@
               <field name="invoice_date" string="Receipt Date" readonly="state != 'draft'" invisible="move_type not in ('out_receipt', 'in_receipt')"/>
               <field name="date" string="Accounting Date" readonly="state != 'draft'" invisible="move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
               <field name="own_tax_rate" invisible="1"/>
-              <field name="tax_date" readonly="state != 'draft'" invisible="not own_tax_rate"/>
+              <field name="payment_request_id" groups="account.group_account_readonly" invisible="not payment_request_id" readonly="1"/>
+              <field name="request_payment_date" invisible="not request_payment_date" readonly="1"/>
+              <field name="request_journal_id" invisible="not request_payment_date or not request_journal_id" readonly="1"/>
+              <field name="request_method_line_id" invisible="not request_payment_date or not request_method_line_id" readonly="1"/>
+              <field name="request_undo_date" invisible="not request_undo_date" readonly="1"/>
+              <field name="tax_date" readonly="state != 'draft'" invisible="not own_tax_rate and not request_payment_date"/>
               <field name="tax_rate_note" readonly="1" invisible="not tax_rate_note"/>
               <field name="tax_invoice_received" readonly="state != 'draft'" invisible="not own_tax_rate or move_type not in ('in_invoice', 'in_refund', 'in_receipt')"/>
               <field name="tax_invoice_amount" readonly="state != 'draft'" invisible="not own_tax_rate or not tax_invoice_received"/>
