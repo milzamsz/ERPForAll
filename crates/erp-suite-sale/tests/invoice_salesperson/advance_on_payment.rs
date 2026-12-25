@@ -656,6 +656,56 @@ fn part_payments_leave_no_cent_of_tax() {
     });
 }
 
+/// A cancelled draft can leave an amount whose tax no single document has: 9.99 with 9.09 before tax.
+/// Taking it at once is refused, and paying it in two parts adds up to what was asked for.
+#[test]
+fn a_rest_that_no_document_has_is_paid_in_two_parts() {
+    traded(async |tx, t| {
+        let account = holder(tx, t, "customer_deposit_account_id").await;
+        let (tax, owed) = vat(tx, t).await;
+        let bank = bank(tx, t.f.company).await;
+        switch(tx, t, "payment").await;
+        let order = taxed_order(tx, t, true, &["100"], &[tax]).await;
+        let request = request(tx, t, &order, "10.05").await.unwrap();
+        assert_eq!(amount(tx, &request, "amount_untaxed").await, dec("9.14"));
+        let part = |amount: &str| {
+            RawVals::new()
+                .set_cell("payment_date", Cell::Date(day(PAID)))
+                .set_cell("journal_id", Cell::Id(bank))
+                .set_cell("amount", Cell::Decimal(dec(amount)))
+        };
+        let dropped = prepare_with(tx, t, &request, part("0.01")).await.unwrap();
+        let first = prepare_with(tx, t, &request, part("0.06")).await.unwrap();
+        confirm(tx, &first).await.unwrap();
+        dropped
+            .call::<(), ()>(tx, "button_cancel", ())
+            .await
+            .unwrap();
+        refused(
+            prepare(tx, t, &request, bank, PAID).await,
+            "cannot be used later",
+        );
+        let second = prepare_with(tx, t, &request, part("0.01")).await.unwrap();
+        confirm(tx, &second).await.unwrap();
+        let last = prepare(tx, t, &request, bank, PAID).await.unwrap();
+        confirm(tx, &last).await.unwrap();
+        assert_eq!(status(tx, &request).await, "done");
+        tx.flush().await.unwrap();
+        for (account, total) in [(account, "-9.14"), (owed, "-0.91")] {
+            let sum: Decimal = tx
+                .query(
+                    "SELECT SUM(amount_currency) FROM account_move_line \
+                     WHERE account_id = $1 AND parent_state = 'posted'",
+                    &[&account],
+                )
+                .await
+                .unwrap()[0]
+                .get(0);
+            assert_eq!(sum.normalize(), dec(total));
+        }
+    });
+}
+
 /// A payment of the customer on its account, without a document. Returns its open item.
 async fn received(tx: &mut Transaction, t: &Trade, bank: i64, amount: &str, date: Day) -> i64 {
     let env = env_of(tx, t.f.company);
