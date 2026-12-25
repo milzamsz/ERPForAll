@@ -889,6 +889,10 @@ fn money_that_is_already_booked_gives_the_day() {
             panic!("no display name");
         };
         assert!(shown.contains(" 2024-02-05 50 "), "{shown}");
+        // and it is found by the number that it shows
+        let number = shown.split(' ').next().unwrap();
+        let found = choice.browse([]).unwrap().name_search(tx, number).await;
+        assert!(found.unwrap().iter().any(|(id, _)| *id == item));
         let order_1 = order(tx, t, true, &["100"]).await;
         let request_1 = request(tx, t, &order_1, "30").await.unwrap();
         env_of(tx, t.f.company)

@@ -1362,7 +1362,32 @@ async fn verify_separate_roles(
             .await
             .is_err()
     );
+    // the claimant may read the claim, but not the journal item it links to: its label tells
+    // neither the entry nor the amount, which the accountant does see
+    let number = tx
+        .query(
+            "SELECT m.name::text FROM account_move m JOIN account_move_line l ON l.move_id = m.id
+             WHERE l.id = $1",
+            &[&item.int().unwrap()],
+        )
+        .await
+        .unwrap()[0]
+        .get::<_, String>(0);
     tx.commit().await.unwrap();
+    drop(tx);
+    for (reader, sees) in [(people.accountant, true), (people.claimant, false)] {
+        let mut tx = actor(reader).await.unwrap();
+        let claim = tx
+            .env()
+            .records("hr.expense")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        let row = claim.read(&mut tx, &["payable_line_id"]).await.unwrap();
+        let label = format!("{:?}", row[0]["payable_line_id"]);
+        assert_eq!(label.contains(&number), sees, "{label}");
+        assert_eq!(label.contains(" 30 "), sees, "{label}");
+    }
 }
 
 #[path = "expenses/dimensional_performance.rs"]
