@@ -25,6 +25,7 @@ use super::{
     name = "account.move.line",
     description = "Journal Item",
     order = "date desc, move_id desc, id",
+    rec_names_search = ["name", "move_id.name"],
     check_company_auto = true,
     company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
     owner_only_stored_fields = [],

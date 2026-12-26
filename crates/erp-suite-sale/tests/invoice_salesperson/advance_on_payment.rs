@@ -889,6 +889,10 @@ fn money_that_is_already_booked_gives_the_day() {
             panic!("no display name");
         };
         assert!(shown.contains(" 2024-02-05 50 "), "{shown}");
+        // and it is found by the number that it shows
+        let number = shown.split(' ').next().unwrap();
+        let found = choice.browse([]).unwrap().name_search(tx, number).await;
+        assert!(found.unwrap().iter().any(|(id, _)| *id == item));
         let order_1 = order(tx, t, true, &["100"]).await;
         let request_1 = request(tx, t, &order_1, "30").await.unwrap();
         env_of(tx, t.f.company)
@@ -1316,6 +1320,27 @@ fn an_approval_does_not_replace_the_checks_of_the_confirmation() {
         }
         drop(orm);
         t.f.db.cleanup().await.unwrap();
+    });
+}
+
+/// The label of a journal item follows its entry through the posting, also in one transaction.
+#[test]
+fn a_journal_item_is_named_after_the_number_of_its_entry() {
+    traded(async |tx, t| {
+        let sold = order(tx, t, true, &["40"]).await;
+        let goods = invoice(tx, t, &sold, "delivered", "0").await.unwrap();
+        let line = goods.related(tx, "invoice_line_ids").await.unwrap();
+        let label = async |tx: &mut Transaction| match line.cell(tx, "display_name").await {
+            Ok(Cell::Str(label)) => label.to_string(),
+            other => panic!("no label: {other:?}"),
+        };
+        assert!(label(tx).await.starts_with("Draft"));
+        post(tx, &goods, PAID).await.unwrap();
+        let Cell::Str(number) = goods.cell(tx, "name").await.unwrap() else {
+            panic!("no number");
+        };
+        let shown = label(tx).await;
+        assert!(shown.starts_with(&*number), "{shown}");
     });
 }
 
