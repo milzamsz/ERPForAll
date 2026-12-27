@@ -114,7 +114,7 @@ impl PurchaseRequestLine {
                     "SELECT s.id, o.id, o.state::text, l.product_qty, l.uom_id, s.uom_id
                     FROM purchase_order_line l JOIN purchase_order o ON o.id=l.order_id
                     JOIN purchase_request_line s ON s.id=l.request_line_id
-                    WHERE l.id=ANY($1) AND o.id=ANY($2)",
+                    WHERE l.id=ANY($1) AND o.id=ANY($2) AND l.product_id=s.product_id",
                     &[&lines.ids(), &orders.ids()],
                 )
                 .await?

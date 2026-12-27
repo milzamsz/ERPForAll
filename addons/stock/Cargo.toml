@@ -32,6 +32,7 @@ erp-addon-barcodes = { workspace = true }
 erp-addon-delivery = { workspace = true }
 erp-addon-stock_delivery = { workspace = true }
 erp-addon-product_expiry = { workspace = true }
+erp-addon-stock_fleet = { workspace = true }
 erp-addon-stock_sms = { workspace = true }
 erp-addon-stock_account = { workspace = true }
 erp-addon-stock_landed_costs = { workspace = true }

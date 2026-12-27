@@ -171,6 +171,27 @@ impl OpportunityOrders {
         sup.call(tx, this.as_records(), (rows,)).await
     }
 
+    #[method(override)]
+    async fn unlink(this: &RecordSet<CrmLead>, tx: &mut Transaction, sup: Super) -> Result<()> {
+        let leads = this.as_records();
+        leads.check_access(tx, Operation::Unlink).await?;
+        leads.lock_for_update(tx, true).await?;
+        tx.flush().await?;
+        if !tx
+            .query(
+                "SELECT 1 FROM sale_order WHERE opportunity_id = ANY($1) LIMIT 1",
+                &[&leads.ids()],
+            )
+            .await?
+            .is_empty()
+        {
+            return Err(Error::user(
+                "This opportunity has quotations or orders. Mark it as lost instead of deleting it.",
+            ));
+        }
+        sup.call(tx, leads, ()).await
+    }
+
     /// The commercial party/company on a quotation cannot drift when CRM users edit a deal.
     #[method(override)]
     async fn write(

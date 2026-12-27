@@ -2,6 +2,7 @@
 use crate::{models::Week, week::result};
 use erp_sdk::prelude::*;
 use erp_sdk::{Operation, client_actions::ClientActionDecl, serde_json::json};
+use std::collections::BTreeMap;
 
 fn declarations() -> Result<Vec<ClientActionDecl>> {
     Ok(vec![ClientActionDecl::new(
@@ -70,9 +71,95 @@ pub struct ProjectTime {
         groups = "project.group_project_manager"
     )]
     pub analytic_distribution: Option<erp_sdk::serde_json::Value>,
+    /// All recorded time, open weeks included, so that an overrun shows before the approval.
+    #[field(
+        float,
+        digits = (16, 2),
+        compute = "_logged_hours",
+        compute_sudo = false,
+        groups = "project.group_project_user",
+        string = "Logged Time (h)"
+    )]
+    pub logged_hours: Decimal,
+}
+
+/// The hours recorded on each work item in the selected companies, without names or costs:
+/// whoever reads the work may read its total.
+async fn logged(tx: &mut Transaction, work: &Records, column: &str) -> Result<Vec<Decimal>> {
+    let companies: Vec<i64> = tx
+        .companies(work.env())
+        .await?
+        .iter()
+        .map(|c| c.get())
+        .collect();
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT {column}::bigint, SUM(minutes)::bigint FROM hr_timesheet_entry
+                 WHERE {column}=ANY($1::bigint[]) AND company_id=ANY($2::bigint[]) GROUP BY {column}"
+            ),
+            &[&work.ids(), &companies],
+        )
+        .await?;
+    let mut hours = BTreeMap::new();
+    for row in rows {
+        let id: i64 = row.try_get(0).map_err(|_| crate::week::invalid())?;
+        let minutes: i64 = row.try_get(1).map_err(|_| crate::week::invalid())?;
+        hours.insert(id, (Decimal::from(minutes) / Decimal::from(60)).round_dp(2));
+    }
+    Ok(work
+        .rec_ids()
+        .iter()
+        .map(|id| {
+            // An open form computes on a new record that stands for the stored one.
+            id.as_real()
+                .or(id.origin())
+                .and_then(|id| hours.get(&id.get()).copied())
+                .unwrap_or_default()
+        })
+        .collect())
 }
 #[methods(Project, addon = "hr_timesheet")]
 impl ProjectTime {
+    #[compute(depends = ["company_id"], depends_context = ["allowed_company_ids"])]
+    async fn _logged_hours(
+        this: &RecordSet<Project>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Project>,
+    ) -> Result<()> {
+        let hours = logged(tx, this.as_records(), "project_id").await?;
+        for (index, hours) in hours.into_iter().enumerate() {
+            out.set(index, ProjectTime::LOGGED_HOURS, hours)?;
+        }
+        Ok(())
+    }
+
+    /// Time is approved, costed and released to sales in the company of its entry, which needs a
+    /// project of that company or one that all companies share.
+    #[constrains("company_id")]
+    async fn _check_timesheet_company(
+        this: &RecordSet<Project>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        for project in this.as_records().iter() {
+            let Cell::Id(company) = project.cell(tx, "company_id").await? else {
+                continue;
+            };
+            let elsewhere = Domain::field("project_id")?.eq(project.int()?)
+                & Domain::field("company_id")?.ne(company);
+            let entries = project.env().records("hr.timesheet.entry")?;
+            if entries.search_count(tx, &elsewhere, Some(1)).await? > 0 {
+                return Err(Error::validation(
+                    "This project has time entries of another company. Leave the company empty to \
+                     share the project, or start a new project in that company.",
+                )
+                .with_fields(["company_id"]));
+            }
+        }
+        Ok(())
+    }
+
     #[constrains("analytic_distribution", "company_id")]
     async fn _check_timesheet_analytics(
         this: &RecordSet<Project>,
@@ -112,9 +199,32 @@ impl ProjectTime {
     }
 }
 #[extend(Task, addon = "hr_timesheet")]
-pub struct TaskTime {}
+pub struct TaskTime {
+    /// All recorded time, open weeks included, to compare with the allocated time.
+    #[field(
+        float,
+        digits = (16, 2),
+        compute = "_logged_hours",
+        compute_sudo = false,
+        groups = "project.group_project_user",
+        string = "Logged Time (h)"
+    )]
+    pub logged_hours: Decimal,
+}
 #[methods(Task, addon = "hr_timesheet")]
 impl TaskTime {
+    #[compute(depends = ["project_id"], depends_context = ["allowed_company_ids"])]
+    async fn _logged_hours(
+        this: &RecordSet<Task>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Task>,
+    ) -> Result<()> {
+        let hours = logged(tx, this.as_records(), "task_id").await?;
+        for (index, hours) in hours.into_iter().enumerate() {
+            out.set(index, TaskTime::LOGGED_HOURS, hours)?;
+        }
+        Ok(())
+    }
     #[method]
     #[rpc(effect=read)]
     async fn action_log_time(this: &RecordSet<Task>, tx: &mut Transaction) -> Result<Value> {

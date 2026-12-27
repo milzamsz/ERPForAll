@@ -20,6 +20,7 @@
 //! responsible propagation to the transfers, and the batch state following a transfer that is
 //! validated or cancelled on its own (the state is settled at the end of a validation).
 
+use erp_addon_base::company_calendar::business_days;
 use erp_sdk::jobs::{
     EnqueueRequest, HandlerRef, JobKey, JobKindDecl, OnDuplicate, StepArgs, StepOutcome,
 };
@@ -649,12 +650,13 @@ impl StockPickingBatch {
                     .get("company_id")
                     .and_then(cell_id)
                     .ok_or_else(|| Error::user("A batch transfer needs a company."))?;
+                let days = business_days(tx, &env, &[company]).await?;
                 let name = erp_sdk::sequence::draw_by_code(
                     tx,
                     &env,
                     SEQUENCE_CODE,
                     CompanyId::new(company)?,
-                    None,
+                    days.get(&company).map(|day| day.date),
                 )
                 .await?;
                 vals.insert("name".into(), Cell::Str(name.into()));
@@ -1010,6 +1012,15 @@ impl StockPickingBatch {
         ))
     }
 
+    /// How many transfers of this batch one transaction may validate.
+    #[method]
+    async fn _validate_chunk(
+        _this: &RecordSet<StockPickingBatch>,
+        tx: &mut Transaction,
+    ) -> Result<i64> {
+        erp_sdk::params::get_int(tx, &crate::ADDON, CHUNK_KEY).await
+    }
+
     /// One chunk of a batch validation (job kind [`VALIDATE_KIND`]), as the user who asked for it.
     ///
     /// # Errors
@@ -1045,7 +1056,11 @@ impl StockPickingBatch {
         if head.run != run || !head.validating {
             return Ok(StepOutcome::done(json!({ "outcome": "stale" }), 0));
         }
-        let chunk = erp_sdk::params::get_int(tx, &crate::ADDON, CHUNK_KEY).await?;
+        let chunk: i64 = env
+            .records("stock.picking.batch")?
+            .browse([id])?
+            .call(tx, "_validate_chunk", ())
+            .await?;
         let todo = tx
             .query(
                 &format!(
@@ -1100,6 +1115,16 @@ impl StockPickingBatch {
                     }
                     Err(error) if is_user_facing(error.kind()) => {
                         ("error", bounded(error.message()))
+                    }
+                    // Picking order need not match product and location order.
+                    // The savepoint restored this transfer. Keep the earlier
+                    // results and start this one with fresh locks next time.
+                    // Never defer a failure on the first transfer indefinitely.
+                    Err(error)
+                        if !results.is_empty()
+                            && crate::quant_engine::is_lock_order_error(&error) =>
+                    {
+                        break;
                     }
                     Err(error) => return Err(error),
                 }

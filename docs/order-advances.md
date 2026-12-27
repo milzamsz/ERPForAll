@@ -7,8 +7,11 @@ The upgrade adds two optional company accounts, internal order and invoice assoc
 and a ledger role for exchange differences. Neither account is inferred from a journal.
 
 In company accounting settings choose **Customer deposits** from current liabilities and
-**Vendor advances** from current assets or prepayments. For foreign orders also configure
-the company exchange gain and loss accounts. An archived or incompatible account blocks use.
+**Vendor advances** from current assets or prepayments. An archived or incompatible account
+blocks use. For orders in a foreign currency also configure the company exchange gain and
+loss accounts, which a returned advance uses, and give every tax its own account on its
+invoice and refund lines. A new foreign advance with a tax that is booked on the advance
+account itself is refused, because that account could then not be cleared at the booked value.
 
 Existing orders without advances keep their normal invoice and bill actions. Posted documents
 are never rewritten. Before upgrading, finish or cancel existing down-payment drafts. After
@@ -30,7 +33,8 @@ For a 100,000,000 order plus 11% tax, 30% creates a 33,300,000 document comprisi
 30,000,000 base and 3,300,000 tax. The ordinary final document applies those amounts and
 leaves 77,700,000 due. Price-included taxes retain their native price convention. At a
 rounding boundary a tax combination may need a second item to represent an exact gross
-amount. Unsupported fixed-per-unit taxes and negative tax groups stop the wizard.
+amount. A discount with other taxes than the goods lowers the share of every tax combination
+alike. Unsupported fixed-per-unit taxes stop the wizard.
 
 Post and settle through the existing invoice or bill workflow. Standard approval and payment
 controls apply. The order shows invoiced or billed advances, settled amounts, deductions and
@@ -39,99 +43,83 @@ documents only. Cancellation releases a draft reservation. A linked credit note 
 the advance available. The optional payment status addon counts posted bills and credits,
 including a deposit only once even when it has several items.
 
-Regular documents automatically allocate the open balance against the gross value of goods
-still to bill, for each tax combination on its own: an advance covers only goods with its own
-taxes, up to their value. **Change proportional deduction** accepts a gross override, including
-zero, up to the smaller of those goods and the open advance. On a purchase order select
+Regular documents deduct the open advance automatically. Each tax combination is deducted on
+its own: the open advance with those taxes, in proportion to the gross goods with the same
+taxes on this document and still to bill on the order, never more than those goods. Goods
+count under the taxes of their order line. For an order of 30.00 with 10% tax and 30.00
+without tax, paid 63.00 in advance, an invoice for only the goods without tax deducts 30.00
+and shows no tax. The 33.00 with tax waits for the taxed goods.
+
+When all goods with the taxes of an advance are billed and part of that advance is still
+open, the next document first deducts what its own goods can take. It stops only if an amount
+is still due after that, and names the open amount. Credit that advance, or enter the amount
+to deduct. **Change proportional deduction** accepts a gross override, including zero. It uses
+the advance with the same taxes as the goods first, then advances that have no goods left to
+bill, up to the document total. An advance whose goods are still to be billed is not
+available. The error names the largest possible amount. On a purchase order select
 **Bill goods with deduction** in **Register Deposit** to override the default. Post the advance
-before posting a document that consumes it. A fully covered goods bill may have zero due.
-Cancel an edited advance and recreate it from its order. Cancelled advances release
-their order limit and cannot be reset to draft. When tax rounding leaves a residual
-on final settlement, adjust the partial deductions before posting.
+before posting a document that consumes it. If the advance was deleted, cancelled or credited,
+cancel that document and create it again. A fully covered goods document may have zero due; it
+is paid when it is posted. Cancel an edited advance and recreate it from its order. Cancelled
+advances release their order limit and cannot be reset to draft.
+
+The tax is rounded on each document. The deduction that uses the rest of an advance takes
+exactly its open gross and untaxed amounts, so the advance account ends at zero. To reach both
+amounts it can have a few small extra **Advance applied** lines, such as 0.05.
 Order advances do not carry product or receipt quantities. Direct purchase line associations
 remain exclusive to goods, so receipt valuation and matching use only those lines.
 
-For a foreign order the deduction uses the order currency. An advance is not a balance in
-money, so it keeps the rate of its own date (IFRIC 22). The final document releases it at the
-value it was booked at, and the goods or services it covers take the same value, by untaxed
-amount. Example: an order of 100 with an advance of 30 at 16,000 and a final bill at 16,500
-costs 30 x 16,000 + 70 x 16,500 = 1,635,000, without an exchange result. A credit note on the
-final document gives the advance back at the value it released.
+## Orders in a foreign currency
 
-Each advance keeps its own rate. A deduction uses the advance with the oldest accounting date
-first, then the next one, with one line per advance. Example: advances of 30 at 16,000 and 30 at
-17,000. A deduction of 45 releases 480,000 + 255,000 = 735,000. When a contract ties an advance to
-certain goods, open the deduction line of the draft and choose it under **Advance Used**. It must be
-an advance of the same order with the same taxes. A partial credit note credits the same share of
-every deduction with the same taxes: reduce their quantity, not only their price. A refund takes
-the advance it credits.
+Goods and services paid in advance keep the exchange rate of the advance (IFRIC 22, ISAK 122).
+The accounting date of the advance document gives that rate. On posting, the deduction clears
+the advance at its booked value, and the goods it pays for take the same value. Only the part
+that is still due uses the rate of the new document. For an order of USD 100 with an advance
+of USD 30 at 16,000 and a bill at 16,500:
 
-An order with a deduction posted before this rule keeps its advances as one balance at their
-average, also those that are added later.
+| Journal item | USD | Company currency |
+|---|---:|---:|
+| Expense | 100 | 1,635,000 |
+| Vendor advances | -30 | -480,000 |
+| Payable | -70 | -1,155,000 |
 
-The accounting date of the advance document gives the rate, so it should be the day of the
-payment. **Accounting → More → Accounting → Advances Paid on Another Day** lists the foreign
-advances with a bank or cash entry on another day. The amounts are not changed: an accountant decides whether the
-document was due before it was paid.
+There is no exchange gain or loss and no extra journal item. Foreign amounts, taxes and the
+amount due do not change. A deferral schedule, an asset, a cost centre and a budget use the
+value of the journal item.
 
-A receipt keeps the rate of its order. The review of the price difference brings the value of
-the bill to the stock, as for every other bill. A refunded advance covers nothing: its
-difference goes to the configured exchange gain or loss account. A foreign advance needs taxes
-with an account of their own.
+A draft shows all goods at the rate of the document. Posting books the part that the advance
+pays at the value of the advance. A reviewer of a draft therefore sees another value for that
+part than the posted journal item has.
 
-The period-end revaluation leaves advances out on every account type.
+For stocked goods the receipt keeps the rate of the order. The part that the advance pays
+differs from the value at the receipt. Settle it like any other difference between receipt and
+bill: open **Inventory Bill Clearing** and choose **Review price difference** (see the
+[inventory journal plan](rencana-jurnal-persediaan.md), in Indonesian).
 
-## Advances that take effect when they are paid
+- **Several advances:** each one keeps its own rate, and for goods with the same taxes the
+  oldest is used first. Posted advances come first, by accounting date, then drafts by their
+  date. This order also applies in the company currency. A document has one deduction per
+  advance it uses. Advances of 30 at 16,000 and 30 at 17,000 give 480,000 for the first 30 and
+  510,000 for the next.
+- **Partial deductions** take a proportional share of the booked value. The last one takes the
+  exact rest, so the advance account ends at zero.
+- **Goods with the same taxes** as the advance take its value. If a document has too few of
+  them, all its goods of that order share it. What the goods cannot take goes to the
+  receivable or payable. Goods of another order keep their own rate.
+- **A credit note for a bill or invoice** returns the deduction to the advance at the value it
+  had there, and its goods take the same difference.
+- **An advance that is given back**, by its own credit note or by **Cancel and refund**, has a
+  real exchange result: the difference between its booked value and its value on the credit
+  note goes to the exchange gain or loss account.
+- **Documents posted before this rule** are not changed. Their exchange differences stay
+  where they are, and a credit note for such a document follows the old rule.
+- **Older orders with several advances** use the average rate of their advances until they are
+  finished. This applies to a sales or purchase order that already has a deduction with an
+  exchange difference. It also applies to a purchase order where the upgrade cannot tell which
+  advance a deduction used.
 
-By default an advance is booked when its invoice or bill is posted, paid or not. Where the tax on an
-advance is due at its payment, and where the customer can still cancel, that is too early: the rate
-and the month are those of the document, not of the payment.
-
-In company accounting settings choose **Advances Take Effect: On payment**. It holds for new advances
-in every currency. Each advance keeps the way it was made, also when the setting changes. The setting
-lists the taxes that use the rate of the document: set a tax that follows the rate of the tax
-authority to **Tax rate** first. It is refused while an approval rule covers the entries of payments,
-because the payment of an advance is booked in one step with its document.
-
-1. **Payment request.** The wizards of the order now make a payment request with its own number. It
-   books nothing and prints as a payment request, not as an invoice. It counts for the order limit.
-   For a customer, enter the day until which you ask for the payment.
-2. **Prepare Payment** on the request makes the draft invoice or bill. Its date is the day of the
-   payment, which gives the exchange rate and, by default, the tax date. Approvals and the comparison
-   with the vendor's tax invoice work on this draft.
-   A part of the amount can be paid: each payment has a document of its own at its own rate, and the
-   request stays open for the rest. For money that is already booked, choose it under **Booked Money**
-   instead of a new payment: an open payment or bank transaction of the partner on the receivable or
-   payable account, or what an undo left there. Its day is the payment day.
-3. **Confirm** on the draft posts it, books the payment and matches both, or nothing at all. Cancelling
-   the draft gives the amount back to the request.
-
-Example: 30 dollars asked for on 30 January at 16,000 and paid on 5 February at 16,500 are an advance
-of 495,000 in February. Nothing is booked in January and there is no exchange result.
-
-The requests, drafts and open advances of an order can never exceed the goods that are still to bill
-with the same taxes. A document that would leave too little cannot be posted: cancel the rest of the request
-or deduct more of the paid advance.
-
-**Undo Payment** on the advance corrects a payment on the wrong order, or one that the bank returned.
-It posts a credit note at the original values and opens the request again. The money stays open on the
-account of the partner, and the entries of the bank do not change. It needs the whole advance, and
-its tax month must be open. After a deduction, book returned money as a new open amount of the
-partner. The match of such an advance cannot be removed in another way.
-
-**A claim without condition.** Nobody owes a payment request, so a later payment day needs an answer
-when a customer's due date has passed: could the customer still cancel on that day? If not, mark the
-claim as **Due without condition**, give the reason and choose **Post the Claim**. The advance then
-exists from the due date and the payment settles it. A contract that cannot be cancelled is not enough
-by itself; an accountant decides. It is not available with taxes or for a vendor.
-
-**Accounting → More → Accounting** has two lists: **Open Payment Requests**, and **Advances without Tax
-Invoice** for paid vendor advances. Choose **Tax Invoice Arrived** on the bill to take it off the list.
-
-When the books of the payment day are closed, the entries move to the first open month and keep the
-amounts of that day. A hard lock refuses the payment, and a tax lock refuses an advance with taxes.
-
-Do not go back to an older version of Accounting once a company has used payment requests.
+You cannot choose another advance by hand, and a payment on another date than the advance
+document does not change the rate.
 
 ## Cancellation and correction
 
@@ -140,11 +128,30 @@ note for the open posted balance or **Cancel and keep advance** to retain that b
 Pending drafts are cancelled in the same transaction. Posted goods documents and downstream
 fulfilment can still prevent cancellation. Use a credit note to correct a posted advance.
 
+**Give back a part of an advance:** open the advance document, choose **Credit Note** and
+**Partial Refund**, and lower **Unit Price** to the untaxed amount to give back. Repeat it for
+the rest; each new draft proposes what is still open after the posted refunds and deductions, and
+the last one takes the exact rest. **Full Refund** needs an advance of which nothing is used.
+
+**Credit a document that deducted an advance:** the credit note also returns the deduction to
+the advance.
+
+- A credit note from a validated return transfer takes the part of the deduction that belongs to
+  the returned goods. The last one takes the rest of the deduction, up to the value of its goods.
+- **Partial Refund** proposes all remaining goods and the whole remaining deduction. When you
+  lower the quantity of the goods, lower the unit price of the **Advance applied** line in the
+  same proportion: for 1 of 10 units, a tenth of it. A credit note cannot have a negative total.
+- Delete the **Advance applied** line to credit the goods in full to the partner. The advance
+  then stays used.
+- **Price Correction** changes only the goods. The advance stays fully used.
+
 ## Upgrade verification
 
 On a copy of an existing installation, compare posted document balances before and after
 upgrading. Check that an unconfigured company cannot issue an advance. Configure both
 accounts and issue two deposits. Retry a consumed wizard and verify only the original
 documents exist. Settle one document and check the order totals. Bill in two parts, changing
-the first deduction, and verify the final open balance is zero. Repeat with a refunded order
-and with a different invoice exchange rate. Check the receipt and inventory value separately.
+the first deduction, and verify the final open balance is zero. Repeat with a refunded order.
+For a foreign order, bill at another exchange rate and check that the goods and the advance
+account carry the booked value of the advance and that the bill has no exchange difference.
+Check the receipt and inventory value separately.

@@ -12,7 +12,7 @@
     <menuitem id="menu_project_planning" name="Planning" action="project_task_planning_action" sequence="40"/>
     <menuitem id="menu_project_reporting" name="Reporting" sequence="60">
       <menuitem id="menu_project_report_tasks" name="Tasks Analysis" action="project_task_reporting_action" sequence="10"/>
-      <menuitem id="menu_project_report_burndown" name="Burndown Chart" action="project_task_burndown_action" sequence="20"/>
+      <menuitem id="menu_project_report_burndown" name="Tasks by Deadline and Status" action="project_task_burndown_action" sequence="20"/>
       <menuitem id="menu_project_report_updates" name="Project Updates" action="project_update_action" sequence="30"/>
     </menuitem>
     <menuitem id="menu_project_config" name="Configuration" groups="project.group_project_manager" sequence="100">

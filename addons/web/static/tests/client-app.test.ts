@@ -1,5 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { entryUrl } from "./support/entry-url.js";
+import { click, press, release, tab, type } from "./support/leave-field.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { registerClientAction, registerFieldWidget, registerDebugItemProvider, configureClientTemplates, registerCommandCategory, commandCategories, registerCommandProvider, commandProviders, resolveFieldWidget } from "../src/client/registry.js";
 import { RecordForm } from "../src/client/record-form.js";
@@ -1350,7 +1351,8 @@ test.each([false, true])("form state and Save/Discard retain validation with Off
   await vi.waitFor(() => expect(statusBadge.textContent).toBe("Unsaved changes"));
   expect(statusBadge.classList.contains("dirty")).toBe(true);
   expect(statusActions.style.display).not.toBe("none");
-  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.disabled).toBe(false));
+  // The form is drawn again with the server's answer.
+  await vi.waitFor(() => expect(root.querySelector('input[name="name"]')).not.toBe(input));
 
   // Click Save button in status indicator
   const saveBtn = root.querySelector<HTMLButtonElement>(".status-btn-save")!;
@@ -1511,7 +1513,8 @@ async function editFirstNote(root: HTMLElement): Promise<void> {
   const input = root.querySelector<HTMLInputElement>('input[name="name"]')!;
   input.value = "Changed";
   input.dispatchEvent(new Event("change"));
-  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.disabled).toBe(false));
+  // The form is drawn again with the server's answer.
+  await vi.waitFor(() => expect(root.querySelector('input[name="name"]')).not.toBe(input));
 }
 
 test("form pager saves unsaved changes before moving, without asking", async () => {
@@ -3569,6 +3572,8 @@ test("keyboard Save owns conflicting clicks while a scalar change waits for edit
   input.dispatchEvent(new KeyboardEvent("keydown",{key:"s",code:"KeyS",altKey:true,bubbles:true,cancelable:true}));
   try {
     root.querySelector<HTMLButtonElement>(".status-btn-save")!.click();root.querySelector<HTMLButtonElement>(".status-btn-discard")!.click();
+    await vi.waitFor(()=>expect(commit).toHaveBeenCalled());
+    root.querySelector<HTMLButtonElement>(".status-btn-discard")!.click();
     expect(commit).toHaveBeenCalledOnce();expect(log.saved).toHaveLength(0);expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.value).toBe("Raw held value");
   } finally {release();}
   await vi.waitFor(()=>expect(log.saved).toEqual([{name:"Raw held value"}]));
@@ -4643,4 +4648,386 @@ test("list edit opt-in uses normal onchange, keeps invalid input, cancels with E
   input().value = "Corrected"; input().dispatchEvent(new Event("change")); save();
   await vi.waitFor(() => expect(root.querySelector("[data-record-open='1']")?.textContent).toBe("Corrected"));
   expect(changes).toEqual([["name"]]); expect(writes).toEqual([{ name: "Corrected" }]);
+});
+
+/** A saved note with one control of each kind a user may go to next. `summary` is computed by the server, so it shows
+ *  when an answer reached the page. Every `test.note` onchange waits until the test answers it. */
+async function openNote() {
+  const field = (type: string, label: string, extra: Record<string, unknown> = {}) =>
+    ({ type, label, required: false, readonly: false, relation: null, relation_field: null, selection: null, ...extra });
+  const modifiers = { readonly: null, required: null, invisible: null };
+  const node = (model: string, name: string, widget: string, label: string, options = {}) =>
+    ({ kind: "field", force_save: false, field: { model, name }, widget, options, modifiers, label });
+  /** The partners named like the note. */
+  const named_like = { schema: 1, nodes: [{ kind: "literal", value: { kind: "str", value: "name" } }, { kind: "literal", value: { kind: "str", value: "=" } },
+    { kind: "name", name: "name" }, { kind: "tuple", items: [0, 1, 2] }, { kind: "list", items: [3] }] };
+  const views = {
+    wire_major: 1, registry_version: "r1", description_version: "d1", model: "test.note", notices: [],
+    fields: { "test.note": {
+      name: field("char", "Name", { required: true }), reference: field("char", "Reference"), urgent: field("boolean", "Urgent"),
+      stage: field("selection", "Stage", { selection: [["open", "Open"], ["done", "Done"]] }),
+      partner_id: field("many2one", "Partner", { relation: "test.partner" }), tag_ids: field("many2many", "Tags", { relation: "test.tag" }),
+      currency_id: field("many2one", "Currency", { relation: "res.currency" }), amount: field("monetary", "Amount"), summary: field("char", "Summary", { readonly: true }),
+      line_ids: field("one2many", "Lines", { relation: "test.note.line", relation_field: "note_id" }), attachment: field("binary", "Attachment")
+    } },
+    views: [{ identity: { kind: "stored", id: 1 }, type: "form", schema_major: 1, renderer: "web.form", root: 0, nodes: [
+      { kind: "form", record_mode: "record", children: [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] },
+      { kind: "header", children: [2] },
+      { kind: "button", name: "action_confirm", button_type: "object", label: "Confirm", variant: "primary", confirm: null, modifiers },
+      node("test.note", "name", "char", "Name"), node("test.note", "reference", "char", "Reference"), node("test.note", "urgent", "boolean", "Urgent"),
+      node("test.note", "stage", "selection", "Stage"), node("test.note", "partner_id", "many2one", "Partner", { domain: named_like }),
+      node("test.note", "line_ids", "one2many", "Lines"), node("test.note", "summary", "char", "Summary"),
+      node("test.note", "tag_ids", "many2many", "Tags"), node("test.note", "currency_id", "many2one", "Currency"),
+      node("test.note", "amount", "monetary", "Amount", { currency_field: { model: "test.note", name: "currency_id" } }),
+      node("test.note", "attachment", "binary", "Attachment")
+    ] }]
+  };
+  const cells = [node("test.note.line", "item", "char", "Item"), node("test.note.line", "quantity", "integer", "Quantity")];
+  const lineViews = {
+    wire_major: 1, registry_version: "r1", description_version: "l1", model: "test.note.line", notices: [],
+    fields: { "test.note.line": { item: field("char", "Item"), quantity: field("integer", "Quantity") } },
+    views: [
+      { identity: { kind: "stored", id: 5 }, type: "list", schema_major: 1, renderer: "web.list", root: 0, nodes: [{ kind: "list", children: [1, 2] }, ...cells] },
+      { identity: { kind: "stored", id: 6 }, type: "form", schema_major: 1, renderer: "web.form", root: 0, nodes: [{ kind: "form", record_mode: "record", children: [1, 2] }, ...cells] }
+    ]
+  };
+  let record: Record<string, unknown> = { id: 5, name: "Note", reference: "REF-7", urgent: false, stage: "open", partner_id: false, summary: "Loaded",
+    tag_ids: [], currency_id: { id: 1, display_name: "EUR" }, amount: 5, attachment: false, line_ids: [{ id: 40, item: "First", quantity: 1 }] };
+  const calls: { call: string; body: Record<string, unknown> }[] = [];
+  const held: ((answer: Response) => void)[] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+    const call = path.split("/").slice(-2).join("/");
+    calls.push({ call, body });
+    if (call === "test.note/onchange") return new Promise<Response>(resolve => { held.push(resolve); });
+    if (call === "test.partner/name_create" && body["name"] === "Refused") return Response.json({ name: "erp.exceptions.UserError", message: "No such partner." }, { status: 422 });
+    if (call === "test.note/web_save") record = { ...record, ...body["vals"] as Record<string, unknown>, line_ids: record["line_ids"], tag_ids: record["tag_ids"] };
+    return Response.json(call.endsWith("erp_load_web_menus") ? { wire_major: 1, registry_version: "r1", roots: [10], nodes: [{ module: null, id: 10, parent_id: null, label: "Notes", action_id: 20, children: [], icon: null }] }
+      : call.endsWith("erp_load_web_action") || call.endsWith("erp_load_web_action_views") ? actionMetadata(path, { wire_major: 1, id: 20, name: "Notes", model: "test.note", target: "current", views: [{ id: 1, type: "form" }], domain: null, context: null }, views)
+      : call === "test.note.line/get_views" ? lineViews
+      : call === "test.note.line/default_get" ? { quantity: 1 }
+      : call === "test.note.line/onchange" ? { value: {} }
+      : call === "test.partner/web_name_search" ? [{ id: 7, display_name: "Ayu" }]
+      : call === "test.partner/name_create" ? [9, body["name"]]
+      : call === "test.tag/web_name_search" ? [{ id: 11, display_name: "Red" }, { id: 12, display_name: "Blue" }]
+      : call === "res.currency/web_read" ? [{ id: 1, symbol: "€", position: "after", decimal_places: 2 }]
+      : call === "test.note/web_read" || call === "test.note/web_save" ? [record]
+      : call.endsWith("erp_normalize_action_result") ? { wire_major: 1, result: { kind: "none" } }
+      : call === "test.note/action_confirm" ? true : []);
+  });
+  history.replaceState(null, "", "/erp/action-20?id=5&view_type=form");
+  const root = host();
+  app = new HumanApp(root, { ...bootstrap, locale: { ...bootstrap.locale, decimal_point: ".", thousands_sep: ",", grouping: [3, 0] } });
+  await app.start();
+  const named = (name: string) => root.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+  await vi.waitFor(() => expect(root.querySelector(".x2many-add")).not.toBeNull());
+  await vi.waitFor(() => expect(named("amount")).not.toBeNull());
+  return {
+    root, calls, named, save: root.querySelector<HTMLButtonElement>(".status-btn-save")!,
+    /** Picks from the open list of a relation field. */
+    pick: async (choice: string): Promise<void> => {
+      const match = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent === choice);
+      await vi.waitFor(() => expect(match()).toBeDefined());
+      match()!.click();
+    },
+    /** Replaces the text of a field, which keeps the focus. */
+    edit: (name: string, text: string): HTMLInputElement => { const input = named(name); input.focus(); input.select(); type(text); return input; },
+    answer: async (value: Record<string, unknown>): Promise<void> => {
+      await vi.waitFor(() => expect(held).not.toHaveLength(0));
+      held.shift()!(Response.json({ value }));
+    },
+    refuse: async (message: string): Promise<void> => {
+      await vi.waitFor(() => expect(held).not.toHaveLength(0));
+      held.shift()!(Response.json({ name: "erp.exceptions.UserError", message }, { status: 422 }));
+    },
+    /** Resolves once the form shows the server's `summary`. */
+    shown: (summary: string) => vi.waitFor(() => expect(root.querySelector(".record-form")!.textContent).toContain(summary)),
+    /** Long enough for an answer to arrive and for the form to look again whether it may draw. */
+    pause: () => new Promise(resolve => setTimeout(resolve, 150)),
+    writes: () => calls.filter(({ call }) => call === "test.note/web_save").map(({ body }) => body["vals"]),
+    changed: () => calls.filter(({ call }) => call === "test.note/onchange").map(({ body }) => body["field_names"])
+  };
+}
+
+test("Tab after an edit reaches the next field and stays there when the server answers", async () => {
+  const { named, edit, answer, shown } = await openNote();
+  tab(edit("name", "Changed"), named("reference"));
+  expect(document.activeElement).toBe(named("reference"));
+  await answer({ summary: "One" });
+  await shown("One");
+  expect(named("name").value).toBe("Changed");
+  expect(document.activeElement).toBe(named("reference"));
+  // Tab selected the text: it is still selected, so typing replaces it.
+  type("SO-1");
+  expect(named("reference").value).toBe("SO-1");
+});
+
+test("text typed into the next field while the server computes is saved whole by one click on Save", async () => {
+  const { root, named, edit, answer, pause, writes, changed } = await openNote();
+  tab(edit("name", "Changed"), named("reference"));
+  type("SO-");
+  await answer({ summary: "One" });
+  await pause();
+  type("1234");
+  expect(named("reference").value).toBe("SO-1234");
+  click(named("reference"), root.querySelector<HTMLButtonElement>(".status-btn-save")!);
+  expect(writes()).toEqual([]);
+  await answer({ summary: "Two" });
+  await vi.waitFor(() => expect(writes()).toEqual([{ name: "Changed", reference: "SO-1234" }]));
+  expect(changed()).toEqual([["name"], ["reference"]]);
+});
+
+test("nothing can be typed while a save waits for the server, so no text vanishes with it", async () => {
+  const { root, named, edit, answer, refuse, writes } = await openNote();
+  const save = (): HTMLButtonElement => root.querySelector<HTMLButtonElement>(".status-btn-save")!;
+  click(edit("name", "Changed"), save());
+  edit("reference", "SO-1");
+  expect(named("reference").value).toBe("REF-7");
+  // A refused change takes the save back: the form is free again.
+  await refuse("No such name.");
+  await vi.waitFor(() => document.querySelector<HTMLButtonElement>("[data-error-close]")!.click());
+  edit("reference", "SO-1");
+  expect(named("reference").value).toBe("SO-1");
+  expect(writes()).toEqual([]);
+  click(named("reference"), save());
+  await answer({ summary: "One" });
+  await vi.waitFor(() => expect(writes()).toEqual([{ name: "Changed", reference: "SO-1" }]));
+  await vi.waitFor(() => { edit("reference", "SO-2"); expect(named("reference").value).toBe("SO-2"); });
+});
+
+test("a header button clicked behind two changes runs once, after both", async () => {
+  const { root, calls, named, edit, answer, writes } = await openNote();
+  tab(edit("name", "Changed"), named("reference"));
+  type("SO-1");
+  click(named("reference"), [...root.querySelectorAll<HTMLButtonElement>(".form-record-header button")].find(button => button.textContent === "Confirm")!);
+  await answer({ summary: "One" });
+  await answer({ summary: "Two" });
+  await vi.waitFor(() => expect(calls.some(({ call }) => call === "test.note/action_confirm")).toBe(true));
+  expect(writes()).toEqual([{ name: "Changed", reference: "SO-1" }]);
+  expect(calls.map(({ call }) => call).filter(call => /onchange|web_save|action_confirm/.test(call)))
+    .toEqual(["test.note/onchange", "test.note/onchange", "test.note/web_save", "test.note/action_confirm"]);
+});
+
+test("a switch clicked right after an edit is switched", async () => {
+  const { named, edit, answer, shown } = await openNote();
+  click(edit("name", "Changed"), named("urgent"));
+  expect(named("urgent").checked).toBe(true);
+  await answer({ summary: "One" });
+  await answer({ summary: "Two" });
+  await shown("Two");
+  expect(named("urgent").checked).toBe(true);
+  expect(named("name").value).toBe("Changed");
+});
+
+test("a button pressed until after the server answered still clicks", async () => {
+  const { named, edit, answer, shown, pause } = await openNote();
+  const urgent = named("urgent");
+  press(edit("name", "Changed"), urgent);
+  await answer({ summary: "One" });
+  await pause();
+  release(urgent);
+  await answer({ summary: "Two" });
+  await shown("Two");
+  expect(named("urgent").checked).toBe(true);
+});
+
+test("a selection list opened right after an edit stays open until the choice is made", async () => {
+  const { named, edit, answer, shown, pause } = await openNote();
+  const stage = named("stage");
+  click(edit("name", "Changed"), stage);
+  await answer({ summary: "One" });
+  await pause();
+  expect(stage.isConnected).toBe(true);
+  expect(document.activeElement).toBe(stage);
+  stage.value = "done";
+  stage.dispatchEvent(new Event("input", { bubbles: true }));
+  stage.dispatchEvent(new Event("change", { bubbles: true }));
+  await answer({ summary: "Two" });
+  await shown("Two");
+  expect(named("stage").value).toBe("done");
+  expect(document.activeElement).toBe(named("stage"));
+});
+
+test("a relation field clicked right after an edit opens its list, and the pick is kept", async () => {
+  const { calls, named, edit, answer, shown, pick } = await openNote();
+  click(edit("name", "Changed"), named("partner_id"));
+  await answer({ summary: "One" });
+  await pick("Ayu");
+  await answer({ summary: "Two" });
+  await shown("Two");
+  expect(named("partner_id").value).toBe("Ayu");
+  expect(named("name").value).toBe("Changed");
+  // The search goes by the edit, not by the value the field was drawn with.
+  expect(calls.filter(({ call }) => call === "test.partner/web_name_search").map(({ body }) => body["domain"])).toEqual([[["name", "=", "Changed"]]]);
+});
+
+test("a second tag picked before the server answers joins the first", async () => {
+  const { root, named, answer, shown, pick, writes } = await openNote();
+  named("tag_ids").click();
+  await pick("Red");
+  named("tag_ids").click();
+  await pick("Blue");
+  await answer({ summary: "One" });
+  await answer({ summary: "Two" });
+  await shown("Two");
+  root.querySelector<HTMLButtonElement>(".status-btn-save")!.click();
+  await vi.waitFor(() => expect(writes()).toEqual([{ tag_ids: [[6, 0, [11, 12]]] }]));
+});
+
+test("a picked tag shows at once and leaves the search to the next name", async () => {
+  const { root, named, answer, shown, pick } = await openNote();
+  const tags = () => [...root.querySelectorAll(".relation-chip-name")].map(name => name.textContent);
+  named("tag_ids").focus();
+  type("re");
+  await pick("Red");
+  expect(tags()).toEqual(["Red"]);
+  type("bl");
+  expect(named("tag_ids").value).toBe("bl");
+  await pick("Blue");
+  expect(tags()).toEqual(["Red", "Blue"]);
+  root.querySelector<HTMLButtonElement>('[aria-label="Remove Red"]')!.click();
+  expect(tags()).toEqual(["Blue"]);
+  for (const summary of ["One", "Two", "Three"]) await answer({ summary });
+  await shown("Three");
+  expect(tags()).toEqual(["Blue"]);
+});
+
+test("Tab into an amount stays there when the server answers", async () => {
+  const { named, edit, answer, shown } = await openNote();
+  tab(edit("name", "Changed"), named("amount"));
+  await answer({ summary: "One" });
+  await shown("One");
+  expect(document.activeElement).toBe(named("amount"));
+  type("12");
+  expect(named("amount").value).toBe("12");
+});
+
+test("a line is computed from the form as the server left it", async () => {
+  const { root, calls, edit, answer, pause } = await openNote();
+  const cell = () => root.querySelector<HTMLInputElement>('.x2many-row-editing td[data-column="quantity"] input')!;
+  const lineCalls = () => calls.filter(({ call }) => call === "test.note.line/onchange");
+  click(edit("name", "Changed"), root.querySelector<HTMLElement>('tbody td[data-column="quantity"]')!);
+  await vi.waitFor(() => expect(document.activeElement).toBe(cell()));
+  cell().select();
+  type("3");
+  tab(cell(), root.querySelector<HTMLElement>(".x2many-add")!);
+  await pause();
+  expect(lineCalls()).toEqual([]);
+  await answer({ summary: "One" });
+  await vi.waitFor(() => expect(lineCalls()).toHaveLength(1));
+  expect(lineCalls()[0]!.body["values"]).toMatchObject({ quantity: 3, note_id: { name: "Changed", summary: "One" } });
+});
+
+test("Add a line clicked right after an edit adds one line, which outlives the server's answer", async () => {
+  const { root, named, edit, answer, shown, writes } = await openNote();
+  const cell = (column: string) => root.querySelector<HTMLInputElement>(`.x2many-row-editing td[data-column="${column}"] input`)!;
+  click(edit("name", "Changed"), root.querySelector<HTMLButtonElement>(".x2many-add")!);
+  await answer({ summary: "One" });
+  await vi.waitFor(() => expect(cell("item")).not.toBeNull());
+  await shown("One");
+  expect(root.querySelectorAll("tbody .x2many-row")).toHaveLength(2);
+  await vi.waitFor(() => expect(document.activeElement).toBe(cell("item")));
+  type("Second");
+  tab(cell("item"), cell("quantity"));
+  await answer({ summary: "Two" });
+  await shown("Two");
+  expect(document.activeElement).toBe(cell("quantity"));
+  root.querySelector<HTMLButtonElement>(".status-btn-save")!.click();
+  await vi.waitFor(() => expect(writes()).toEqual([{ name: "Changed", line_ids: [[0, 0, { item: "Second", quantity: 1 }]] }]));
+  expect(named("name").value).toBe("Changed");
+});
+
+test("a line edited while the server changes it keeps the edit and takes the rest", async () => {
+  const { root, edit, answer, shown, writes } = await openNote();
+  const cell = (column: string) => root.querySelector<HTMLInputElement>(`.x2many-row-editing td[data-column="${column}"] input`)!;
+  click(edit("name", "Changed"), root.querySelector<HTMLElement>('tbody td[data-column="quantity"]')!);
+  await vi.waitFor(() => expect(document.activeElement).toBe(cell("quantity")));
+  cell("quantity").select();
+  type("3");
+  await answer({ summary: "One", line_ids: [[1, 40, { item: "Renamed", quantity: 9 }]] });
+  tab(cell("quantity"), root.querySelector<HTMLElement>(".x2many-add")!);
+  await answer({ summary: "Two" });
+  await shown("Two");
+  expect(cell("item").value).toBe("Renamed");
+  expect(cell("quantity").value).toBe("3");
+  root.querySelector<HTMLButtonElement>(".status-btn-save")!.click();
+  await vi.waitFor(() => expect(writes()).toEqual([{ name: "Changed", line_ids: [[1, 40, { quantity: 3 }]] }]));
+});
+
+test("a file chosen right after an edit is part of the save", async () => {
+  const { root, edit, save, answer, writes } = await openNote();
+  const upload = root.querySelector<HTMLElement>(".field-binary-upload")!, file = root.querySelector<HTMLInputElement>('input[type="file"]')!;
+  click(edit("name", "Changed"), upload);
+  Object.defineProperty(file, "files", { value: [new File(["abc"], "scan.txt")] });
+  file.dispatchEvent(new Event("change", { bubbles: true }));
+  click(upload, save);
+  await answer({ summary: "One" });
+  await answer({ summary: "Two" });
+  await vi.waitFor(() => expect(writes()).toEqual([{ name: "Changed", attachment: "YWJj" }]));
+});
+
+test("a save clicked while a partner is being created takes that partner along", async () => {
+  const { named, save, answer, pick, writes } = await openNote();
+  named("partner_id").focus();
+  type("Acme");
+  await pick('Create "Acme"');
+  save.click();
+  await answer({ summary: "One" });
+  await vi.waitFor(() => expect(writes()).toEqual([{ partner_id: 9 }]));
+});
+
+test("a partner that cannot be created takes back the save behind it", async () => {
+  const { named, save, pick, pause, writes } = await openNote();
+  named("partner_id").focus();
+  type("Refused");
+  await pick('Create "Refused"');
+  save.click();
+  await vi.waitFor(() => expect(document.querySelector(".client-error-dialog")!.textContent).toContain("No such partner."));
+  document.querySelector<HTMLButtonElement>("[data-error-close]")!.click();
+  await pause();
+  expect(writes()).toEqual([]);
+});
+
+test("a save clicked while a line form is on its way comes after that line", async () => {
+  const { root, edit, save, answer, pause, writes } = await openNote();
+  const opener = root.querySelector<HTMLElement>(".x2many-open-form")!;
+  click(edit("name", "Changed"), opener);
+  click(opener, save);
+  await answer({ summary: "One" });
+  await vi.waitFor(() => expect(document.querySelector("dialog[open]")).not.toBeNull());
+  await pause();
+  expect(writes()).toEqual([]);
+  const dialog = document.querySelector("dialog[open]")!, quantity = dialog.querySelector<HTMLInputElement>('[name="quantity"]')!;
+  quantity.focus(); quantity.select(); type("3");
+  click(quantity, [...dialog.querySelectorAll("button")].find(button => button.textContent === "Save & Close")!);
+  await answer({ summary: "Two" });
+  await vi.waitFor(() => expect(writes()).toEqual([{ name: "Changed", line_ids: [[1, 40, { quantity: 3 }]] }]));
+});
+
+test("leaving the form right after a line edit asks about it", async () => {
+  const { root, answer, writes } = await openNote();
+  const cell = () => root.querySelector<HTMLInputElement>('.x2many-row-editing td[data-column="quantity"] input')!;
+  root.querySelector<HTMLElement>('tbody td[data-column="quantity"]')!.click();
+  await vi.waitFor(() => expect(document.activeElement).toBe(cell()));
+  cell().select(); type("3");
+  click(cell(), root.querySelector<HTMLElement>(".brand")!);
+  await answer({ summary: "One" });
+  await vi.waitFor(() => expect(document.querySelector("dialog")?.textContent).toContain("Unsaved changes"));
+  [...document.querySelectorAll<HTMLButtonElement>("dialog button")].find(button => button.textContent === "Save")!.click();
+  await vi.waitFor(() => expect(writes()).toEqual([{ line_ids: [[1, 40, { quantity: 3 }]] }]));
+});
+
+test("a change the server refuses drops the Save behind it and keeps what was typed since", async () => {
+  const { root, named, edit, answer, refuse, shown, writes } = await openNote();
+  tab(edit("name", "Changed"), named("reference"));
+  type("SO-1");
+  click(named("reference"), root.querySelector<HTMLButtonElement>(".status-btn-save")!);
+  await refuse("The name is taken.");
+  await answer({ summary: "Two" });
+  await vi.waitFor(() => expect(document.querySelector(".client-error-dialog")!.textContent).toContain("The name is taken."));
+  document.querySelector<HTMLButtonElement>("[data-error-close]")!.click();
+  await shown("Two");
+  expect(writes()).toEqual([]);
+  expect(named("name").value).toBe("Changed");
+  expect(named("reference").value).toBe("SO-1");
 });

@@ -47,6 +47,19 @@ fn phone_key(input: Option<&str>) -> Option<Arc<str>> {
     let digits = digits.strip_prefix("00").unwrap_or(&digits);
     (digits.len() >= 6).then(|| digits.into())
 }
+/// The spellings of one number: people write it with a leading 0 or with the dialling code.
+fn phone_variants(key: &str, dialling_code: Option<i32>) -> Vec<String> {
+    let mut variants = vec![key.to_owned()];
+    if let Some(code) = dialling_code.filter(|code| *code > 0) {
+        let code = code.to_string();
+        if let Some(rest) = key.strip_prefix('0') {
+            variants.push(format!("{code}{rest}"));
+        } else if let Some(rest) = key.strip_prefix(&code) {
+            variants.push(format!("0{rest}"));
+        }
+    }
+    variants
+}
 
 #[methods(Partner, addon = "crm")]
 impl PartnerMatching {
@@ -193,16 +206,38 @@ async fn matching(tx: &mut Transaction, lead: &Records, company: i64) -> Result<
         Cell::Str(s) => phone_key(Some(&s)),
         _ => None,
     };
-    let mut any = None;
-    for (key, value) in [("crm_email_key", email), ("crm_phone_key", phone)] {
-        if let Some(value) = value {
-            let term = Domain::condition(key, Operator::Eq, value.to_string())?;
-            any =
-                Some(any.map_or_else(|| term.clone(), |previous: Domain| previous | term.clone()));
+    let email = email
+        .map(|key| Domain::condition("crm_email_key", Operator::Eq, key.to_string()))
+        .transpose()?;
+    let phone = match phone {
+        Some(key) => {
+            let country = lead
+                .related(tx, "company_id")
+                .await?
+                .related(tx, "partner_id")
+                .await?
+                .related(tx, "country_id")
+                .await?;
+            let code = if country.is_empty() {
+                None
+            } else {
+                match country.cell(tx, "phone_code").await? {
+                    Cell::Int(code) => Some(code),
+                    _ => None,
+                }
+            };
+            Some(Domain::condition(
+                "crm_phone_key",
+                Operator::In,
+                phone_variants(&key, code),
+            )?)
         }
-    }
-    let Some(any) = any else {
-        return Ok(Vec::new());
+        None => None,
+    };
+    let any = match (email, phone) {
+        (Some(email), Some(phone)) => email | phone,
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => return Ok(Vec::new()),
     };
     let scope = Domain::condition("company_id", Operator::Eq, company)?
         | Domain::condition("company_id", Operator::Eq, false)?;
@@ -447,6 +482,18 @@ mod tests {
             phone_key(Some("+62 (812) 345-678"))
         );
         assert!(phone_key(Some("123")).is_none());
+        let written = |phone: &str, code| {
+            let key = phone_key(Some(phone)).unwrap_or_default();
+            phone_variants(&key, code)
+        };
+        let international = written("+62 812-3456-7890", Some(62));
+        assert_eq!(international, ["6281234567890", "081234567890"]);
+        assert_eq!(
+            written("0812 3456 7890", Some(62)),
+            ["081234567890", "6281234567890"]
+        );
+        assert_eq!(written("0812 3456 7890", None), ["081234567890"]);
+        assert_eq!(written("812 3456 7890", Some(62)), ["81234567890"]);
         assert!(email_key(Some(" ")).is_none());
     }
 }

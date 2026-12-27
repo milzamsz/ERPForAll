@@ -185,7 +185,8 @@ tool calls and resource reads per connection, with the authenticated company and
 request reference. These entries contain no arguments or results and disappear with
 the key. They supplement the ordinary audit trail.
 
-For write access in the browser, specify exact model and method lists. **Review access**
+For write access in the browser, specify exact model and method lists. The form can fill
+in common method lists, which you can edit and which grant nothing by themselves. **Review access**
 checks the requested pairs against current permissions and approval policies without
 opening a request. Record rules and business checks still run on every call. A client
 cannot approve its own changes. A native client can send the sorted `company_ids`
@@ -698,7 +699,7 @@ database. Rehearse it on a copy first:
 1. **Back up** (next section) and note the version you run.
 2. **Rehearse on a copy.** Restore the backup into a scratch database (`createdb` and `pg_restore`), point a copy of
    `server.toml` at it, and run the steps below against the copy. Only continue if they finish with exit code 0.
-3. Stop the server.
+3. Stop the server on every node.
 4. Install the new binary, addons directory and assets.
 5. Upgrade the modules with the protected configuration of the target database:
 

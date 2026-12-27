@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Storage placement shared by the operator preview, move-line suggestions and final validation.
 
+use crate::move_lines::{DeferSettle, join_meeting_lines, write_completion_field};
 use erp_sdk::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -354,13 +355,21 @@ pub(super) struct Placement {
     rule: Option<i64>,
 }
 
+fn no_room() -> Error {
+    Error::user(
+        "No eligible bin has capacity for this product and package. Split the line over several bins in Detailed Operations, make room in a bin, or select another destination.",
+    )
+}
+
+/// The place the putaway rules and storage categories give `load` arriving at `arriving`, or none
+/// when no eligible bin has room for all of it.
 pub(super) async fn resolve(
     tx: &mut Transaction,
     company: i64,
     arriving: i64,
     load: &Load,
     planned: &Planned,
-) -> Result<Placement> {
+) -> Result<Option<Placement>> {
     let kinds: Vec<i64> = load.containers.iter().filter_map(|p| p.kind).collect();
     let rules=tx.query(
        "SELECT r.id,r.location_out_id,r.storage_category_id,r.sublocation
@@ -417,30 +426,79 @@ pub(super) async fn resolve(
         for row in rows {
             let bin = row.try_get(0).map_err(db_err)?;
             if accepts(tx, company, bin, load, planned).await? {
-                return Ok(Placement {
+                return Ok(Some(Placement {
                     location: bin,
                     rule: Some(id),
-                });
+                }));
             }
         }
     }
     if matched || !accepts(tx, company, arriving, load, planned).await? {
-        return Err(Error::user(
-            "No eligible bin has capacity for this product and package. Review occupied bins or select another destination.",
-        ));
+        return Ok(None);
     }
-    Ok(Placement {
+    Ok(Some(Placement {
         location: arriving,
         rule: None,
-    })
+    }))
+}
+
+/// The locations of `destinations` where arriving goods get a suggested bin: those with an active
+/// putaway rule or a storage category, once the warehouse works with several locations.
+pub(super) async fn suggesting(
+    tx: &mut Transaction,
+    destinations: &[i64],
+) -> Result<BTreeSet<i64>> {
+    if destinations.is_empty()
+        || !erp_addon_base::feature_gate::group_enabled(tx, crate::features::LOCATIONS).await?
+    {
+        return Ok(BTreeSet::new());
+    }
+    tx.query(
+        "SELECT location_in_id FROM stock_putaway_rule WHERE active AND location_in_id=ANY($1) \
+         UNION SELECT id FROM stock_location WHERE id=ANY($1) AND storage_category_id IS NOT NULL",
+        &[&destinations],
+    )
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect::<std::result::Result<_, _>>()
+    .map_err(db_err)
+}
+
+/// The bin for `quantity` of `product` arriving at `arriving`, noted in `planned` for the next
+/// line of the same call. None when no bin has room for all of it yet: the line then waits at
+/// `arriving`, and its bin is decided when the goods are there ([`complete`]).
+pub(super) async fn suggest(
+    tx: &mut Transaction,
+    company: i64,
+    product: i64,
+    arriving: i64,
+    quantity: Decimal,
+    package: Option<i64>,
+    planned: &mut Planned,
+) -> Result<Option<i64>> {
+    let load = Load::read(tx, company, product, quantity, package, None).await?;
+    let bin = resolve(tx, company, arriving, &load, planned)
+        .await?
+        .map(|placement| placement.location);
+    if let Some(bin) = bin {
+        planned.entry((company, bin)).or_default().push(load);
+    }
+    Ok(bin)
 }
 
 /// Re-evaluate against the actual product-unit quantity and package, including lines packed
 /// after the initial suggestion. A category write fence serializes different lots competing
-/// for the same physical capacity under repeatable read.
-pub(super) async fn complete(records: &Records, tx: &mut Transaction, lines: &[i64]) -> Result<()> {
+/// for the same physical capacity under repeatable read. Bins chosen by hand are filled first,
+/// the suggested ones take the room that is left. Returns the lines that joined another line of
+/// their move in its bin and no longer exist.
+pub(super) async fn complete(
+    records: &Records,
+    tx: &mut Transaction,
+    lines: &[i64],
+) -> Result<BTreeSet<i64>> {
     if lines.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let rows=tx.query("SELECT
             l.id,l.company_id,l.product_id,l.location_dest_id,m.location_dest_id,l.quantity_product_uom,l.result_package_id,l.auto_putaway
@@ -451,9 +509,9 @@ pub(super) async fn complete(records: &Records, tx: &mut Transaction, lines: &[i
             AND (d.storage_category_id IS NOT NULL OR (l.auto_putaway AND EXISTS(SELECT 1
             FROM stock_putaway_rule r
             WHERE r.active AND r.company_id=l.company_id AND r.location_in_id=m.location_dest_id)))
-            ORDER BY l.id",&[&lines]).await?;
+            ORDER BY l.auto_putaway IS TRUE,l.id",&[&lines]).await?;
     if rows.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let companies = rows
         .iter()
@@ -489,6 +547,7 @@ pub(super) async fn complete(records: &Records, tx: &mut Transaction, lines: &[i
         let chosen = if auto {
             resolve(tx, company, arriving, &load, &planned)
                 .await?
+                .ok_or_else(no_room)?
                 .location
         } else {
             if !accepts(tx, company, current, &load, &planned).await? {
@@ -509,8 +568,14 @@ pub(super) async fn complete(records: &Records, tx: &mut Transaction, lines: &[i
             lines_by_destination.entry(chosen).or_default().push(id);
         }
     }
-    crate::move_lines::write_completion_field(records, tx, "location_dest_id", lines_by_destination)
-        .await
+    // the validation holds the captured reservations: it settles the joined lines with the others
+    tx.extension::<DeferSettle>().active = true;
+    let joined =
+        join_meeting_lines(records, tx, "location_dest_id", &mut lines_by_destination).await;
+    tx.extension::<DeferSettle>().active = false;
+    let joined = joined?;
+    write_completion_field(records, tx, "location_dest_id", lines_by_destination).await?;
+    Ok(joined)
 }
 #[cfg(test)]
 mod tests {
@@ -681,7 +746,9 @@ impl PlacementPreview {
             }
         }
         let load = Load::read(tx, company, product, quantity, None, kind).await?;
-        let result = resolve(tx, company, arriving, &load, &Planned::new()).await?;
+        let result = resolve(tx, company, arriving, &load, &Planned::new())
+            .await?
+            .ok_or_else(no_room)?;
         r.env()
             .records("stock.location")?
             .browse([result.location])?

@@ -40,7 +40,7 @@ pub(crate) async fn day(tx: &mut Transaction, program: &Records) -> Result<Date>
     };
     Date::context_today(&zone)
 }
-pub(crate) async fn admit(tx: &mut Transaction, env: &Env, program: &Records) -> Result<()> {
+pub(crate) async fn check_operator(tx: &mut Transaction, env: &Env) -> Result<()> {
     if !env.su()
         && !tx
             .has_group(env, "membership.group_member_operator")
@@ -48,6 +48,10 @@ pub(crate) async fn admit(tx: &mut Transaction, env: &Env, program: &Records) ->
     {
         return Err(Error::access("Membership access is required."));
     }
+    Ok(())
+}
+pub(crate) async fn admit(tx: &mut Transaction, env: &Env, program: &Records) -> Result<()> {
+    check_operator(tx, env).await?;
     let co = company(env)?;
     let listed = matches!(program.cell(tx,"company_ids").await?, Cell::Ids(ids) if ids.iter().any(|id|id.get()==co));
     if program.cell(tx, "manager_id").await? != Cell::Id(co) && !listed {
@@ -92,6 +96,19 @@ pub(crate) async fn scoped_record(
 pub(crate) async fn locked(tx: &mut Transaction, record: &Records) -> Result<(Records, Records)> {
     let (rec, program) = scoped_record(tx, record).await?;
     rec.lock_for_update(tx, true).await?;
+    Ok((rec, program))
+}
+/// A return undoes what this company recorded earlier, so the card or program may be archived and
+/// the store may have left the network since. The caller proves the relation with that entry.
+pub(crate) async fn return_scope(
+    tx: &mut Transaction,
+    record: &Records,
+) -> Result<(Records, Records)> {
+    record.ensure_one()?;
+    check_operator(tx, record.env()).await?;
+    let rec = record.with_env(elevated(record.env()));
+    rec.lock_for_update(tx, true).await?;
+    let program = rec.related(tx, "program_id").await?;
     Ok((rec, program))
 }
 pub(crate) async fn previous(
@@ -285,8 +302,9 @@ impl Card {
         refunded_eligible_amount: Decimal,
         currency_id: i64,
     ) -> Result<i64> {
-        let (card, program) = card_scope(tx, this.as_records()).await?;
+        let (card, program) = return_scope(tx, this.as_records()).await?;
         check_currency(tx, &program, currency_id).await?;
+        cycle(tx, &card, &program).await?;
         let origin = previous(tx, &program, "earn", &original_receipt)
             .await?
             .ok_or_else(|| {

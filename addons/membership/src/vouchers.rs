@@ -94,6 +94,24 @@ fn release() -> RawVals {
         .set_cell("holder_id", Cell::Null)
         .set_cell("reserved_amount", Cell::Decimal(Decimal::ZERO))
 }
+/// Take a voucher back that still has its whole value, so that its points can be returned.
+pub(crate) async fn withdraw(tx: &mut Transaction, v: &Records, program: &Records) -> Result<()> {
+    v.lock_for_update(tx, true).await?;
+    let today = day(tx, program).await?;
+    if num(tx, v, "balance").await? != num(tx, v, "issued").await?
+        || matches!(v.cell(tx,"expires").await?,Cell::Date(end) if end<today)
+        || current(tx, v).await?
+    {
+        return Err(Error::validation(
+            "This voucher was used, has expired or is reserved at a checkout. Only an unused voucher can be exchanged back for points.",
+        ));
+    }
+    v.write(
+        tx,
+        release().set_cell("balance", Cell::Decimal(Decimal::ZERO)),
+    )
+    .await
+}
 
 #[methods(Voucher, addon = "membership")]
 impl Voucher {
@@ -142,13 +160,7 @@ impl Voucher {
         if code.len() > 64 || code.is_empty() {
             return Err(Error::validation("Enter the voucher code."));
         }
-        if !this.env().su()
-            && !tx
-                .has_group(this.env(), "membership.group_member_operator")
-                .await?
-        {
-            return Err(Error::access("Membership access is required."));
-        }
+        check_operator(tx, this.env()).await?;
         let candidates = elevated(this.env())
             .records("membership.voucher")?
             .search(tx, &Domain::field("bearer_code")?.eq(code))
@@ -254,7 +266,7 @@ impl Voucher {
         amount: Decimal,
         currency_id: i64,
     ) -> Result<i64> {
-        let (v, p) = locked(tx, this.as_records()).await?;
+        let (v, p) = return_scope(tx, this.as_records()).await?;
         check_currency(tx, &p, currency_id).await?;
         let original = previous_scoped(tx, &p, "voucher_spend", &original_receipt, Some(v.int()?))
             .await?
@@ -338,14 +350,15 @@ impl Program {
         currency_id: i64,
     ) -> Result<i64> {
         let program = this.ensure_one()?.as_records();
-        program.check_access(tx, erp_sdk::Operation::Read).await?;
+        check_operator(tx, this.env()).await?;
         if company(this.env())? != company_id {
             return Err(Error::access(
                 "Check voucher clearing in the active register company.",
             ));
         }
+        // Returned vouchers need this account also after the program was archived or the store left
+        // it. Reserving, spending and issuing a voucher check that themselves.
         let program = program.with_env(elevated(this.env()));
-        admit(tx, this.env(), &program).await?;
         check_currency(tx, &program, currency_id).await?;
         let finance =
             crate::settlement::profile(tx, program.env(), program.int()?, company_id).await?;

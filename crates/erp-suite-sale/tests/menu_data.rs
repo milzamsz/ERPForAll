@@ -235,6 +235,31 @@ fn sale_order_form_exposes_each_optional_control_only_under_its_feature()
         .ok_or("missing Sales order form")?;
     let form = ViewDescriptor::new(1, "sale.view_order_form", "sale.order", arch);
     let mut combined = ViewCatalogue::new(vec![form])?.combine(1)?;
+    let header = combined
+        .arch()
+        .root()
+        .children()
+        .find(|node| node.tag() == "header")
+        .ok_or("missing Sales order header")?;
+    for (name, hidden) in [
+        ("action_quotation_sent", "state != 'draft' or locked"),
+        (
+            "action_close_invoicing",
+            "state != 'sale' or invoicing_closed or invoice_status == 'invoiced'",
+        ),
+        (
+            "action_reopen_order",
+            "state != 'sale' or not invoicing_closed",
+        ),
+    ] {
+        assert!(
+            header.children().any(|node| node.tag() == "button"
+                && node.attr("name") == Some(name)
+                && node.attr("type") == Some("object")
+                && node.attr("invisible") == Some(hidden)),
+            "missing or incorrectly gated Sales order button {name}"
+        );
+    }
     let guards = combined.take_feature_attributes();
     for (name, key) in [
         ("pricelist_id", "sale.group_pricelist"),

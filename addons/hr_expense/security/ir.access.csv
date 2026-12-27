@@ -1,5 +1,5 @@
 id,name,model_id/id,group_id/id,operation,domain
-own_claims,My expenses,model_hr_expense,base.group_user,cru,"[('employee_id.user_id','=',user.id)]"
+own_claims,My expenses,model_hr_expense,base.group_user,crud,"[('employee_id.user_id','=',user.id)]"
 team_claims,Team expenses,model_hr_expense,base.group_user,ru,"[('employee_id.expense_reviewer_id','=',False),('employee_id.parent_id.user_id','=',user.id)]"
 assigned_claims,Assigned expense reviews,model_hr_expense,base.group_user,ru,"['&',('employee_id.expense_reviewer_id','=',user.id),'|',('state','=','submitted'),'&',('state','=','approved'),('approved_by','=',user.id)]"
 finance_claims,Company expenses,model_hr_expense,account.group_account_user,cru,
@@ -9,9 +9,10 @@ own_splits,My expense distribution,model_hr_expense_split,base.group_user,crud,"
 team_splits,Visible claim distributions,model_hr_expense_split,base.group_user,r,"[('expense_id','access','read')]"
 finance_splits,Company distributions,model_hr_expense_split,account.group_account_user,crud,
 own_advances,My advances,model_hr_expense_advance,base.group_user,r,"[('employee_id.user_id','=',user.id)]"
-finance_advances,Manage travel advances,model_hr_expense_advance,account.group_account_user,cru,
-finance_settlements,Manage expense settlements,model_hr_expense_settlement,account.group_account_user,cru,
+finance_advances,Manage travel advances,model_hr_expense_advance,account.group_account_user,crud,
+finance_settlements,Manage expense settlements,model_hr_expense_settlement,account.group_account_user,crud,
 own_payments,My payments,model_hr_expense_settlement,base.group_user,r,"['|',('expense_id.employee_id.user_id','=',user.id),('advance_id.employee_id.user_id','=',user.id)]"
+claim_projects,Projects with a customer for claims,project.model_project_project,base.group_user,r,"[('partner_id','!=',False)]"
 finance_preview,Preview expense posting,model_hr_expense_preview,account.group_account_user,crud,"[('create_uid','=',user.id)]"
 finance_posting,Posted expense analysis,model_hr_expense_posting,account.group_account_user,r,
 finance_posted_share,Posted expense distribution,model_hr_expense_posting_share,account.group_account_user,r,

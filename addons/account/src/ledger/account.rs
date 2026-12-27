@@ -137,19 +137,6 @@ pub struct AccountAccount {
     /// Belongs to Non Trade Receivable/Payable in reports.
     #[field(boolean, default = false)]
     pub non_trade: bool,
-    /// Where a period-end currency revaluation posts the difference of this account, instead of
-    /// the company's default. A balance sheet account that is not a receivable, payable, bank or
-    /// credit card account (a foreign loan, for example) is revalued only when this is set.
-    #[field(
-        many2one,
-        comodel = "account.account",
-        ondelete = "restrict",
-        check_company = true,
-        copy = false,
-        index = "btree_not_null",
-        string = "Revaluation Account"
-    )]
-    pub revaluation_account_id: Option<RecId>,
     /// Controlling policy for Cost Center assignment on journal items using this account.
     #[field(
         selection,
@@ -225,6 +212,50 @@ fn text_of(value: &Option<Arc<str>>) -> &str {
     value.as_deref().unwrap_or_default()
 }
 
+/// Statements group historical postings by the account's current type. A change must
+/// satisfy the lock policy of every company whose posted items it would reclassify.
+async fn check_reclassification(
+    tx: &mut Transaction,
+    accounts: &Records,
+    kind: &str,
+) -> Result<()> {
+    use crate::locking::{JournalClass, LockCheck, LockVerdict, TaxImpact, check_lock_dates};
+    accounts.check_access(tx, Operation::Write).await?;
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT DISTINCT l.company_id,l.date
+         FROM account_move_line l JOIN account_account a ON a.id=l.account_id
+         WHERE l.account_id=ANY($1::bigint[]) AND l.parent_state='posted' AND a.account_type<>$2
+         ORDER BY l.company_id,l.date",
+            &[&accounts.ids(), &kind],
+        )
+        .await?;
+    let mut checks = Vec::with_capacity(rows.len());
+    for row in rows {
+        let company = row
+            .try_get(0)
+            .map_err(|e| Error::db(format!("Reading posting company: {e}")))?;
+        let date = row
+            .try_get(1)
+            .map_err(|e| Error::db(format!("Reading posting date: {e}")))?;
+        checks.push(LockCheck::new(
+            company,
+            date,
+            JournalClass::Other,
+            TaxImpact::None,
+        )?);
+    }
+    for verdict in check_lock_dates(tx, &checks).await? {
+        if let LockVerdict::Refused(reason) = verdict {
+            return Err(Error::validation(format!(
+                "Cannot change the account type of posted items in a closed period. {reason} Reclassify the balance with an entry in an open period."
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[methods(AccountAccount, addon = "account")]
 impl AccountAccount {
     /// The computed company accounts resolve dated chart mappings. Invalidate their cached
@@ -236,10 +267,17 @@ impl AccountAccount {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        let suitability_changed = ["active", "account_type", "company_ids"]
-            .iter()
-            .any(|field| vals.contains(field) || vals.commands(field).is_some());
+        if let Some(Cell::Str(kind)) = vals.get("account_type") {
+            check_reclassification(tx, this.as_records(), kind).await?;
+        }
+        let chart_changed = vals.contains("account_type")
+            || vals.contains("company_ids")
+            || vals.commands("company_ids").is_some();
+        let suitability_changed = chart_changed || vals.contains("active");
         sup.call(tx, this.as_records(), (vals,)).await?;
+        if chart_changed {
+            crate::tax::check_inventory_accounts(tx, &[], &this.ids()).await?;
+        }
         if suitability_changed {
             // Invalidate every caller-context slot without reading or exposing other companies.
             tx.invalidate_model("res.company", Some(&crate::company::valuation::ROLE_FIELDS))
@@ -630,33 +668,6 @@ impl AccountAccount {
                 let label = code_label(tx, &account).await?;
                 return Err(Error::validation(format!(
                     "A receivable or payable account must allow reconciliation (account code: {label})."
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// A revaluation account on an account that is never revalued would be ignored in silence.
-    #[constrains("account_type", "revaluation_account_id")]
-    async fn _check_revaluation(
-        this: &RecordSet<AccountAccount>,
-        tx: &mut Transaction,
-    ) -> Result<()> {
-        for account in this.iter() {
-            let account_type = account.get(tx, AccountAccount::ACCOUNT_TYPE).await?;
-            if account
-                .get(tx, AccountAccount::REVALUATION_ACCOUNT_ID)
-                .await?
-                .is_some()
-                && (!matches!(
-                    internal_group_of(text_of(&account_type)),
-                    "asset" | "liability"
-                ) || matches!(text_of(&account_type), "asset_fixed" | "asset_prepayments"))
-            {
-                let label = code_label(tx, &account).await?;
-                return Err(Error::validation(format!(
-                    "Fixed assets, prepayments, equity and result accounts are never revalued: \
-                     remove the revaluation account (account code: {label})."
                 )));
             }
         }

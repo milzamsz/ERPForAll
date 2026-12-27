@@ -294,6 +294,49 @@ pub(crate) async fn procure_mto_moves(
     Ok(created_upstream)
 }
 
+/// The push rules for the goods of the completed moves `$1`, best match first: a route on the move
+/// itself, then on the product, its category or a parent of it, the package type the goods were
+/// put in, and the warehouse they arrived in. A route without any assignment applies to all goods
+/// (the generated reception routes are such routes). The date is when the new transfer is due.
+const PUSH_RULES: &str = "SELECT m.id::int8, m.company_id::int8, m.product_id::int8, m.quantity, \
+       m.uom_id::int8, m.location_dest_id::int8, m.origin, m.partner_id::int8, \
+       sr.id::int8, sr.location_dest_id::int8, sr.picking_type_id::int8, \
+       (now() AT TIME ZONE 'UTC') + GREATEST(sr.delay, 0) * interval '1 day' \
+     FROM stock_move m \
+     JOIN product_product pp ON pp.id = m.product_id \
+     JOIN product_template pt ON pt.id = pp.product_tmpl_id \
+     JOIN stock_location here ON here.id = m.location_dest_id \
+     JOIN stock_rule sr ON sr.location_src_id = m.location_dest_id \
+       AND sr.active IS TRUE AND sr.action = 'push' \
+       AND (sr.company_id = m.company_id OR sr.company_id IS NULL) \
+     JOIN stock_route rt ON rt.id = sr.route_id AND rt.active IS TRUE \
+     CROSS JOIN LATERAL (SELECT CASE \
+       WHEN EXISTS (SELECT 1 FROM stock_route_move x \
+         WHERE x.route_id = rt.id AND x.move_id = m.id) THEN 0 \
+       WHEN EXISTS (SELECT 1 FROM stock_route_product x \
+         WHERE x.route_id = rt.id AND x.product_id = pt.id) THEN 1 \
+       WHEN EXISTS (SELECT 1 FROM stock_route_categ x \
+         JOIN product_category parent ON parent.id = x.categ_id \
+         JOIN product_category own ON own.id = pt.categ_id \
+         WHERE x.route_id = rt.id AND own.parent_path LIKE parent.parent_path || '%') THEN 2 \
+       WHEN EXISTS (SELECT 1 FROM stock_package_type_stock_route_rel x \
+         JOIN stock_package box ON box.package_type_id = x.stock_package_type_id \
+         JOIN stock_move_line l ON l.result_package_id = box.id \
+         WHERE x.stock_route_id = rt.id AND l.move_id = m.id) THEN 3 \
+       WHEN EXISTS (SELECT 1 FROM stock_route_warehouse x \
+         JOIN stock_warehouse w ON w.id = x.warehouse_id \
+         JOIN stock_location site ON site.id = w.view_location_id \
+         WHERE x.route_id = rt.id AND here.parent_path LIKE site.parent_path || '%') THEN 4 \
+       WHEN NOT EXISTS (SELECT 1 FROM stock_route_product x WHERE x.route_id = rt.id) \
+         AND NOT EXISTS (SELECT 1 FROM stock_route_categ x WHERE x.route_id = rt.id) \
+         AND NOT EXISTS (SELECT 1 FROM stock_package_type_stock_route_rel x \
+           WHERE x.stock_route_id = rt.id) \
+         AND NOT EXISTS (SELECT 1 FROM stock_route_warehouse x WHERE x.route_id = rt.id) THEN 5 \
+       END AS rank) fit \
+     WHERE m.id = ANY($1) AND m.quantity > 0 AND m.state = 'done' AND fit.rank IS NOT NULL \
+       AND NOT EXISTS (SELECT 1 FROM stock_move_move_rel r WHERE r.move_orig_id = m.id) \
+     ORDER BY m.id, fit.rank, rt.sequence, sr.sequence, sr.id";
+
 /// Restore the generated operation defaults after a warehouse step change or upgrade.
 pub(crate) async fn sync_stage_locations(
     tx: &mut Transaction,
@@ -725,7 +768,8 @@ async fn ensure_rule(
 }
 
 /// After `done_moves` complete:
-/// 1. Unlock waiting downstream moves (`move_dest_ids`) whose origin moves are all done/cancelled.
+/// 1. Unlock waiting downstream moves (`move_dest_ids`) whose origin moves are all done/cancelled,
+///    or that have goods of the preceding warehouse step to work with.
 /// 2. Apply any active automatic `push` rule triggered by `location_dest_id` when no downstream move exists yet.
 pub(crate) async fn propagate_push_and_downstream(
     records: &Records,
@@ -738,16 +782,13 @@ pub(crate) async fn propagate_push_and_downstream(
     // 1. Re-evaluate downstream waiting moves
     let downstream: Vec<i64> = tx
         .query(
-            "SELECT DISTINCT r.move_dest_id::int8 \
-             FROM stock_move_move_rel r \
-             JOIN stock_move d ON d.id = r.move_dest_id \
-             WHERE r.move_orig_id = ANY($1) AND d.state = 'waiting' \
-               AND NOT EXISTS ( \
-                 SELECT 1 FROM stock_move_move_rel r2 \
-                 JOIN stock_move o ON o.id = r2.move_orig_id \
-                 WHERE r2.move_dest_id = d.id AND o.state NOT IN ('done', 'cancel') \
-               ) \
-             ORDER BY 1",
+            concat!(
+                "SELECT DISTINCT m.id::int8 FROM stock_move_move_rel link \
+                 JOIN stock_move m ON m.id = link.move_dest_id \
+                 WHERE link.move_orig_id = ANY($1) AND m.state = 'waiting' AND NOT ",
+                crate::trade_steps::awaits_goods!(),
+                " ORDER BY 1"
+            ),
             &[&done_moves],
         )
         .await?
@@ -776,22 +817,7 @@ pub(crate) async fn propagate_push_and_downstream(
     }
 
     // 2. Push rules from completed moves' destination location (if no downstream move exists)
-    let push_candidates = tx
-        .query(
-            "SELECT m.id::int8, m.company_id::int8, m.product_id::int8, m.quantity, m.uom_id::int8, \
-                    m.location_dest_id::int8, m.origin, m.partner_id::int8, \
-                    sr.id::int8, sr.location_dest_id::int8, sr.picking_type_id::int8 \
-             FROM stock_move m \
-             JOIN stock_rule sr ON sr.location_src_id = m.location_dest_id \
-               AND sr.active IS TRUE AND sr.action = 'push' \
-               AND (sr.company_id = m.company_id OR sr.company_id IS NULL) \
-             JOIN stock_route rt ON rt.id = sr.route_id AND rt.active IS TRUE \
-             WHERE m.id = ANY($1) AND m.quantity > 0 AND m.state='done' \
-               AND NOT EXISTS (SELECT 1 FROM stock_move_move_rel r WHERE r.move_orig_id = m.id) \
-             ORDER BY m.id, rt.sequence, sr.sequence, sr.id",
-            &[&done_moves],
-        )
-        .await?;
+    let push_candidates = tx.query(PUSH_RULES, &[&done_moves]).await?;
     if push_candidates.is_empty() {
         return Ok(());
     }
@@ -821,12 +847,15 @@ pub(crate) async fn propagate_push_and_downstream(
         let rule_id: i64 = row.try_get(8).map_err(db_err)?;
         let dst_loc: i64 = row.try_get(9).map_err(db_err)?;
         let picking_type_id: i64 = row.try_get(10).map_err(db_err)?;
+        let due: DateTime = row.try_get(11).map_err(db_err)?;
 
         let mut pick_vals = RawVals::new();
         pick_vals.insert("company_id".into(), Cell::Id(company_id));
         pick_vals.insert("picking_type_id".into(), Cell::Id(picking_type_id));
         pick_vals.insert("location_id".into(), Cell::Id(src_loc));
         pick_vals.insert("location_dest_id".into(), Cell::Id(dst_loc));
+        // the move takes the date of its transfer
+        pick_vals.insert("scheduled_date".into(), Cell::DateTime(due));
         if let Some(ref orig) = origin {
             pick_vals.insert("origin".into(), Cell::Str(orig.as_str().into()));
         }

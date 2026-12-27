@@ -4,9 +4,13 @@ import { MessageServices, type WidgetEnvironment } from "@erpforall/client";
 import { conditionField } from "../src/condition-field.js";
 
 test.each([
-  ["action_post", "applies_when", ["move_type", "=", "out_refund"], "Document type"],
+  ["action_post", "applies_when", ["purchase_match_status", "!=", "matched"], "Matched"],
+  ["action_post", "applies_when", ["move_type", "=", "out_refund"], "Customer Credit Note"],
+  ["action_post", "applies_when", ["move_type", "=", "in_receipt"], "Purchase Receipt"],
+  ["action_post", "applies_when", ["move_type", "=", "out_receipt"], "Sales Receipt"],
   ["action_post", "include_when", ["company_amount", ">=", 10000000], "Amount in company currency"],
   ["button_confirm", "include_when", ["company_amount", ">=", 50000000], "Amount in company currency"],
+  ["action_confirm", "applies_when", ["price_reduction", ">=", 10], "Highest reduction from the pricelist (%)"],
   ["action_confirm", "include_when", ["discount", ">=", 15], "Highest line or effective discount (%)"],
 ] as const)("the condition editor reopens %s %s for %j", async (method, name, term, label) => {
   const change = vi.fn();
@@ -20,7 +24,8 @@ test.each([
   document.body.append(editor.node);
   try {
     await vi.waitFor(() => expect((editor.node as HTMLElement).dataset["state"]).toBe("supported"));
-    expect(editor.node.textContent).toContain(label);
+    const choice = editor.node.querySelector<HTMLSelectElement>("select[data-tree-value]");
+    expect(choice ? choice.selectedOptions[0]?.textContent : editor.node.textContent).toContain(label);
     expect(change).not.toHaveBeenCalled();
     expect(report).not.toHaveBeenCalled();
   } finally {

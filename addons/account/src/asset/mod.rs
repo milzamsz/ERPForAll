@@ -5,77 +5,71 @@
 pub mod cip;
 pub(crate) mod history;
 pub mod settlement;
+pub(crate) mod undo;
 
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
 
-use crate::fiscal::calendar::add_months;
+use crate::fiscal::calendar::{FiscalYearEnd, add_months};
+use crate::fiscal::settings::FiscalCalendar;
 use crate::moves::post_moves;
+
+/// What the board and the entries of an asset are built from: fixed once it is confirmed.
+const TERMS: [&str; 17] = [
+    "account_asset_id",
+    "account_depreciation_expense_id",
+    "account_depreciation_id",
+    "acquisition_date",
+    "first_depreciation_date",
+    "opening_depreciation",
+    "asset_type",
+    "category_id",
+    "company_id",
+    "journal_id",
+    "method",
+    "method_number",
+    "method_period",
+    "method_progress_factor",
+    "original_value",
+    "prorata_temporis",
+    "salvage_value",
+];
+
+/// Installments that one click on a depreciation run posts, so that its transaction stays bounded.
+const MAX_LINES_PER_RUN: i64 = 500;
 
 /// One row of a computed depreciation schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DepreciationRow {
-    pub sequence: i32,
-    pub date: Date,
-    pub amount: Decimal,
-    pub cumulative: Decimal,
-    pub remaining: Decimal,
+struct DepreciationRow {
+    date: Date,
+    amount: Decimal,
+    cumulative: Decimal,
+    remaining: Decimal,
 }
 
-/// Pure exact-decimal depreciation schedule generator supporting Straight Line (`degressive = false`),
-/// Declining Balance (`degressive = true`), and optional Pro-Rata Temporis first-period proration.
-/// Strictly conserves exact total: `sum(row.amount) == depreciable` and `last.remaining == 0`.
-pub fn build_depreciation_schedule(
-    depreciable: Decimal,
-    start_date: Date,
-    periods: i32,
-    months_per_period: i32,
-    degressive: bool,
-    factor: Decimal,
-) -> Result<Vec<DepreciationRow>> {
-    build_depreciation_schedule_with_prorata(
-        depreciable,
-        start_date,
-        periods,
-        months_per_period,
-        degressive,
-        factor,
-        false,
-    )
+/// The share of its first period in which an asset bought on `start` is in use, with 30 days to a
+/// month. Periods of several months follow the fiscal year.
+fn first_period_share(year_end: FiscalYearEnd, start: Date, months: i32) -> Result<Decimal> {
+    let months = months.max(1);
+    let period = year_end.period_of(start)?;
+    let days = (30 - (start.days() - period.date_from.days())).clamp(1, 30);
+    let whole = months - 1 - (period.number as i32 - 1) % months; // a period number is 1..=12
+    Ok(Decimal::from(days + 30 * whole) / Decimal::from(30 * months))
 }
 
-/// Schedule generator with optional day-based pro-rata temporis for the first period (default 2 decimals).
-pub fn build_depreciation_schedule_with_prorata(
-    depreciable: Decimal,
-    start_date: Date,
-    periods: i32,
-    months_per_period: i32,
-    degressive: bool,
-    factor: Decimal,
-    prorata_temporis: bool,
-) -> Result<Vec<DepreciationRow>> {
-    build_depreciation_schedule_scaled(
-        depreciable,
-        start_date,
-        periods,
-        months_per_period,
-        degressive,
-        factor,
-        prorata_temporis,
-        2,
-    )
-}
-
-/// Currency-scale-aware depreciation schedule generator.
+/// The installments still to post after `posted` ones, straight line or declining balance.
+/// `depreciable` is the amount left and `first` the share of the first period in use: below 1 that
+/// installment is smaller and one more follows at the end. The amounts add up to `depreciable`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_depreciation_schedule_scaled(
+fn build_depreciation_schedule(
     depreciable: Decimal,
     start_date: Date,
     periods: i32,
     months_per_period: i32,
     degressive: bool,
     factor: Decimal,
-    prorata_temporis: bool,
+    first: Decimal,
+    posted: i32,
     scale: u32,
 ) -> Result<Vec<DepreciationRow>> {
     if depreciable <= Decimal::ZERO {
@@ -91,48 +85,74 @@ pub fn build_depreciation_schedule_scaled(
     if months_per_period <= 0 || months_per_period > 120 {
         return Err(Error::user("Months per period must be between 1 and 120."));
     }
-    let mut rows = Vec::with_capacity((periods + 1) as usize);
+    let prorated = first < Decimal::ONE;
+    let last = (periods + i32::from(prorated)).max(posted + 1);
+    // whole periods that the amount left has to cover
+    let left = Decimal::from(periods - posted)
+        + if prorated && posted > 0 {
+            Decimal::ONE - first
+        } else {
+            Decimal::ZERO
+        };
+    let mut rows = Vec::new();
     let mut remaining = depreciable.round_dp(scale);
     let mut cumulative = Decimal::ZERO;
-    let linear_base = (remaining / Decimal::from(periods)).round_dp(scale);
+    let linear = if left > Decimal::ZERO {
+        remaining / left
+    } else {
+        remaining
+    };
 
-    // Optional first-period pro-rata temporis when starting mid-month (day > 1).
-    let (_, _, start_day) = start_date.ymd();
-    let has_prorata = prorata_temporis && start_day > 1 && periods >= 1;
-    let total_rows = if has_prorata { periods + 1 } else { periods };
-
-    for i in 1..=total_rows {
-        let dep_date = add_months(start_date, (i - 1) * months_per_period)?;
-        let amount = if i == total_rows {
+    for i in posted + 1..=last {
+        let amount = if i == last {
             remaining
-        } else if i == 1 && has_prorata {
-            let days_used = (31 - start_day as i32).clamp(1, 30);
-            let ratio = Decimal::from(days_used) / Decimal::from(30);
-            let base = if degressive {
-                (remaining * factor).round_dp(scale)
-            } else {
-                linear_base
-            };
-            (base * ratio).round_dp(scale).min(remaining)
-        } else if degressive {
-            let periods_left = total_rows - i + 1;
-            let linear_floor = (remaining / Decimal::from(periods_left)).round_dp(scale);
-            let deg = (remaining * factor).round_dp(scale);
-            deg.max(linear_floor).min(remaining)
         } else {
-            linear_base.min(remaining)
+            let whole = if degressive {
+                (remaining * factor).max(remaining / Decimal::from(last - i + 1))
+            } else {
+                linear
+            };
+            let share = if i == 1 { first } else { Decimal::ONE };
+            (whole * share).round_dp(scale).min(remaining)
         };
         cumulative += amount;
         remaining -= amount;
         rows.push(DepreciationRow {
-            sequence: i,
-            date: dep_date,
+            // counted from the start, so a board from the 31st does not stay on the 28th
+            date: add_months(start_date, (i - 1) * months_per_period)?,
             amount,
             cumulative,
             remaining,
         });
     }
     Ok(rows)
+}
+
+/// Refuses, for a caller, a new record that is not a draft or that carries one of the `engine`
+/// fields; the defaults a form sends back (nothing, zero) pass.
+fn refuse_engine_values(
+    env: &Env,
+    vals_list: &[RawVals],
+    engine: &[&str],
+    message: &str,
+) -> Result<()> {
+    if env.su() {
+        return Ok(());
+    }
+    crate::moves::refuse_context_defaults(env, &["state"])?;
+    crate::moves::refuse_context_defaults(env, engine)?;
+    let draft = Cell::Str("draft".into());
+    for vals in vals_list {
+        if vals.get("state").is_some_and(|state| *state != draft)
+            || engine.iter().filter_map(|f| vals.get(f)).any(|value| {
+                !matches!(value, Cell::Null | Cell::Bool(false) | Cell::Int(0))
+                    && *value != Cell::Decimal(Decimal::ZERO)
+            })
+        {
+            return Err(Error::user(message));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn db(err: impl std::fmt::Display) -> Error {
@@ -153,6 +173,53 @@ async fn currency_scale(tx: &mut Transaction, currency_id: i64) -> Result<u32> {
         .map_err(db)?;
     u32::try_from(scale_i32)
         .map_err(|_| Error::validation(format!("Invalid currency decimal_places {scale_i32}.")))
+}
+
+/// What an asset has lost in value so far: the depreciation before its board and what is posted.
+async fn depreciated(tx: &mut Transaction, asset: i64) -> Result<Decimal> {
+    let rows = tx
+        .query(
+            "SELECT COALESCE(a.opening_depreciation, 0) \
+                    + COALESCE((SELECT SUM(l.amount) FROM account_asset_depreciation_line l \
+                                WHERE l.asset_id = a.id AND l.state = 'posted'), 0) \
+             FROM account_asset a WHERE a.id = $1",
+            &[&asset],
+        )
+        .await?;
+    rows.first()
+        .ok_or_else(|| Error::missing("Fixed asset no longer exists."))?
+        .try_get(0)
+        .map_err(db)
+}
+
+/// Rebuilds the draft installments after the cost of an asset changed; none are left when the
+/// depreciation so far covers the cost.
+async fn rebuild_board(tx: &mut Transaction, asset: &RecordSet<AccountAsset>) -> Result<()> {
+    let id = asset.as_records().ids()[0];
+    let taken = depreciated(tx, id).await?;
+    let left: Decimal = tx
+        .query(
+            "SELECT original_value - COALESCE(salvage_value, 0) FROM account_asset WHERE id = $1",
+            &[&id],
+        )
+        .await?[0]
+        .try_get(0)
+        .map_err(db)?;
+    if left > taken
+        && !matches!(asset.as_records().cell(tx, "method").await?, Cell::Str(v) if v.as_ref() == "none")
+    {
+        return AccountAsset::action_compute_depreciation_board(asset, tx).await;
+    }
+    tx.execute(
+        "DELETE FROM account_asset_depreciation_line WHERE asset_id = $1 AND state = 'draft'",
+        &[&id],
+    )
+    .await?;
+    tx.invalidate_records(
+        asset.as_records(),
+        Some(&["depreciation_line_ids", "value_residual"]),
+    )
+    .await
 }
 
 /// `account.asset.category`: reusable Asset Class defining accounts, CIP vs depreciable behavior,
@@ -245,6 +312,7 @@ pub struct AccountAssetCategory {
         selection = [
             ("linear", "Straight Line"),
             ("degressive", "Declining Balance"),
+            ("none", "No Depreciation"),
         ],
         required = true,
         default = "linear",
@@ -413,11 +481,19 @@ pub struct AccountAsset {
     #[field(
         monetary,
         currency_field = "currency_id",
-        readonly = true,
         copy = false,
-        string = "Opening Accumulated Depreciation"
+        string = "Opening Accumulated Depreciation",
+        help = "Already booked in the opening journal. Enter this with the first remaining depreciation date. No entry is posted for this amount."
     )]
     pub opening_depreciation: Decimal,
+    /// Opening cutover for a manually entered asset. Issued boards carry their own dates.
+    #[field(
+        date,
+        copy = false,
+        string = "First Remaining Depreciation Date",
+        help = "Skip installments before this date. Keep the original acquisition date and the full number of periods."
+    )]
+    pub first_depreciation_date: Option<Date>,
     /// Remaining book value after opening and posted depreciation; for CIP, unsettled balance.
     #[field(
         monetary,
@@ -432,6 +508,7 @@ pub struct AccountAsset {
         selection = [
             ("linear", "Straight Line"),
             ("degressive", "Declining Balance"),
+            ("none", "No Depreciation"),
         ],
         required = true,
         default = "linear",
@@ -452,8 +529,13 @@ pub struct AccountAsset {
     /// Declining balance factor (e.g. 0.30 = 30%).
     #[field(float, digits = (16, 4), default = 0.30, string = "Declining Factor")]
     pub method_progress_factor: Decimal,
-    /// Prorate the first depreciation period based on acquisition day of month.
-    #[field(boolean, default = false, string = "Pro-Rata Temporis")]
+    /// Prorate the first depreciation period from the acquisition date to the end of the period.
+    #[field(
+        boolean,
+        default = false,
+        string = "Pro-Rata Temporis",
+        help = "The first installment covers the acquisition date to the end of its period, with 30 days to a month, and one more installment takes the rest at the end. Periods of several months follow the fiscal year."
+    )]
     pub prorata_temporis: bool,
     /// Journal used to post depreciation, settlement, and disposal entries.
     #[field(
@@ -502,8 +584,13 @@ pub struct AccountAsset {
         string = "Disposal Gain/Loss Account"
     )]
     pub account_disposal_gain_loss_id: Option<RecId>,
-    /// Disposal date when scrapped or sold.
-    #[field(date, readonly = true, copy = false, string = "Disposal Date")]
+    /// Disposal date when scrapped or sold; chosen before the disposal, else the day of it.
+    #[field(
+        date,
+        copy = false,
+        string = "Disposal Date",
+        help = "The accounting date for Dispose / Scrap. Leave it empty to dispose of the asset today."
+    )]
     pub disposal_date: Option<Date>,
     /// Disposal journal entry.
     #[field(
@@ -625,6 +712,35 @@ async fn check_asset_assignment(
 
 #[methods(AccountAsset, addon = "account")]
 impl AccountAsset {
+    #[constrains(
+        "opening_depreciation",
+        "first_depreciation_date",
+        "acquisition_date",
+        "original_value",
+        "salvage_value",
+        "asset_type",
+        "method"
+    )]
+    async fn _check_opening(this: &RecordSet<AccountAsset>, tx: &mut Transaction) -> Result<()> {
+        tx.flush_model(this.as_records().model_id()).await?;
+        let invalid = tx.query(
+            "SELECT 1 FROM account_asset a WHERE a.id=ANY($1::bigint[]) AND a.history_board IS NULL
+             AND (COALESCE(a.opening_depreciation,0)<>0 OR a.first_depreciation_date IS NOT NULL)
+             AND (a.asset_type <> 'normal' OR a.method='none'
+                 OR COALESCE(a.opening_depreciation,0)<=0
+                 OR a.opening_depreciation > COALESCE(a.original_value,0) - COALESCE(a.salvage_value,0)
+                 OR a.first_depreciation_date IS NULL OR a.first_depreciation_date <= a.acquisition_date)
+             LIMIT 1",
+            &[&this.ids()],
+        ).await?;
+        if !invalid.is_empty() {
+            return Err(Error::validation(
+                "For a depreciating fixed asset, enter opening depreciation above zero and at most cost less salvage, with a first remaining date after acquisition.",
+            ));
+        }
+        Ok(())
+    }
+
     #[constrains(
         "analytic_distribution",
         "analytic_account_id",
@@ -764,11 +880,17 @@ impl AccountAsset {
                 "history_board",
                 "acquisition_line_ids",
                 "opening_depreciation",
+                "first_depreciation_date",
             ],
+        )?;
+        refuse_engine_values(
+            this.env(),
+            &vals_list,
+            &["disposal_date", "disposal_move_id"],
+            "A new asset is a draft that is not disposed of. Use Confirm and Dispose / Scrap to change that.",
         )?;
         for vals in &mut vals_list {
             if vals.contains("history_board")
-                || vals.contains("opening_depreciation")
                 || vals.contains("acquisition_line_ids")
                 || vals.commands("acquisition_line_ids").is_some()
             {
@@ -777,7 +899,9 @@ impl AccountAsset {
                 ));
             }
             vals.insert("history_board".into(), Cell::Null);
-            vals.insert("opening_depreciation".into(), Cell::Decimal(Decimal::ZERO));
+            if !vals.contains("opening_depreciation") {
+                vals.insert("opening_depreciation".into(), Cell::Decimal(Decimal::ZERO));
+            }
         }
         sup.call(tx, this.as_records(), (vals_list,)).await
     }
@@ -790,56 +914,56 @@ impl AccountAsset {
         sup: Super,
     ) -> Result<()> {
         if vals.contains("history_board")
-            || vals.contains("opening_depreciation")
             || vals.contains("acquisition_line_ids")
             || vals.commands("acquisition_line_ids").is_some()
         {
             return Err(Error::user("The original depreciation board is permanent."));
         }
-        if [
-            "depreciation_line_ids",
-            "company_id",
-            "currency_id",
-            "original_value",
-            "salvage_value",
-            "acquisition_date",
-            "account_depreciation_id",
-            "account_depreciation_expense_id",
-            "account_asset_id",
-            "journal_id",
-            "asset_type",
-            "category_id",
-            "method",
-            "method_number",
-            "method_period",
-            "method_progress_factor",
-            "prorata_temporis",
-            "state",
-        ]
-        .iter()
-        .any(|f| vals.contains(f))
+        if vals.contains("opening_depreciation") || vals.contains("first_depreciation_date") {
+            for state in this.mapped(tx, AccountAsset::STATE).await? {
+                if state.as_deref() != Some("draft") {
+                    return Err(Error::user(
+                        "Opening depreciation is fixed when the asset is confirmed.",
+                    ));
+                }
+            }
+        }
+        let terms = TERMS.iter().any(|f| vals.contains(f));
+        if terms
+            || ["depreciation_line_ids", "currency_id", "state"]
+                .iter()
+                .any(|f| vals.contains(f))
         {
             history::protect_assets(tx, &this.ids()).await?;
         }
         if !this.as_records().is_empty() && !this.env().su() {
-            if vals.contains("state")
-                || vals.contains("disposal_date")
-                || vals.contains("disposal_move_id")
-            {
+            if vals.contains("state") || vals.contains("disposal_move_id") {
                 return Err(Error::user(
-                    "Asset status and disposal fields cannot be modified directly; use asset workflow actions.",
+                    "Asset status and disposal entry cannot be modified directly; use asset workflow actions.",
                 ));
             }
-            let states = this.mapped(tx, AccountAsset::STATE).await?;
-            for state in &states {
-                if matches!(state.as_deref(), Some("settled" | "disposed" | "close")) {
+            let dated = matches!(vals.get("disposal_date"), Some(Cell::Date(_)));
+            // a closed asset can still be disposed of
+            let disposal_only = crate::moves::post::closed_fields(
+                &vals,
+                &["account_disposal_gain_loss_id", "disposal_date"],
+            )
+            .is_empty();
+            for state in this.mapped(tx, AccountAsset::STATE).await? {
+                let state = state.as_deref().unwrap_or("draft");
+                if matches!(state, "settled" | "disposed") || (state == "close" && !disposal_only) {
                     return Err(Error::user(
                         "Settled, disposed, or closed assets cannot be modified.",
                     ));
                 }
-                if vals.contains("asset_type") && state.as_deref() != Some("draft") {
+                if terms && state != "draft" {
                     return Err(Error::user(
-                        "Asset Type cannot be changed after the asset has left Draft state.",
+                        "The type, class, value, dates, method, journal and accounts of an asset are fixed once it is confirmed. Its name, analytic assignment and disposal account can still change.",
+                    ));
+                }
+                if dated && !matches!(state, "open" | "close") {
+                    return Err(Error::user(
+                        "Choose a disposal date once the asset is running or closed.",
                     ));
                 }
             }
@@ -935,11 +1059,8 @@ impl AccountAsset {
                     .as_real()
                     .and_then(|r| cip_unsettled.get(&r.get()).copied())
                     .unwrap_or(Decimal::ZERO);
-                out.set(
-                    i,
-                    AccountAsset::VALUE_RESIDUAL,
-                    unsettled.max(Decimal::ZERO),
-                )?;
+                // a credit after the settlement is below zero, as on the account of the project
+                out.set(i, AccountAsset::VALUE_RESIDUAL, unsettled)?;
                 continue;
             }
             let posted = rid
@@ -1019,7 +1140,8 @@ impl AccountAsset {
                 "SELECT COALESCE(asset_type, 'normal')::text, COALESCE(state, 'draft')::text, \
                         COALESCE(original_value, 0), COALESCE(salvage_value, 0), acquisition_date, method_number, \
                         method_period, method::text, COALESCE(method_progress_factor, 0.30), \
-                        COALESCE(prorata_temporis, false), currency_id::int8 \
+                        COALESCE(prorata_temporis, false), currency_id::int8, company_id::int8, \
+                        COALESCE(opening_depreciation,0), first_depreciation_date \
                  FROM account_asset WHERE id = $1 FOR UPDATE",
                 &[&aid],
             )
@@ -1027,6 +1149,12 @@ impl AccountAsset {
         let Some(arow) = a_rows.first() else {
             return Err(Error::missing("Fixed asset no longer exists."));
         };
+        // A lock alone lets a waiting call go on from its older snapshot and add a second board.
+        tx.execute(
+            "UPDATE account_asset SET write_date = write_date WHERE id = $1",
+            &[&aid],
+        )
+        .await?;
         let asset_type: String = arow.try_get(0).map_err(db)?;
         if asset_type == "cip" {
             return Err(Error::user(
@@ -1059,7 +1187,7 @@ impl AccountAsset {
         // Account for already posted depreciation lines when recomputing (e.g. after post-capitalization).
         let posted_rows = tx
             .query(
-                "SELECT count(*)::int4, COALESCE(SUM(amount), 0), MAX(sequence)::int4, MAX(depreciation_date) \
+                "SELECT count(*)::int4, COALESCE(SUM(amount), 0), MAX(sequence)::int4 \
                  FROM account_asset_depreciation_line WHERE asset_id = $1 AND state = 'posted'",
                 &[&aid],
             )
@@ -1070,58 +1198,97 @@ impl AccountAsset {
         let posted_count: i32 = prow.try_get(0).map_err(db)?;
         let posted_sum: Decimal = prow.try_get(1).map_err(db)?;
         let max_seq: Option<i32> = prow.try_get(2).map_err(db)?;
-        let last_posted_date: Option<Date> = prow.try_get(3).map_err(db)?;
 
-        let remaining_depreciable = orig - salvage - posted_sum;
-        let remaining_periods = (periods - posted_count).max(1);
-        let schedule_start = match last_posted_date {
-            Some(d) => add_months(d, months)?,
-            None => start,
-        };
         let degressive = match method.as_str() {
             "linear" => false,
             "degressive" => true,
+            "none" => {
+                return Err(Error::user(
+                    "This asset uses No Depreciation and has no depreciation board.",
+                ));
+            }
             other => {
                 return Err(Error::validation(format!(
                     "Unknown depreciation method '{other}'."
                 )));
             }
         };
-        let schedule = build_depreciation_schedule_scaled(
-            remaining_depreciable,
-            schedule_start,
-            remaining_periods,
-            months,
-            degressive,
-            factor,
-            prorata && posted_count == 0,
-            scale,
-        )?;
+        let first = if prorata {
+            let company: i64 = arow.try_get(11).map_err(db)?;
+            let (root, _) = crate::fiscal::ensure::company_tree(tx, company).await?;
+            let year_end = FiscalCalendar::read(tx, root).await?.year_end();
+            first_period_share(year_end, start, months)?
+        } else {
+            Decimal::ONE
+        };
+        let opening: Decimal = arow.try_get(12).map_err(db)?;
+        let cutoff: Option<Date> = arow.try_get(13).map_err(db)?;
+        let mut skipped = 0;
+        if !opening.is_zero() {
+            let cutoff = cutoff.ok_or_else(|| {
+                Error::validation(
+                    "Enter the first remaining depreciation date for the opening balance.",
+                )
+            })?;
+            if !(1..=600).contains(&periods) || !(1..=120).contains(&months) {
+                return Err(Error::validation(
+                    "Choose 1 to 600 periods of 1 to 120 months each.",
+                ));
+            }
+            let count = periods + i32::from(first < Decimal::ONE);
+            while skipped < count && add_months(start, skipped * months)? < cutoff {
+                skipped += 1;
+            }
+            if skipped == count && opening < orig - salvage {
+                return Err(Error::validation(
+                    "The opening balance leaves cost to depreciate. Choose a date within the asset's useful life.",
+                ));
+            }
+        }
+        let schedule = if opening > Decimal::ZERO && opening == orig - salvage && posted_count == 0
+        {
+            Vec::new()
+        } else {
+            build_depreciation_schedule(
+                orig - salvage - opening - posted_sum,
+                start,
+                periods,
+                months,
+                degressive,
+                factor,
+                first,
+                posted_count + skipped,
+                scale,
+            )?
+        };
 
         tx.execute(
             "DELETE FROM account_asset_depreciation_line WHERE asset_id = $1 AND state = 'draft'",
             &[&aid],
         )
         .await?;
-        let seq_offset = max_seq.unwrap_or(0);
         let mut vals_list = Vec::with_capacity(schedule.len());
-        for row in schedule {
+        for (sequence, row) in (max_seq.unwrap_or(0) + 1..).zip(schedule) {
             let mut v = RawVals::new();
             v.insert("asset_id".into(), Cell::Id(aid));
-            v.insert("sequence".into(), Cell::Int(seq_offset + row.sequence));
+            v.insert("sequence".into(), Cell::Int(sequence));
             v.insert("depreciation_date".into(), Cell::Date(row.date));
             v.insert("amount".into(), Cell::Decimal(row.amount));
             v.insert(
                 "depreciated_value".into(),
-                Cell::Decimal(posted_sum + row.cumulative),
+                Cell::Decimal(opening + posted_sum + row.cumulative),
             );
             v.insert("remaining_value".into(), Cell::Decimal(row.remaining));
             vals_list.push(v);
         }
-        crate::moves::post::strip_default_context(asset.env())
-            .records("account.asset.depreciation.line")?
-            .create(tx, vals_list)
-            .await?;
+        // the caller's right to change the asset was checked above; nobody writes its board directly
+        if !vals_list.is_empty() {
+            crate::moves::post::strip_default_context(asset.env())
+                .sudo(true)
+                .records("account.asset.depreciation.line")?
+                .create(tx, vals_list)
+                .await?;
+        }
         tx.invalidate_records(
             asset.as_records(),
             Some(&["depreciation_line_ids", "value_residual"]),
@@ -1130,7 +1297,8 @@ impl AccountAsset {
     }
 
     /// Confirms the asset: CIP assets enter `cip` (Under Construction) with zero depreciation;
-    /// normal fixed assets validate depreciation accounts, compute the schedule if empty, and enter `open`.
+    /// normal fixed assets validate depreciation accounts, compute the schedule from their present
+    /// values and enter `open`.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_validate(
@@ -1148,7 +1316,8 @@ impl AccountAsset {
         let a_rows = tx
             .query(
                 "SELECT COALESCE(asset_type, 'normal')::text, COALESCE(state, 'draft')::text, \
-                        account_depreciation_id::int8, account_depreciation_expense_id::int8 \
+                        account_depreciation_id::int8, account_depreciation_expense_id::int8, \
+                        method::text, COALESCE(original_value,0), COALESCE(salvage_value,0) \
                  FROM account_asset WHERE id = $1 FOR UPDATE",
                 &[&aid],
             )
@@ -1178,24 +1347,29 @@ impl AccountAsset {
                 .invalidate_records(asset.as_records(), Some(&["state"]))
                 .await;
         }
-        if dep_acc.is_none() || exp_acc.is_none() {
-            return Err(Error::validation(
-                "Depreciable fixed assets require both an Accumulated Depreciation Account and a Depreciation Expense Account.",
-            ));
-        }
-        let count: i64 = tx
-            .query(
-                "SELECT count(*)::int8 FROM account_asset_depreciation_line WHERE asset_id = $1",
-                &[&aid],
-            )
-            .await?[0]
-            .try_get(0)
-            .map_err(db)?;
-        if count == 0 {
+        if arow.try_get::<_, String>(4).map_err(db)? == "none" {
+            if arow.try_get::<_, Decimal>(5).map_err(db)? <= Decimal::ZERO
+                || !arow.try_get::<_, Decimal>(6).map_err(db)?.is_zero()
+                || !depreciated(tx, aid).await?.is_zero()
+            {
+                return Err(Error::validation(
+                    "An asset with No Depreciation needs a positive cost and no salvage value or prior depreciation.",
+                ));
+            }
+            // Discard an earlier draft schedule if the method changed after Compute.
+            rebuild_board(tx, asset).await?;
+        } else {
+            if dep_acc.is_none() || exp_acc.is_none() {
+                return Err(Error::validation(
+                    "Depreciable fixed assets require both an Accumulated Depreciation Account and a Depreciation Expense Account.",
+                ));
+            }
             Self::action_compute_depreciation_board(asset, tx).await?;
         }
         tx.execute(
-            "UPDATE account_asset SET state = 'open', write_uid = $2, \
+            "UPDATE account_asset SET state = CASE WHEN opening_depreciation > 0 \
+                    AND opening_depreciation = original_value - COALESCE(salvage_value,0) \
+                    THEN 'close' ELSE 'open' END, write_uid = $2, \
                     write_date = now() AT TIME ZONE 'UTC' \
              WHERE id = $1 AND state = 'draft'",
             &[&aid, &uid],
@@ -1224,8 +1398,9 @@ impl AccountAsset {
         post_asset_depreciation(tx, asset, aid, None).await
     }
 
-    /// Scraps / disposes a running fixed asset by derecognizing original cost & accumulated
-    /// depreciation and posting the remaining net book value to Disposal Gain/Loss.
+    /// Scraps / disposes a running or closed fixed asset on its disposal date (else today) by
+    /// derecognizing original cost & accumulated depreciation and posting the remaining net book
+    /// value to Disposal Gain/Loss.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_dispose_asset(
@@ -1247,7 +1422,8 @@ impl AccountAsset {
                         account_asset_id::int8, account_depreciation_id::int8, \
                         account_disposal_gain_loss_id::int8, analytic_account_id::int8, \
                         original_value, COALESCE(asset_type, 'normal')::text, \
-                        COALESCE(state, 'draft')::text, COALESCE(opening_depreciation,0) \
+                        COALESCE(state, 'draft')::text, COALESCE(opening_depreciation,0), \
+                        disposal_date, acquisition_date \
                  FROM account_asset WHERE id = $1 FOR UPDATE",
                 &[&aid],
             )
@@ -1272,16 +1448,16 @@ impl AccountAsset {
                 "Use CIP Settlement (to a Cost Center or Fixed Asset) instead of Asset Disposal for a CIP asset.",
             ));
         }
-        if state != "open" {
-            return Err(Error::user("Only a running fixed asset can be disposed."));
+        if !matches!(state.as_str(), "open" | "close") {
+            return Err(Error::user(
+                "Only a running or closed fixed asset can be disposed.",
+            ));
         }
         if original <= Decimal::ZERO {
             return Err(Error::validation(
                 "Asset Original Value must be greater than zero to dispose.",
             ));
         }
-        let dep_acc = dep_acc
-            .ok_or_else(|| Error::validation("Asset has no Accumulated Depreciation account."))?;
         let dep_agg = tx
             .query(
                 "SELECT COALESCE(SUM(amount), 0), MAX(depreciation_date) \
@@ -1304,13 +1480,45 @@ impl AccountAsset {
                 "Set an explicit Disposal Gain/Loss Account on the asset before disposing a non-zero Net Book Value.",
             ));
         }
-        let disposal_date = erp_addon_base::company_calendar::business_date(tx, company_id).await?;
-        if let Some(last_dt) = last_posted_date
-            && disposal_date.days() < last_dt.days()
+        let today = erp_addon_base::company_calendar::business_date(tx, company_id).await?;
+        let chosen: Option<Date> = arow.try_get(12).map_err(db)?;
+        let acquired: Option<Date> = arow.try_get(13).map_err(db)?;
+        let disposal_date = chosen.unwrap_or(today);
+        if disposal_date > today {
+            return Err(Error::user(format!(
+                "The disposal date {disposal_date} is in the future. Choose {today} or an earlier day."
+            )));
+        }
+        if let Some(acquired) = acquired
+            && disposal_date < acquired
         {
             return Err(Error::user(format!(
-                "Disposal date ({disposal_date}) cannot be earlier than the last posted depreciation date ({last_dt})."
+                "The disposal date {disposal_date} is before the acquisition date {acquired}. Choose a later day."
             )));
+        }
+        if let Some(last_dt) = last_posted_date
+            && disposal_date < last_dt
+        {
+            return Err(Error::user(format!(
+                "Depreciation is posted up to {last_dt}, after the disposal date {disposal_date}. Choose a later disposal date, or use Undo Last Depreciation first."
+            )));
+        }
+        // a closed asset posts no more depreciation
+        if state == "open" {
+            let due: i64 = tx
+                .query(
+                    "SELECT count(*) FROM account_asset_depreciation_line \
+                     WHERE asset_id = $1 AND state = 'draft' AND depreciation_date <= $2",
+                    &[&aid, &disposal_date],
+                )
+                .await?[0]
+                .try_get(0)
+                .map_err(db)?;
+            if due > 0 {
+                return Err(Error::user(format!(
+                    "{due} depreciation entries up to the disposal date {disposal_date} are not posted yet. Use Post Next Depreciation for them first, or choose an earlier disposal date."
+                )));
+            }
         }
 
         let env = crate::moves::post::strip_default_context(asset.env());
@@ -1339,6 +1547,9 @@ impl AccountAsset {
 
         // Dr Accumulated Depreciation (if any)
         if !accum_dep.is_zero() {
+            let dep_acc = dep_acc.ok_or_else(|| {
+                Error::validation("Asset has no Accumulated Depreciation account.")
+            })?;
             let mut dr_dep = RawVals::new();
             dr_dep.insert("move_id".into(), Cell::Id(move_id));
             dr_dep.insert("account_id".into(), Cell::Id(dep_acc));
@@ -1385,7 +1596,7 @@ impl AccountAsset {
             "UPDATE account_asset \
              SET state = 'disposed', disposal_date = $2, disposal_move_id = $3, \
                  write_uid = $4, write_date = now() AT TIME ZONE 'UTC' \
-             WHERE id = $1 AND state = 'open'",
+             WHERE id = $1 AND state IN ('open', 'close')",
             &[&aid, &disposal_date, &move_id, &uid],
         )
         .await?;
@@ -1402,7 +1613,8 @@ impl AccountAsset {
         .await
     }
 
-    /// Manually closes a running asset (refuses draft/settled/disposed or CIP with unsettled balance).
+    /// Stops the depreciation of a running asset; `action_reopen` continues it (refuses
+    /// draft/settled/disposed or CIP with unsettled balance).
     #[method]
     #[rpc(effect = write)]
     pub async fn action_close(this: &RecordSet<AccountAsset>, tx: &mut Transaction) -> Result<()> {
@@ -1761,13 +1973,21 @@ pub struct AccountAssetDepreciationRun {
     )]
     pub state: Option<Arc<str>>,
     /// Count of depreciation journal entries posted by this run.
-    #[field(integer, readonly = true, default = 0, string = "Entries Posted")]
+    #[field(
+        integer,
+        readonly = true,
+        copy = false,
+        default = 0,
+        string = "Entries Posted",
+        help = "A run posts up to 500 entries at a time. It stays a draft while more are due; click Post Remaining Depreciations until it is posted."
+    )]
     pub entries_posted: i32,
     /// Total depreciation posted by this run.
     #[field(
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Total Posted"
     )]
     pub total_depreciation: Decimal,
@@ -1803,6 +2023,22 @@ impl AccountAssetDepreciationRun {
     }
 
     #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountAssetDepreciationRun>,
+        tx: &mut Transaction,
+        vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        refuse_engine_values(
+            this.env(),
+            &vals_list,
+            &["entries_posted", "total_depreciation"],
+            "A new depreciation run is a draft without entries. Use Post Due Depreciations to post it.",
+        )?;
+        sup.call(tx, this.as_records(), (vals_list,)).await
+    }
+
+    #[method(override)]
     async fn write(
         this: &RecordSet<AccountAssetDepreciationRun>,
         tx: &mut Transaction,
@@ -1818,10 +2054,10 @@ impl AccountAssetDepreciationRun {
                     "Depreciation run status and totals cannot be edited directly.",
                 ));
             }
-            for state in this.mapped(tx, AccountAssetDepreciationRun::STATE).await? {
-                if state.as_deref() != Some("draft") {
-                    return Err(Error::user("Posted depreciation runs cannot be modified."));
-                }
+            if started(this, tx).await? {
+                return Err(Error::user(
+                    "A depreciation run that posted entries cannot be modified.",
+                ));
             }
         }
         sup.call(tx, this.as_records(), (vals,)).await
@@ -1833,166 +2069,296 @@ impl AccountAssetDepreciationRun {
         tx: &mut Transaction,
         sup: Super,
     ) -> Result<()> {
-        if !this.as_records().is_empty() && !this.env().su() {
-            for state in this.mapped(tx, AccountAssetDepreciationRun::STATE).await? {
-                if state.as_deref() != Some("draft") {
-                    return Err(Error::user("Posted depreciation runs cannot be deleted."));
-                }
-            }
+        if !this.env().su() && started(this, tx).await? {
+            return Err(Error::user(
+                "A depreciation run that posted entries cannot be deleted.",
+            ));
         }
         sup.call(tx, this.as_records(), ()).await
     }
 
-    /// Posts every scheduled depreciation line dated on or before `cutoff_date` for open
-    /// depreciable fixed assets in the company (capped per run for bounded transaction work).
+    /// Posts the scheduled depreciation lines dated on or before `cutoff_date` for open depreciable
+    /// fixed assets in the company, at most [`MAX_LINES_PER_RUN`] in one call.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_post_due_depreciations(
         this: &RecordSet<AccountAssetDepreciationRun>,
         tx: &mut Transaction,
     ) -> Result<()> {
-        crate::require_feature(tx, crate::ASSET_CIP_GROUP).await?;
-        const MAX_LINES_PER_RUN: i64 = 500;
-        let run = this.ensure_one()?;
-        run.as_records().check_access(tx, Operation::Write).await?;
-        tx.flush().await?;
-        let run_id = run.as_records().ids()[0];
-        let run_rows = tx
-            .query(
-                "SELECT state::text, company_id::int8, cutoff_date \
-                 FROM account_asset_depreciation_run WHERE id = $1 FOR UPDATE",
-                &[&run_id],
-            )
-            .await?;
-        let Some(rrow) = run_rows.first() else {
-            return Err(Error::missing("Depreciation run no longer exists."));
-        };
-        let state: String = rrow.try_get(0).map_err(db)?;
-        if state != "draft" {
-            return Err(Error::user(
-                "This depreciation run has already been posted.",
-            ));
-        }
-        let company_id: i64 = rrow.try_get(1).map_err(db)?;
-        let cutoff: Date = rrow
-            .try_get::<_, Option<Date>>(2)
-            .map_err(db)?
-            .ok_or_else(|| Error::validation("Cutoff Date is required."))?;
-
-        let due_rows = tx
-            .query(
-                "SELECT l.id::int8, l.asset_id::int8, COALESCE(l.amount, 0) \
-                 FROM account_asset_depreciation_line l \
-                 JOIN account_asset a ON a.id = l.asset_id \
-                 WHERE a.company_id = $1 AND a.state = 'open' \
-                   AND COALESCE(a.asset_type, 'normal') = 'normal' \
-                   AND l.state = 'draft' AND l.depreciation_date <= $2 \
-                   AND NOT EXISTS (SELECT 1 FROM account_asset_depreciation_line hold \
-                                   WHERE hold.asset_id=l.asset_id AND hold.state='draft' \
-                                     AND hold.manual_posting AND hold.sequence<=l.sequence) \
-                 ORDER BY l.asset_id, l.depreciation_date, l.sequence, l.id \
-                 LIMIT $3",
-                &[&company_id, &cutoff, &(MAX_LINES_PER_RUN + 1)],
-            )
-            .await?;
-        if due_rows.is_empty() {
-            return Err(Error::user(format!(
-                "No scheduled depreciation entries are due on or before {cutoff}."
-            )));
-        }
-        if due_rows.len() as i64 > MAX_LINES_PER_RUN {
-            return Err(Error::user(format!(
-                "More than {MAX_LINES_PER_RUN} depreciation entries are due on or before {cutoff}; run depreciation for an earlier cutoff date in smaller batches."
-            )));
-        }
-
-        let mut posted_count: i32 = 0;
-        let mut total = Decimal::ZERO;
-        let env = run.env().clone();
-        for row in due_rows {
-            let line_id: i64 = row.try_get(0).map_err(db)?;
-            let aid: i64 = row.try_get(1).map_err(db)?;
-            let amt: Decimal = row.try_get(2).map_err(db)?;
-            let rec: RecordSet<AccountAsset> =
-                env.records("account.asset")?.browse([aid])?.try_into()?;
-            post_asset_depreciation(tx, &rec, aid, Some(line_id)).await?;
-            posted_count += 1;
-            total += amt;
-        }
-
-        let uid = run.env().uid();
-        let updated = tx
-            .execute(
-                "UPDATE account_asset_depreciation_run \
-                 SET state = 'posted', entries_posted = $2, total_depreciation = $3, \
-                     write_uid = $4, write_date = now() AT TIME ZONE 'UTC' \
-                 WHERE id = $1 AND state = 'draft'",
-                &[&run_id, &posted_count, &total, &uid],
-            )
-            .await?;
-        if updated != 1 {
-            return Err(Error::conflict(
-                "Depreciation run state changed concurrently; retry.",
-            ));
-        }
-        tx.invalidate_records(
-            run.as_records(),
-            Some(&["state", "entries_posted", "total_depreciation"]),
-        )
-        .await
+        post_due_depreciations(this, tx, MAX_LINES_PER_RUN).await
     }
+}
+
+/// Whether one of `runs` posted entries, all of its due ones or a first part.
+async fn started(
+    runs: &RecordSet<AccountAssetDepreciationRun>,
+    tx: &mut Transaction,
+) -> Result<bool> {
+    let states = runs.mapped(tx, AccountAssetDepreciationRun::STATE).await?;
+    let entries = runs
+        .mapped(tx, AccountAssetDepreciationRun::ENTRIES_POSTED)
+        .await?;
+    Ok(states.iter().any(|state| state.as_deref() != Some("draft"))
+        || entries.iter().any(|count| *count != 0))
+}
+
+/// Before 1.51 a duplicated run kept the totals of its source, and only a posted run had entries.
+/// Since then a draft with entries is a run whose first part is posted.
+#[erp_sdk::migration(addon = "account", version = "1.51", stage = post)]
+pub async fn clear_copied_run_totals(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE account_asset_depreciation_run SET entries_posted = 0, total_depreciation = 0 \
+         WHERE state = 'draft' AND (entries_posted <> 0 OR total_depreciation <> 0)",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Posts at most `limit` of the installments that a run covers and adds them to its totals. The run
+/// stays a draft while more are due, so the next call goes on; an installment already posted is no
+/// longer selected.
+///
+/// # Errors
+///
+/// `UserError` for a run that is posted or has nothing due; whatever posting an entry refuses.
+pub async fn post_due_depreciations(
+    this: &RecordSet<AccountAssetDepreciationRun>,
+    tx: &mut Transaction,
+    limit: i64,
+) -> Result<()> {
+    crate::require_feature(tx, crate::ASSET_CIP_GROUP).await?;
+    let run = this.ensure_one()?;
+    run.as_records().check_access(tx, Operation::Write).await?;
+    tx.flush().await?;
+    let run_id = run.as_records().ids()[0];
+    let run_rows = tx
+        .query(
+            "SELECT state::text, company_id::int8, cutoff_date, COALESCE(entries_posted, 0) \
+             FROM account_asset_depreciation_run WHERE id = $1 FOR UPDATE",
+            &[&run_id],
+        )
+        .await?;
+    let Some(rrow) = run_rows.first() else {
+        return Err(Error::missing("Depreciation run no longer exists."));
+    };
+    let state: String = rrow.try_get(0).map_err(db)?;
+    if state != "draft" {
+        return Err(Error::user(
+            "This depreciation run has already been posted.",
+        ));
+    }
+    let company_id: i64 = rrow.try_get(1).map_err(db)?;
+    let cutoff: Date = rrow
+        .try_get::<_, Option<Date>>(2)
+        .map_err(db)?
+        .ok_or_else(|| Error::validation("Cutoff Date is required."))?;
+    let before: i32 = rrow.try_get(3).map_err(db)?;
+
+    let mut due_rows = tx
+        .query(
+            "SELECT l.id::int8, l.asset_id::int8, COALESCE(l.amount, 0) \
+             FROM account_asset_depreciation_line l \
+             JOIN account_asset a ON a.id = l.asset_id \
+             WHERE a.company_id = $1 AND a.state = 'open' \
+               AND COALESCE(a.asset_type, 'normal') = 'normal' \
+               AND l.state = 'draft' AND l.depreciation_date <= $2 \
+               AND NOT EXISTS (SELECT 1 FROM account_asset_depreciation_line hold \
+                               WHERE hold.asset_id=l.asset_id AND hold.state='draft' \
+                                 AND hold.manual_posting AND hold.sequence<=l.sequence) \
+             ORDER BY l.asset_id, l.depreciation_date, l.sequence, l.id \
+             LIMIT $3",
+            &[&company_id, &cutoff, &(limit + 1)],
+        )
+        .await?;
+    if due_rows.is_empty() && before == 0 {
+        return Err(Error::user(format!(
+            "No scheduled depreciation entries are due on or before {cutoff}."
+        )));
+    }
+    let more = due_rows.len() as i64 > limit;
+    if more {
+        due_rows.pop();
+    }
+
+    let mut posted_count: i32 = 0;
+    let mut total = Decimal::ZERO;
+    let env = run.env().clone();
+    for row in due_rows {
+        let line_id: i64 = row.try_get(0).map_err(db)?;
+        let aid: i64 = row.try_get(1).map_err(db)?;
+        let amt: Decimal = row.try_get(2).map_err(db)?;
+        let rec: RecordSet<AccountAsset> =
+            env.records("account.asset")?.browse([aid])?.try_into()?;
+        post_asset_depreciation(tx, &rec, aid, Some(line_id)).await?;
+        posted_count += 1;
+        total += amt;
+    }
+
+    let uid = run.env().uid();
+    let state = if more { "draft" } else { "posted" };
+    let updated = tx
+        .execute(
+            "UPDATE account_asset_depreciation_run \
+             SET state = $2, entries_posted = COALESCE(entries_posted, 0) + $3, \
+                 total_depreciation = COALESCE(total_depreciation, 0) + $4, \
+                 write_uid = $5, write_date = now() AT TIME ZONE 'UTC' \
+             WHERE id = $1 AND state = 'draft'",
+            &[&run_id, &state, &posted_count, &total, &uid],
+        )
+        .await?;
+    if updated != 1 {
+        return Err(Error::conflict(
+            "Depreciation run state changed concurrently; retry.",
+        ));
+    }
+    tx.invalidate_records(
+        run.as_records(),
+        Some(&["state", "entries_posted", "total_depreciation"]),
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_depreciation_schedule, build_depreciation_schedule_with_prorata};
+    use super::{DepreciationRow, build_depreciation_schedule, first_period_share};
+    use crate::fiscal::calendar::FiscalYearEnd;
     use erp_sdk::{Date, Decimal};
     use std::str::FromStr;
 
-    #[test]
-    fn linear_and_degressive_schedules_conserve_exact_total() {
-        let start = Date::from_ymd(2026, 1, 1).unwrap();
-        let depreciable = Decimal::from_str("1000.00").unwrap();
-        let linear =
-            build_depreciation_schedule(depreciable, start, 3, 12, false, Decimal::ZERO).unwrap();
-        assert_eq!(linear.len(), 3);
-        let sum_linear: Decimal = linear.iter().map(|r| r.amount).sum();
-        assert_eq!(sum_linear, depreciable);
-        assert_eq!(linear.last().unwrap().remaining, Decimal::ZERO);
+    fn dec(value: &str) -> Decimal {
+        Decimal::from_str(value).unwrap()
+    }
 
-        let deg = build_depreciation_schedule(
-            depreciable,
+    fn day(y: i32, m: u32, d: u32) -> Date {
+        Date::from_ymd(y, m, d).unwrap()
+    }
+
+    /// What is left to post of a straight-line board that starts `first` into its first period.
+    fn linear(
+        left: &str,
+        start: Date,
+        periods: i32,
+        months: i32,
+        first: Decimal,
+        posted: i32,
+    ) -> Vec<DepreciationRow> {
+        let rows = build_depreciation_schedule(
+            dec(left),
             start,
-            4,
-            12,
-            true,
-            Decimal::from_str("0.40").unwrap(),
+            periods,
+            months,
+            false,
+            Decimal::ZERO,
+            first,
+            posted,
+            2,
         )
         .unwrap();
-        let sum_deg: Decimal = deg.iter().map(|r| r.amount).sum();
-        assert_eq!(sum_deg, depreciable);
-        assert_eq!(deg[0].amount, Decimal::from_str("400.00").unwrap());
-        assert_eq!(deg.last().unwrap().remaining, Decimal::ZERO);
+        assert_eq!(rows.iter().map(|r| r.amount).sum::<Decimal>(), dec(left));
+        assert_eq!(rows.last().unwrap().remaining, Decimal::ZERO);
+        rows
     }
 
     #[test]
-    fn prorata_temporis_prorates_first_period_and_conserves_exact_total() {
-        let start = Date::from_ymd(2026, 1, 16).unwrap(); // 15 days left in month => 50%
-        let depreciable = Decimal::from_str("1200.00").unwrap();
-        let rows = build_depreciation_schedule_with_prorata(
-            depreciable,
-            start,
+    fn linear_and_degressive_schedules_conserve_exact_total() {
+        let rows = linear("1000.00", day(2026, 1, 1), 3, 12, Decimal::ONE, 0);
+        assert_eq!(rows.len(), 3);
+        let degressive = build_depreciation_schedule(
+            dec("1000.00"),
+            day(2026, 1, 1),
             4,
-            1,
-            false,
-            Decimal::ZERO,
+            12,
             true,
+            dec("0.40"),
+            Decimal::ONE,
+            0,
+            2,
         )
         .unwrap();
+        assert_eq!(degressive.len(), 4);
+        assert_eq!(degressive[0].amount, dec("400.00"));
+        assert_eq!(
+            degressive.iter().map(|r| r.amount).sum::<Decimal>(),
+            dec("1000.00")
+        );
+    }
+
+    #[test]
+    fn the_first_period_runs_to_the_end_of_the_month_quarter_or_year() {
+        let december = FiscalYearEnd::new(31, 12).unwrap();
+        let share = |start, months| first_period_share(december, start, months).unwrap();
+        assert_eq!(share(day(2026, 1, 16), 1), dec("0.5"));
+        assert_eq!(share(day(2026, 1, 1), 1), Decimal::ONE);
+        assert_eq!(share(day(2026, 1, 31), 1), dec("1") / dec("30"));
+        // 2.5 of 12 months, 1.5 of 3 months and one month of a year
+        assert_eq!(share(day(2026, 10, 16), 12), dec("2.5") / dec("12"));
+        assert_eq!(share(day(2026, 5, 16), 3), dec("0.5"));
+        assert_eq!(share(day(2026, 12, 1), 12), dec("1") / dec("12"));
+        // a fiscal year from April, and one whose months start on the 16th
+        let march = FiscalYearEnd::new(31, 3).unwrap();
+        assert_eq!(
+            first_period_share(march, day(2026, 4, 1), 12).unwrap(),
+            Decimal::ONE
+        );
+        let june = FiscalYearEnd::new(15, 6).unwrap();
+        assert_eq!(
+            first_period_share(june, day(2026, 6, 16), 12).unwrap(),
+            Decimal::ONE
+        );
+    }
+
+    #[test]
+    fn a_prorated_board_takes_the_rest_at_the_end() {
+        let rows = linear("1200.00", day(2026, 1, 16), 4, 1, dec("0.5"), 0);
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0].amount, Decimal::from_str("150.00").unwrap());
-        let sum: Decimal = rows.iter().map(|r| r.amount).sum();
-        assert_eq!(sum, depreciable);
-        assert_eq!(rows.last().unwrap().remaining, Decimal::ZERO);
+        assert_eq!(rows[0].amount, dec("150.00"));
+        assert_eq!(rows[4].amount, dec("150.00"));
+
+        let share =
+            first_period_share(FiscalYearEnd::new(31, 12).unwrap(), day(2026, 10, 16), 12).unwrap();
+        let rows = linear("240000000.00", day(2026, 10, 16), 5, 12, share, 0);
+        let amounts: Vec<Decimal> = rows.iter().map(|r| r.amount).collect();
+        let year = dec("48000000.00");
+        assert_eq!(
+            amounts,
+            [
+                dec("10000000.00"),
+                year,
+                year,
+                year,
+                year,
+                dec("38000000.00")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_board_rebuilt_after_postings_keeps_its_dates_and_amounts() {
+        for (total, start, share) in [
+            ("12000.00", day(2026, 1, 16), dec("0.5")),
+            ("12000.00", day(2026, 1, 31), Decimal::ONE),
+        ] {
+            let board = linear(total, start, 12, 1, share, 0);
+            for posted in 1..board.len() {
+                let left = board[posted - 1].remaining.to_string();
+                let rebuilt = linear(&left, start, 12, 1, share, posted as i32);
+                let facts = |rows: &[DepreciationRow]| -> Vec<(Date, Decimal)> {
+                    rows.iter().map(|r| (r.date, r.amount)).collect()
+                };
+                assert_eq!(facts(&rebuilt), facts(&board[posted..]));
+            }
+        }
+        let february_and_march = linear("300.00", day(2026, 1, 31), 3, 1, Decimal::ONE, 1);
+        assert_eq!(february_and_march[0].date, day(2026, 2, 28));
+        assert_eq!(february_and_march[1].date, day(2026, 3, 31));
+        // more postings than planned leave one last installment
+        assert_eq!(
+            linear("10.00", day(2026, 1, 1), 2, 1, Decimal::ONE, 5).len(),
+            1
+        );
     }
 }

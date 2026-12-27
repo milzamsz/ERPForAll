@@ -21,6 +21,8 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
         let import = env.records("trade.history.receipt").unwrap();
         let date = "2020-04-06 12:20:30";
         let stamp = erp_fields::DateTime::parse_odoo(date).unwrap();
+        // A strict budget of 15 for the account of the vendor bills: it holds one order of 10.
+        let budget_line = strict_budget(&mut tx, f.company, 15).await;
         for (model, state, partner, qty, namespace) in [
             (
                 "sale.order",
@@ -271,6 +273,25 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
                     .unwrap(),
                 receipt
             );
+            if state == "purchase" {
+                let (committed, status) = if namespace == "__import__" {
+                    (10, "ok")
+                } else {
+                    (20, "exceeded")
+                };
+                assert_eq!(
+                    budget_position(&mut tx, budget_line).await,
+                    (Decimal::from(committed), status.to_owned()),
+                    "each restored order counts once"
+                );
+                assert_eq!(
+                    tx.notices().iter().any(|notice| {
+                        notice.target() == "account.budget"
+                            && notice.message().contains("is now exceeded")
+                    }),
+                    status == "exceeded"
+                );
+            }
             if model == "sale.order" && namespace == "__import__" {
                 check_customer_amendment(&mut tx, &import, &order, &data, receipt, f.vendor).await;
             }
@@ -426,6 +447,45 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
                     .is_err()
             );
         }
+        assert_eq!(
+            budget_position(&mut tx, budget_line).await,
+            (Decimal::from(20), "exceeded".to_owned()),
+            "drafts, cancelled orders and refused replays hold no funds"
+        );
+        let next = create(
+            &mut tx,
+            f.company,
+            "purchase.order",
+            RawVals::new()
+                .set_cell("partner_id", Cell::Id(f.vendor))
+                .set_cell("date_order", Cell::DateTime(stamp))
+                .set_commands(
+                    "order_line",
+                    [Command::create(
+                        RawVals::new()
+                            .set_cell("product_id", Cell::Id(f.service))
+                            .set_cell("name", text("Service"))
+                            .set_cell("product_qty", Cell::Decimal(Decimal::ONE))
+                            .set_cell("price_unit", Cell::Decimal(Decimal::ONE)),
+                    )],
+                ),
+        )
+        .await;
+        let next = env
+            .records("purchase.order")
+            .unwrap()
+            .browse([next])
+            .unwrap();
+        let refused = tx
+            .savepoint(async |tx| next.call::<_, ()>(tx, "button_confirm", ()).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .message()
+                .contains("Budget Availability Control exceeded"),
+            "{refused}"
+        );
         for table in ["stock_picking", "account_move"] {
             let count: i64 = tx
                 .query(&format!("SELECT count(*) FROM {table}"), &[])
@@ -474,6 +534,83 @@ fn restoring_service_orders_keeps_original_dates_and_creates_no_downstream_docum
         drop((denied, tx));
         f.db.cleanup().await.unwrap();
     });
+}
+
+/// An active hard-stop budget line for the expense account of the vendor bills in 2020.
+async fn strict_budget(tx: &mut Transaction, company: i64, amount: i64) -> i64 {
+    let env = env_of(tx, company);
+    erp_addon_base::ir_config_setting::toggle_group(
+        &env,
+        tx,
+        erp_addon_account::BUDGET_AVC_GROUP,
+        true,
+    )
+    .await
+    .unwrap();
+    let account: i64 = tx
+        .query(
+            "SELECT default_account_id::bigint FROM account_journal WHERE code='ISPP' AND company_id=$1",
+            &[&company],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let day = |m, d| Cell::Date(erp_fields::Date::from_ymd(2020, m, d).unwrap());
+    let profile = create(
+        tx,
+        company,
+        "account.budget.profile",
+        RawVals::new()
+            .set_cell("name", text("Strict"))
+            .set_cell("code", text("STRICT"))
+            .set_cell("avc_mode", text("hard_stop"))
+            .set_cell("company_id", Cell::Id(company)),
+    )
+    .await;
+    let budget = create(
+        tx,
+        company,
+        "account.budget",
+        RawVals::new()
+            .set_cell("name", text("Services 2020"))
+            .set_cell("company_id", Cell::Id(company))
+            .set_cell("profile_id", Cell::Id(profile))
+            .set_cell("date_from", day(1, 1))
+            .set_cell("date_to", day(12, 31)),
+    )
+    .await;
+    let line = create(
+        tx,
+        company,
+        "account.budget.line",
+        RawVals::new()
+            .set_cell("name", text("Limit"))
+            .set_cell("budget_id", Cell::Id(budget))
+            .set_cell("account_id", Cell::Id(account))
+            .set_cell("date_from", day(1, 1))
+            .set_cell("date_to", day(12, 31))
+            .set_cell("planned_amount", Cell::Decimal(Decimal::from(amount))),
+    )
+    .await;
+    env.records("account.budget")
+        .unwrap()
+        .browse([budget])
+        .unwrap()
+        .call::<_, ()>(tx, "action_budget_validate", ())
+        .await
+        .unwrap();
+    line
+}
+
+async fn budget_position(tx: &mut Transaction, line: i64) -> (Decimal, String) {
+    let rows = tx
+        .query(
+            "SELECT committed_amount, avc_status::text FROM account_budget_line WHERE id=$1",
+            &[&line],
+        )
+        .await
+        .unwrap();
+    (rows[0].get(0), rows[0].get(1))
 }
 
 async fn check_acceptance(

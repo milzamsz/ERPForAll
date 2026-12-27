@@ -121,12 +121,6 @@ const MODULES: &[(&str, &str, &str, &str)] = &[
     ),
     ("stock.module_delivery", "Carriers", "Shipping", "delivery"),
     (
-        "stock.module_stock_dropshipping",
-        "Direct supplier delivery",
-        "Warehouse",
-        "stock_dropshipping",
-    ),
-    (
         "stock.module_stock_landed_costs",
         "Landed costs",
         "Valuation",

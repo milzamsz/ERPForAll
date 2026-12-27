@@ -7,10 +7,17 @@
     <field name="arch" type="xml">
       <xpath expr="//header" position="inside">
         <button type="object" name="action_mrp_costs" string="Cost distributions" groups="account.group_account_user,account.group_account_readonly" />
-        <button type="object" name="action_mrp_charge" string="Add conversion charge" groups="account.group_account_user" invisible="state != 'produced'"/>
+        <button type="object" name="action_mrp_charge" string="Add conversion charge" groups="account.group_account_user" invisible="state not in ('produced','closed')"/>
         <button type="object" name="action_mrp_settle" string="Prepare settlement" groups="account.group_account_user" invisible="state not in ('produced','closed')" />
+        <button type="object" name="action_submit_settlement" string="Submit settlement" groups="account.group_account_user" invisible="mrp_settlement_state != 'draft'" />
+        <button type="object" name="action_approve_settlement" string="Approve and post settlement" groups="account.group_account_manager" invisible="mrp_settlement_state != 'submitted'" confirm="Post all submitted settlement adjustments of this order to the book?" />
+        <button type="object" name="action_withdraw_settlement" string="Withdraw settlement" groups="account.group_account_user" invisible="mrp_settlement_state != 'submitted'" />
       </xpath>
-      <xpath expr="//notebook" position="inside"><page string="Conversion costs" groups="account.group_account_user,account.group_account_readonly"><field name="mrp_charge_ids" readonly="1"/></page></xpath>
+      <xpath expr="//notebook" position="inside"><page string="Conversion costs" groups="account.group_account_user,account.group_account_readonly"><field name="mrp_charge_ids" readonly="1"/></page>
+        <page string="Cost settlement" groups="account.group_account_user,account.group_account_readonly" invisible="not mrp_settlement_ids">
+          <field name="mrp_settlement_state" />
+          <field name="mrp_settlement_ids" readonly="1" context="{'list_view_ref': 'mrp_valuation.receipt_adjustment_list'}"/>
+        </page></xpath>
     </field>
   </record>
 </erp>

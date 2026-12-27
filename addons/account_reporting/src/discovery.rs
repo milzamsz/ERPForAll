@@ -22,9 +22,9 @@ pub(super) static RECEIVABLE: ReportGuide = ReportGuide {
     ],
     roles: &["Collections", "Accountant"],
     dimensions: &["Customer", "Due date", "Aging bucket"],
-    dates: "Current balances only. Aging uses today's open residuals and the due date, falling back to the accounting date. Historical balances cannot be reconstructed here.",
+    dates: "Historical balances require certified company-currency matches through the cutoff. Aging uses the due date or, if absent, the accounting date.",
     source: "Posted, open receivable journal items",
-    freshness: "Reads current residuals when the report runs.",
+    freshness: "Reads current residuals or reconstructs past balances from dated matching records.",
     requires: &[
         (
             "account.move.line",
@@ -34,6 +34,7 @@ pub(super) static RECEIVABLE: ReportGuide = ReportGuide {
                 "date_maturity",
                 "date",
                 "amount_residual",
+                "currency_id",
                 "balance",
                 "parent_state",
                 "full_reconcile_id",
@@ -49,7 +50,7 @@ pub(super) static RECEIVABLE: ReportGuide = ReportGuide {
             "Total outstanding receivables across all aging buckets.",
             ITEMS,
         ),
-        amount("not_due", "Amounts due today or later.", ITEMS),
+        amount("not_due", "Amounts due on the cutoff or later.", ITEMS),
         amount(
             "d1_30",
             "First overdue interval (1–30 days by default).",

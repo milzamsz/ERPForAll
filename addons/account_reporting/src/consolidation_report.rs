@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Dynamic Consolidation Reports (`account_reporting.consolidated_bs`,
 //! `account_reporting.consolidated_pl`, `account_reporting.ic_reconciliation`):
-//! pure caller-scoped ORM reads over the latest executed/locked `account.consolidation.run`,
-//! breaking down every Group FS Item into Translated Aggregate, IC Eliminations, Adjustments & NCI,
+//! pure caller-scoped ORM reads over the executed/locked `account.consolidation.run` of the chosen
+//! period, breaking down every Group FS Item into Translated Aggregate, IC Eliminations, Adjustments & NCI,
 //! and Consolidated Total, plus an Intercompany Reconciliation Matrix flagging unmatched pairs.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_reporting::{
@@ -13,7 +14,7 @@ use erp_addon_reporting::{
         Cell as ReportCell, CellKind, DrillTarget, ExpandPage, Expansion, Line, LineId, LineKind,
         Segment, SegmentKind,
     },
-    options::Options,
+    options::{DateMode, Options, Preset, preset_period},
     provider::{ProviderSpec, ReportCx, ReportProvider},
 };
 use erp_sdk::prelude::*;
@@ -98,70 +99,151 @@ fn text_field(row: &Value, field: &str) -> Result<String> {
     }
 }
 
+fn date_field(row: &Value, field: &str) -> Result<String> {
+    match get(row, field)? {
+        Value::Date(date) => Ok(day(date)),
+        other => Err(Error::internal(format!(
+            "Consolidation Report {field} is not a date: {other:?}"
+        ))),
+    }
+}
+
 struct ActiveRun {
     id: i64,
     group_id: i64,
     currency_id: i64,
     scale: u32,
+    /// Its name, group, period and status, for the first line of a report.
+    title: String,
 }
 
-async fn latest_consolidation_run(
-    cx: &mut ReportCx<'_>,
-    options: &Options,
-) -> Result<Option<ActiveRun>> {
-    // Scope to consolidation groups whose member units overlap the caller's selected companies
-    // and where every unit of the group is visible to the caller.
-    let unit_rec = cx.env().records("account.consolidation.unit")?;
-    let mut matching_groups = BTreeSet::<i64>::new();
-    if !options.companies.is_empty() {
-        let urows = unit_rec
-            .search_with(
-                cx.tx(),
-                &cond(json!([["company_id", "in", options.companies]]))?,
-                &SearchOptions::new().order("group_id, id"),
-            )
-            .await?
-            .read_rows(cx.tx(), &["group_id"], Load::Raw)
-            .await?;
-        for ur in urows.iter().map(Value::Row) {
-            matching_groups.insert(int_field(&ur, "group_id")?);
-        }
-        if matching_groups.is_empty() {
-            return Ok(None);
-        }
+impl ActiveRun {
+    fn title_line(&self, report: &ReportDef) -> Line {
+        Line::new(
+            LineId::root(report.id).child(Segment::line("RUN")),
+            &self.title,
+            LineKind::Detail,
+            empty_cells(report),
+        )
     }
+}
 
-    let mut domain_terms = vec![
+/// The start of the period in which a run must end. A report with a single date takes the month,
+/// the quarter or the year of that date, as its preset says.
+fn period_start(options: &Options) -> Result<Date> {
+    if let Some(from) = options.period.from {
+        return Ok(from);
+    }
+    let span = match options.preset {
+        Preset::ThisMonth | Preset::LastMonth => Preset::ThisMonth,
+        Preset::ThisQuarter | Preset::LastQuarter => Preset::ThisQuarter,
+        _ => Preset::ThisYear,
+    };
+    preset_period(span, DateMode::Range, options.period.to)
+        .and_then(|period| period.from)
+        .ok_or_else(|| invalid("The report date is out of range."))
+}
+
+/// The executed or locked run of the chosen period: the one that ends last and, among those, the
+/// longest, a locked one first. The profit and loss of a run that starts before the period would
+/// have figures of another period.
+async fn consolidation_run(cx: &mut ReportCx<'_>, options: &Options) -> Result<Option<ActiveRun>> {
+    let mut members = BTreeMap::<i64, BTreeSet<i64>>::new();
+    let units = cx
+        .env()
+        .records("account.consolidation.unit")?
+        .search_with(cx.tx(), &Domain::TRUE, &SearchOptions::new().order("id"))
+        .await?
+        .read_rows(cx.tx(), &["group_id", "company_id"], Load::Raw)
+        .await?;
+    for unit in units.iter().map(Value::Row) {
+        members
+            .entry(int_field(&unit, "group_id")?)
+            .or_default()
+            .insert(int_field(&unit, "company_id")?);
+    }
+    members.retain(|_, companies| companies.iter().all(|c| options.companies.contains(c)));
+
+    let start = day(period_start(options)?);
+    let mut domain = vec![
         json!(["state", "in", ["executed", "locked"]]),
+        json!(["group_id", "in", members.keys().collect::<Vec<_>>()]),
+        json!(["date_to", ">=", start]),
         json!(["date_to", "<=", day(options.period.to)]),
-        // a comparison shows an earlier method and is never the result of the group
-        json!(["compared_run_id", "=", false]),
     ];
-    if !matching_groups.is_empty() {
-        let gvec: Vec<i64> = matching_groups.into_iter().collect();
-        domain_terms.push(json!(["group_id", "in", gvec]));
+    if options.date_mode == DateMode::Range {
+        domain.push(json!(["date_from", ">=", start]));
     }
-
-    let run_rec = cx.env().records("account.consolidation.run")?;
-    let found = run_rec
+    let rows = cx
+        .env()
+        .records("account.consolidation.run")?
         .search_with(
             cx.tx(),
-            &cond(Json::Array(domain_terms))?,
-            &SearchOptions::new().order("date_to desc, id desc").limit(1),
+            &cond(Json::Array(domain))?,
+            &SearchOptions::new().order("date_to desc, date_from, state desc, id desc"),
+        )
+        .await?
+        .read_rows(
+            cx.tx(),
+            &[
+                "id",
+                "name",
+                "group_id",
+                "currency_id",
+                "date_from",
+                "date_to",
+                "state",
+            ],
+            Load::Raw,
         )
         .await?;
-    if found.is_empty() {
-        return Ok(None);
+    let mut runs = Vec::new();
+    for row in rows.iter().map(Value::Row) {
+        runs.push((int_field(&row, "group_id")?, row));
     }
-    let rows = found
-        .read_rows(cx.tx(), &["id", "group_id", "currency_id"], Load::Raw)
-        .await?;
-    let Some(row) = rows.iter().next().map(Value::Row) else {
+    // The group with the most of the selected companies; its first run is the best one.
+    runs.sort_by_key(|(group, _)| Reverse(members[group].len()));
+    let Some((group_id, row)) = runs.first() else {
         return Ok(None);
     };
-    let run_id = int_field(&row, "id")?;
-    let group_id = int_field(&row, "group_id")?;
-    let currency_id = int_field(&row, "currency_id")?;
+    let group_id = *group_id;
+    let mut groups = BTreeSet::from([group_id]);
+    groups.extend(
+        runs.iter()
+            .map(|(group, _)| *group)
+            .filter(|g| members[g].len() == members[&group_id].len())
+            .filter(|g| members[g] != members[&group_id]),
+    );
+    let mut names = Vec::new();
+    let group_rows = cx
+        .env()
+        .records("account.consolidation.group")?
+        .browse(groups)?
+        .read_rows(cx.tx(), &["name"], Load::Raw)
+        .await?;
+    for group in group_rows.iter().map(Value::Row) {
+        names.push(text_field(&group, "name")?);
+    }
+    if names.len() > 1 {
+        return Err(invalid(format!(
+            "Several consolidation groups have a run for this period: {}. Select the companies of one group.",
+            names.join(", ")
+        )));
+    }
+
+    let run_id = int_field(row, "id")?;
+    let currency_id = int_field(row, "currency_id")?;
+    let status = match text_field(row, "state")?.as_str() {
+        "locked" => "Locked",
+        _ => "Executed (Review)",
+    };
+    let title = format!(
+        "{} - {} - {} to {} - {status}",
+        text_field(row, "name")?,
+        names.concat(),
+        date_field(row, "date_from")?,
+        date_field(row, "date_to")?,
+    );
     let cur_rows = cx
         .env()
         .records("res.currency")?
@@ -180,6 +262,7 @@ async fn latest_consolidation_run(
         group_id,
         currency_id,
         scale,
+        title,
     }))
 }
 
@@ -193,9 +276,6 @@ struct LevelCols {
 impl LevelCols {
     fn consolidated(&self) -> Decimal {
         self.translated + self.elimination + self.adj_nci
-    }
-    fn is_zero(&self) -> bool {
-        self.translated.is_zero() && self.elimination.is_zero() && self.adj_nci.is_zero()
     }
     fn add_signed(&mut self, level: &str, signed_amount: Decimal, sign: Decimal) -> Result<()> {
         let v = signed_amount * sign;
@@ -398,7 +478,7 @@ async fn expand_fs_item(
         }
         _ => return Err(invalid("Only Group FS Item rows can be unfolded.")),
     };
-    let Some(run) = latest_consolidation_run(cx, options).await? else {
+    let Some(run) = consolidation_run(cx, options).await? else {
         return Ok(Expansion::new(Vec::new()));
     };
     let fs_rows = cx
@@ -504,12 +584,12 @@ mod bs {
             options: &'a Options,
         ) -> BoxFuture<'a, Result<Expansion>> {
             Box::pin(async move {
-                let Some(run) = latest_consolidation_run(cx, options).await? else {
+                let Some(run) = consolidation_run(cx, options).await? else {
                     return Ok(Expansion::new(Vec::new()));
                 };
                 let (fs_meta, totals, current_earnings) = load_fs_and_totals(cx, &run).await?;
                 let root = LineId::root(report.id);
-                let mut out = Vec::new();
+                let mut out = vec![run.title_line(report)];
 
                 let groups: &[(&str, &str, &[&str])] = &[
                     (
@@ -543,9 +623,6 @@ mod bs {
                     for (&fs_id, (code, name, section, seq)) in &fs_meta {
                         if sections.contains(&section.as_str()) {
                             let cols = totals.get(&fs_id).copied().unwrap_or_default();
-                            if options.hide_zero && cols.is_zero() {
-                                continue;
-                            }
                             sec_sum.add(cols);
                             items.push((*seq, code.clone(), fs_id, format!("{code} {name}"), cols));
                         }
@@ -581,9 +658,7 @@ mod bs {
                         line.unfoldable = true;
                         out.push(line);
                     }
-                    if sec_code == "SEC_EQUITY"
-                        && (!options.hide_zero || !current_earnings.is_zero())
-                    {
+                    if sec_code == "SEC_EQUITY" {
                         out.push(Line::new(
                             root.child(Segment::line("CURR_EARNINGS")),
                             "Current-Year Earnings (Attributable to Parent)",
@@ -665,12 +740,12 @@ mod pl {
             options: &'a Options,
         ) -> BoxFuture<'a, Result<Expansion>> {
             Box::pin(async move {
-                let Some(run) = latest_consolidation_run(cx, options).await? else {
+                let Some(run) = consolidation_run(cx, options).await? else {
                     return Ok(Expansion::new(Vec::new()));
                 };
                 let (fs_meta, totals, _) = load_fs_and_totals(cx, &run).await?;
                 let root = LineId::root(report.id);
-                let mut out = Vec::new();
+                let mut out = vec![run.title_line(report)];
 
                 let mut rev_tot = LevelCols::default();
                 let mut cogs_tot = LevelCols::default();
@@ -689,9 +764,6 @@ mod pl {
                     for (&fs_id, (code, name, section, seq)) in &fs_meta {
                         if sections.contains(&section.as_str()) {
                             let cols = totals.get(&fs_id).copied().unwrap_or_default();
-                            if options.hide_zero && cols.is_zero() {
-                                continue;
-                            }
                             sec_sum.add(cols);
                             items.push((*seq, code.clone(), fs_id, format!("{code} {name}"), cols));
                         }
@@ -854,7 +926,7 @@ mod ic {
             options: &'a Options,
         ) -> BoxFuture<'a, Result<Expansion>> {
             Box::pin(async move {
-                let Some(run) = latest_consolidation_run(cx, options).await? else {
+                let Some(run) = consolidation_run(cx, options).await? else {
                     return Ok(Expansion::new(Vec::new()));
                 };
                 let limit = cx.bounds().max_screen_lines;
@@ -965,17 +1037,13 @@ mod ic {
                 }
 
                 let root = LineId::root(report.id);
-                let mut out = Vec::new();
+                let mut out = vec![run.title_line(report)];
                 let mut tot_a = Decimal::ZERO;
                 let mut tot_b = Decimal::ZERO;
                 let mut tot_var = Decimal::ZERO;
 
                 for ((key_prefix, kind, a, b), (mag_a, mag_b)) in pairs {
                     let variance = (mag_a - mag_b).round_dp(run.scale);
-                    if options.hide_zero && mag_a.is_zero() && mag_b.is_zero() && variance.is_zero()
-                    {
-                        continue;
-                    }
                     tot_a += mag_a;
                     tot_b += mag_b;
                     tot_var += variance;

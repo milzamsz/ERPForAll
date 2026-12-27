@@ -355,7 +355,8 @@ async fn restore(tx: &mut Transaction, records: &Records, rows: &[Issued<'_>]) -
         let debit_amounts: Vec<_> = pending.iter().map(|r| r.debit_amount).collect();
         let credit_amounts: Vec<_> = pending.iter().map(|r| r.credit_amount).collect();
         let ends =
-            insert_exact_matches(tx, &ds, &cs, &amounts, &debit_amounts, &credit_amounts).await?;
+            insert_exact_matches(tx, &ds, &cs, &amounts, &debit_amounts, &credit_amounts, &[])
+                .await?;
         let updated = closure(tx, &ends).await?;
         settle(tx, &updated, false).await?;
         let moves = sorted(ends.iter().map(|i| items[i].move_id).collect());
@@ -365,7 +366,7 @@ async fn restore(tx: &mut Transaction, records: &Records, rows: &[Issued<'_>]) -
         let bound = tx.query(
             "INSERT INTO account_reconcile_origin(name, company_id, source_digest, original_partial_id,
                                                   create_uid, write_uid, create_date, write_date)
-             SELECT e.ref, $5, e.digest, p.id, $6, $6, now(), now()
+             SELECT e.ref, $5, e.digest, p.id, $6, $6, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
              FROM unnest($1::text[], $2::text[], $3::int8[], $4::int8[]) e(ref,digest,d,c)
              JOIN account_partial_reconcile p ON p.debit_move_id=e.d AND p.credit_move_id=e.c
              RETURNING name, original_partial_id::int8",

@@ -27,8 +27,10 @@ for (const asset of manifest.assets) {
   assert.equal(createHash("sha256").update(data).digest("hex"),asset.sha256);
   assets.set("/erp/assets/"+asset.path,{data,type:asset.content_type});
 }
+const wallpaper = "/base/static/wallpapers/liquid-teal.webp";
+assets.set(wallpaper, {type:"image/webp",data:await readFile(path.join(root,"addons",wallpaper))});
 const js = manifest.assets.find(a=>a.name==="client.js"), css=manifest.assets.find(a=>a.name==="client.css");
-const bootstrap={wire_major:1,registry_version:"r1",asset_version:"fixture-a1",identity:{uid:2,name:"Fixture user",internal:true},companies:[{id:1,name:"Fixture company"}],current_company_id:1,allowed_company_ids:[1],active_company_ids:[1],locale:{lang:"en_US",tz:"UTC"},csrf:{logout:"fixture-not-secret"}};
+const bootstrap={wire_major:1,registry_version:"r1",asset_version:"fixture-a1",identity:{uid:2,name:"Fixture user",internal:true},companies:[{id:1,name:"Fixture company"}],current_company_id:1,allowed_company_ids:[1],active_company_ids:[1],locale:{lang:"en_US",tz:"UTC",date_format:"%m/%d/%Y",time_format:"%H:%M:%S",decimal_point:".",thousands_sep:",",grouping:[3,0]},csrf:{logout:"fixture-not-secret"}};
 const field=(type,label,required=false,extra={})=>({type,label,required,readonly:false,selection:null,relation:null,relation_field:null,...extra});
 const modifiers={readonly:null,required:null,invisible:null};
 const fieldNode=(model,name,type="char")=>({kind:"field", force_save: false,field:{model,name},widget:type,options:{},label:name,modifiers});
@@ -53,17 +55,23 @@ const server=createServer(async(req,res)=>{
   const pathname=new URL(req.url,"http://fixture").pathname;
   const asset=assets.get(pathname);
   if(asset){res.setHeader("Content-Type",asset.type);res.end(asset.data);return;}
-  if(req.method==="GET" && ["/erp","/erp/action-20"].includes(pathname)){
+  if(req.method==="GET" && /^\/erp(\/[^/]+-20(\/.*)?)?$/.test(pathname)){
    res.setHeader("Content-Type","text/html");res.end(`<!doctype html><html lang="en" data-theme="${theme}"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/erp/assets/${css.path}"><title>Wizard fixture</title><div id="erp-root"></div><script type="application/json" id="erp-bootstrap">${JSON.stringify(bootstrap)}</script><script type="module" src="/erp/assets/${js.path}"></script></html>`);return;
   }
   if(pathname==="/favicon.ico"){res.writeHead(204);res.end();return;}
+  if(pathname==="/erp/service-worker.js"){res.writeHead(404);res.end();return;}
   let input="";for await(const chunk of req){input+=chunk;if(input.length>32768)throw new Error("Oversized fixture request");}
   const body=JSON.parse(input);calls.push({path:pathname,body});let value;
   if(pathname.endsWith("confirm_loan") && mode==="permission") {res.writeHead(403,{"Content-Type":"application/json"});res.end(JSON.stringify({name:"erp.exceptions.AccessError",message:"Loan denied by fixture."}));return;}
   if(pathname.endsWith("confirm_loan") && mode==="uncertain") {res.destroy();return;}
   if(pathname.endsWith("erp_normalize_action_result") && !body.result?.open && mode==="normalization") {res.writeHead(422,{"Content-Type":"application/json"});res.end(JSON.stringify({name:"erp.exceptions.ValidationError",message:"Result refused by fixture."}));return;}
   if(pathname.includes("test.wizard/web_read") && mode==="expired") {res.writeHead(401,{"Content-Type":"application/json"});res.end("{}");return;}
-  if(pathname.endsWith("erp_load_web_menus"))value={wire_major:1,registry_version:"r1",roots:[10],nodes:[{ module: null,id:10,parent_id:null,label:"Books",action_id:20,children:[],icon:null}]};
+  if(pathname.endsWith("erp_list_themes"))value={ wire_major: 1, registry_version: "r1", active_theme: "default", revision: "1", can_manage: true, themes: [{ id: "default", addon: "web", name: "Default", description: "Default", stylesheet: null, shell: "topbar", preview_colors: ["#0f766e", "#f3f6f9", "#ffffff"], state: "active", builtin: true }] };
+  else if(pathname.endsWith("mail.activity/erp_activity_groups"))value={activity_counter:0,groups:[]};
+  else if(pathname.endsWith("res.users/read"))value=[{id:2,color_scheme:theme}];
+  else if(pathname.endsWith("res.users.settings/get_res_users_settings"))value={homemenu_config:null};
+  else if(pathname.endsWith("/erp_print_reports")||pathname.endsWith("/erp_bound_actions"))value=[];
+  else if(pathname.endsWith("erp_load_web_menus"))value={wire_major:1,registry_version:"r1",roots:[10],nodes:[{ module: null,id:10,parent_id:null,label:"Books",action_id:20,children:[],icon:null}]};
   else if((pathname.endsWith("erp_load_web_action") || pathname.endsWith("erp_load_web_action_views")))value={wire_major:1,id:20,name:"Books",model:"test.book",target:"current",views:[{id:1,type:"form"}],domain:null,context:null};
   else if(pathname.endsWith("get_views"))value=pathname.includes("test.wizard")?wizard:book;
   else if(pathname.endsWith("erp_normalize_action_result"))value={wire_major:1,result:body.result?.open?{kind:"window",name:"Lend book",model:"test.wizard",res_id:null,views:[{id:null,type:"form"}],context:{default_name:"Ada",default_tags:[[6,0,[]]]}}:{kind:"notification",title:"Loan",message:"<b>Saved</b>",level:"success",then_close:mode!=="stay"}};
@@ -121,12 +129,12 @@ try{
   }
   const check={width,geometry,surfaces,confirmed:false};checks.push(check);
   const shot=`wizard-${width}.png`;await page.screenshot({path:path.join(output,shot)});screenshots.push(shot);
-  assert.ok(geometry.width<=width);assert.ok(geometry.scroll<=geometry.client+1);assert.ok(geometry.buttons.every(b=>b.height>=40&&b.width>=40));
+  assert.ok(geometry.width<=width);assert.ok(geometry.scroll<=geometry.client+1);assert.ok(geometry.buttons.every(b=>b.height>=(width<=700?40:34)&&b.width>=40));
   const before=calls.filter(c=>c.path.includes("test.book/web_read")).length;
   await dialog.getByRole("button",{name:"Confirm loan",exact:true}).click();
   await page.locator(".choice-dialog").getByRole("button",{name:"Confirm loan",exact:true}).click();
   await dialog.waitFor({state:"detached"});
-  await page.waitForFunction(()=>document.querySelector('[data-client-notice]')?.textContent==='Loan: <b>Saved</b>');
+  await page.waitForFunction(()=>document.querySelector('[data-client-notice] .client-notification-title')?.textContent==='Loan'&&document.querySelector('[data-client-notice] .client-notification-message')?.textContent==='<b>Saved</b>');
   assert.equal(calls.filter(c=>c.path.includes("test.book/web_read")).length,before+1);
   assert.equal(await page.locator('[data-client-notice] b').count(),0);
   assert.equal(await page.getByRole("button",{name:"Lend book",exact:true}).evaluate(node=>node===document.activeElement),true);

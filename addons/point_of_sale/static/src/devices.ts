@@ -142,6 +142,7 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
   private disposed = false;
 
   private cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+  private waiting: (() => void)[] = [];
   private readonly printed = () => this.clearPrintHost();
 
   constructor(private readonly printFn?: () => void) {}
@@ -166,6 +167,8 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
   }
 
   async submitPrint(job: PrintJobRequest): Promise<PrintJobRecord> {
+    // One course can print at several stations. The next slip waits for the open print dialog.
+    while (this.printHost) await new Promise<void>(resolve => { this.waiting.push(resolve); });
     const existing = this.jobs.get(job.job_id);
     if (existing) {
       if (existing.content_hash !== job.content_hash) throw new PrintJobConflictError(job.job_id);
@@ -176,9 +179,6 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
     }
     if (!this.printFn && typeof globalThis.window?.print !== "function") {
       return this.store(job, "failed_before_send", false, "System printing is unavailable on this device.");
-    }
-    if (this.printHost) {
-      return this.store(job, "failed_before_send", false, "Finish the previous print dialog first.");
     }
     const element = job.receipt
       ? renderReceiptElement(job.receipt, job.width_mm)
@@ -255,6 +255,7 @@ export class BrowserDeviceBridge implements PosDeviceBridge {
     if (typeof window !== "undefined") window.removeEventListener("afterprint", this.printed);
     this.printHost?.remove();
     this.printHost = null;
+    for (const resume of this.waiting.splice(0)) resume();
   }
 
   dispose(): void {

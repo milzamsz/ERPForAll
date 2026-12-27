@@ -645,7 +645,6 @@ fn inventory_settings_denials_do_not_disclose_key_existence() {
             "stock.module_product_expiry",
             "stock.module_stock_sms",
             "stock.module_delivery",
-            "stock.module_stock_dropshipping",
             "stock.group_stock_multi_locations",
             "stock.group_stock_adv_location",
             "stock.group_stock_production_lot",
@@ -903,6 +902,14 @@ fn inventory_settings_isolate_companies_and_describe_deferred_features() {
                 .any(|row| row["key"] == "stock.lot_serial_register"),
             "Settings links must also respect a disabled lot register"
         );
+        // Orders cannot be delivered by the vendor yet, so nothing offers it.
+        assert!(
+            !json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["addon"] == "stock_dropshipping")
+        );
         // stock.replenish_on_order is now a live boolean company setting rather than a deferred info item.
         assert!(
             !json["items"]
@@ -924,11 +931,6 @@ fn inventory_settings_isolate_companies_and_describe_deferred_features() {
                 "stock_sms",
             ),
             ("stock.module_delivery", "Carriers", "delivery"),
-            (
-                "stock.module_stock_dropshipping",
-                "Direct supplier delivery",
-                "stock_dropshipping",
-            ),
             (
                 "stock.module_stock_landed_costs",
                 "Landed costs",

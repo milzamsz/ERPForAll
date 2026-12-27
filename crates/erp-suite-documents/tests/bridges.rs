@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(clippy::expect_used, clippy::panic, reason = "integration assertions")]
+use erp_addon_base::attachments::{StageRequest, Uploader};
+use erp_addon_mail::{Body, PostRequest, PostSubtype, Posted};
 use erp_modules::{AddonIndex, InitOptions, ModuleName, ModuleSystem};
 use erp_orm::{Context, GenerationAttachment, Orm, SUPERUSER_ID, UserId};
+use erp_sdk::blob::{AttachmentLimits, AttachmentRuntime, MemoryStore};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::Value as Json;
 use erp_sdk::{ErrorKind, ValueMap};
@@ -25,10 +28,11 @@ fn bridges_lower_native_views_and_protect_provenance() {
         .expect("bridge scenario");
 }
 
-const VIEW_MODULES: [&str; 7] = [
+const VIEW_MODULES: [&str; 8] = [
     "documents_account",
     "documents_approvals",
     "documents_hr",
+    "documents_mail",
     "documents_project",
     "documents_purchase",
     "documents_sale",
@@ -126,6 +130,29 @@ async fn check_installed_views(db: &TestDb, installed: &Orm) {
             .set_commands("group_ids", groups),
     )
     .await;
+    let manager_group = xml_id(&mut setup, "documents", "group_documents_manager").await;
+    let mut managers = [0; 2];
+    for (manager, (name, module, group)) in managers.iter_mut().zip([
+        ("accounting-reader", "account", "group_account_readonly"),
+        ("purchasing-user", "purchase", "group_purchase_user"),
+    ]) {
+        let groups = [xml_id(&mut setup, module, group).await, manager_group]
+            .map(|g| Command::link(RecId::from_real(g).expect("group")));
+        *manager = create_row(
+            &mut setup,
+            "res.users",
+            RawVals::new()
+                .set_cell("name", Cell::Str(name.into()))
+                .set_cell("login", Cell::Str(name.into()))
+                .set_cell("company_id", Cell::Id(company))
+                .set_commands(
+                    "company_ids",
+                    [Command::link(RecId::from_real(company).expect("company"))],
+                )
+                .set_commands("group_ids", groups),
+        )
+        .await;
+    }
     setup.commit().await.expect("publish membership");
     drop(setup);
 
@@ -139,6 +166,14 @@ async fn check_installed_views(db: &TestDb, installed: &Orm) {
         .expect("installed view types");
     let runtime = Orm::builder(Arc::clone(registry), db.pool().clone())
         .generation_attachment(GenerationAttachment::new(Arc::clone(registry), published))
+        .generation_attachment(GenerationAttachment::new(
+            Arc::clone(registry),
+            Arc::new(AttachmentRuntime::single(
+                "main",
+                Arc::new(MemoryStore::new()),
+                AttachmentLimits::default(),
+            )),
+        ))
         .policy(Arc::new(policy) as Arc<dyn erp_orm::PolicyProvider>)
         .resolver(erp_security::resolver::Resolver::for_registry(registry).expect("resolver"))
         .require_core_tables(erp_security::auth::core_tables())
@@ -155,6 +190,300 @@ async fn check_installed_views(db: &TestDb, installed: &Orm) {
     request.rollback().await.expect("finish request");
     drop(request);
     check_restricted_project_documents(installed, &runtime, company, reader).await;
+    check_copy_of_a_readable_order(installed, &runtime, company, managers).await;
+    check_request_todo(installed, &runtime, company).await;
+}
+
+/// The user who has to send a requested file gets a to-do that lives as long as the request.
+async fn check_request_todo(installed: &Orm, runtime: &Orm, company: i64) {
+    let mut setup = erp_testkit::begin_audited_fixture(installed, SUPERUSER_ID)
+        .await
+        .expect("setup");
+    let named = |label: &str| RawVals::new().set_cell("name", Cell::Str(label.into()));
+    let group = xml_id(&mut setup, "documents", "group_documents_user").await;
+    let mut users = Vec::new();
+    let mut partners = Vec::new();
+    for login in ["request-owner", "request-first", "request-second"] {
+        let partner = create_row(&mut setup, "res.partner", named(login)).await;
+        partners.push(partner);
+        let user = named(login)
+            .set_cell("login", Cell::Str(login.into()))
+            .set_cell("partner_id", Cell::Id(partner))
+            .set_cell("company_id", Cell::Id(company))
+            .set_commands(
+                "company_ids",
+                [Command::link(RecId::from_real(company).expect("company"))],
+            )
+            .set_commands(
+                "group_ids",
+                [Command::link(RecId::from_real(group).expect("group"))],
+            );
+        let user = create_row(&mut setup, "res.users", user).await;
+        users.push(UserId::new(user).expect("user"));
+    }
+    let folder = named("Supplier files").set_cell("company_id", Cell::Id(company));
+    let folder = create_row(&mut setup, "documents.folder", folder).await;
+    setup.commit().await.expect("publish");
+    drop(setup);
+
+    let mut tx = runtime.begin(users[0]).await.expect("owner");
+    let deadline = Date::from_ymd(2099, 12, 5).expect("date");
+    let mut requests = Vec::new();
+    for label in ["Tax card", "Bank letter"] {
+        let request = named(label)
+            .set_cell("folder_id", Cell::Id(folder))
+            .set_cell("deadline", Cell::Date(deadline));
+        requests.push(create_row(&mut tx, "documents.request", request).await);
+    }
+    for (request, login) in [
+        (requests[0], "request-first"),
+        (requests[1], "request-first"),
+        (requests[0], "request-second"),
+        (requests[0], "request-second"),
+        (requests[1], "request-owner"),
+    ] {
+        request_row(&tx, request)
+            .call::<_, bool>(&mut tx, "erp_assign_user", (login.to_owned(),))
+            .await
+            .expect("assign");
+    }
+    assert!(todos(&mut tx, requests[1]).await.is_empty());
+    // Whoever had a request before and cannot read it any more gets no messages of it either.
+    let mut told = Vec::new();
+    for request in &requests {
+        let mut message = PostRequest::new(Body::Text("Please send a scan.".to_owned()));
+        message.subtype = PostSubtype::Comment;
+        let posted: Posted = request_row(&tx, *request)
+            .call(&mut tx, "message_post", (message,))
+            .await
+            .expect("message");
+        told.push(posted.notified_partner_ids);
+    }
+    assert_eq!(told, [vec![partners[2]], vec![]]);
+    request_row(&tx, requests[1])
+        .call::<_, bool>(&mut tx, "erp_assign_user", ("request-first".to_owned(),))
+        .await
+        .expect("assign");
+    let due = |user: UserId, day: &str| vec![(user.get(), day.to_owned())];
+    assert_eq!(
+        todos(&mut tx, requests[0]).await,
+        due(users[2], "2099-12-05")
+    );
+    assert_eq!(
+        todos(&mut tx, requests[1]).await,
+        due(users[1], "2099-12-05")
+    );
+    request_row(&tx, requests[1])
+        .call::<_, bool>(&mut tx, "action_cancel", ())
+        .await
+        .expect("cancel");
+    assert!(todos(&mut tx, requests[1]).await.is_empty());
+    tx.commit().await.expect("publish the assignments");
+    drop(tx);
+
+    let mut tx = installed.begin(SUPERUSER_ID).await.expect("manager");
+    let later = Date::from_ymd(2099, 12, 9).expect("date");
+    request_row(&tx, requests[0])
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("deadline", Cell::Date(later)),
+        )
+        .await
+        .expect("new deadline");
+    assert_eq!(
+        todos(&mut tx, requests[0]).await,
+        due(users[2], "2099-12-09")
+    );
+    request_row(&tx, requests[0])
+        .write(&mut tx, RawVals::new().set_cell("deadline", Cell::Null))
+        .await
+        .expect("no deadline");
+    let today = tx.env().context_today().expect("today").to_string();
+    assert_eq!(todos(&mut tx, requests[0]).await, due(users[2], &today));
+    tx.commit().await.expect("publish the deadline");
+    drop(tx);
+
+    let mut scope = runtime.begin(users[2]).await.expect("upload scope");
+    let mut body: &[u8] = b"tax card";
+    let upload = Uploader::new(runtime)
+        .stage(&scope.env(), &mut body, StageRequest::named("card.txt"))
+        .await
+        .expect("stage");
+    scope.rollback().await.expect("finish upload");
+    drop(scope);
+    let mut tx = runtime.begin(users[2]).await.expect("assignee");
+    let file = ("card.txt".to_owned(), upload.id.as_str().to_owned());
+    request_row(&tx, requests[0])
+        .call::<_, erp_sdk::Value>(&mut tx, "erp_submit", file)
+        .await
+        .expect("submit");
+    assert!(todos(&mut tx, requests[0]).await.is_empty());
+    tx.commit().await.expect("finish");
+}
+
+fn request_row(tx: &Transaction, id: i64) -> Records {
+    tx.env()
+        .records("documents.request")
+        .expect("requests")
+        .browse([id])
+        .expect("request")
+}
+
+/// The open automated to-dos of a file request: assignee and deadline.
+async fn todos(tx: &mut Transaction, request: i64) -> Vec<(i64, String)> {
+    tx.flush().await.expect("flush");
+    tx.query(
+        "SELECT user_id, date_deadline::text FROM mail_activity
+         WHERE res_model='documents.request' AND res_id=$1 AND active AND automated",
+        &[&request],
+    )
+    .await
+    .expect("activities")
+    .iter()
+    .map(|row| (row.get(0), row.get(1)))
+    .collect()
+}
+
+/// Accounting reads purchase orders. It may file a copy made from a document of an order, such as
+/// the signed one, but neither link another file to that order nor delete one of its files.
+async fn check_copy_of_a_readable_order(
+    installed: &Orm,
+    runtime: &Orm,
+    company: i64,
+    managers: [i64; 2],
+) {
+    let mut setup = installed.begin(SUPERUSER_ID).await.expect("setup");
+    let named = |label: &str| RawVals::new().set_cell("name", Cell::Str(label.into()));
+    let vendor = create_row(&mut setup, "res.partner", named("Vendor")).await;
+    let order = create_row(
+        &mut setup,
+        "purchase.order",
+        RawVals::new()
+            .set_cell("partner_id", Cell::Id(vendor))
+            .set_cell("company_id", Cell::Id(company)),
+    )
+    .await;
+    let folder = create_row(
+        &mut setup,
+        "documents.folder",
+        named("Purchasing").set_cell("company_id", Cell::Id(company)),
+    )
+    .await;
+    let linked = |label: &str| {
+        named(label)
+            .set_cell("folder_id", Cell::Id(folder))
+            .set_cell("source_purchase_order_id", Cell::Id(order))
+    };
+    let document = create_row(&mut setup, "documents.document", linked("Order.txt")).await;
+    setup.commit().await.expect("publish");
+    drop(setup);
+
+    let [accountant, buyer] = managers.map(|user| UserId::new(user).expect("manager"));
+    let mut scope = runtime.begin(accountant).await.expect("upload scope");
+    let mut body: &[u8] = b"order terms";
+    let upload = Uploader::new(runtime)
+        .stage(&scope.env(), &mut body, StageRequest::named("Order.txt"))
+        .await
+        .expect("stage");
+    scope.rollback().await.expect("finish upload");
+    drop(scope);
+
+    let mut tx = runtime.begin(accountant).await.expect("accountant");
+    let env = tx.env();
+    let source = erp_addon_documents::append_file(
+        &mut tx,
+        &env,
+        document,
+        "Order.txt",
+        upload.id.as_str(),
+        None,
+    )
+    .await
+    .expect("first version");
+    let documents = env.records("documents.document").expect("documents");
+    let copy: i64 = documents
+        .browse([document])
+        .expect("document")
+        .call(
+            &mut tx,
+            "_archive_derived_attachment",
+            (
+                "Order - signed.txt".to_owned(),
+                source.file.id,
+                source.version_id,
+            ),
+        )
+        .await
+        .expect("a copy of a readable document");
+    let filed = tx
+        .query(
+            "SELECT source_purchase_order_id,source_version_id,folder_id
+             FROM documents_document WHERE id=$1",
+            &[&copy],
+        )
+        .await
+        .expect("filed copy");
+    assert_eq!(
+        [0, 1, 2].map(|column| filed[0].get::<_, i64>(column)),
+        [order, source.version_id, folder]
+    );
+    let refused = documents
+        .create(&mut tx, vec![linked("Another file.txt")])
+        .await
+        .expect_err("a new link needs write access to the order");
+    assert_eq!(refused.kind(), ErrorKind::Access);
+    for file in [copy, document] {
+        let file = documents.browse([file]).expect("document");
+        let kept = tx
+            .savepoint(async |tx| file.unlink(tx).await)
+            .await
+            .expect_err("deleting evidence needs write access to the order");
+        assert_eq!(kept.kind(), ErrorKind::Access, "{kept}");
+    }
+    tx.commit().await.expect("publish the copy");
+    drop(tx);
+
+    let mut tx = runtime.begin(buyer).await.expect("buyer");
+    let documents = tx.env().records("documents.document").expect("documents");
+    for file in [copy, document] {
+        documents
+            .browse([file])
+            .expect("document")
+            .unlink(&mut tx)
+            .await
+            .expect("whoever may change the order deletes its files");
+    }
+    tx.rollback().await.expect("keep the files");
+    drop(tx);
+
+    // Once the version is sent for signing, neither the file nor the copies made from it can go.
+    let mut tx = installed
+        .begin(SUPERUSER_ID)
+        .await
+        .expect("signing request");
+    let env = tx.env().with_company(company).expect("company");
+    let requests = env.records("sign.request").expect("signing requests");
+    let request = requests
+        .create(&mut tx, vec![named("Order terms")])
+        .await
+        .expect("signing request")
+        .int()
+        .expect("id");
+    let link = RawVals::new()
+        .set_cell("request_id", Cell::Id(request))
+        .set_cell("document_id", Cell::Id(document))
+        .set_cell("version_id", Cell::Id(source.version_id));
+    create_row(&mut tx, "documents.sign.link", link).await;
+    let documents = tx.env().records("documents.document").expect("documents");
+    for file in [copy, document] {
+        let file = documents.browse([file]).expect("document");
+        let kept = tx
+            .savepoint(async |tx| file.unlink(tx).await)
+            .await
+            .expect_err("a file of a signing request stays");
+        assert!(kept.to_string().contains("signing request"), "{kept}");
+    }
+    tx.rollback().await.expect("finish");
 }
 
 async fn create_row(tx: &mut Transaction, model: &str, values: RawVals) -> i64 {
@@ -405,6 +734,7 @@ async fn check_bridges() {
         "documents_approvals",
         "documents_business",
         "documents_hr",
+        "documents_mail",
         "documents_sign",
         "product",
         "purchase",
@@ -463,6 +793,7 @@ async fn check_bridges() {
             &erp_addon_documents_approvals::ADDON,
             &erp_addon_documents_business::ADDON,
             &erp_addon_documents_hr::ADDON,
+            &erp_addon_documents_mail::ADDON,
             &erp_addon_documents_sign::ADDON,
             &erp_addon_product::ADDON,
             &erp_addon_purchase::ADDON,

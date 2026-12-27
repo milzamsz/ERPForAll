@@ -2,7 +2,8 @@
 //! Stock upgrade steps: missing reservation lead times keep their former zero (1.1); the stock unit
 //! policy moves from the Settings store to its declared system parameters (1.5);
 //! every company without a warehouse gets one (1.8); the move flags become two-valued and a done
-//! move has its completion time (1.9).
+//! move has its completion time (1.9); reserved quantities agree with the open lines again and
+//! packages belong to a company (1.22).
 use erp_sdk::migrations::SemverVersion;
 use erp_sdk::prelude::*;
 
@@ -233,6 +234,86 @@ async fn repair_stale_step_defaults(tx: &mut Transaction, _from: &SemverVersion)
     crate::procurement::sync_warehouse_step_rules(&tx.env(), tx, &ids, true).await
 }
 
+/// Until 1.22 a product could start or stop being tracked in inventory while its lines were open.
+/// A line that opened before the switch then released a quantity that was never reserved, which
+/// blocked its transfer, or left a reservation behind that nothing could release. Every reservation
+/// comes from an open line, so the lines say what is reserved.
+#[erp_sdk::migration(addon = "stock", version = "1.22", stage = post)]
+async fn reservations_follow_open_lines(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    let usages = crate::quant_engine::BYPASS_USAGES.as_slice();
+    tx.execute(
+        "WITH held AS MATERIALIZED (
+           SELECT l.company_id, l.product_id, l.location_id, l.lot_id, l.package_id, l.owner_id,
+                  sum(l.quantity_product_uom) AS reserved
+             FROM stock_move_line l
+             JOIN product_product pp ON pp.id = l.product_id
+             JOIN product_template pt ON pt.id = pp.product_tmpl_id
+             JOIN stock_location s ON s.id = l.location_id
+            WHERE l.membership = 'open' AND l.active AND pt.is_storable
+              AND l.quantity_product_uom <> 0 AND s.usage <> ALL($1)
+            GROUP BY 1, 2, 3, 4, 5, 6),
+         released AS (
+           UPDATE stock_quant q SET reserved_quantity = 0
+            WHERE q.reserved_quantity <> 0 AND NOT EXISTS (
+                  SELECT 1 FROM held h
+                   WHERE h.company_id = q.company_id AND h.product_id = q.product_id
+                     AND h.location_id = q.location_id
+                     AND h.lot_id IS NOT DISTINCT FROM q.lot_id
+                     AND h.package_id IS NOT DISTINCT FROM q.package_id
+                     AND h.owner_id IS NOT DISTINCT FROM q.owner_id))
+         INSERT INTO stock_quant AS q (company_id, product_id, location_id, lot_id, package_id,
+                owner_id, quantity, reserved_quantity, in_date, create_uid, create_date, write_uid,
+                write_date)
+         SELECT company_id, product_id, location_id, lot_id, package_id, owner_id, 0, reserved,
+                now() AT TIME ZONE 'UTC', 1, now() AT TIME ZONE 'UTC', 1, now() AT TIME ZONE 'UTC'
+           FROM held
+         ON CONFLICT ON CONSTRAINT stock_quant_key DO UPDATE
+            SET reserved_quantity = EXCLUDED.reserved_quantity
+          WHERE q.reserved_quantity <> EXCLUDED.reserved_quantity",
+        &[&usages],
+    )
+    .await?;
+    Ok(())
+}
+
+/// A package takes the company of the goods in it or in the packages it contains. An empty tree of
+/// packages takes the company that moved one of them last, and a pallet that mixes companies stays
+/// shared, so each of them can still take its own packages out.
+#[erp_sdk::migration(addon = "stock", version = "1.22", stage = post)]
+async fn packages_take_the_company_of_their_goods(
+    tx: &mut Transaction,
+    _from: &SemverVersion,
+) -> Result<()> {
+    tx.execute(
+        "WITH content AS (
+           SELECT DISTINCT a.id::int8 AS id, q.company_id
+             FROM stock_quant q JOIN stock_package box ON box.id = q.package_id
+             CROSS JOIN LATERAL unnest(string_to_array(rtrim(box.parent_path, '/'), '/')) AS a(id)
+            WHERE q.quantity <> 0 OR q.reserved_quantity <> 0),
+         held AS (
+           SELECT id, CASE WHEN count(*) = 1 THEN min(company_id) END AS company
+             FROM content GROUP BY id),
+         used AS (
+           SELECT DISTINCT ON (1) split_part(box.parent_path, '/', 1)::int8 AS root, l.company_id
+             FROM stock_move_line l
+             CROSS JOIN LATERAL (VALUES (l.package_id), (l.result_package_id)) AS v(id)
+             JOIN stock_package box ON box.id = v.id
+            ORDER BY 1, l.id DESC)
+         UPDATE stock_package p
+            SET company_id = CASE WHEN own.id IS NOT NULL THEN own.company
+                                  WHEN tree.id IS NOT NULL THEN tree.company
+                                  ELSE used.company_id END
+           FROM stock_package s
+           LEFT JOIN held own ON own.id = s.id
+           LEFT JOIN held tree ON tree.id = split_part(s.parent_path, '/', 1)::int8
+           LEFT JOIN used ON used.root = split_part(s.parent_path, '/', 1)::int8
+          WHERE p.id = s.id AND p.company_id IS NULL",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Existing transfers confirmed before date-based scheduling could have no reservation date.
 #[erp_sdk::migration(addon = "stock", version = "1.21", stage = post)]
 async fn schedule_open_reservations(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
@@ -251,4 +332,41 @@ async fn schedule_open_reservations(tx: &mut Transaction, _from: &SemverVersion)
     )
     .await?;
     Ok(())
+}
+
+/// The replacement of returned goods and the return of a return belong to the demand of the first
+/// move since 1.22. A replacement made before names its return only, so its moves are matched with
+/// the returned ones by product and unit, in their order.
+#[erp_sdk::migration(addon = "stock", version = "1.22", stage = post)]
+async fn link_replacements_to_demand(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.execute(
+        "WITH RECURSIVE returned AS (
+             SELECT id,picking_id,product_id,uom_id,
+                    row_number() OVER (PARTITION BY picking_id,product_id,uom_id ORDER BY id) AS place,
+                    count(*) OVER (PARTITION BY picking_id,product_id,uom_id) AS places
+             FROM stock_move WHERE origin_returned_move_id IS NOT NULL AND is_scrap IS NOT TRUE AND quantity>0
+         ), replacing AS (
+             SELECT m.id,p.return_id,m.product_id,m.uom_id,
+                    row_number() OVER (PARTITION BY m.picking_id,m.product_id,m.uom_id ORDER BY m.id) AS place
+             FROM stock_move m JOIN stock_picking p ON p.id=m.picking_id AND p.return_id IS NOT NULL
+             WHERE m.origin_returned_move_id IS NULL AND m.is_scrap IS NOT TRUE
+         ), next(source,id) AS (
+             SELECT origin_returned_move_id,id FROM stock_move WHERE origin_returned_move_id IS NOT NULL
+             UNION ALL
+             SELECT r.id,n.id FROM replacing n JOIN returned r ON r.picking_id=n.return_id
+                AND r.product_id=n.product_id AND r.uom_id=n.uom_id AND r.place=LEAST(n.place,r.places)
+         ), chain(id,root,back) AS (
+             SELECT m.id,COALESCE(m.backorder_root_move_id,m.id),FALSE FROM stock_move m
+             WHERE m.origin_returned_move_id IS NULL AND m.id IN (SELECT source FROM next)
+               AND m.id NOT IN (SELECT id FROM replacing)
+             UNION ALL
+             SELECT next.id,chain.root,NOT chain.back FROM chain JOIN next ON next.source=chain.id
+         )
+         UPDATE stock_move m SET backorder_root_move_id=chain.root FROM chain
+         WHERE m.id=chain.id AND NOT chain.back AND m.id<>chain.root AND m.backorder_root_move_id IS NULL",
+        &[],
+    )
+    .await?;
+    tx.invalidate_model("stock.move", Some(&["backorder_root_move_id"]))
+        .await
 }

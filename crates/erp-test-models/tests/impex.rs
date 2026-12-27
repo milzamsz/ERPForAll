@@ -1472,6 +1472,99 @@ async fn load_scalar_coercions() {
     h.cleanup().await.unwrap();
 }
 
+/// `import_decimal`: a file says how it writes decimals, or a number like `15.000` is refused.
+#[tokio::test]
+async fn numbers_of_a_file_follow_its_decimal_separator() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let fields = ["amount", "decimal", "float"];
+    let decimal = |text: &str| Value::Decimal(text.parse().unwrap());
+    let cases: [(&str, [&str; 3], [&str; 2], f64); 3] = [
+        (
+            ",",
+            ["15.000", "1.234,56", "1.500.000"],
+            ["15000", "1234.56"],
+            1_500_000.0,
+        ),
+        (
+            ".",
+            ["15.000", "1,234.56", "1,500,000"],
+            ["15", "1234.56"],
+            1_500_000.0,
+        ),
+        (
+            "unknown",
+            ["1500000", "1234.567", "0.125"],
+            ["1500000", "1234.567"],
+            0.125,
+        ),
+    ];
+    let mut created = 0;
+    for (mark, cells, [amount, number], float) in cases {
+        let records =
+            model(&tx, "export.typed").with_context([("import_decimal", Value::str(mark))]);
+        let result = records
+            .load(&mut tx, &fields, &rows(&[&cells]))
+            .await
+            .unwrap();
+        assert_eq!(result.messages, vec![], "{mark}");
+        let record = records.browse(result.ids.unwrap()).unwrap();
+        let read = record.read(&mut tx, &fields).await.unwrap();
+        assert_eq!(read[0]["amount"], decimal(amount), "{mark}");
+        assert_eq!(read[0]["decimal"], decimal(number), "{mark}");
+        assert_eq!(read[0]["float"], Value::Float(float), "{mark}");
+        created += 1;
+    }
+    let refused = [
+        (
+            ",",
+            "1.23,4",
+            "'1.23,4' does not seem to be a number for field 'Amount'",
+        ),
+        (
+            ".",
+            "1.234,56",
+            "'1.234,56' does not seem to be a number for field 'Amount'",
+        ),
+        (
+            "unknown",
+            "15.000",
+            "'15.000' can mean 15000 or 15 in field 'Amount'. Choose the decimal separator of the file.",
+        ),
+    ];
+    for (mark, cell, text) in refused {
+        let records =
+            model(&tx, "export.typed").with_context([("import_decimal", Value::str(mark))]);
+        let data = rows(&[&["1"], &[cell]]);
+        let result = records.load(&mut tx, &["amount"], &data).await.unwrap();
+        assert_eq!(result.ids, None, "{mark}");
+        assert_eq!(
+            result.messages,
+            vec![msg(text, 1, Some("amount")).with_field_name("Amount")],
+            "{mark}"
+        );
+    }
+    // A whole number may be written in thousands as well. Calls keep the plain notation.
+    let records = model(&tx, "export.integer").with_context([("import_decimal", Value::str(","))]);
+    let result = records
+        .load(&mut tx, &["value"], &rows(&[&["1.500"]]))
+        .await
+        .unwrap();
+    assert_eq!(result.messages, vec![]);
+    assert_eq!(
+        ints(&mut tx, "export.integer", "value").await,
+        vec![Some(1500)]
+    );
+    let result = import(&mut tx, "export.typed", &["amount"], &[&["15.000"]]).await;
+    assert_eq!(result.messages, vec![]);
+    let plain = all(&mut tx, "export.typed").await;
+    assert_eq!(plain.len(), created + 1);
+    let last = plain.browse(result.ids.unwrap()).unwrap();
+    assert_eq!(last.value(&mut tx, "amount").await.unwrap(), decimal("15"));
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
 /// `mode=update` leaves records whose external id is `noupdate`; `init` writes them.
 #[tokio::test]
 async fn load_update_mode_respects_noupdate() {
@@ -2067,6 +2160,178 @@ async fn spec_data_083_load_one2many_lines_with_new_external_ids_lifted_and_upda
     let c_nested_parents = ints(&mut tx, "export.one2many.child", "parent_id").await;
     assert!(c_nested_parents.contains(&Some(nested_parent_id)));
 
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// A corrected file imported again must not double the lines of its records.
+#[tokio::test]
+async fn an_existing_record_takes_only_lines_with_their_own_external_id() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let refused = |line: &str| {
+        msg(
+            &format!(
+                "This record already exists. Give each of its lines an External ID in the column \
+                 '{line}/id', otherwise the import would add the lines a second time. A new line \
+                 takes a new External ID."
+            ),
+            0,
+            Some("value"),
+        )
+        .with_field_name("Value")
+    };
+    let fields = ["id", "const", "value/value"];
+    let order: &[&[&str]] = &[&["so", "5", "10"], &["", "", "20"]];
+    let first = import(&mut tx, "export.one2many", &fields, order).await;
+    assert_eq!(first.messages, vec![]);
+    let id = first.ids.unwrap()[0];
+    let values = [Some(10), Some(20)];
+    assert_eq!(
+        ints(&mut tx, "export.one2many.child", "value").await,
+        values
+    );
+
+    // the same file again, and the same record by its database id, next to a new record
+    let again: &[&[&str]] = &[&["so", "6", "10"], &["", "", "20"], &["new", "1", "30"]];
+    let result = import(&mut tx, "export.one2many", &fields, again).await;
+    assert_eq!(result.ids, None);
+    let expected = refused("value").with_rows(RowSpan::new(0, 1));
+    assert_eq!(result.messages, vec![expected.clone()]);
+    let by_id: &[&[&str]] = &[&[&id.to_string(), "10"], &["", "20"]];
+    let result = import(&mut tx, "export.one2many", &[".id", "value/value"], by_id).await;
+    assert_eq!(result.messages, vec![expected]);
+    assert_eq!(
+        ints(&mut tx, "export.one2many", "const").await,
+        vec![Some(5)]
+    );
+    assert_eq!(
+        ints(&mut tx, "export.one2many.child", "value").await,
+        values
+    );
+
+    // without its lines the record is corrected, and a line with a new id is added once
+    let result = import(
+        &mut tx,
+        "export.one2many",
+        &["id", "const"],
+        &[&["so", "7"]],
+    )
+    .await;
+    assert_eq!((result.messages, result.ids), (vec![], Some(vec![id])));
+    for _ in 0..2 {
+        let line = ["id", "value/id", "value/value"];
+        let result = import(&mut tx, "export.one2many", &line, &[&["so", "so_3", "30"]]).await;
+        assert_eq!(result.messages, vec![]);
+        let values = [Some(10), Some(20), Some(30)];
+        assert_eq!(
+            ints(&mut tx, "export.one2many.child", "value").await,
+            values
+        );
+    }
+    // the same rule holds for the lines of a line that exists
+    let nested = ["id", "value/id", "value/grandchild_ids/value"];
+    let result = import(&mut tx, "export.one2many", &nested, &[&["so", "so_3", "1"]]).await;
+    assert_eq!(result.messages, vec![refused("value/grandchild_ids")]);
+    assert!(all(&mut tx, "export.one2many.grandchild").await.is_empty());
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// The usual spreadsheet layout repeats the order's id on every line.
+#[tokio::test]
+async fn a_repeated_id_is_reported_with_its_row() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let repeated = |id: &str, row: usize, column: &str| {
+        msg(
+            &format!(
+                "The ID '{id}' is already on an earlier row. Leave the record's own columns empty \
+                 on the rows of its other lines, and give every other record its own ID."
+            ),
+            row,
+            Some(column),
+        )
+    };
+    let data: &[&[&str]] = &[&["a", "1"], &["b", "x"], &["__import__.a", "2"]];
+    let result = import(&mut tx, "export.integer", &["id", "value"], data).await;
+    assert_eq!(result.ids, None);
+    assert_eq!(result.messages.len(), 2, "{:?}", result.messages);
+    assert_eq!(result.messages[1], repeated("__import__.a", 2, "id"));
+    assert!(all(&mut tx, "export.integer").await.is_empty());
+
+    let id = create(&mut tx, "export.integer", Value::Int(1))
+        .await
+        .to_string();
+    let data: &[&[&str]] = &[&[&id, "2"], &[&id, "3"]];
+    let result = import(&mut tx, "export.integer", &[".id", "value"], data).await;
+    assert_eq!(result.ids, None);
+    assert_eq!(result.messages, vec![repeated(&id, 1, ".id")]);
+    assert_eq!(
+        ints(&mut tx, "export.integer", "value").await,
+        vec![Some(1)]
+    );
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// Each line belongs to one parent and gets one value, even after a file is corrected.
+#[tokio::test]
+async fn repeating_a_line_id_cannot_overwrite_or_reassign_the_first_line() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let fields = ["id", "const", "value/id", "value/value"];
+    let same = import(
+        &mut tx,
+        "export.one2many",
+        &fields,
+        &[
+            &["a", "1", "line", "11"],
+            &["", "", "__import__.line", "12"],
+        ],
+    )
+    .await;
+    assert!(same.ids.is_none());
+    assert_eq!(same.messages[0].field.as_deref(), Some("value/id"));
+    assert!(same.messages[0].message.contains("__import__.line"));
+    assert!(all(&mut tx, "export.one2many.child").await.is_empty());
+
+    let first = import(
+        &mut tx,
+        "export.one2many",
+        &fields,
+        &[&["a", "1", "line", "11"]],
+    )
+    .await;
+    let parent = first.ids.unwrap()[0];
+    let other = import(
+        &mut tx,
+        "export.one2many",
+        &fields,
+        &[&["a", "1", "line", "12"], &["b", "2", "line", "13"]],
+    )
+    .await;
+    assert!(other.ids.is_none());
+    assert_eq!(other.messages[0].rows, Some(RowSpan::new(1, 1)));
+    let child = all(&mut tx, "export.one2many.child").await.ids()[0];
+    let repeated = format!("{child},{child}");
+    let by_id = import(
+        &mut tx,
+        "export.one2many",
+        &["const", "value/.id"],
+        &[&["2", &repeated]],
+    )
+    .await;
+    assert!(by_id.ids.is_none());
+    assert_eq!(by_id.messages[0].field.as_deref(), Some("value/.id"));
+    assert_eq!(
+        ints(&mut tx, "export.one2many.child", "parent_id").await,
+        vec![Some(parent)]
+    );
+    assert_eq!(
+        ints(&mut tx, "export.one2many.child", "value").await,
+        vec![Some(11)]
+    );
     drop(tx);
     h.cleanup().await.unwrap();
 }

@@ -103,7 +103,7 @@ impl Preset {
     }
 }
 
-/// The dates of one column group: `from` is `None` in single mode.
+/// The dates of one column group. A provider may add an internal calculation start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Period {
     /// First day, inclusive.
@@ -169,6 +169,9 @@ pub struct Options {
     pub search: String,
     /// The provider's own options, checked by the provider.
     pub provider: Map<String, Json>,
+    /// Provider keys consumed and validated by an installed report options hook.
+    /// Sent back under the same key so every request is validated again.
+    pub extensions: Map<String, Json>,
     /// The periods of the column groups, in display order.
     pub column_groups: Vec<Period>,
     /// The sort, if any.
@@ -185,6 +188,17 @@ impl Options {
         }
     }
 
+    /// Single-date reports may use a fiscal start for calculations. Keep that
+    /// internal bound out of both the on-screen and exported column headings.
+    pub(crate) fn display_periods(&self) -> impl Iterator<Item = Period> + '_ {
+        self.column_groups.iter().copied().map(|mut period| {
+            if self.date_mode == DateMode::Single {
+                period.from = None;
+            }
+            period
+        })
+    }
+
     /// The options as the screen gets them, with the derived `columns`.
     pub(crate) fn to_json(&self, def: &ReportDef) -> Json {
         let date = |d: Option<Date>| d.map(text);
@@ -197,7 +211,7 @@ impl Options {
             })
             .collect();
         let custom = self.comparison_custom;
-        json!({
+        let mut wire = json!({
             "report": self.report,
             "companies": self.companies,
             "date": {"mode": mode_name(self.date_mode), "preset": self.preset.as_str(),
@@ -220,12 +234,16 @@ impl Options {
             "hide_zero": self.hide_zero,
             "search": self.search,
             "provider": self.provider,
-            "column_groups": self.column_groups.iter()
+            "column_groups": self.display_periods()
                 .map(|p| json!({"from": date(p.from), "to": text(p.to)})).collect::<Vec<_>>(),
             "columns": columns,
             "order": self.order.as_ref().map(|o| json!({"column": o.column,
                 "direction": if o.descending { "desc" } else { "asc" }})),
-        })
+        });
+        for (key, value) in &self.extensions {
+            wire["provider"][key] = value.clone();
+        }
+        wire
     }
 }
 
@@ -811,6 +829,7 @@ pub(crate) async fn resolve(
         hide_zero,
         search,
         provider,
+        extensions: Map::new(),
         column_groups: groups,
         order,
     })

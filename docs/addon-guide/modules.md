@@ -184,11 +184,12 @@ The native addons the binary compiles in are one list, `crates/erp-cli/src/nativ
   descriptors (`DESCRIPTORS`, same order), which every composition site passes to
   `ModuleSystem::builder(..).code(..)`; `crates/erp-cli/build.rs` reads the same names for the per-addon identity
   receipts, so the linked code and the receipts cannot drift apart.
-- `NOT_LINKED`: the addon crates of `addons/` that are left out on purpose, each with its reason. Today these are
-  the declared bridge addons that have a manifest and a dependency declaration but no model and no data yet
-  (`delivery`, `product_expiry`, `purchase_stock`, `sale_stock`, `stock_account`, `stock_delivery`,
-  `stock_dropshipping`, `stock_landed_costs`, `stock_sms`): offering one would install an application that
-  promises features it does not have.
+- `NOT_LINKED`: the addon crates of `addons/` that are left out on purpose, each with its reason, such as an
+  addon with a manifest and a dependency declaration but no model and no data yet. Today the list is empty.
+
+Do not add a settings switch for an addon that does not do what the switch says. `stock_dropshipping` is linked so that
+databases that already installed it keep starting, but no settings page offers it: it marks transfers that go from a
+vendor to a customer, and no order creates such a transfer yet.
 
 To make a new native addon installable on a served node:
 

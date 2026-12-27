@@ -5,6 +5,8 @@ erp_sdk::addon!(
     depends = ["base", "web", "hr", "project", "analytic"]
 );
 mod actions;
+mod authority;
+mod departure;
 mod entry;
 mod history;
 mod models;

@@ -42,9 +42,10 @@ fn is(status: &'static str) -> impl Fn(&(LineFacts, Option<Arc<str>>)) -> bool {
 #[methods(SaleOrder, addon = "sale")]
 impl SaleOrder {
     /// `no` outside a confirmed order; `invoiced` when its invoicing is closed; otherwise from
-    /// the lines: a line to invoice makes the order `to invoice`, unless lines
-    /// with nothing to invoice remain and every line to invoice refuses to be invoiced alone;
+    /// the lines: a line to invoice makes the order `to invoice`;
     /// all lines invoiced, `invoiced`; invoiced and upselling only, `upselling`; else `no`.
+    /// Lines that go on an invoice with others, such as discounts, do not count while the others
+    /// wait, nor when the others are closed below their order and took their part of them.
     #[compute(depends = ["state", "invoicing_closed", "order_line.invoice_status"])]
     async fn _compute_invoice_status(
         this: &RecordSet<SaleOrder>,
@@ -57,26 +58,26 @@ impl SaleOrder {
         let line_model = this.env().records("sale.order.line")?;
         let ids = this.as_records().rec_ids().to_vec();
         for (index, order) in ids.iter().enumerate() {
-            let own = lines.get(order).map_or(&[][..], Vec::as_slice);
+            let mut own = lines.get(order).map_or(&[][..], Vec::as_slice).to_vec();
+            if states[index].as_deref() == Some("sale") && own.iter().any(is("to invoice")) {
+                let (open, others): (Vec<_>, Vec<_>) =
+                    own.iter().cloned().partition(is("to invoice"));
+                let alone: Records = line_model
+                    .browse_ids(open.iter().map(|(line, _)| line.id))
+                    .call(tx, "_can_be_invoiced_alone", ())
+                    .await?;
+                let closed_below = others.iter().any(|(line, _)| line.invoiced < line.ordered)
+                    && open.iter().all(|(line, _)| !line.invoiced.is_zero());
+                if alone.is_empty() && (others.iter().any(is("no")) || closed_below) {
+                    own = others;
+                }
+            }
             let status = if states[index].as_deref() != Some("sale") {
                 "no"
             } else if closed[index] {
                 "invoiced"
             } else if own.iter().any(is("to invoice")) {
-                let invoiceable: Vec<RecId> = own
-                    .iter()
-                    .filter(|line| is("to invoice")(line))
-                    .map(|(line, _)| line.id)
-                    .collect();
-                let alone: Records = line_model
-                    .browse_ids(invoiceable)
-                    .call(tx, "_can_be_invoiced_alone", ())
-                    .await?;
-                if own.iter().any(is("no")) && alone.is_empty() {
-                    "no"
-                } else {
-                    "to invoice"
-                }
+                "to invoice"
             } else if !own.is_empty() && own.iter().all(is("invoiced")) {
                 "invoiced"
             } else if !own.is_empty()

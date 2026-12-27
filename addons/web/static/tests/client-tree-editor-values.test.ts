@@ -189,3 +189,25 @@ test("float metadata permits fractional edits after retaining an integer literal
     expect(change).toHaveBeenCalledWith({ kind: "float", value: 1.5 })
   );
 });
+test("a value with choices is picked by its label and saved as its key", async () => {
+  const change = vi.fn();
+  const editor = createTreeValueEditor({
+    environment: { messages, report: vi.fn() },
+    field: {
+      ...field("selection"),
+      selection: [["out_invoice", "Customer Invoice"], ["in_receipt", "Purchase Receipt"]],
+    },
+    label: "Condition value",
+    value: { kind: "string", value: "out_invoice" },
+    operator: "=",
+    change,
+  });
+  handles.push(editor);
+  const control = editor.node.querySelector<HTMLSelectElement>("select[data-tree-value]")!;
+  expect(control.selectedOptions[0]?.textContent).toBe("Customer Invoice");
+  control.value = "in_receipt";
+  control.dispatchEvent(new Event("change"));
+  await vi.waitFor(() =>
+    expect(change).toHaveBeenCalledWith({ kind: "string", value: "in_receipt" })
+  );
+});

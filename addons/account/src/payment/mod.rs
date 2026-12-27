@@ -15,20 +15,21 @@
 
 mod adoption;
 pub mod batch;
+mod onchange;
 mod register;
 mod service;
 
-pub(crate) use register::{first_journal, method_line};
 pub use service::{cancel_payments, draft_payments, post_payments, refresh_payments};
 
 use erp_sdk::prelude::*;
 
 /// The fields only the payment service writes: a caller value, a context default and a copy are
 /// refused or dropped.
-pub const SERVICE_OWNED: [&str; 8] = [
+pub const SERVICE_OWNED: [&str; 9] = [
     "state",
     "name",
     "move_id",
+    "writeoff_move_id",
     "is_reconciled",
     "is_matched",
     "outstanding_account_id",
@@ -36,9 +37,10 @@ pub const SERVICE_OWNED: [&str; 8] = [
     "history_adoption",
 ];
 
-/// What feeds the journal entry of a payment: refused on a payment that is no longer a draft
-/// (paid, reconciled, cancelled or rejected); reset a cancelled or rejected one to draft first.
-pub const ENTRY_FIELDS: [&str; 12] = [
+/// What feeds the journal entry of a payment, and where its money goes: refused on a payment that
+/// is no longer a draft (paid, reconciled, cancelled or rejected); reset a cancelled or rejected
+/// one to draft first.
+pub const ENTRY_FIELDS: [&str; 13] = [
     "date",
     "amount",
     "payment_type",
@@ -51,6 +53,7 @@ pub const ENTRY_FIELDS: [&str; 12] = [
     "payment_method_line_id",
     "payment_reference",
     "check_number",
+    "partner_bank_id",
 ];
 
 /// `account.payment.method`: a way to pay or to be paid, in one direction.
@@ -93,6 +96,7 @@ pub struct AccountPaymentMethod {
     order = "sequence, id",
     check_company_auto = true,
     company_access = direct(field = "company_id", branch = "ancestor", empty = "deny"),
+    company_match = "parent_of",
 )]
 pub struct AccountPaymentMethodLine {
     /// Name; the method's when none is given.
@@ -328,6 +332,18 @@ pub struct AccountPayment {
         string = "Journal Entry"
     )]
     pub move_id: Option<RecId>,
+    /// The entry that wrote off the rest when the payment was registered as fully paying its
+    /// documents; it is undone together with the payment.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        readonly = true,
+        copy = false,
+        ondelete = "restrict",
+        index = "btree_not_null",
+        string = "Write-Off Entry"
+    )]
+    pub writeoff_move_id: Option<RecId>,
     /// Original payment and entry identities, issued payment number, importing user and date.
     #[field(json, readonly = true, copy = false, string = "Historical Adoption")]
     pub history_adoption: Option<erp_sdk::serde_json::Value>,
@@ -455,6 +471,27 @@ pub struct AccountPayment {
         string = "Customer/Vendor"
     )]
     pub partner_id: Option<RecId>,
+    /// The customer's or vendor's bank account the money is sent to; a received payment has none.
+    #[field(
+        many2one,
+        comodel = "res.partner.bank",
+        check_company = true,
+        ondelete = "restrict",
+        index = "btree_not_null",
+        string = "Recipient Bank"
+    )]
+    pub partner_bank_id: Option<RecId>,
+    /// Whose bank accounts `partner_bank_id` may be.
+    #[field(
+        many2one,
+        comodel = "res.partner",
+        related = "partner_id.commercial_partner_id",
+        string = "Bank Account Holder"
+    )]
+    pub commercial_partner_id: Option<RecId>,
+    /// The date of the entry: later than the payment's when that is in a locked month.
+    #[field(date, related = "move_id.date", string = "Accounting Date")]
+    pub accounting_date: Option<Date>,
     /// The account the liquidity item books to, set at posting.
     #[field(
         many2one,
@@ -525,8 +562,8 @@ pub struct AccountPayment {
 
 #[methods(AccountPayment, addon = "account")]
 impl AccountPayment {
-    /// Pre-fills date, company, currency, bank/cash journal and its default method line on new
-    /// payment forms so users do not have to re-pick them manually every time.
+    /// Pre-fills date, company, bank/cash journal and the journal's currency and default method
+    /// line on new payment forms so users do not have to re-pick them manually every time.
     #[method(override)]
     async fn default_get(
         this: &RecordSet<AccountPayment>,
@@ -551,9 +588,9 @@ impl AccountPayment {
                 _ => None,
             };
             if journal_id.is_none()
-                && names
-                    .iter()
-                    .any(|n| n == "journal_id" || n == "payment_method_line_id")
+                && names.iter().any(|n| {
+                    n == "journal_id" || n == "payment_method_line_id" || n == "currency_id"
+                })
             {
                 let jrows = tx
                     .query(
@@ -565,21 +602,23 @@ impl AccountPayment {
                     .await?;
                 if let Some(jid) = jrows.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
                     journal_id = Some(jid);
-                    if names.iter().any(|n| n == "journal_id") && !values.contains_key("journal_id")
-                    {
+                    // also in place of the empty journal of a batch whose bank is not chosen yet
+                    if names.iter().any(|n| n == "journal_id") {
                         values.insert("journal_id".to_owned(), Value::Int(jid));
                     }
                 }
             }
             if names.iter().any(|n| n == "currency_id") && !values.contains_key("currency_id") {
-                let crows = tx
-                    .query(
-                        "SELECT currency_id::int8 FROM res_company WHERE id = $1",
-                        &[&cid],
-                    )
-                    .await?;
-                if let Some(cur) = crows.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
-                    values.insert("currency_id".to_owned(), Value::Int(cur));
+                let currency = match journal_id {
+                    Some(journal) => service::journal_currency(tx, env, journal).await?,
+                    None => {
+                        let company = env.records("res.company")?.browse([cid])?;
+                        let currency = company.cell(tx, "currency_id").await?;
+                        crate::moves::id_cell(Some(&currency), "currency_id")?
+                    }
+                };
+                if let Some(currency) = currency {
+                    values.insert("currency_id".to_owned(), Value::Int(currency));
                 }
             }
             if names.iter().any(|n| n == "payment_method_line_id")
@@ -593,16 +632,8 @@ impl AccountPayment {
                         _ => "inbound".to_owned(),
                     },
                 };
-                let mrows = tx
-                    .query(
-                        "SELECT id::int8 FROM account_payment_method_line \
-                         WHERE journal_id = $1 AND payment_type = $2 \
-                         ORDER BY sequence, id LIMIT 1",
-                        &[&jid, &direction],
-                    )
-                    .await?;
-                if let Some(mid) = mrows.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
-                    values.insert("payment_method_line_id".to_owned(), Value::Int(mid));
+                if let Some(line) = service::method_line(tx, env, jid, &direction, None).await? {
+                    values.insert("payment_method_line_id".to_owned(), Value::Int(line));
                 }
             }
         }
@@ -721,6 +752,14 @@ impl AccountPayment {
         Ok(())
     }
 
+    #[constrains("partner_bank_id", "partner_id", "payment_type")]
+    async fn _check_partner_bank(
+        this: &RecordSet<AccountPayment>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        crate::invoice::bank::validate_payment_recipient(tx, this.as_records()).await
+    }
+
     /// Fills the date, company, currency, method line and destination account of a draft; the
     /// service-owned fields are refused, given or as context defaults.
     #[method(override)]
@@ -814,7 +853,16 @@ impl AccountPayment {
         post_payments(tx, this.as_records()).await
     }
 
-    /// Cancels draft payments; a posted one is refused (its entry would need a reversal).
+    /// Undoes confirmed payments: what they paid is due again, their entries are reversed and they
+    /// end Cancelled.
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn action_undo(this: &RecordSet<AccountPayment>, tx: &mut Transaction) -> Result<()> {
+        service::undo_payments(tx, this.as_records()).await
+    }
+
+    /// Cancels draft payments; a confirmed one is refused (see
+    /// [`action_undo`](Self::action_undo)).
     #[method]
     #[rpc(effect = write)]
     pub async fn action_cancel(
@@ -855,8 +903,8 @@ fn refuse_owned(vals: &RawVals, creating: bool) -> Result<()> {
     };
     match SERVICE_OWNED.iter().find(|f| vals.contains(f) && !draft(f)) {
         Some(field) => Err(Error::user(format!(
-            "The field {field} of a payment is set by its actions (Confirm, Cancel, Reset to \
-             Draft) and its matches; it cannot be written."
+            "The field {field} of a payment is set by its actions (Confirm, Undo Payment, Cancel, \
+             Reset to Draft) and its matches; it cannot be written."
         ))),
         None => Ok(()),
     }

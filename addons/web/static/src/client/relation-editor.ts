@@ -4,6 +4,7 @@ import type { DialogHandle, DialogService } from "./dialog-service.js";
 import type { EditorLocale } from "./datetime-values.js";
 import type { MessageServices } from "./messages.js";
 import { array, describeViews, object, text, type Node } from "./metadata.js";
+import { FormChanges } from "./form-changes.js";
 import { RecordForm } from "./record-form.js";
 import { RecordState } from "./record.js";
 import { checkedRelationChoice, type RelationChoice } from "./relation-picker.js";
@@ -40,7 +41,7 @@ export function editRelation(options: RelationEditorOptions): Promise<RelationCh
   const status = el("p", "Loading record…"); status.setAttribute("role", "status");
   const form = el("form", undefined, "record-form"); form.noValidate = true; body.append(status, form);
   const footer = el("div", undefined, "actions");
-  let handle: DialogHandle, state: RecordState | undefined, surface: RecordForm | undefined;
+  let handle: DialogHandle, state: RecordState | undefined, surface: RecordForm | undefined, changes: FormChanges | undefined;
   let dead = false, pending = false, uncertain = false, savePerformed = false;
   let resolve!: (choice: RelationChoice | undefined) => void;
   const result = new Promise<RelationChoice | undefined>(done => { resolve = done; });
@@ -54,16 +55,11 @@ export function editRelation(options: RelationEditorOptions): Promise<RelationCh
     save.disabled = pending || uncertain || surface === undefined;
     cancel.disabled = pending || uncertain;
     const close = handle.dialog.querySelector<HTMLButtonElement>(".message-dialog-close"); if (close) close.disabled = pending || uncertain;
-    handle.dialog.setAttribute("aria-busy", String(pending));
+    handle.dialog.setAttribute("aria-busy", String(pending || changes?.travelling === true));
     if (pending || uncertain || savePerformed) for (const control of surface?.controls() ?? []) control.disabled = true;
   };
   const render = (focus?: string): void => { if (dead) return; surface?.render(focus); disable(); };
-  const run = (job: () => Promise<void>): void => {
-    if (pending || uncertain || dead || savePerformed) return;
-    const focus = surface?.focus(); pending = true; disable();
-    void job().catch(report).finally(() => { pending = false; if (!dead) render(focus); });
-  };
-  const save = button("Save", () => {
+  const persist = (): void => {
     if (pending || uncertain || dead || !state || !surface) return;
     if (!savePerformed && !surface.valid()) return;
     const current = state;
@@ -87,14 +83,15 @@ export function editRelation(options: RelationEditorOptions): Promise<RelationCh
         render();
       }
     });
-  }, "primary");
+  };
+  const save = button("Save", () => changes?.act(async () => persist()), "primary");
   save.dataset["hotkey"] = "s";
   const cancel = button("Cancel", () => { if (!pending && !uncertain) handle.close(); }); cancel.dataset["hotkey"] = "x";
   footer.append(save, cancel);
   form.addEventListener("submit", event => { event.preventDefault(); save.click(); });
   handle = options.dialogs.open({ title: options.id === undefined ? "Create related record" : "Edit related record", body, footer, size: "lg",
     dismiss: () => !pending && !uncertain,
-    onClose: () => { dead = true; scope.abort(); surface?.dispose(); options.signal?.removeEventListener("abort", externalAbort); resolve(undefined); } });
+    onClose: () => { dead = true; scope.abort(); changes?.dispose(); surface?.dispose(); options.signal?.removeEventListener("abort", externalAbort); resolve(undefined); } });
   options.signal?.addEventListener("abort", externalAbort, { once: true }); disable();
   const rejectCommands = (nodes: readonly Node[]): void => {
     for (const node of nodes) {
@@ -122,8 +119,13 @@ export function editRelation(options: RelationEditorOptions): Promise<RelationCh
     state = new RecordState(rpc, options.model, view.fields, context); await state.load(options.id);
     if (dead) return;
     const current = state;
+    const edits = changes = new FormChanges({
+      state, surface: () => surface!, act: job => { void job().catch(report); }, render, changed: disable, report,
+      run: job => { if (!pending && !uncertain && !dead && !savePerformed) void job().catch(report); },
+      warn: details => { status.setAttribute("role", "alert"); status.textContent = details.message; },
+    });
     surface = new RecordForm({ form, state: current, view, rpc, context, signal: scope.signal, messages: options.messages, editorLocale: options.editorLocale, numericLocale: options.numericLocale,
-      notify: message => { status.setAttribute("role", "alert"); status.textContent = message; }, run, report,
+      notify: message => { status.setAttribute("role", "alert"); status.textContent = message; }, run: job => edits.run(job), hold: work => edits.hold(work), report,
       ...(options.views ? { views: options.views } : {}),
       openRecord: async (model, id) => {
         if (!options.openRecord) throw new ClientError("unsupported", "Nested relation-editor navigation is not available here; open the related record from its own screen.");
@@ -132,16 +134,16 @@ export function editRelation(options: RelationEditorOptions): Promise<RelationCh
         handle.close();
         await options.openRecord(model, id);
       },
-      changeValues: (changes, focus) => run(async () => { if (surface!.needsCommit()) await surface!.commit(); current.changeMany(changes); await current.onchange(Object.keys(changes)); if (!dead) render(focus); }),
+      changeValues: (values, focus) => edits.change(values, focus),
       stage: (name, value) => {
         if (dead || uncertain || savePerformed) throw new ClientError("validation", "The relation editor cannot be edited during this operation.");
         current.change(name, value);
       },
       commit: async (name, focus) => {
         if (dead || uncertain || savePerformed) throw new ClientError("validation", "The relation editor cannot commit this draft.");
-        await current.onchange(name); if (!dead) { render(focus); if (current.warning) { status.setAttribute("role", "alert"); status.textContent = current.warning; } }
+        await edits.commit(name, focus);
       },
-      change: (name, value, focus) => run(async () => { if (surface!.needsCommit()) await surface!.commit(); current.change(name, value); await current.onchange(name); if (!dead) { render(focus); if (current.warning) { status.setAttribute("role", "alert"); status.textContent = current.warning; } } }),
+      change: (name, value, focus) => edits.change({ [name]: value }, focus),
       button: () => { throw new ClientError("unsupported", "Object buttons in the relation editor are not available here."); } });
     status.textContent = current.warning;
   })().catch(error => { if (!scope.signal.aborted) report(error); }).finally(() => { pending = false; if (!dead) render(); });

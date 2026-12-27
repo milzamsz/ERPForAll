@@ -22,7 +22,7 @@ erp_sdk::assistant_skill!(erp_sdk::ai::skills::AssistantSkill {
         "turnover by category",
         "turnover by product category"
     ],
-    read_models: &["account.move", "account.move.line"],
+    read_models: &["account.move", "account.move.line", "account.account"],
     tools: &["find_actions", "run_action"],
     instruction: include_str!("../skills/category_revenue/SKILL.md"),
 });
@@ -255,7 +255,7 @@ impl Report {
 
 #[methods(Invoice, addon = "account_reporting")]
 impl Invoice {
-    /// Report net posted customer invoice revenue by product category for the active company in its currency, before tax and after credit notes. from_date and through_date are inclusive invoice dates (posting date if absent), YYYY-MM-DD or empty for all available dates. Unreadable category mappings are omitted from the subtotal and marked partial.
+    /// Report net posted customer invoice revenue by product category for the active company in its currency, before tax and after credit notes. Only income accounts count. Customer deposits and their deductions are excluded. from_date and through_date are inclusive invoice dates (posting date if absent), YYYY-MM-DD or empty for all available dates. Unreadable category mappings are omitted from the subtotal and marked partial.
     #[method]
     #[rpc(effect = read, model, assistant = offer)]
     async fn revenue_by_product_category(
@@ -296,6 +296,7 @@ async fn category_revenue(
     let period = invoice_domain(company, from, through)?;
     let invoices = env.records("account.move")?;
     let lines = env.records("account.move.line")?;
+    let accounts = env.records("account.account")?;
     for (records, fields) in [
         (
             &invoices,
@@ -303,8 +304,16 @@ async fn category_revenue(
         ),
         (
             &lines,
-            ["company_id", "move_id", "display_type", "balance"].as_slice(),
+            [
+                "company_id",
+                "move_id",
+                "display_type",
+                "balance",
+                "account_id",
+            ]
+            .as_slice(),
         ),
+        (&accounts, ["internal_group"].as_slice()),
     ] {
         if !records.has_access(tx, Operation::Read).await? {
             return Err(Error::access(
@@ -363,7 +372,8 @@ async fn category_revenue(
         let domain = Domain::from_json(&json!([
             ["company_id", "=", company],
             ["move_id", "in", ids],
-            ["display_type", "=", "product"]
+            ["display_type", "=", "product"],
+            ["account_id.internal_group", "=", "income"]
         ]))?;
         if !product_readable {
             report.partial |= lines.search_count(tx, &domain, Some(1)).await? > 0;
@@ -415,6 +425,13 @@ mod tests {
     }
     fn dates(s: &str) -> Option<Date> {
         optional_date(s).unwrap()
+    }
+
+    #[test]
+    fn category_instructions_fit_the_assistant_catalog() {
+        // One oversized declaration prevents every assistant turn from loading the catalog.
+        let instruction = include_str!("../skills/category_revenue/SKILL.md");
+        assert!(instruction.len() <= 900, "{} bytes", instruction.len());
     }
 
     #[test]

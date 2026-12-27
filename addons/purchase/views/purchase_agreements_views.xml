@@ -28,6 +28,7 @@
       <list string="Vendor Pricelists">
         <field name="partner_id"/>
         <field name="product_tmpl_id"/>
+        <field name="product_id"/>
         <field name="product_code"/>
         <field name="min_qty"/>
         <field name="uom_id"/>
@@ -200,7 +201,7 @@
           <group>
             <group>
               <field name="requisition_type" readonly="state != 'draft'"/>
-              <field name="vendor_id" readonly="state in ('done', 'cancel')"/>
+              <field name="vendor_id" required="requisition_type == 'blanket_order'" readonly="state in ('done', 'cancel') or (state == 'confirmed' and requisition_type == 'blanket_order')"/>
               <field name="user_id" readonly="state in ('done', 'cancel')"/>
               <field name="reference"/>
             </group>
@@ -208,7 +209,7 @@
               <field name="date_start"/>
               <field name="date_end"/>
               <field name="company_id" readonly="state != 'draft'"/>
-              <field name="currency_id" readonly="1"/>
+              <field name="currency_id" readonly="state != 'draft'"/>
             </group>
           </group>
           <notebook>
@@ -236,7 +237,7 @@
     <field name="name">purchase.rfq.send.form</field>
     <field name="model">purchase.rfq.send</field>
     <field name="arch" type="xml">
-      <form string="Send RFQ by Email" record_mode="record">
+      <form string="Send by Email" record_mode="record">
         <group>
           <field name="order_id" readonly="1"/>
           <field name="partner_id"/>
@@ -281,13 +282,14 @@
         <field name="product_id"/>
         <field name="partner_id" string="Vendor"/>
         <field name="order_id"/>
+        <field name="state"/>
         <field name="date_planned"/>
         <field name="product_qty"/>
         <field name="uom_id"/>
         <field name="price_unit"/>
         <field name="discount" string="Disc. %"/>
         <field name="price_subtotal"/>
-        <field name="currency_id" invisible="1"/>
+        <field name="currency_id"/>
       </list>
     </field>
   </record>

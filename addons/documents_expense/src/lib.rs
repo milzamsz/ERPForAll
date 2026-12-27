@@ -105,6 +105,22 @@ struct Suggestions {
     total: Option<Decimal>,
     date: Option<Date>,
 }
+/// "Rp" as a word of its own or directly before the amount, unlike the end of "CORP".
+fn rupiah(line: &str) -> bool {
+    line.match_indices("RP").any(|(at, mark)| {
+        !line[..at].ends_with(char::is_alphanumeric)
+            && !line[at + mark.len()..].starts_with(char::is_alphabetic)
+    })
+}
+/// The line totals the receipt, not a part of it, a tax or the number of items.
+fn grand_total(line: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || c == ':')
+        .any(|word| word == "TOTAL")
+        && !["SUB", "TAX", "PAJAK", "ITEM", "QTY", "DISKON", "DISCOUNT"]
+            .iter()
+            .any(|part| line.contains(part))
+        && (!line.contains("PPN") || line.contains("TERMASUK") || line.contains("INCL"))
+}
 fn suggest(text: &str) -> Suggestions {
     let mut result = Suggestions::default();
     for raw in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
@@ -119,21 +135,19 @@ fn suggest(text: &str) -> Suggestions {
         result.date = result
             .date
             .or_else(|| raw.split_whitespace().find_map(receipt_date));
-        for (code, matches) in [
-            ("IDR", &["IDR", "RP ", "RP."][..]),
-            ("USD", &["USD", "US$"][..]),
-            ("EUR", &["EUR", "€"][..]),
-            ("SGD", &["SGD", "S$"][..]),
+        // "US$" also contains "S$".
+        let marks = line.replace("US$", "USD");
+        for (code, found) in [
+            ("IDR", marks.contains("IDR") || rupiah(&marks)),
+            ("USD", marks.contains("USD")),
+            ("EUR", marks.contains("EUR") || marks.contains('€')),
+            ("SGD", marks.contains("SGD") || marks.contains("S$")),
         ] {
-            if matches.iter().any(|m| line.contains(m)) {
+            if found {
                 result.currency = Some(code);
             }
         }
-        let normalized = line.replace(':', " ");
-        if normalized.split_whitespace().any(|w| w == "TOTAL")
-            && !normalized.contains("SUB")
-            && !normalized.contains("TAX")
-            && !normalized.contains("PAJAK")
+        if grand_total(&line)
             && let Some(amount) = raw.split_whitespace().rev().find_map(receipt_amount)
         {
             result.total = Some(amount);
@@ -187,7 +201,7 @@ impl ReceiptOcr {
                 "No readable text was found. Enter the details manually or upload a clearer receipt.",
             ));
         }
-        let text: String = text.chars().take(16000).collect();
+        let mut text: String = text.chars().take(16000).collect();
         let hints = suggest(&text);
         let model = this
             .env()
@@ -199,8 +213,7 @@ impl ReceiptOcr {
             .set_cell("currency_id", claim.cell(tx, "currency_id").await?)
             .set_cell("date", claim.cell(tx, "date").await?)
             .set_cell("merchant", claim.cell(tx, "merchant").await?)
-            .set_cell("total", claim.cell(tx, "amount_total").await?)
-            .set_cell("text", Cell::Str(text.into()));
+            .set_cell("total", claim.cell(tx, "amount_total").await?);
         if let Some(merchant) = hints.merchant {
             vals.insert("merchant".into(), Cell::Str(merchant.into()));
         }
@@ -220,10 +233,18 @@ impl ReceiptOcr {
                     &SearchOptions::default().limit(1),
                 )
                 .await?;
-            if !curr.is_empty() {
+            if curr.is_empty() {
+                text.insert_str(
+                    0,
+                    &format!(
+                        "The receipt shows {code}, but this currency is not active. Ask Finance to activate it, or enter the amount in another currency.\n\n"
+                    ),
+                );
+            } else {
                 vals.insert("currency_id".into(), Cell::Id(curr.int()?));
             }
         }
+        vals.insert("text".into(), Cell::Str(text.into()));
         let review = model.create(tx, vec![vals]).await?;
         Ok(Value::Map(
             ValueMap::from([
@@ -300,5 +321,29 @@ mod tests {
         assert_eq!(receipt_amount("1,234.50"), Some(Decimal::new(123450, 2)));
         assert_eq!(receipt_amount("1,2,3"), None);
         assert!(classify(b"not a receipt").is_err());
+    }
+    #[test]
+    fn dollar_signs_and_item_counts_do_not_replace_the_currency_or_the_total() {
+        let read = |text| {
+            let s = suggest(text);
+            (s.currency, s.total)
+        };
+        for (text, currency, total) in [
+            ("TOTAL US$ 50.00", "USD", Decimal::from(50)),
+            ("TOTAL S$ 12.00", "SGD", Decimal::from(12)),
+            (
+                "TOTAL Rp87.500\nTUNAI Rp100.000\nTOTAL ITEM 3\nTOTAL QTY: 5",
+                "IDR",
+                Decimal::from(87500),
+            ),
+            (
+                "TOTAL TERMASUK PPN: Rp 97.125\nTOTAL PPN 9.625\nTOTAL DISKON 1.000",
+                "IDR",
+                Decimal::from(97125),
+            ),
+        ] {
+            assert_eq!(read(text), (Some(currency), Some(total)), "{text}");
+        }
+        assert_eq!(suggest("PT MAJU CORP 12").currency, None);
     }
 }

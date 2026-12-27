@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Addon `stock_sms` for ERPForAll: delivery email and SMS confirmation dispatch
-//! triggered when outgoing deliveries are validated under company settings
-//! `stock.stock_move_email_validation` and `stock.stock_text_confirmation`.
+//! Addon `stock_sms` for ERPForAll: a log of the delivery email and SMS texts, written when
+//! outgoing deliveries are validated under the company settings
+//! `stock.stock_move_email_validation` and `stock.stock_text_confirmation`. Nothing is sent: there
+//! is no email or SMS provider behind it yet.
 
 use std::collections::BTreeMap;
 
@@ -73,8 +74,8 @@ fn db_err(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Delivery notification data could not be read.").with_source(e)
 }
 
-/// `stock.delivery.notification`: audit log of delivery email and SMS confirmations sent
-/// to customers upon validating outgoing transfers.
+/// `stock.delivery.notification`: log of the delivery email and SMS texts for customers of
+/// validated outgoing transfers. A row says what to tell the customer. It is not a sent message.
 #[model(
     name = "stock.delivery.notification",
     description = "Delivery Notification",
@@ -92,7 +93,7 @@ pub struct StockDeliveryNotification {
         string = "Transfer"
     )]
     pub picking_id: Option<RecId>,
-    /// Customer notified.
+    /// Customer to notify.
     #[field(many2one, comodel = "res.partner", string = "Recipient Partner")]
     pub partner_id: Option<RecId>,
     /// Owning company.
@@ -112,20 +113,20 @@ pub struct StockDeliveryNotification {
         string = "Channel"
     )]
     pub channel: Option<Arc<str>>,
-    /// Email address or phone number addressed.
+    /// Email address or phone number of the customer.
     #[field(char, string = "Recipient")]
     pub recipient: Option<Arc<str>>,
     /// Rendered confirmation message body.
     #[field(text, string = "Message")]
     pub message: Option<Arc<str>>,
-    /// Dispatch timestamp (UTC).
-    #[field(datetime, required = true, default_fn = default_now, string = "Sent On")]
+    /// When the delivery was validated and this row was written.
+    #[field(datetime, required = true, default_fn = default_now, string = "Logged On")]
     pub sent_at: Option<DateTime>,
-    /// Whether the confirmation was dispatched or skipped (missing contact info).
+    /// Whether the customer has an address for this channel. No message leaves the system.
     #[field(
         selection,
-        selection = [("sent", "Sent"), ("skipped", "Skipped")],
-        default = "sent",
+        selection = [("logged", "Not sent, logged only"), ("skipped", "No address")],
+        default = "logged",
         required = true,
         string = "Status"
     )]
@@ -353,7 +354,7 @@ impl StockPickingSms {
         Ok(Value::Map(action.into()))
     }
 
-    /// Dispatch delivery email / SMS confirmations when an outgoing transfer finishes validation
+    /// Log the delivery email and SMS texts when an outgoing transfer finishes validation
     /// across all validation paths (direct, draft, batch, backorder, RPC).
     #[method(override)]
     async fn button_validate(
@@ -422,7 +423,11 @@ impl StockPickingSms {
                     continue;
                 }
                 let cleaned = recipient.map(str::trim).filter(|s| !s.is_empty());
-                let state = if cleaned.is_some() { "sent" } else { "skipped" };
+                let state = if cleaned.is_some() {
+                    "logged"
+                } else {
+                    "skipped"
+                };
                 let mut vals = RawVals::new();
                 vals.insert("picking_id".into(), Cell::Id(picking_id));
                 if let Some(pid) = partner_id {

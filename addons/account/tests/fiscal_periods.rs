@@ -517,15 +517,29 @@ async fn lock_dates_close_and_reopen_periods_with_the_refusals_of_the_date_model
     assert_refused(&error, ErrorKind::Validation, "hard-locked period 2024/01");
     tx.rollback().await.unwrap();
     drop(tx);
-    // a hard lock date written past the hard-locked periods is refused: only T2 moves it
-    set_dates(&h, root, Some(d(2024, 2, 29)), Some(d(2024, 2, 29)), None).await;
+    // a stock lock date written past the stock-locked periods is refused: only T2 moves it
+    set_dates(
+        &h,
+        root,
+        Some(d(2024, 2, 29)),
+        Some(d(2024, 1, 31)),
+        Some(d(2024, 2, 29)),
+    )
+    .await;
     let mut tx = h.begin().await.unwrap();
     let error = sync_lock_dates(&mut tx, root).await.unwrap_err();
     assert_refused(
         &error,
         ErrorKind::Validation,
-        "set by the hard lock operation",
+        "set by the stock lock operation",
     );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    // the lock policy sets a hard lock date without hardening the periods it covers
+    set_dates(&h, root, Some(d(2024, 2, 29)), Some(d(2024, 2, 29)), None).await;
+    let mut tx = h.begin().await.unwrap();
+    let synced = sync_lock_dates(&mut tx, root).await.unwrap();
+    assert_eq!(synced.closed, 2, "February of the root and of the branch");
     tx.rollback().await.unwrap();
     drop(tx);
 

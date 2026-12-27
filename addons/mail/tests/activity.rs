@@ -456,30 +456,39 @@ async fn assigning_an_activity_subscribes_the_assignee() {
     h.cleanup().await.unwrap();
 }
 
-/// Reassigning subscribes the new assignee, as creating does.
+/// Reassigning subscribes the new assignee, as creating does. An assignee who may not write the
+/// record hands on the activity alone.
 #[tokio::test]
 async fn reassigning_an_activity_subscribes_the_new_assignee() {
-    let h = harness().await;
-    let mut tx = h.begin().await.unwrap();
-    seed(&mut tx).await;
-    let p2 = user(&mut tx, 42, "u2", None).await;
-    let t = task(&mut tx, "T").await;
-    let env = tx.env();
-    let a = activity(&mut tx, &env, t, RawVals::new()).await;
-    rec(&env, "mail.activity", a)
-        .write(&mut tx, RawVals::new().set_cell("user_id", Cell::Id(42)))
-        .await
-        .unwrap();
-    let followers = ids(
-        &mut tx,
-        "mail.followers",
-        &Domain::condition("partner_id", Operator::Eq, p2).unwrap(),
-    )
-    .await;
-    assert_eq!(followers.len(), 1);
-    tx.rollback().await.unwrap();
-    drop(tx);
-    h.cleanup().await.unwrap();
+    for (denied, subscribed) in [(false, 1), (true, 0)] {
+        let h = harness_with(denied).await;
+        let mut tx = h.begin().await.unwrap();
+        seed(&mut tx).await;
+        user(&mut tx, 41, "u1", None).await;
+        let p2 = user(&mut tx, 42, "u2", None).await;
+        let t = task(&mut tx, "T").await;
+        let admin = tx.env().sudo(true);
+        let mine = RawVals::new().set_cell("user_id", Cell::Id(41));
+        let a = activity(&mut tx, &admin, t, mine).await;
+        rec(&tx.env().with_user(41), "mail.activity", a)
+            .write(&mut tx, RawVals::new().set_cell("user_id", Cell::Id(42)))
+            .await
+            .unwrap();
+        assert_eq!(
+            cell(&mut tx, "mail.activity", a, "user_id").await,
+            Cell::Id(42)
+        );
+        let followers = ids(
+            &mut tx,
+            "mail.followers",
+            &Domain::condition("partner_id", Operator::Eq, p2).unwrap(),
+        )
+        .await;
+        assert_eq!(followers.len(), subscribed);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        h.cleanup().await.unwrap();
+    }
 }
 
 #[tokio::test]

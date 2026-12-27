@@ -7,7 +7,8 @@ import { combineFields } from "./metadata.js";
 import { disposeViewButton } from "./view-button.js";
 import { renderRibbon, notificationPermissionWidget } from "./message-widgets.js";
 import { el } from "./dom.js";
-import { fieldTooltip } from "./field-shell.js";
+import { controlDraft, fieldTooltip } from "./field-shell.js";
+import { keepFocus } from "./form-changes.js";
 import { relationCount } from "./relation-count.js";
 import { renderFormLayout } from "./form-layout.js";
 import { Chatter } from "./chatter.js";
@@ -47,7 +48,7 @@ export class RecordForm {
   private readMode = false;
   private readonly recordListeners = new Set<(event: RecordEvent) => void>();
   private validators: { node: HTMLElement; name: string; validate(): "ok" | "missing" | "invalid" }[] = [];
-  private represented: Readonly<Record<string, unknown>> = {};
+  private represented: Record<string, unknown> = {};
   private draftVersion = -1;
   private widgetHandles: { name: string; handle: WidgetHandle }[] = [];
   private retained = new Map<Node, WidgetHandle>();
@@ -62,7 +63,7 @@ export class RecordForm {
   private disabled = false;
   private saving = false;
   private epoch = 0;
-  private nativeDisabled = new Map<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement, boolean>();
+  private revision = {};
   private unbind: () => void;
   private readonly onAbort = (): void => this.dispose();
   private readonly pages = new SourceKeyed<number>();
@@ -132,7 +133,7 @@ export class RecordForm {
     env.form.noValidate = true;
     if ((env.titleHost || env.asideHost) && !env.form.id) env.form.id = `record-form-${++nextRecordForm}`;
   }
-  private hosts(): HTMLElement[] { return [this.env.form, this.env.headerHost, this.env.smartHost, this.env.headerActionsHost, this.env.titleHost, this.env.notebookTabsHost, this.env.asideHost, this.env.footerHost].filter((host): host is HTMLElement => host !== undefined); }
+  hosts(): HTMLElement[] { return [this.env.form, this.env.headerHost, this.env.smartHost, this.env.headerActionsHost, this.env.titleHost, this.env.notebookTabsHost, this.env.asideHost, this.env.footerHost].filter((host): host is HTMLElement => host !== undefined); }
   focus(): string | undefined { return this.hosts().map(host => formFocus(host)).find(key => key !== undefined); }
   /** Invalid text can live in a widget before its onchange ever updates the record. */
   hasLocalEdits(): boolean { return this.controls().some(control => control.closest(".field-dirty,.field-invalid") !== null); }
@@ -146,7 +147,7 @@ export class RecordForm {
     if (this.dead) return;
     this.dead = true; this.epoch++; this.unbind(); this.env.signal?.removeEventListener("abort", this.onAbort); this.clearLayout();
     this.releaseChatter();
-    this.retained.forEach(handle => handle.dispose()); this.retained.clear(); this.effective.clear(); this.pending.clear(); this.nativeDisabled.clear();
+    this.retained.forEach(handle => handle.dispose()); this.retained.clear(); this.effective.clear(); this.pending.clear();
     this.recordListeners.clear();
   }
   private releaseChatter(): void {
@@ -193,6 +194,7 @@ export class RecordForm {
   /** Authoritative load/save/discard starts a fresh editor baseline, even for identical source. */
   reset(): void {
     if (this.dead) return;
+    this.revision = {};
     this.lineChecks.clear();
     this.refreshChatter();
     if (!this.retained.size) { this.epoch++; this.pending.clear(); this.committed.clear(); return; }
@@ -203,22 +205,12 @@ export class RecordForm {
   }
   /** Owner operation policy for retained engines; ordinary controls keep their existing owner policy. */
   setDisabled(value: boolean): void {
-    if (value && !this.disabled && !this.committing && !this.dead) for (const handle of this.retained.values()) handle.draft?.flush();
+    if (value && !this.disabled && !this.dead) for (const handle of this.retained.values()) handle.draft?.flush();
     this.disabled = value; this.applyDisabled();
   }
   private applyDisabled(): void {
     if (this.dead) return;
-    const disabled = this.disabled || this.saving || this.committing !== undefined || this.env.state.writeUncertain;
-    for (const control of this.controls()) {
-      if (control instanceof HTMLButtonElement) continue;
-      if (this.committing) { if (!this.nativeDisabled.has(control)) this.nativeDisabled.set(control, control.disabled); control.disabled = true; }
-      else if (this.nativeDisabled.has(control)) {
-        // An outer operation can outlive this commit. Keep the original policy
-        // until that owner releases it, including across its asynchronous save.
-        control.disabled = this.nativeDisabled.get(control)! || disabled;
-        if (!disabled) this.nativeDisabled.delete(control);
-      }
-    }
+    const disabled = this.disabled || this.saving || this.env.state.writeUncertain;
     for (const handle of this.retained.values()) handle.draft?.setDisabled(disabled);
   }
   /** Preserve the synchronous ordinary-field path when there are no draft commits. */
@@ -227,27 +219,35 @@ export class RecordForm {
     for (const handle of this.retained.values()) handle.draft?.flush();
     return this.pending.size !== 0;
   }
-  /** Flush synchronous editor batches and serialize pending onchange before every Save path. */
+  /** Flush synchronous editor batches and serialize pending onchange before every Save path. The editors stay open meanwhile:
+   *  text staged while a commit runs goes with the next one. */
   commit(): Promise<void> {
     if (this.dead) return Promise.reject(new ClientError("validation", "The record form is disposed."));
-    if (this.committing) return this.committing;
+    if (this.committing) return this.committing.catch(() => {}).then(() => this.commit());
     for (const handle of this.retained.values()) handle.draft?.flush();
     if (!this.pending.size) return Promise.resolve();
     const epoch = this.epoch;
     // Start in a microtask so the shared promise exists before owner callbacks can reenter.
     const operation = Promise.resolve().then(async () => {
-      while (this.pending.size) {
+      for (const name of [...this.pending]) {
         if (this.dead || epoch !== this.epoch) throw new ClientError("validation", "The record form commit was superseded.");
-        const name = this.pending.values().next().value;
-        if (name === undefined) break;
         if (!this.env.commit) throw new ClientError("validation", "Draft fields require an owner commit callback.");
-        await this.env.commit(name, this.focus());
-        if (this.dead || epoch !== this.epoch) throw new ClientError("validation", "The record form commit was superseded.");
+        const before = this.committed.get(name);
         this.pending.delete(name); this.committed.set(name, this.env.state.values[name]);
+        try { await this.env.commit(name, this.focus()); }
+        catch (error) { if (epoch === this.epoch) { this.pending.add(name); this.committed.set(name, before); } throw error; }
+        if (this.dead || epoch !== this.epoch) throw new ClientError("validation", "The record form commit was superseded.");
       }
     });
-    this.committing = operation.finally(() => { this.committing = undefined; this.applyDisabled(); });
-    this.applyDisabled(); return this.committing;
+    this.committing = operation.finally(() => { this.committing = undefined; });
+    return this.committing;
+  }
+  /** Hands an edit to the owner. The widget shows it already, so text typed from here on is a draft on top of it. */
+  private edit(changes: Readonly<Record<string, unknown>>, send: () => void): void {
+    // A control taken off the page while it has the focus still sends its text; `render` keeps that as a draft.
+    if (this.dead || this.rendering) return;
+    send();
+    for (const [name, value] of Object.entries(changes)) if (Object.is(this.env.state.values[name], value)) this.represented[name] = value;
   }
   render(focus = this.focus()): void {
     if (this.dead) throw new ClientError("validation", "The record form is disposed.");
@@ -263,7 +263,7 @@ export class RecordForm {
     if (!isReadOnly) {
       for (const control of this.controls()) {
         if ((control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement) && control.name && !managed.has(control.name) &&
-          (control.closest(".field-dirty,.field-invalid") || !control.validity.valid) && this.draftVersion === state.draftVersion && Object.is(this.represented[control.name], state.values[control.name])) drafts.set(control.name, { value: control.value, message: control.validationMessage });
+          (control.closest(".field-dirty,.field-invalid") || !control.validity.valid) && this.draftVersion === state.draftVersion && Object.is(this.represented[control.name], state.values[control.name])) drafts.set(control.name, controlDraft(control));
       }
       if (this.draftVersion === state.draftVersion) for (const { name, handle } of this.widgetHandles) {
         if (!Object.is(this.represented[name], state.values[name])) continue;
@@ -271,6 +271,7 @@ export class RecordForm {
         if (draft) drafts.set(name, draft);
       }
     }
+    const restoreFocus = focus === this.focus() ? keepFocus(() => this.hosts()) : () => false;
     let nodes: Node[];
     try {
       nodes = effectiveNodes(view.nodes, state.fields, state.values);
@@ -299,9 +300,6 @@ export class RecordForm {
     this.rendering = true;
     const seen = new Set<Node>();
     this.clearLayout();
-    // Restore retained controls before detaching; rebuilt ordinary controls carry fresh policy.
-    for (const [control, value] of this.nativeDisabled) control.disabled = value;
-    this.nativeDisabled.clear();
     try {
     form.replaceChildren();
     this.env.footerHost?.replaceChildren();
@@ -350,8 +348,8 @@ export class RecordForm {
       else handle = widget.render({
         ...this.recordEventsFor(subscriptions),
         columnScope: this.env.uid === undefined ? undefined : JSON.stringify([this.env.uid, "form", state.model, this.env.view.id]),
-        field: { ...node.field, widget: node.widget, label: node.label }, value: state.values[node.field.name], values: state.values, model: state.model, changed: state.isChanged(node.field.name), fields: state.currentFields, changeValues: this.env.changeValues ? changes => this.env.changeValues!(changes, this.focus()) : undefined, numericLocale: this.env.numericLocale, currencies: this.currencies, viewContext: "form",
-        rpc: this.env.rpc, context: this.env.context, ...(this.env.messages ? { messages: this.env.messages } : {}), editorLocale: this.env.editorLocale, signal: this.env.signal, run: this.env.run, report: this.env.report,
+        field: { ...node.field, widget: node.widget, label: node.label }, get value() { return state.values[node.field.name]; }, get values() { return state.values; }, revision: this.revision, model: state.model, changed: state.isChanged(node.field.name), fields: state.currentFields, changeValues: this.env.changeValues ? changes => this.edit(changes, () => this.env.changeValues!(changes, this.focus())) : undefined, numericLocale: this.env.numericLocale, currencies: this.currencies, viewContext: "form",
+        rpc: this.env.rpc, context: this.env.context, ...(this.env.messages ? { messages: this.env.messages } : {}), editorLocale: this.env.editorLocale, signal: this.env.signal, run: this.env.run, settled: () => state.settled(), report: this.env.report,
         hold: (work, cell, stillPresent) => {
           const key = `${node.field.name}:${cell}`;
           const check = () => stillPresent(state.values[node.field.name]);
@@ -368,7 +366,7 @@ export class RecordForm {
         draft: {
           stage: value => {
             const current = this.effective.get(source) ?? node;
-            if (this.dead || this.rendering || this.disabled || this.saving || this.committing || current.field.readonly) throw new ClientError("validation", "This field cannot be edited.");
+            if (this.dead || this.rendering || this.disabled || this.saving || current.field.readonly) throw new ClientError("validation", "This field cannot be edited.");
             if (!this.env.stage) throw new ClientError("validation", "Draft fields require an owner stage callback.");
             this.env.stage(node.field.name, value);
             const previous = this.committed.get(node.field.name);
@@ -394,7 +392,7 @@ export class RecordForm {
             });
           },
         },
-        change: value => this.env.change(node.field.name, value, this.focus())
+        change: value => this.edit({ [node.field.name]: value }, () => this.env.change(node.field.name, value, this.focus()))
       });
       // A widget's record event subscriptions end with it.
       if (this.env.recordEvents && !this.retained.has(source)) {
@@ -524,8 +522,12 @@ export class RecordForm {
           if (error) { error.textContent = draft.message; error.hidden = false; }
         }
       }
+      // The browser tells no change for text it did not see typed.
+      if (drafts.has(control.name) && control.closest(".field-dirty")) control.addEventListener("blur", () => {
+        if (control.closest(".field-dirty")) control.dispatchEvent(new Event("change", { bubbles: true }));
+      }, { once: true });
     }
-    if (focus) for (const control of this.hosts().flatMap(host => [...host.querySelectorAll<HTMLElement>("input,textarea,select,[data-focus-key]")])) {
+    if (!restoreFocus() && focus) for (const control of this.hosts().flatMap(host => [...host.querySelectorAll<HTMLElement>("input,textarea,select,[data-focus-key]")])) {
       const name = control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control instanceof HTMLSelectElement ? control.name : "";
       if (control.dataset["focusKey"] === focus || name === focus) { control.focus(); break; }
     }

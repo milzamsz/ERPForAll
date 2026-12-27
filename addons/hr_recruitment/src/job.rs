@@ -2,9 +2,19 @@
 use super::*;
 #[extend(Job, addon = "hr_recruitment")]
 struct RecruitmentJob {
-    #[field(boolean, default = false, string = "Open for recruitment")]
+    #[field(
+        boolean,
+        default = false,
+        copy = false,
+        string = "Open for recruitment"
+    )]
     pub recruitment_open: bool,
-    #[field(boolean, default = false, string = "Published for public applications")]
+    #[field(
+        boolean,
+        default = false,
+        copy = false,
+        string = "Published for public applications"
+    )]
     pub is_published: bool,
     #[field(
         one2many,

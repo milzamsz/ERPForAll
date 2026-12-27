@@ -2,16 +2,14 @@
 //! Reconcile the approved estimate with confirmed PO quantities. Draft RFQs are alternatives;
 //! only confirmation consumes demand. The request header serializes competing confirmations.
 
-use erp_addon_account::budget::avc::{
-    PurchaseItem, ReservationRequest, Resolve, purchase_accounts,
-};
+use erp_addon_account::budget::avc::{ReservationRequest, expected_bill_accounts};
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
 use erp_addon_uom::conversion::{Unit, quantity_exact};
 use erp_addon_uom::models::load_unit;
 use erp_sdk::Operation;
 use erp_sdk::money::{ExactRatio, Increment, RoundingMode};
 use erp_sdk::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn db(error: impl std::fmt::Display) -> Error {
     Error::db(format!("Purchase request query failed: {error}"))
@@ -138,19 +136,82 @@ pub(super) async fn converted_quantity(
 
 /// A selected line is mandatory in addition to all matching AVC controls. The accounting
 /// service owns allocation, thresholds, overlapping budgets and carry-forwards.
-pub(super) async fn check_reservations(tx: &mut Transaction, lines: &[i64]) -> Result<()> {
+pub(super) async fn check_reservations(
+    tx: &mut Transaction,
+    env: &Env,
+    lines: &[i64],
+) -> Result<()> {
     tx.flush().await?;
-    let unmatched = tx.query("SELECT 1 FROM purchase_request_line s
-        WHERE s.id=ANY($1) AND s.budget_line_id IS NOT NULL AND NOT EXISTS (
+    let unmatched = tx.query("SELECT s.company_id::int8, q.date, s.product_id::int8, g.name::text,
+            s.asset_id IS NULL AND b.account_id IS NULL AND b.asset_id IS NULL,
+            ARRAY(SELECT m.account_id::int8 FROM account_budget_group_member m WHERE m.group_id=g.id),
+            COALESCE(h.budget_type,'opex')::text
+        FROM purchase_request_line s JOIN purchase_request q ON q.id=s.request_id
+        JOIN account_budget_line b ON b.id=s.budget_line_id JOIN account_budget h ON h.id=b.budget_id
+        LEFT JOIN account_budget_account_group g ON g.id=b.account_group_id
+        WHERE s.id=ANY($1) AND NOT EXISTS (
             SELECT 1 FROM account_budget_reservation r WHERE r.source_id=s.id AND r.company_id=s.company_id
             AND COALESCE(r.matched_budget_line_id,r.budget_line_id)=s.budget_line_id AND r.open_amount>0)
-        LIMIT 1", &[&lines]).await?;
-    if !unmatched.is_empty() {
-        return Err(Error::validation(
-            "The selected budget line did not reserve funds. Check the budget date, dimensions and commitment controls.",
-        ));
+        ORDER BY s.id LIMIT 1", &[&lines]).await?;
+    let Some(row) = unmatched.first() else {
+        return Ok(());
+    };
+    let company: i64 = row.try_get(0).map_err(db)?;
+    let date: Date = row.try_get(1).map_err(db)?;
+    let product: i64 = row.try_get(2).map_err(db)?;
+    let group: Option<String> = row.try_get(3).map_err(db)?;
+    let members: Vec<i64> = row.try_get(5).map_err(db)?;
+    let kind: String = row.try_get(6).map_err(db)?;
+    let mut reason = "Check the budget date, dimensions and commitment controls.".to_owned();
+    // only a line without its own account depends on the account of the product
+    if row.try_get(4).map_err(db)? {
+        let account = expected_bill_accounts(tx, env, company, date, &BTreeSet::from([product]))
+            .await?
+            .get(&product)
+            .copied();
+        let named = |cell: Cell| match cell {
+            Cell::Str(name) => name.to_string(),
+            _ => String::new(),
+        };
+        let item = named(
+            env.records("product.product")?
+                .browse([product])?
+                .cell(tx, "name")
+                .await?,
+        );
+        match (account, group) {
+            (None, Some(group)) => {
+                reason = format!(
+                    "No expense account is known for {item}, so it cannot use the account group {group}. Ask Accounting to set the account on the product or its category, or choose another budget line."
+                );
+            }
+            (Some(id), group) => {
+                let account = env
+                    .with_company(company)?
+                    .records("account.account")?
+                    .browse([id])?;
+                let label = named(account.cell(tx, "display_name").await?);
+                let expense = matches!(account.cell(tx, "internal_group").await?, Cell::Str(g) if g.as_ref() == "expense");
+                match group {
+                    Some(group) if !members.contains(&id) => {
+                        reason = format!(
+                            "The bill for {item} goes to account {label}, which is not in the account group {group}. Choose another budget line, or ask Accounting to add the account to the group."
+                        );
+                    }
+                    None if kind == "opex" && !expense => {
+                        reason = format!(
+                            "The bill for {item} goes to account {label}, and this operating budget line counts only expenses. Choose a line of a capital budget."
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            (None, None) => {}
+        }
     }
-    Ok(())
+    Err(Error::validation(format!(
+        "The selected budget line did not reserve funds. {reason}"
+    )))
 }
 
 /// Closing a request releases unconsumed demand permanently. A buyer may still reduce an
@@ -207,7 +268,6 @@ pub(super) async fn load_demand(
     line_ids: &[i64],
     confirming: &[i64],
     cancelling: &[i64],
-    resolve: Resolve,
 ) -> Result<Vec<Demand>> {
     if line_ids.is_empty() {
         return Ok(Vec::new());
@@ -217,8 +277,8 @@ pub(super) async fn load_demand(
         .browse(line_ids.iter().copied())?
         .check_access(tx, Operation::Read)
         .await?;
-    // Separate commands: a worker which waited on the lock must take a new READ COMMITTED
-    // snapshot to see the quantities confirmed by the preceding worker.
+    // Take the locks in request order. A change in the orders also writes these headers in
+    // request_reservations, so an older REPEATABLE READ snapshot will have to retry.
     tx.query("SELECT r.id FROM purchase_request r WHERE r.id IN (SELECT request_id FROM purchase_request_line WHERE id=ANY($1::int8[])) ORDER BY r.id FOR UPDATE", &[&line_ids]).await?;
     let rows = tx.query("SELECT l.id::int8, r.name::text, r.company_id::int8, r.currency_id::int8, r.date, r.state::text,
                 l.product_id::int8, l.uom_id::int8, l.product_qty, l.price_unit, l.analytic_account_id::int8,
@@ -258,26 +318,6 @@ pub(super) async fn load_demand(
             .check_access(tx, Operation::Read)
             .await?;
     }
-    let mut unassigned = Vec::new();
-    for row in &rows {
-        // only an approved request holds funds; closing or rejecting one never needs an account
-        if row.try_get::<_, &str>(5).map_err(db)? == "approved"
-            && row.try_get::<_, Option<i64>>(12).map_err(db)?.is_none()
-        {
-            unassigned.push(PurchaseItem {
-                source_model: "purchase.request.line",
-                source_id: row.try_get(0).map_err(db)?,
-                source_ref: row.try_get(1).map_err(db)?,
-                company_id: row.try_get(2).map_err(db)?,
-                product_id: Some(row.try_get(6).map_err(db)?),
-                date: row.try_get(4).map_err(db)?,
-                resolve,
-                // reading a request never records an account; approval and the count do
-                counts: resolve != Resolve::Recorded,
-            });
-        }
-    }
-    let accounts = purchase_accounts(tx, env, &unassigned).await?;
     let rounding = RoundingTable::load(env, tx, &currencies).await?;
     let mut demand = Vec::with_capacity(rows.len());
     let mut units = BTreeMap::new();
@@ -344,10 +384,8 @@ pub(super) async fn load_demand(
             source_id: id,
             source_ref: row.try_get(1).map_err(db)?,
             company_id,
-            account_id: row
-                .try_get::<_, Option<i64>>(12)
-                .map_err(db)?
-                .or_else(|| accounts.get(&id).copied()),
+            account_id: row.try_get(12).map_err(db)?,
+            product_id: Some(product),
             analytic_account_id,
             analytic_distribution,
             asset_id,

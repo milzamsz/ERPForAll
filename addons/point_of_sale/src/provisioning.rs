@@ -37,6 +37,7 @@ const METHODS: &[&str] = &[
     "desktop_reserve_v1",
     "enqueue_replay_v1",
     "has_group",
+    "open_v1",
     "quote_v1",
     "read",
     "receipt_v1",

@@ -22,6 +22,9 @@ pub struct LeaveType {
     pub needs_balance: bool,
     #[field(boolean, string = "Additional HR approval")]
     pub needs_hr: bool,
+    /// Payroll reads the approved hours of these types apart from paid leave.
+    #[field(boolean, default = false)]
+    pub unpaid: bool,
 }
 
 #[model(name = "hr.leave.interval", description = "Weekly Working Interval", company_access = parent(edge = "schedule_id"), rec_name = "schedule_id", constraints=[("_bounds","CHECK(weekday BETWEEN 1 AND 7 AND start_minute >= 0 AND end_minute <= 1440 AND start_minute < end_minute)","Enter a valid working interval and weekday.")])]

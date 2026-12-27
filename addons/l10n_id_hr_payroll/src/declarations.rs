@@ -117,7 +117,8 @@ fn tag(k: &'static str, v: impl ToString) -> (&'static str, Option<String>) {
 struct Filing<'a> {
     employee: i64,
     profile: &'a Row,
-    totals: &'a history::Prior,
+    unverified: (bool, bool),
+    totals: history::Paid,
     period: Date,
     date: Date,
     business: &'a str,
@@ -129,28 +130,33 @@ impl Filing<'_> {
         let prof = self.profile;
         let recipient = text_of(prof.get("id_tax_recipient"))?;
         let (year, month, _) = self.period.ymd();
-        let final_month = recipient == "employee"
-            && (month == 12
-                || opt_date(prof.get("id_employment_end"))?
-                    .is_some_and(|d| d.ymd().0 == year && d.ymd().1 == month));
+        let end = opt_date(prof.get("id_employment_end"))?;
+        let final_month = settles_year(recipient, end, self.period);
         let eligible = match channel {
             "bpmp" => recipient == "employee" && !final_month,
             "bpa1" => final_month,
-            "bp21" => recipient != "employee",
+            "bp21" => {
+                recipient == "monthly_temp"
+                    || recipient != "employee" && (source_gross, source_tax) != (0, 0)
+            }
             _ => false,
         };
         if !eligible {
             return Ok(None);
         }
-        if (channel == "bpmp" || recipient == "monthly_temp") && self.totals.unverified_month
-            || channel == "bpa1" && self.totals.unverified_year
+        let (unverified_year, unverified_month) = self.unverified;
+        if (channel == "bpmp" || recipient == "monthly_temp") && unverified_month
+            || channel == "bpa1" && unverified_year
         {
             return Err(Error::validation(
                 "Reconcile historical tax amounts before exporting.",
             ));
         }
-        let tin = digits(text_of(prof.get("id_payroll_tin"))?, 16, "Employee TIN")?;
-        let ptkp = text_of(prof.get("id_ptkp"))?;
+        let tin = text_of(prof.get("id_payroll_tin"))
+            .map_err(|_| Error::validation("Enter the employee TIN on the contract."))?;
+        let tin = digits(tin, 16, "Employee TIN")?;
+        let ptkp = text_of(prof.get("id_ptkp"))
+            .map_err(|_| Error::validation("Enter the PTKP status on the contract."))?;
         let mut row = Vec::new();
         match channel {
             "bpmp" => {
@@ -171,13 +177,13 @@ impl Filing<'_> {
                 ]);
             }
             "bpa1" => {
-                let service = opt_date(prof.get("id_service_start"))?
-                    .unwrap_or(history::record_date(prof.get("date_start"))?);
-                let from = if service.ymd().0 == year {
-                    service.ymd().1
-                } else {
-                    1
+                // The months that the approved settlement counted, up to this one.
+                let Some(Value::Int(months)) = prof.get("employment_months") else {
+                    return Err(Error::validation(
+                        "Missing approved months of employment on the final payslip.",
+                    ));
                 };
+                let from = i64::from(month) - months + 1;
                 row.extend([
                     tag("WorkForSecondEmployer", "No"),
                     tag("TaxPeriodMonthStart", from),
@@ -415,7 +421,6 @@ impl Declaration {
         let mut revisions = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut contracts_by_slip = BTreeMap::new();
-        let mut contracts = BTreeMap::<i64, (Date, i64)>::new();
         for slip in fields {
             let employee = id(slip.get("employee_id"))?;
             let rev = id(slip.get("prior_payroll_revision"))?;
@@ -428,29 +433,23 @@ impl Declaration {
                 ));
             }
             owners.insert(id(slip.get("id"))?, employee);
-            contracts_by_slip.insert(id(slip.get("id"))?, id(slip.get("contract_id"))?);
             let pair = (
                 history::record_date(slip.get("date_to"))?,
                 id(slip.get("contract_id"))?,
             );
-            contracts
-                .entry(employee)
-                .and_modify(|p| *p = (*p).max(pair))
-                .or_insert(pair);
+            contracts_by_slip.insert(id(slip.get("id"))?, pair);
         }
         let mut profiles: BTreeMap<i64, Row> = this
             .env()
             .records("hr.employee.version")?
-            .browse(contracts.values().map(|p| p.1))?
+            .browse(contracts_by_slip.values().map(|p| p.1))?
             .read_with(
                 tx,
                 &[
                     "id",
-                    "date_start",
                     "id_tax_recipient",
                     "id_ptkp",
                     "id_employment_end",
-                    "id_service_start",
                     "id_payroll_tin",
                     "id_payroll_kpj",
                     "id_payroll_jkn_number",
@@ -501,31 +500,49 @@ impl Declaration {
             .await?
             .read_with(tx, &["slip_id", "code", "amount", "calculation"], Load::Raw)
             .await?;
-        let mut sums = BTreeMap::<i64, BTreeMap<String, i64>>::new();
+        // One row for each employee. The tax forms have one for each recipient type that the
+        // employee was paid as, on the last contract of that type.
+        let mut rows_by_slip = BTreeMap::<i64, (i64, String)>::new();
+        for line in &group {
+            let slip_id = id(line.get("slip_id"))?;
+            let row = rows_by_slip
+                .entry(slip_id)
+                .or_insert_with(|| (owners[&slip_id], String::new()));
+            if !draft && text_of(line.get("code"))? == "ID_PPH21" {
+                let audit = history::localized(line)?;
+                row.1 = audit
+                    .get("recipient")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+        }
+        let mut contracts = BTreeMap::<(i64, String), (Date, i64)>::new();
+        for (slip_id, row) in &rows_by_slip {
+            let pair = contracts_by_slip[slip_id];
+            contracts
+                .entry(row.clone())
+                .and_modify(|p| *p = (*p).max(pair))
+                .or_insert(pair);
+        }
+        let mut sums = BTreeMap::<(i64, String), BTreeMap<String, i64>>::new();
         for line in group {
             let slip_id = id(line.get("slip_id"))?;
-            let emp = owners[&slip_id];
-            let contract = contracts_by_slip[&slip_id];
+            let row = rows_by_slip[&slip_id].clone();
+            let (_, contract) = contracts_by_slip[&slip_id];
             let code = text_of(line.get("code"))?;
-            if contract == contracts[&emp].1 && (code == "ID_PPH21" || code == "ID_BPJS_BASE") {
+            if contract == contracts[&row].1 && (code == "ID_PPH21" || code == "ID_BPJS_BASE") {
                 let profile = profiles
                     .get_mut(&contract)
                     .ok_or_else(|| Error::validation("Contract unavailable for declaration."))?;
-                let calc = serde_json::from_str::<Json>(text_of(line.get("calculation"))?)
-                    .map_err(|_| Error::validation("Invalid approved statutory calculation."))?;
-                let audit = calc
-                    .get("localized")
-                    .and_then(Json::as_object)
-                    .ok_or_else(|| {
-                        Error::validation(
-                            "Missing frozen Indonesian statutory profile on the approved slip.",
-                        )
-                    })?;
+                let audit = history::localized(&line)?;
                 if code == "ID_PPH21" {
+                    if let Some(months) = audit.get("employment_months").and_then(Json::as_i64) {
+                        profile.insert("employment_months".to_owned(), Value::Int(months));
+                    }
                     for (key, stat) in [
                         ("id_tax_recipient", "recipient"),
                         ("id_ptkp", "ptkp_status"),
-                        ("id_service_start", "service_start"),
                         ("id_employment_end", "employment_end"),
                     ] {
                         let value = audit
@@ -533,7 +550,11 @@ impl Declaration {
                             .and_then(Json::as_str)
                             .filter(|s| !s.is_empty())
                             .map_or(Value::False, Value::str);
-                        profile.insert(key.to_owned(), value);
+                        // The tax of these recipients did not need the PTKP; the file does, so an
+                        // entry made on the contract after the approval counts.
+                        if key != "id_ptkp" || value != Value::False {
+                            profile.insert(key.to_owned(), value);
+                        }
                     }
                 } else {
                     for key in ["id_jkn", "id_jht", "id_jp", "id_jkm", "id_jkp"] {
@@ -552,13 +573,15 @@ impl Declaration {
                 }
             }
             let sum = sums
-                .entry(emp)
+                .entry(row)
                 .or_default()
-                .entry(text_of(line.get("code"))?.to_owned())
+                .entry(code.to_owned())
                 .or_default();
             *sum = add(*sum, money(line.get("amount"))?)?;
         }
-        let emp_ids = contracts.keys().copied().collect::<Vec<_>>();
+        // Employees on a structure without the Indonesian rules have no row in these files.
+        let paid: BTreeSet<i64> = sums.keys().map(|(employee, _)| *employee).collect();
+        let emp_ids: Vec<i64> = paid.into_iter().collect();
         let history = if draft {
             BTreeMap::new()
         } else {
@@ -591,88 +614,100 @@ impl Declaration {
         } else {
             "KODE_BU,NOMOR_KARTU,PERIODE,UPAH\r\n"
         });
+        let employer = text_of(form.get("bpjs_employer")).unwrap_or_default();
+        if draft && employer.trim().is_empty() {
+            return Err(Error::validation("Enter the BPJS employer registration."));
+        }
+        let business = if draft {
+            ""
+        } else {
+            digits(text_of(form.get("business_id"))?, 22, "Employer NITKU")?
+        };
         let mut count = 0;
-        for (employee, (_, contract)) in &contracts {
-            let profile = &profiles[contract];
-            let values = sums
-                .get(employee)
-                .ok_or_else(|| Error::validation("Missing approved Indonesian salary rules."))?;
+        let mut problems = Problems::new();
+        for (row, values) in &sums {
+            let (employee, recipient) = row;
+            let profile = &profiles[&contracts[row].1];
             let component = |k: &str| {
                 values.get(k).copied().ok_or_else(|| {
                     Error::validation(format!("Missing mandatory declaration line {k}."))
                 })
             };
-            if draft {
-                let enrolled = if channel == "edabu" {
-                    flag(profile.get("id_jkn"))
-                } else {
-                    ["id_jht", "id_jp", "id_jkm", "id_jkp"]
-                        .iter()
-                        .any(|k| flag(profile.get(*k)))
-                        || matches!(profile.get("id_jkk_risk"),Some(Value::Str(s)) if s.as_ref()!="none")
-                };
-                if !enrolled {
-                    continue;
-                }
-                let number = text_of(profile.get(if channel == "sipp" {
-                    "id_payroll_kpj"
-                } else {
-                    "id_payroll_jkn_number"
-                }))?;
-                let employer = text_of(form.get("bpjs_employer"))?;
-                if !number.bytes().all(|b| b.is_ascii_digit())
-                    || number.is_empty()
-                    || employer.trim().is_empty()
-                {
-                    return Err(Error::validation(
-                        "Provide the employer and participant registration numbers for this program.",
-                    ));
-                }
-                csv.push_str(&format!(
-                    "{},{},{},{}\r\n",
-                    csv_cell(employer)?,
-                    csv_cell(number)?,
-                    &period.to_string()[..7],
-                    component("ID_BPJS_BASE")?
-                ));
-                count += 1;
-            } else {
-                let f = extra.get(&employee.to_string()).and_then(Json::as_object);
-                let position = match profile.get("job_id") {
-                    Some(Value::Int(i)) => positions.get(i).map(String::as_str),
-                    _ => None,
-                }
-                .or_else(|| f.and_then(|f| f.get("Position")).and_then(Json::as_str))
-                .unwrap_or("");
-                let totals = history
-                    .get(employee)
-                    .ok_or_else(|| Error::validation("Missing approved tax totals."))?;
-                let business = digits(text_of(form.get("business_id"))?, 22, "Employer NITKU")?;
-                if let Some(fields) = (Filing {
-                    employee: *employee,
-                    profile,
-                    totals,
-                    period,
-                    date,
-                    business,
-                    extra: f,
-                    position,
-                })
-                .make(
-                    channel,
-                    component("ID_TAX_GROSS")?,
-                    -component("ID_PPH21")?,
-                )? {
-                    if channel != "bp21" && position.is_empty() {
+            let mut declare = || -> Result<()> {
+                if draft {
+                    let enrolled = if channel == "edabu" {
+                        flag(profile.get("id_jkn"))
+                    } else {
+                        ["id_jht", "id_jp", "id_jkm", "id_jkp"]
+                            .iter()
+                            .any(|k| flag(profile.get(*k)))
+                            || matches!(profile.get("id_jkk_risk"),Some(Value::Str(s)) if s.as_ref()!="none")
+                    };
+                    if !enrolled {
+                        return Ok(());
+                    }
+                    let number = text_of(profile.get(if channel == "sipp" {
+                        "id_payroll_kpj"
+                    } else {
+                        "id_payroll_jkn_number"
+                    }))
+                    .unwrap_or_default();
+                    if !number.bytes().all(|b| b.is_ascii_digit()) || number.is_empty() {
                         return Err(Error::validation(
-                            "Set the employee job position or provide Position in additional fields.",
+                            "Enter the participant registration number of this program on the contract.",
                         ));
                     }
-                    xml_rows.push(fields);
+                    csv.push_str(&format!(
+                        "{},{},{},{}\r\n",
+                        csv_cell(employer)?,
+                        csv_cell(number)?,
+                        &period.to_string()[..7],
+                        component("ID_BPJS_BASE")?
+                    ));
                     count += 1;
+                } else {
+                    let f = extra.get(&employee.to_string()).and_then(Json::as_object);
+                    let position = match profile.get("job_id") {
+                        Some(Value::Int(i)) => positions.get(i).map(String::as_str),
+                        _ => None,
+                    }
+                    .or_else(|| f.and_then(|f| f.get("Position")).and_then(Json::as_str))
+                    .unwrap_or("");
+                    let prior = history
+                        .get(employee)
+                        .ok_or_else(|| Error::validation("Missing approved tax totals."))?;
+                    if let Some(fields) = (Filing {
+                        employee: *employee,
+                        profile,
+                        unverified: (prior.unverified_year, prior.unverified_month),
+                        totals: prior.paid(recipient),
+                        period,
+                        date,
+                        business,
+                        extra: f,
+                        position,
+                    })
+                    .make(
+                        channel,
+                        component("ID_TAX_GROSS")?,
+                        -component("ID_PPH21")?,
+                    )? {
+                        if channel != "bp21" && position.is_empty() {
+                            return Err(Error::validation(
+                                "Set the employee job position or provide Position in additional fields.",
+                            ));
+                        }
+                        xml_rows.push(fields);
+                        count += 1;
+                    }
                 }
+                Ok(())
+            };
+            if let Err(error) = declare() {
+                note(&mut problems, *employee, error)?;
             }
         }
+        refuse(tx, this.env(), problems).await?;
         if count == 0 {
             return Err(Error::validation(
                 "No eligible recipients in this payroll batch for the selected declaration.",
@@ -737,15 +772,16 @@ mod tests {
             ("id_payroll_tin".to_owned(), Value::str("0000000000000001")),
             ("id_ptkp".to_owned(), Value::str("TK/0")),
         ]);
-        let mut prior = history::Prior::default();
-        prior.monthly.add(10_000_000, 0, 200_000, 7).unwrap();
+        let mut paid = history::Paid::default();
+        paid.add([10_000_000, 0, 200_000], true).unwrap();
         let extra = serde_json::json!({"Document":"Other","DocumentNumber":"PAY/07","DocumentDate":"2026-07-31","IDPlaceOfBusinessActivityOfIncomeRecipient":"0000000000000001000000"});
         let filing = Filing {
             employee: 1,
             profile: &profile,
             period,
             date: period,
-            totals: &prior,
+            unverified: (false, false),
+            totals: paid,
             business: "0000000000000001000000",
             extra: extra.as_object(),
             position: "",

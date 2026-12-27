@@ -228,13 +228,14 @@ async fn detail_pages(
     let catalog = metrics::catalog(cx, company).await?;
     let targets = metrics::detail_targets(&catalog, &centers)?;
     let values: Vec<_> = targets.keys().copied().collect();
-    let domain = cond(json!([
-        ["company_id", "=", company],
-        ["active", "=", true],
-        ["dimension_ids", "any", [["account_id", "in", values]]],
-        ["date", ">=", day(from)],
-        ["date", "<=", day(options.period.to)]
-    ]))?;
+    let domain = Domain::and([
+        metrics::cost_items(company, from, options.period.to)?,
+        cond(json!([[
+            "dimension_ids",
+            "any",
+            [["account_id", "in", values]]
+        ]]))?,
+    ]);
     let items = cx.env().records("account.analytic.line")?;
     let fields = ["id", "name", "cost_kind", "amount"];
     let mut counts = vec![0_u64; lines.len()];
@@ -389,7 +390,7 @@ impl ReportProvider for CostCenterReport {
                     && m.secondary.is_zero()
                     && m.committed.is_zero()
                     && m.budget.is_zero();
-                if zero && (options.hide_zero || !center.active) {
+                if zero && !center.active {
                     continue;
                 }
                 if out.len() >= limit {
@@ -490,14 +491,15 @@ impl ReportProvider for CostCenterReport {
                         .ok_or_else(|| invalid("Cost Center Report column index out of range."))?;
                     match col.label.as_str() {
                         "primary" => {
-                            let dom = cond(json!([
-                                ["company_id", "=", company],
-                                ["active", "=", true],
-                                ["dimension_ids", "any", [["account_id", "in", values]]],
-                                ["cost_kind", "=", "primary"],
-                                ["date", ">=", day(from)],
-                                ["date", "<=", day(to)]
-                            ]))?;
+                            let dom = Domain::and([
+                                metrics::cost_items(company, from, to)?,
+                                cond(json!([[
+                                    "dimension_ids",
+                                    "any",
+                                    [["account_id", "in", values]]
+                                ]]))?,
+                                cond(json!([["cost_kind", "=", "primary"]]))?,
+                            ]);
                             Ok(json!({
                                 "type": "ir.actions.act_window",
                                 "name": "Primary Cost Center Items",
@@ -509,14 +511,15 @@ impl ReportProvider for CostCenterReport {
                             }))
                         }
                         "secondary" => {
-                            let dom = cond(json!([
-                                ["company_id", "=", company],
-                                ["active", "=", true],
-                                ["dimension_ids", "any", [["account_id", "in", values]]],
-                                ["cost_kind", "!=", "primary"],
-                                ["date", ">=", day(from)],
-                                ["date", "<=", day(to)]
-                            ]))?;
+                            let dom = Domain::and([
+                                metrics::cost_items(company, from, to)?,
+                                cond(json!([[
+                                    "dimension_ids",
+                                    "any",
+                                    [["account_id", "in", values]]
+                                ]]))?,
+                                cond(json!([["cost_kind", "!=", "primary"]]))?,
+                            ]);
                             Ok(json!({
                                 "type": "ir.actions.act_window",
                                 "name": "Secondary Allocation Items",
@@ -572,13 +575,14 @@ impl ReportProvider for CostCenterReport {
                             }))
                         }
                         "actual" => {
-                            let dom = cond(json!([
-                                ["company_id", "=", company],
-                                ["active", "=", true],
-                                ["dimension_ids", "any", [["account_id", "in", values]]],
-                                ["date", ">=", day(from)],
-                                ["date", "<=", day(to)]
-                            ]))?;
+                            let dom = Domain::and([
+                                metrics::cost_items(company, from, to)?,
+                                cond(json!([[
+                                    "dimension_ids",
+                                    "any",
+                                    [["account_id", "in", values]]
+                                ]]))?,
+                            ]);
                             Ok(json!({
                                 "type": "ir.actions.act_window",
                                 "name": "Cost Center Items",

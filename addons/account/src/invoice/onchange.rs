@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erp_addon_base::money::{RoundingTable, convert};
+use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
+use erp_addon_product::pricelist::convert_price;
 use erp_sdk::Command;
+use erp_sdk::money::{ExactRatio, Increment};
 use erp_sdk::prelude::*;
 
 use super::sync::{compute_line, distribute, load_taxes};
@@ -252,6 +254,63 @@ async fn preview_line_amounts(
     Ok((result.total_excluded, effective_price_total))
 }
 
+/// The sales price or cost of `product` in the currency of the document, per `unit` or else per the
+/// product's own unit.
+async fn product_price(
+    tx: &mut Transaction,
+    product: &Records,
+    sale: bool,
+    head: &MoveHead,
+    unit: Option<i64>,
+) -> Result<Decimal> {
+    let env = product.env();
+    let field = if sale { "lst_price" } else { "standard_price" };
+    let mut price = amount(&product.cell(tx, field).await?, field)?;
+    let own = product.related(tx, "uom_id").await?;
+    let unit = unit.filter(|unit| !own.is_empty() && !own.ids().contains(unit));
+    let foreign = head.currency != head.company_currency;
+    if unit.is_none() && !foreign {
+        return Ok(price);
+    }
+    if foreign {
+        let at = match head.invoice_date.or(head.date) {
+            Some(d) => d,
+            None => erp_addon_base::company_calendar::business_date(tx, head.company).await?,
+        };
+        price = convert_price(
+            env,
+            tx,
+            price,
+            head.company_currency,
+            head.currency,
+            head.company,
+            at,
+        )
+        .await?;
+    }
+    let exact: ExactRatio = if let Some(unit) = unit {
+        let same_kind: bool = own.call(tx, "_has_common_reference", (unit,)).await?;
+        if !same_kind {
+            let product = product.cell(tx, "display_name").await?;
+            let own = own.cell(tx, "display_name").await?;
+            let (Cell::Str(product), Cell::Str(own)) = (product, own) else {
+                return Err(Error::user(
+                    "Choose a unit of the same kind as the product's.",
+                ));
+            };
+            return Err(Error::user(format!(
+                "{product} is counted in {own}. Choose a unit of the same kind."
+            )));
+        }
+        own.call(tx, "_compute_price", (price, unit)).await?
+    } else {
+        ExactRatio::from_decimal(price)?
+    };
+    // a unit price keeps the digits of "Product Price"; the amounts round to the currency
+    let digits = erp_addon_base::decimal_precision::precision_get(env, tx, "Product Price").await?;
+    Ok(exact.quantize(&Increment::from_places(digits)?, CURRENCY_ROUNDING_MODE)?)
+}
+
 #[methods(AccountMoveLine, addon = "account")]
 impl AccountMoveLine {
     /// Proposes the product's name, unit, sale or purchase price (converted to the invoice
@@ -285,24 +344,7 @@ impl AccountMoveLine {
         if let Some(uom) = id_of(&record.cell(tx, "uom_id").await?, "uom_id")? {
             assign.insert("product_uom_id".into(), Cell::Id(uom));
         }
-        let price_field = if sale { "lst_price" } else { "standard_price" };
-        let mut price = amount(&record.cell(tx, price_field).await?, price_field)?;
-        if head.currency != head.company_currency {
-            let at = match head.invoice_date.or(head.date) {
-                Some(d) => d,
-                None => erp_addon_base::company_calendar::business_date(tx, head.company).await?,
-            };
-            price = convert(
-                &company_env,
-                tx,
-                price,
-                rec(head.company_currency)?,
-                rec(head.currency)?,
-                rec(head.company)?,
-                at,
-            )
-            .await?;
-        }
+        let price = product_price(tx, &record, sale, &head, None).await?;
         assign.insert("price_unit".into(), Cell::Decimal(price));
         let partner = if entry.is_empty() {
             None
@@ -311,22 +353,64 @@ impl AccountMoveLine {
         };
         let taxes = crate::fpos::product_taxes(tx, &record, sale, partner).await?;
         assign.insert_commands("tax_ids".into(), vec![Command::Set(taxes)]);
-        if id_of(&line.cell(tx, "account_id").await?, "account_id")?.is_none()
-            && let Some(account) = crate::product_accounts::propose(
-                tx,
-                &company_env,
-                head.company,
+        if let Some(account) = crate::product_accounts::propose(
+            tx,
+            &company_env,
+            crate::product_accounts::Document {
+                company: head.company,
                 sale,
-                head.journal,
-                head.date.or(head.invoice_date),
-                product,
-            )
-            .await?
+                partner,
+                journal: head.journal,
+                date: head.date.or(head.invoice_date),
+            },
+            &BTreeSet::from([product]),
+        )
+        .await?
+        .remove(&product)
         {
             assign.insert("account_id".into(), Cell::Id(account));
         }
         line.write_base(tx, assign).await?;
         preview_line_amounts(tx, line, &head, refund).await?;
+        Ok(OnchangeResult::none())
+    }
+
+    /// Another unit on an invoice line brings the product's price for that unit. A line that comes
+    /// from an order keeps the agreed price, and so does a product without a price.
+    #[onchange("product_uom_id")]
+    async fn _onchange_unit_price(
+        this: &RecordSet<AccountMoveLine>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let line = this.as_records();
+        let entry = line.related(tx, "move_id").await?;
+        let Some(head) = move_head_for_onchange(tx, this.env(), &entry).await? else {
+            return Ok(OnchangeResult::none());
+        };
+        let Some(move_type) = head.move_type.as_deref().filter(|k| is_invoice(k)) else {
+            return Ok(OnchangeResult::none());
+        };
+        let from_order = !entry.is_empty()
+            && matches!(entry.cell(tx, "invoice_origin").await?, Cell::Str(origin) if !origin.is_empty());
+        if !from_order
+            && let Some(product) = id_of(&line.cell(tx, "product_id").await?, "product_id")?
+            && let Some(unit) = id_of(&line.cell(tx, "product_uom_id").await?, "product_uom_id")?
+        {
+            let product = this
+                .env()
+                .with_company(head.company)?
+                .records("product.product")?
+                .browse([product])?;
+            let price = product_price(tx, &product, is_sale(move_type), &head, Some(unit)).await?;
+            if !price.is_zero() {
+                line.write_base(
+                    tx,
+                    RawVals::new().set_cell("price_unit", Cell::Decimal(price)),
+                )
+                .await?;
+            }
+        }
+        preview_line_amounts(tx, line, &head, is_refund(move_type)).await?;
         Ok(OnchangeResult::none())
     }
 
@@ -409,23 +493,32 @@ async fn recompute_move_totals(
     let move_type = head.move_type.as_deref().unwrap_or("entry");
     if move_type == "entry" {
         let lines = entry.related(tx, "line_ids").await?;
-        let mut total = Decimal::ZERO;
+        // The stored total (`moves::refresh_entry_totals`), without a conversion: an amount in
+        // another currency than the entry's does not count.
+        let home = head.currency == head.company_currency;
+        let (mut debit, mut credit) = (Decimal::ZERO, Decimal::ZERO);
+        let mut mixed = false;
         for line in lines.iter() {
             // Avoid virtual generated `debit` on in-memory records; derive debit side from stored
             // `balance` and `amount_currency`.
             let balance = amount(&line.cell(tx, "balance").await?, "balance")?;
             let amt_curr = amount(&line.cell(tx, "amount_currency").await?, "amount_currency")?;
-            if balance > Decimal::ZERO {
-                let add = if !amt_curr.is_zero() {
-                    amt_curr
-                } else {
-                    balance
-                };
-                total = add_total(total, add)?;
-            } else if balance.is_zero() && amt_curr > Decimal::ZERO {
-                total = add_total(total, amt_curr)?;
+            let currency = id_of(&line.cell(tx, "currency_id").await?, "currency_id")?;
+            let value = if home && !balance.is_zero() {
+                balance
+            } else if currency.is_none_or(|currency| currency == head.currency) {
+                amt_curr
+            } else {
+                mixed |= balance > Decimal::ZERO;
+                Decimal::ZERO
+            };
+            if value > Decimal::ZERO {
+                debit = add_total(debit, value)?;
+            } else {
+                credit = add_total(credit, -value)?;
             }
         }
+        let total = if mixed { credit } else { debit };
         entry
             .write_base(
                 tx,
@@ -556,8 +649,8 @@ async fn recompute_move_totals(
 
 #[methods(AccountMove, addon = "account")]
 impl AccountMove {
-    /// Live `onchange` when `partner_id` changes on a draft invoice: proposes the partner's
-    /// company-scoped payment term and refreshes totals and due date before Save.
+    /// Live `onchange` when `partner_id` changes on a draft invoice: takes the partner's
+    /// company-scoped payment terms, or none, and refreshes totals and due date before Save.
     #[onchange("partner_id")]
     async fn _onchange_partner_payment_term(
         this: &RecordSet<AccountMove>,
@@ -572,23 +665,54 @@ impl AccountMove {
         if let Some(head) = move_head_for_onchange(tx, this.env(), entry).await?
             && let Some(move_type) = head.move_type.as_deref().filter(|k| is_invoice(k))
             && let Some(partner) = id_of(&entry.cell(tx, "partner_id").await?, "partner_id")?
-            && let Some(term) =
-                super::partner_terms(tx, this.env(), head.company, is_sale(move_type), partner)
-                    .await?
         {
-            entry
-                .write_base(
-                    tx,
-                    RawVals::new().set_cell("invoice_payment_term_id", Cell::Id(term)),
-                )
-                .await?;
+            let term =
+                super::partner_terms(tx, this.env(), head.company, is_sale(move_type), partner)
+                    .await?;
+            // a new form with terms of its own opens with this method too
+            let given = this
+                .env()
+                .context()
+                .contains("default_invoice_payment_term_id");
+            if term.is_some() || !given {
+                let term = term.map_or(Cell::Null, Cell::Id);
+                entry
+                    .write_base(tx, RawVals::new().set_cell("invoice_payment_term_id", term))
+                    .await?;
+            }
         }
         recompute_move_totals(tx, this.env(), entry).await
     }
 
-    /// Live `onchange` when `journal_id` or `company_id` changes on a draft entry/invoice:
-    /// derives `currency_id` from the journal or falls back to the company currency so switching
-    /// journals never leaves `currency_id` unset.
+    /// Live `onchange` when `invoice_payment_term_id` is emptied on a draft invoice: the due date
+    /// of the former terms goes back to the invoice date. No other change touches a due date that
+    /// was typed without terms, so this stays out of the totals.
+    #[onchange("invoice_payment_term_id")]
+    async fn _onchange_payment_terms_removed(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let entry = this.as_records();
+        if let Some(head) = move_head_for_onchange(tx, this.env(), entry).await?
+            && head.move_type.as_deref().is_some_and(is_invoice)
+            && head.term.is_none()
+            && !this.env().context().contains("default_invoice_date_due")
+            && let Some(start) = head.invoice_date.or(head.date)
+        {
+            entry
+                .write_base(
+                    tx,
+                    RawVals::new().set_cell("invoice_date_due", Cell::Date(start)),
+                )
+                .await?;
+        }
+        Ok(OnchangeResult::none())
+    }
+
+    /// Live `onchange` when `journal_id` or `company_id` changes on a draft entry/invoice: takes
+    /// the currency of the journal. A journal without one keeps the currency of the entry, because
+    /// no price is converted. Without either, and after a change of the company, it is the
+    /// company's currency.
     #[onchange("journal_id", "company_id")]
     async fn _onchange_journal_currency(
         this: &RecordSet<AccountMove>,
@@ -602,16 +726,26 @@ impl AccountMove {
         }
         let env = this.env();
         let mut currency = None;
+        let mut keep = env.context().contains("default_currency_id");
         if let Some(jid) = id_of(&entry.cell(tx, "journal_id").await?, "journal_id")? {
             let jrec = env.records("account.journal")?.browse([jid])?;
             currency = id_of(&jrec.cell(tx, "currency_id").await?, "currency_id")?;
-            if id_of(&entry.cell(tx, "company_id").await?, "company_id")?.is_none()
-                && let Some(jcomp) = id_of(&jrec.cell(tx, "company_id").await?, "company_id")?
-            {
-                entry
-                    .write_base(tx, RawVals::new().set_cell("company_id", Cell::Id(jcomp)))
-                    .await?;
+            let company = id_of(&entry.cell(tx, "company_id").await?, "company_id")?;
+            if let Some(jcomp) = id_of(&jrec.cell(tx, "company_id").await?, "company_id")? {
+                if let Some(company) = company {
+                    // a journal of another company is left from before the company changed
+                    keep |= super::company_line(tx, env, company)
+                        .await?
+                        .contains(&jcomp);
+                } else {
+                    entry
+                        .write_base(tx, RawVals::new().set_cell("company_id", Cell::Id(jcomp)))
+                        .await?;
+                }
             }
+        }
+        if currency.is_none() && keep {
+            currency = id_of(&entry.cell(tx, "currency_id").await?, "currency_id")?;
         }
         if currency.is_none() {
             let company = match id_of(&entry.cell(tx, "company_id").await?, "company_id")? {
@@ -633,6 +767,7 @@ impl AccountMove {
 
     /// Live `onchange` when `invoice_date` changes on an invoice: the accounting date follows it, as
     /// on create and write. The form sends both dates, so the server no longer derives this one.
+    /// Without payment terms the due date moves along while it still is the former date.
     #[onchange("invoice_date")]
     async fn _onchange_invoice_date(
         this: &RecordSet<AccountMove>,
@@ -643,9 +778,11 @@ impl AccountMove {
             && head.move_type.as_deref().is_some_and(is_invoice)
             && let Some(date) = head.invoice_date
         {
-            entry
-                .write_base(tx, RawVals::new().set_cell("date", Cell::Date(date)))
-                .await?;
+            let mut vals = RawVals::new().set_cell("date", Cell::Date(date));
+            if head.term.is_none() && head.due.is_some() && head.due == head.date {
+                vals.insert("invoice_date_due".into(), Cell::Date(date));
+            }
+            entry.write_base(tx, vals).await?;
         }
         Ok(OnchangeResult::none())
     }

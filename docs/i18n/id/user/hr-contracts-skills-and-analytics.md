@@ -8,7 +8,7 @@ kind: "task"
 module: "hr"
 version: "next"
 lang: "id"
-source_hash: "5f3934e30018875b2b661ac71b5504249c91f95709732b75dbe015b15a76cfe6"
+source_hash: "03faf963816eb80174ae3959e0cfe9a1f22d19d50e0d98f29603e674b2ca9489"
 models: []
 rpc: []
 spec_ids: []
@@ -39,6 +39,8 @@ ERPForAll menyimpan ketentuan kerja dalam catatan versi bertanggal sehingga prom
 1. Dari profil karyawan mana pun, klik tombol pintar **History** (misalnya `2 History`) untuk meninjau setiap versi kontrak/penugasan bertanggal bagi karyawan tersebut.
 2. Buka **Employees → More → Reporting → Contract History** untuk memeriksa kontrak seluruh karyawan—termasuk nama karyawan, departemen, jabatan, tanggal efektif mulai/akhir, jadwal kerja, dan status kontrak.
 3. Saat karyawan mendapat promosi atau perpanjangan kontrak, buat versi bertanggal baru daripada menimpa riwayat lama agar catatan periode sebelumnya tetap akurat untuk audit SDM dan penggajian.
+
+**Contract History** menentukan ketentuan kerja. Tab **Payroll** karyawan menampilkan **Current Contract** yang berlaku hari ini. Jika tidak ada, tab menampilkan kontrak berikutnya atau kontrak terakhir. Ubah upah atau tanggal pada kontrak tersebut atau buat kontrak baru sejak tanggal perubahan. Penggajian hanya membayar berdasarkan kontrak ini. Jika karyawan belum memiliki kontrak, Anda bisa mencatat tanggal dan upah di tab itu, misalnya untuk kesepakatan sebelum mulai bekerja. Data tersebut belum menjadi dasar pembayaran.
 
 ![Contract History menyajikan daftar terpusat kontrak kerja berversi lengkap dengan tanggal efektif, departemen, dan statusnya.](../../../assets/user-manual/hr/contract-history.webp)
 

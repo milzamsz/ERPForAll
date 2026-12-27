@@ -136,7 +136,7 @@ pub(crate) async fn check_companies(tx: &mut Transaction, rows: &[Membership]) -
     let users: Vec<i64> = rows.iter().map(|row| row.user).collect();
     let refused = tx
         .query(
-            "SELECT u.login, c.name, t.name->>'en_US' FROM unnest($1::int8[], $2::int8[]) AS m(team, uid) \
+            "SELECT coalesce(u.name, u.login), c.name, t.name->>'en_US' FROM unnest($1::int8[], $2::int8[]) AS m(team, uid) \
              JOIN crm_team t ON t.id = m.team JOIN res_company c ON c.id = t.company_id \
              JOIN res_users u ON u.id = m.uid \
              WHERE NOT EXISTS (SELECT 1 FROM res_company_users_rel r \

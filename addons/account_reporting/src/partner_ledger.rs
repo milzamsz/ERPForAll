@@ -146,6 +146,18 @@ async fn eligible_base(
     if options.provider.get("unreconciled").and_then(Json::as_bool) != Some(true) {
         return Ok(base);
     }
+    let open = historical_residuals(cx, company, cutoff, &base).await?;
+    Ok(base & cond(json!([["id", "in", open.into_keys().collect::<Vec<_>>()]]))?)
+}
+
+/// Signed, nonzero company-currency balances at the cutoff. Only caller-visible posted
+/// statutory items in the supplied company and through the cutoff are eligible.
+pub(super) async fn historical_residuals(
+    cx: &mut ReportCx<'_>,
+    company: i64,
+    cutoff: Date,
+    base: &Domain,
+) -> Result<BTreeMap<i64, Decimal>> {
     let marker = cx
         .tx()
         .query(
@@ -190,11 +202,7 @@ async fn eligible_base(
     let limit = cx.bounds().max_filter_source_rows;
     let ids = env
         .records("account.move.line")?
-        .search_with(
-            cx.tx(),
-            &base,
-            &SearchOptions::new().limit(limit as u64 + 1),
-        )
+        .search_with(cx.tx(), base, &SearchOptions::new().limit(limit as u64 + 1))
         .await?
         .ids();
     if ids.len() > limit {
@@ -203,7 +211,7 @@ async fn eligible_base(
         ));
     }
     if ids.is_empty() {
-        return Ok(base & cond(json!([["id", "in", []]]))?);
+        return Ok(BTreeMap::new());
     }
     let rows = cx
         .tx()
@@ -214,10 +222,10 @@ async fn eligible_base(
         .await?;
     if rows.len() != ids.len() {
         return Err(invalid(
-            "The journal item scope changed. Refresh the Partner Ledger.",
+            "The journal item scope changed. Refresh the report.",
         ));
     }
-    let mut eligible = Vec::<i64>::new();
+    let mut residuals = BTreeMap::new();
     for row in rows {
         let valid: bool = row
             .try_get(1)
@@ -227,18 +235,17 @@ async fn eligible_base(
                 "Historical residuals cannot be established for this cutoff. Check currency, dated matching evidence, and overlapping re-matches.",
             ));
         }
-        let open: bool = row
+        let residual: Decimal = row
             .try_get(2)
             .map_err(|e| Error::db(format!("Reading historical residual: {e}")))?;
-        if open {
-            eligible.push(
-                row.try_get(0)
-                    .map_err(|e| Error::db(format!("Reading historical journal item: {e}")))?,
-            );
+        if !residual.is_zero() {
+            let id = row
+                .try_get(0)
+                .map_err(|e| Error::db(format!("Reading historical journal item: {e}")))?;
+            residuals.insert(id, residual);
         }
     }
-    base = base & cond(json!([["id", "in", eligible]]))?;
-    Ok(base)
+    Ok(residuals)
 }
 
 /// The partner of a group row: an item without a partner belongs to the "no partner" group (0); any other key

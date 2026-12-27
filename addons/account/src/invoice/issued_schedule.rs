@@ -250,7 +250,8 @@ async fn prepare(
     let header=tx.query("SELECT state,move_type,company_id::bigint,currency_id::bigint,partner_id::bigint,
                 invoice_date_due::text,issued_installments,
                 (SELECT count(*) FROM account_move_line l WHERE l.move_id=m.id AND l.display_type='payment_term'),
-                partner_bank_id::bigint
+                partner_bank_id::bigint,
+                (SELECT p.commercial_partner_id::bigint FROM res_partner p WHERE p.id=m.partner_id)
                 FROM account_move m WHERE m.id=$1", &[&mid]).await?;
     let h = header
         .first()
@@ -273,7 +274,9 @@ async fn prepare(
             "Only a staged draft can first adopt an issued schedule.",
         ));
     }
-    let mut ledger_partner = partner;
+    // Documents issued before their items moved to the firm keep the contact on them.
+    let firm = h.get::<_, Option<i64>>(9).unwrap_or(partner);
+    let mut ledger_partners = vec![partner, firm];
     let mut parent_evidence = None;
     if let Some(party) = commercial_parent {
         Box::pin(super::bank::validate_recipient(tx, doc)).await?;
@@ -282,12 +285,12 @@ async fn prepare(
             doc,
             mid,
             company,
-            partner,
+            [partner, firm],
             party,
             state == "draft" && old.is_none(),
         ))
         .await?;
-        ledger_partner = id;
+        ledger_partners = vec![id];
         parent_evidence = Some((
             if party.archive.is_some() {
                 "ledger_party"
@@ -307,8 +310,8 @@ async fn prepare(
            JOIN account_move_line l ON l.id=x.res_id
            JOIN account_account a ON a.id=l.account_id
           WHERE l.move_id=$2 AND l.display_type='payment_term' AND l.company_id=$3
-            AND l.currency_id=$4 AND l.partner_id=$5 AND l.balance IS NOT NULL AND l.amount_currency IS NOT NULL
-          ORDER BY l.id FOR UPDATE OF l FOR SHARE OF x", &[&aliases,&mid,&company,&currency,&ledger_partner]).await?;
+            AND l.currency_id=$4 AND l.partner_id=ANY($5) AND l.balance IS NOT NULL AND l.amount_currency IS NOT NULL
+          ORDER BY l.id FOR UPDATE OF l FOR SHARE OF x", &[&aliases,&mid,&company,&currency,&ledger_partners]).await?;
     if rows.len() != schedule.len() {
         return Err(Error::validation(
             "An installment identity, party, currency or legal company differs from the issued document.",

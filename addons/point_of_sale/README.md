@@ -23,24 +23,35 @@ Use the optional [Report Designer](../report_designer/README.md#design-a-pos-rec
 3. In **Restaurant**, use the width control on the floor plan before sending the first kitchen ticket. Browser printing uses the system dialog for tickets and receipts. A configured device bridge can route kitchen jobs by station.
 4. Check the paper before using **Reprint**. The system dialog can be cancelled after handoff. A reprint is marked as a duplicate and leaves the drawer closed. A failure before handoff allows retrying the original.
 
-Installation does not make a shared restaurant check available offline. Check the queue and complete pending sales before clearing browser storage.
+Installation does not make a shared restaurant check available offline. Check the queue and complete pending sales before clearing browser storage. The queue, refused receipts with the reason they were closed, and refunds without an answer live only on that device.
 
 ## Set up a register
 
-1. Select the company, assortment, company-currency pricelist, outgoing and incoming stock operations. Set a common store code for terminals that share promotions.
-2. Select a sales journal for customer invoices, a general journal for closing, revenue, cash, transfer and variance accounts. Set the cash variance tolerance. Add named payment methods and their posting accounts. Cash uses the register's cash account. Voucher tenders use the membership finance profile's clearing account.
+1. Select the company, assortment, company-currency pricelist, outgoing and incoming stock operations. Set a common store code for terminals that share promotions. The register sells from the source location of its outgoing operation and from the bins below it: what lies in the location itself first, then the oldest stock in the bins. Goods that no bin holds are taken from the location itself, or refused when it does not allow negative stock.
+2. Select a sales journal for customer invoices, a general journal for closing, revenue, cash, transfer and variance accounts. Set the cash variance tolerance. Add named payment methods and their posting accounts. Cash methods use the register's cash account and follow it when you change it. Voucher tenders use the membership finance profile's clearing account.
 3. Configure promotion campaigns and their offers. Use **Promotions → Simulate a Basket** to inspect discounts, gifts and exclusions for a particular basket, store, date and combination of tenders.
 4. To accept members, select a program, its operating company, participating companies and program currency. Configure each company's membership finance profile before processing settlements.
-5. Schedule a shift, assign its cashier and opening float, then open it. Cash movements require a reason. At close, enter the physical count. A manager must explain a discrepancy that exceeds tolerance.
+5. Schedule a shift, assign its cashier and opening float, then open it with the cash counted in the drawer. Cash movements require a reason. At close, enter the physical count. A manager must explain a discrepancy that exceeds tolerance.
 
 When demo data is enabled, the two example IDR registers are in Jakarta and Bandung. The demo member earns 10 points on a Rp100,000 sale in Jakarta. In Bandung the member exchanges 5 points for a Rp500 voucher and spends it with Rp49,500 cash on a Rp50,000 purchase. The two closed shifts and their settlement documents can be inspected alongside two scheduled shifts for practice. The Jakarta campaign has an optional `DEMO10` promotion code. All menus use the native ERP back office.
+
+### Optional cash rounding
+
+Registers start with no cash rounding rule. To accept coins in fixed increments, enable **Configure Cash Rounding Rules** on the company. Under **Accounting → Configuration → Cash Roundings**, choose **Add a rounding line**, a positive multiple of the currency increment, and active profit (income) and loss (expense) accounts for that company. Choose nearest with ties up, up, or down. A manager with accounting read access can select this rule on the register while the shift is closed.
+
+For example, a receipt of Rp13,702.95 rounded to the nearest Rp100 costs Rp13,700 in cash. The receipt shows a rounding adjustment of −Rp2.95 and change of Rp300 from Rp14,000. The shift closes with Rp13,700 in the drawer and a Rp2.95 expense. Sales, tax, membership rewards and the invoice keep the original amounts. The closing entry settles any invoice receivable in full. Cash variance remains reserved for a difference between the counted and expected cash.
+
+- Only a fully cash payment rounds. Each tender on it must fit the step. A bank, voucher or mixed payment keeps the original total. A positive sale that would round to zero is refused.
+- A restaurant rounds once on the final receipt. Guest bills show their share of the original food and tax total.
+- Return a cash-rounded sale in cash. The register uses the original rule even after a change. Partial returns round the cumulative amount returned and pay the difference from earlier returns. The final return can have no cash left to refund.
+- Upgrade the browser client before selecting a rule. Earlier catalogs and receipts retain their existing totals. A downloaded catalog fixes its own step, direction and posting accounts for later replay.
 
 ## Choose a shift
 
 1. Open **Terminal** in the intended company. Use **Switch register** to change registers. Times follow the user's configured time zone.
 2. If the register has several scheduled shifts, use **Choose a shift**. Check the dates, cashier, shift name and opening cash. One eligible scheduled shift is preselected.
-3. Select **Open Shift** while connected. If you already have a shift open, choose **Resume Shift**. If the register is occupied or no shift is assigned to you, ask the manager to check the schedule.
-4. At closing, compare the counted cash with the expected amount and inspect the variance on **Dashboard**. [Example closing screen](../../docs/showcase/current/pos-close.jpg).
+3. Count the drawer and enter it as **Counted cash**, then select **Open Shift** while connected. **Expected in drawer** is the last count of the register, or the scheduled float when it has none yet. When your count differs, enter the reason. ERP keeps the difference and the reason on the shift and does not post them. If you already have a shift open, choose **Resume Shift**. If the register is occupied or no shift is assigned to you, ask the manager to check the schedule. A manager removes a shift scheduled by mistake with **Cancel shift** on its form.
+4. At closing, enter the counted cash. A Retail Manager sees the expected cash and the variance while entering the count. A cashier counts without them and asks a manager when the difference is above the tolerance. Afterwards inspect the variance on **Dashboard**. [Example closing screen](../../docs/showcase/current/pos-close.jpg).
 
 ## Review late receipts
 
@@ -52,15 +63,19 @@ Declining preserves the receipt and its evidence. The original cashier or a mana
 
 ## JSON-2 v1
 
+When cash rounding is configured, catalogs and quotes include `cash_rule` with decimal-string `step` and `method` (`HALF-UP`, `UP` or `DOWN`). Replace this property on every catalog delta, removing it when absent. A quote with cash tenders includes `cash_rounding`. Add it to `total` for the cash due. Submit the unchanged `expected_total` and the quoted adjustment in `expected_cash_rounding` to detect a pricing change. On a printed receipt, add the signed `cash_rounding` to `signed_total`. Absent adjustments count as zero.
+
 Use the existing authenticated `POST /json/2/{model}/{method}` route with the caller's selected company. Record methods take `ids: [id]`. Use the framework's UUID `Idempotency-Key` header for a retried write. In addition, each register receipt has a stable business key scoped to its originating shift.
 
 | Model | Method | Inputs |
 | --- | --- | --- |
-| `pos.session` | `action_open` | Scheduled shift ID |
+| `pos.session` | `open_v1` | Scheduled shift ID, decimal string `counted` and `reason`. The reason may be empty when the count equals the shift's `expected_opening` |
+| `pos.session` | `action_open` | Scheduled shift ID. Opens with the scheduled float and is refused when the register's last count was different. Use `open_v1` then |
 | `pos.session` | `catalog_v1` | Open shift ID. Returns a catalog ID, products and quantity tiers, tax definitions, available tenders and offline promotion definitions |
 | `pos.session` | `catalog_changes_v1` | `previous_id` from the same shift. Replace changed products by ID, remove `removed_product_ids`, and replace `gift_products`, promotion definitions and payment methods. Gift-only products can be awarded by a promotion. The returned catalog ID identifies the new pricing basis |
 | `pos.session` | `quote_v1`, `submit_v1` | `payload` containing a JSON-encoded cart. A quote accepts empty payments. Submission requires sufficient valid tender |
 | `pos.order` | `receipt_v1` | Receipt ID. Reads the stored items, allocations, totals and tenders for reprinting |
+| `pos.order` | `create_invoice_v1` | `partner_id`. Issues the customer invoice of a receipt that was paid without one, while its shift is open and before any item is returned. The receipt form offers it as **Create invoice** |
 | `pos.order` | `refund_v1` | Customer Service Returns or Retail Manager. `payload` containing a return against this receipt |
 | `pos.order` | `accept_late_v1` | Manager. `session_id` of an open shift on the original register |
 | `pos.session` | `cash_movement_v1`, `close_v1` | Signed decimal string `delta` and `reason` for a movement, or decimal string `counted` and `note` for closing |
@@ -80,7 +95,11 @@ Use decimal strings for quantities and amounts. A cart accepts up to 256 lines a
 
 For an offline sale retain its catalog ID and original `expected_total`. The server replays the stored price tiers, taxes and offline offers. Shared-quota promotions and voucher spending need a live connection. A sale arriving after close returns `review`; a supervisor accepts it into another open shift before stock, member points and settlement take effect.
 
-Customer Service can look up receipts in the selected company and process refunds through an open shift assigned to them. A Retail Manager can process a refund through another open shift in the company. A refund payload contains `key`, `session_id`, `reason`, `lines` of `{line_id, qty}`, and `payments`. Specify explicit tenders, or send an empty payments array and either `refund_method_id` (exact automatic cash/bank reimbursement) or `issue_voucher: true`. Voucher restoration references the original voucher. Receipt line IDs are available from `pos.order.line_ids`. The last partial return receives any remaining currency rounding. A requested invoice or credit note must reproduce the recorded tax allocations.
+Customer Service can look up receipts in the selected company and process refunds through an open shift assigned to them. A Retail Manager can process a refund through another open shift in the company. The goods then enter the stock of the store that takes them back, at the cost of the original sale. A refund payload contains `key`, `session_id`, `reason`, `lines` of `{line_id, qty}`, and `payments`. Specify explicit tenders, or send an empty payments array and either `refund_method_id` (exact automatic cash/bank reimbursement) or `issue_voucher: true`. Voucher restoration references the original voucher. Receipt line IDs are available from `pos.order.line_ids`. Partial returns of a receipt without an invoice add up exactly to what the customer paid, also per tax. A return of an invoiced receipt takes the amounts of its credit note, which calculates the tax of the returned quantity again. A requested invoice or credit note must reproduce the recorded tax allocations. When the discounted price of one item needs more decimals than an invoice keeps, the invoice line has quantity 1 with the amount of the whole line, and its description names the quantity sold. An item with a tax per unit cannot be invoiced that way, so the quote refuses the invoice.
+
+The entry that closes a shift books the tax of receipts without an invoice with one item for each tax and account. The items name their tax, so the tax report includes them. A tax lock date therefore moves the closing entry to the first open day.
+
+A shift may run over midnight. Closing then posts one entry for each business day: receipts on their own date, cash movements on the day they were recorded and the cash difference on the day of closing. **Closing Journal Entry** is the last one, and **Entries of earlier days** lists the others. A late receipt is posted on its own date as well.
 
 ## Product bundles in the web register
 
@@ -158,7 +177,7 @@ The Membership Desk can enroll members or redeem points. Cashiers can scan a mem
 
 ### Arrange a café floor
 
-Upgrade `pos_restaurant` to 1.0.3 with its matching client assets. A retail manager can edit a floor before opening a shift. Select **Floor & Kitchen → Floor Plan**, pick a floor, then choose **Arrange tables**.
+Upgrade `pos_restaurant` to 1.1.0 with its matching client assets. A retail manager can edit a floor before opening a shift. Select **Floor & Kitchen → Floor Plan**, pick a floor, then choose **Arrange tables**.
 
 - Select a table and drag it or tap an empty destination. Use the arrow keys for small adjustments and hold Shift for single-pixel steps. Enable **Snap to grid** to line tables up. A conflicting move leaves both tables in place.
 - Pick a round, square, rectangular or oval table. Drag the corner or enter dimensions. **Seats** changes the table's actual capacity (1–1,000). The drawing shows up to 12 chairs and the exact count in the label.
@@ -166,7 +185,7 @@ Upgrade `pos_restaurant` to 1.0.3 with its matching client assets. A retail mana
 
 ### Check operations
 
-Open a check with `pos.session.open_check_v1(name, guests, table_id)`. Omit the table for takeaway. On `pos.restaurant.check`, use the current `expected_revision` for changes. Clients reload the check after a revision conflict.
+`pos.config.dining_shift_v1(known_session_id)` returns the open shift of a register and its catalog to every cashier of the company. Pass the shift that the device already shows to leave out the catalog. Open a check with `pos.session.open_check_v1(name, guests, table_id)`. Omit the table for takeaway, and leave the name empty to get the next takeaway number. Any cashier can serve on the open shift. The shift's cashier or a retail manager quotes bills, checks out and hands over. On `pos.restaurant.check`, use the current `expected_revision` for changes. Clients reload the check after a revision conflict.
 
 | Operation | Arguments after the revision |
 | --- | --- |
@@ -176,4 +195,6 @@ Open a check with `pos.session.open_check_v1(name, guests, table_id)`. Omit the 
 | `move_table_v1`, `merge_check_v1`, `cancel_check_v1` | Destination table, or source check and its revision, or no further arguments |
 | `quote_bills_v1`, `checkout_v1` | JSON string `options` with retail tender/member options and optional JSON string `split` |
 
-Split by amount with `{"amounts":["40000","60000"]}` or by item with `{"items":[{"item-41":"1"},{"item-41":"2"}]}`. The shares must cover the original check, including gifts. Checkout produces one posted retail receipt and the allocated bills. Stock fulfilment currently accepts untracked products. Items that require explicit lot or serial selection must use a stock workflow that supplies those details.
+Split by amount with `{"amounts":["40000","60000"]}` or by item with `{"items":[{"item-41":"1"},{"item-41":"2"}]}`. The shares must cover the original check, including gifts. In a split by item, `lines` of each quoted bill holds the guest's `qty`, `total`, `tax` and `discount` per receipt line. Checkout produces one posted retail receipt and the allocated bills. A check refuses products that need a lot or serial number and bundles with choices. Sell them in the retail terminal.
+
+Open and unserved checks block the close of their shift. `pos.session.handover_shifts_v1()` lists the scheduled shifts of the same register, and `pos.session.hand_over_checks_v1(target_session_id)` moves the checks there. Paid receipts stay in the shift that took them.

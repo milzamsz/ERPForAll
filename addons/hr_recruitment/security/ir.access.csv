@@ -5,3 +5,6 @@ manage_applicants,Manage applicants,model_hr_applicant,hr.group_hr_user,cru,
 remove_applicants,Remove applicants,model_hr_applicant,hr.group_hr_manager,d,
 manage_tasks,Manage onboarding tasks,model_hr_onboarding_task,hr.group_hr_user,cru,
 remove_tasks,Remove onboarding tasks,model_hr_onboarding_task,hr.group_hr_manager,d,
+own_tasks,Own onboarding tasks,model_hr_onboarding_task,base.group_user,ru,"[('assignee_id','=',user.id)]"
+application_messages,Messages on applications for HR and their recipients,mail.model_mail_message,,r,"['|','|','|','|',('model','!=','hr.applicant'),('author_id','=',user.partner_id.id),('partner_ids','in',user.partner_id.ids),('notified_partner_ids','in',user.partner_id.ids),('res_id','applicant_message_access','write')]"
+application_activities,Activities on applications for HR and their assignees,mail.model_mail_activity,,r,"['|','|','|',('res_model','!=','hr.applicant'),('user_id','=',user.id),('create_uid','=',user.id),('res_id','applicant_activity_access','write')]"

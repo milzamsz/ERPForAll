@@ -489,3 +489,431 @@ async fn direct_line_batch_fetches_catalog_accounts_once_per_scope() {
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
+
+/// Another product on a line moves it to that product's account, in the open form and on save. An
+/// account given with the product, or a product that was there already, keeps the choice.
+#[tokio::test]
+async fn another_product_moves_the_line_to_its_account() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Harbour").await;
+    let env = tx.env().with_company(b.company).unwrap();
+    let services = category(&mut tx, "Services", None).await;
+    let mut products = Vec::new();
+    for digit in 1..=2 {
+        let (template, product) = variant(&mut tx, services).await;
+        let expense = account(&mut tx, b.company, &format!("60100{digit}"), "expense").await;
+        let income = account(&mut tx, b.company, &format!("40100{digit}"), "income").await;
+        env.records("product.template")
+            .unwrap()
+            .browse([template])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("property_account_expense_id", Cell::Id(expense))
+                    .set_cell("property_account_income_id", Cell::Id(income)),
+            )
+            .await
+            .unwrap();
+        products.push((product, expense, income));
+    }
+    let [
+        (freight, freight_expense, _),
+        (rent, rent_expense, rent_income),
+    ] = products[..]
+    else {
+        unreachable!()
+    };
+    let lines = env.records("account.move.line").unwrap();
+    let [shown] = onchange::onchange(
+        &lines,
+        &mut tx,
+        vec![
+            (
+                "move_id",
+                onchange::dict(vec![
+                    ("id", Value::False),
+                    ("move_type", Value::str("in_invoice")),
+                    ("company_id", Value::Int(b.company)),
+                    ("journal_id", Value::Int(b.purchase)),
+                    ("partner_id", Value::Int(b.customer)),
+                ]),
+            ),
+            ("display_type", Value::str("product")),
+            ("product_id", Value::Int(rent)),
+            ("account_id", Value::Int(freight_expense)),
+        ],
+        "product_id",
+        ["account_id"],
+    )
+    .await;
+    assert_eq!(shown, Some(Value::Int(rent_expense)));
+
+    let model = moves(&tx, b.company);
+    let bill = model
+        .create(
+            &mut tx,
+            vec![invoice("in_invoice", b.customer, vec![line(freight, None)])],
+        )
+        .await
+        .unwrap();
+    assert_eq!(postings(&bill, &mut tx).await, [freight_expense]);
+    let bill_line = bill
+        .related(&mut tx, "invoice_line_ids")
+        .await
+        .unwrap()
+        .ids()[0];
+    for (product, given, expected) in [
+        (rent, None, rent_expense),
+        (freight, Some(b.expense), b.expense),
+        (freight, None, b.expense),
+    ] {
+        let mut vals = RawVals::new().set_cell("product_id", Cell::Id(product));
+        if let Some(account) = given {
+            vals = vals.set_cell("account_id", Cell::Id(account));
+        }
+        bill.write(
+            &mut tx,
+            RawVals::new()
+                .set_commands("invoice_line_ids", [Command::update(rec(bill_line), vals)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(postings(&bill, &mut tx).await, [expected]);
+        assert_eq!(decimal(&bill, &mut tx, "amount_total").await, d("12"));
+    }
+
+    // one write over a bill and a customer invoice takes the account of each side
+    let sale = model
+        .create(
+            &mut tx,
+            vec![invoice(
+                "out_invoice",
+                b.customer,
+                vec![line(freight, None)],
+            )],
+        )
+        .await
+        .unwrap();
+    let sale_line = sale
+        .related(&mut tx, "invoice_line_ids")
+        .await
+        .unwrap()
+        .ids()[0];
+    lines
+        .browse([bill_line, sale_line])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("product_id", Cell::Id(rent))
+                .set_commands("tax_ids", [Command::clear()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(postings(&bill, &mut tx).await, [rent_expense]);
+    assert_eq!(postings(&sale, &mut tx).await, [rent_income]);
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The account mapping of a fiscal position replaces the account that a line would get by default,
+/// for the partners of that position and on both sides. An account that was chosen stays.
+#[tokio::test]
+async fn a_fiscal_position_maps_the_default_account() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Exporters").await;
+    let env = tx.env().with_company(b.company).unwrap();
+    let services = category(&mut tx, "Services", None).await;
+    let (_, product) = variant(&mut tx, services).await;
+    let (_, second) = variant(&mut tx, services).await;
+    let export_sales = account(&mut tx, b.company, "400300", "income").await;
+    let import_costs = account(&mut tx, b.company, "600300", "expense").await;
+    let mapping = |from: i64, to: i64| {
+        Command::create(
+            RawVals::new()
+                .set_cell("account_src_id", Cell::Id(from))
+                .set_cell("account_dest_id", Cell::Id(to)),
+        )
+    };
+    let position = env
+        .records("account.fiscal.position")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Abroad"))
+                    .set_cell("company_id", Cell::Id(b.company))
+                    .set_commands(
+                        "account_ids",
+                        [
+                            mapping(b.income, export_sales),
+                            mapping(b.expense, import_costs),
+                        ],
+                    ),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let abroad = partner(&mut tx, "Buyer abroad").await;
+    env.records("res.partner")
+        .unwrap()
+        .browse([abroad])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("property_account_position_id", Cell::Id(position)),
+        )
+        .await
+        .unwrap();
+    let model = moves(&tx, b.company);
+    for (kind, partner, chosen, expected) in [
+        ("out_invoice", abroad, None, export_sales),
+        ("in_invoice", abroad, None, import_costs),
+        ("out_invoice", abroad, Some(b.income), b.income),
+        ("out_invoice", b.customer, None, b.income),
+    ] {
+        let doc = model
+            .create(
+                &mut tx,
+                vec![invoice(kind, partner, vec![line(product, chosen)])],
+            )
+            .await
+            .unwrap();
+        assert_eq!(postings(&doc, &mut tx).await, [expected], "{kind}");
+        // the same for the product that replaces the first one
+        let lines = doc.related(&mut tx, "invoice_line_ids").await.unwrap();
+        lines
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("product_id", Cell::Id(second)),
+            )
+            .await
+            .unwrap();
+        let expected = if chosen.is_some() {
+            export_sales
+        } else {
+            expected
+        };
+        assert_eq!(postings(&doc, &mut tx).await, [expected], "{kind}");
+    }
+    let lines = env.records("account.move.line").unwrap();
+    for (partner, expected) in [(abroad, export_sales), (b.customer, b.income)] {
+        let [shown] = onchange::onchange(
+            &lines,
+            &mut tx,
+            vec![
+                (
+                    "move_id",
+                    onchange::dict(vec![
+                        ("id", Value::False),
+                        ("move_type", Value::str("out_invoice")),
+                        ("company_id", Value::Int(b.company)),
+                        ("journal_id", Value::Int(b.sale)),
+                        ("partner_id", Value::Int(partner)),
+                    ]),
+                ),
+                ("display_type", Value::str("product")),
+                ("product_id", Value::Int(product)),
+            ],
+            "product_id",
+            ["account_id"],
+        )
+        .await;
+        assert_eq!(shown, Some(Value::Int(expected)));
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Another unit on the line brings the product's price for it. The price agreed on an order and a
+/// typed price of a product without one stay, and a unit of another kind is refused.
+#[tokio::test]
+async fn another_unit_brings_its_own_price() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Wholesale").await;
+    let env = tx.env().with_company(b.company).unwrap();
+    let drinks = category(&mut tx, "Drinks", None).await;
+    // The schema-only invoice harness has no unit reference guard triggers.
+    // Seed the same stored factors as the product fixture above.
+    let rows = tx
+        .query(
+            "INSERT INTO uom_uom (name, active, relative_factor, factor, sequence)
+         VALUES (jsonb_build_object('en_US','Bottle'),true,1,1,1),
+                (jsonb_build_object('en_US','Kilogram'),true,1,1,2)
+         RETURNING id::int8",
+            &[],
+        )
+        .await
+        .unwrap();
+    let bottle: i64 = rows[0].get(0);
+    let kilogram: i64 = rows[1].get(0);
+    let carton: i64 = tx
+        .query(
+            "INSERT INTO uom_uom (name, active, relative_uom_id, relative_factor, factor, sequence)
+         VALUES (jsonb_build_object('en_US','Carton of 24'),true,$1,24,24,3)
+         RETURNING id::int8",
+            &[&bottle],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.execute(
+        "UPDATE uom_uom
+            SET parent_path = CASE WHEN id = $3 THEN $1::int8::text || '/' ELSE '' END
+                              || id::text || '/'
+          WHERE id IN ($1, $2, $3)",
+        &[&bottle, &kilogram, &carton],
+    )
+    .await
+    .unwrap();
+    let (_, water) = variant(&mut tx, drinks).await;
+    let (_, unpriced) = variant(&mut tx, drinks).await;
+    tx.execute(
+        "UPDATE product_product SET lst_price = 3000, \
+         standard_price = jsonb_build_object($2::int8::text, '2000'::text) WHERE id = $1",
+        &[&water, &b.company],
+    )
+    .await
+    .unwrap();
+    let home = match env
+        .records("res.company")
+        .unwrap()
+        .browse([b.company])
+        .unwrap()
+        .cell(&mut tx, "currency_id")
+        .await
+        .unwrap()
+    {
+        Cell::Id(id) => id,
+        other => panic!("company currency is {other:?}"),
+    };
+    let foreign = foreign_currency(&mut tx, b.company, &[("2026-01-01", "0.01168")]).await;
+    let lines = env.records("account.move.line").unwrap();
+    let values = |kind: &str, currency, origin: &str, product, unit, price: &str| {
+        vec![
+            (
+                "move_id",
+                onchange::dict(vec![
+                    ("id", Value::False),
+                    ("move_type", Value::str(kind)),
+                    ("company_id", Value::Int(b.company)),
+                    ("currency_id", Value::Int(currency)),
+                    (
+                        "invoice_date",
+                        Value::Date(Date::parse_odoo("2026-11-16").unwrap()),
+                    ),
+                    ("invoice_origin", Value::str(origin)),
+                ]),
+            ),
+            ("display_type", Value::str("product")),
+            ("product_id", Value::Int(product)),
+            ("quantity", Value::Decimal(d("10"))),
+            ("price_unit", Value::Decimal(d(price))),
+            ("product_uom_id", Value::Int(unit)),
+        ]
+    };
+    for (kind, currency, origin, product, unit, before, price, subtotal) in [
+        (
+            "out_invoice",
+            home,
+            "",
+            water,
+            carton,
+            "3000",
+            Some("72000"),
+            "720000",
+        ),
+        (
+            "out_invoice",
+            home,
+            "",
+            water,
+            bottle,
+            "72000",
+            Some("3000"),
+            "30000",
+        ),
+        (
+            "in_invoice",
+            home,
+            "",
+            water,
+            carton,
+            "2000",
+            Some("48000"),
+            "480000",
+        ),
+        // 72,000 at 0.01168, rounded once
+        (
+            "out_invoice",
+            foreign,
+            "",
+            water,
+            carton,
+            "35.04",
+            Some("840.96"),
+            "8409.6",
+        ),
+        (
+            "out_invoice",
+            home,
+            "S00012",
+            water,
+            carton,
+            "2500",
+            None,
+            "25000",
+        ),
+        (
+            "out_invoice",
+            home,
+            "",
+            unpriced,
+            carton,
+            "500",
+            None,
+            "5000",
+        ),
+    ] {
+        let [shown, total] = onchange::onchange(
+            &lines,
+            &mut tx,
+            values(kind, currency, origin, product, unit, before),
+            "product_uom_id",
+            ["price_unit", "price_subtotal"],
+        )
+        .await;
+        let decimal = |value: &str| Value::Decimal(d(value));
+        assert_eq!(shown, price.map(decimal), "{kind} {before}");
+        assert_eq!(total, Some(decimal(subtotal)), "{kind} {before}");
+    }
+    let mut form = values("out_invoice", home, "", water, kilogram, "3000");
+    form.retain(|(field, _)| *field != "quantity");
+    let refused = lines
+        .web_call(
+            &mut tx,
+            "onchange",
+            &onchange::dict(vec![
+                ("values", onchange::dict(form)),
+                ("field_names", Value::list([Value::str("product_uom_id")])),
+                (
+                    "fields_spec",
+                    onchange::dict(vec![("price_unit", onchange::dict(vec![]))]),
+                ),
+            ]),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message().contains("of the same kind"),
+        "{refused:?}"
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}

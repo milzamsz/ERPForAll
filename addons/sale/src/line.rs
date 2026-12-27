@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_product::{ProductProduct, ProductTemplate};
+use erp_sdk::ValueMap;
 use erp_sdk::prelude::*;
 
 use crate::order::{Header, ProtectedFields, given, given_id, headers, refuse_context_defaults};
@@ -12,10 +13,11 @@ use crate::product::ProductTemplateSale;
 pub const DISPLAY_TYPES: [&str; 3] = ["line_section", "line_subsection", "line_note"];
 
 /// The line fields only the ORM and the operations set: the stored copies of the order's fields,
-/// the down-payment flag the guards read, and the invoicing method, quantities and status. Refused
+/// the down-payment flag the guards read, the coupon behind a discount, and the invoicing method,
+/// quantities and status. Refused
 /// on create and write for every caller, also with sudo, through the order's line commands and as
 /// `default_<field>` context keys.
-const DERIVED_FIELDS: [&str; 16] = [
+const DERIVED_FIELDS: [&str; 23] = [
     "bundle_snapshot",
     "bundle_confirmed",
     "bundle_contents",
@@ -27,11 +29,18 @@ const DERIVED_FIELDS: [&str; 16] = [
     "order_partner_id",
     "salesman_id",
     "is_downpayment",
+    "loyalty_program_id",
+    "loyalty_card_id",
+    "loyalty_code",
+    "loyalty_points",
     "invoice_item_link_ids",
     "qty_delivered_method",
     "qty_invoiced",
     "qty_to_invoice",
     "invoice_status",
+    "product_qty",
+    "price_subtotal_cc",
+    "margin_cc",
 ];
 
 /// Refuse a value for one of the [`DERIVED_FIELDS`].
@@ -43,6 +52,24 @@ fn refuse_derived(tx: &Transaction, vals: &RawVals) -> Result<()> {
         ))),
         None => Ok(()),
     }
+}
+
+/// The order lines of [`erp_addon_account::tax::drop_replaced`]. The name puts it before the step
+/// that calculates discount lines again.
+#[erp_sdk::migration(addon = "sale", version = "1.24", stage = post, name = "a_drop_replaced_taxes")]
+pub async fn drop_replaced_taxes(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    erp_addon_account::tax::drop_replaced(
+        tx,
+        "account_tax_sale_order_line_rel",
+        "sale_order_line_id",
+        "SELECT i.id, i.price_subtotal, i.price_tax, c.rounding, false
+         FROM sale_order_line i JOIN sale_order o ON o.id=i.order_id
+         JOIN res_currency c ON c.id=o.currency_id",
+    )
+    .await
 }
 
 /// Refuse a change to the lines of a cancelled order, and, when `locked_too`, of a locked one
@@ -282,6 +309,7 @@ pub struct SaleOrderLine {
     #[field(float, digits = "Discount", default = 0, string = "Discount (%)")]
     pub discount: Decimal,
     /// The taxes; the product's sales taxes mapped by the order's fiscal position when not given.
+    /// An archived tax stays on the lines that have it.
     #[field(
         many2many,
         comodel = "account.tax",
@@ -289,6 +317,8 @@ pub struct SaleOrderLine {
         column1 = "sale_order_line_id",
         column2 = "account_tax_id",
         check_company = true,
+        context = [("active_test", false)],
+        ondelete = "restrict",
         string = "Taxes"
     )]
     pub tax_ids: Vec<RecId>,
@@ -345,6 +375,44 @@ pub struct SaleOrderLine {
         string = "Total"
     )]
     pub price_total: Decimal,
+    /// The promotion behind a discount line. Applying a code sets this field and the next three.
+    #[field(
+        many2one,
+        comodel = "loyalty.program",
+        readonly = true,
+        copy = false,
+        check_company = true,
+        ondelete = "set null",
+        index = "btree_not_null",
+        string = "Promotion"
+    )]
+    pub loyalty_program_id: Option<RecId>,
+    /// The coupon or card that paid for the discount; empty for a promo code.
+    #[field(
+        many2one,
+        comodel = "loyalty.card",
+        readonly = true,
+        copy = false,
+        check_company = true,
+        ondelete = "set null",
+        index = "btree_not_null",
+        string = "Coupon"
+    )]
+    pub loyalty_card_id: Option<RecId>,
+    /// The code as it was entered. A line that has one is a coupon line.
+    #[field(char, readonly = true, copy = false, string = "Coupon Code")]
+    pub loyalty_code: Option<Arc<str>>,
+    /// The points taken from the card, on every line of the same coupon; zero again once they went
+    /// back ([`crate::loyalty::release`]).
+    #[field(
+        float,
+        digits = (16, 2),
+        default = 0,
+        readonly = true,
+        copy = false,
+        string = "Coupon Points"
+    )]
+    pub loyalty_points: Decimal,
     /// Days between confirmation and delivery.
     #[field(integer, required = true, default = 0, string = "Lead Time")]
     pub customer_lead: i32,
@@ -450,6 +518,43 @@ pub struct SaleOrderLine {
         string = "Margin (%)"
     )]
     pub margin_percent: Decimal,
+    /// The ordered quantity in the product's own unit, for reports that add lines in several units.
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_compute_product_qty",
+        store = true,
+        string = "Quantity in Product Unit"
+    )]
+    pub product_qty: Decimal,
+    /// The currency of the order's company.
+    #[field(
+        many2one,
+        comodel = "res.currency",
+        related = "company_id.currency_id",
+        string = "Company Currency"
+    )]
+    pub company_currency_id: Option<RecId>,
+    /// `price_subtotal` in the company currency at the order's stored rate, for reports that add
+    /// orders in several currencies.
+    #[field(
+        monetary,
+        currency_field = "company_currency_id",
+        compute = "_compute_price_subtotal_cc",
+        store = true,
+        string = "Subtotal in Company Currency"
+    )]
+    pub price_subtotal_cc: Decimal,
+    /// `margin` in the company currency at the order's stored rate.
+    #[field(
+        monetary,
+        currency_field = "company_currency_id",
+        compute = "_compute_margin_cc",
+        store = true,
+        groups = "sales_team.group_sale_salesman",
+        string = "Margin in Company Currency"
+    )]
+    pub margin_cc: Decimal,
 }
 
 /// What the rules read of one line.
@@ -463,6 +568,8 @@ pub(crate) struct LineFacts {
     pub(crate) locked: bool,
     pub(crate) display_type: Option<String>,
     pub(crate) downpayment: bool,
+    /// Whether the line is the discount of a coupon or promo code.
+    pub(crate) coupon: bool,
     pub(crate) product: Option<RecId>,
     pub(crate) unit: Option<RecId>,
     pub(crate) ordered: Decimal,
@@ -518,6 +625,7 @@ pub(crate) async fn facts(
     .collect();
     let kinds = this.mapped(tx, SaleOrderLine::DISPLAY_TYPE).await?;
     let downpayments = this.mapped(tx, SaleOrderLine::IS_DOWNPAYMENT).await?;
+    let codes = this.mapped(tx, SaleOrderLine::LOYALTY_CODE).await?;
     let products = this.mapped(tx, SaleOrderLine::PRODUCT_ID).await?;
     let units = this.mapped(tx, SaleOrderLine::PRODUCT_UOM_ID).await?;
     let ordered = this.mapped(tx, SaleOrderLine::PRODUCT_UOM_QTY).await?;
@@ -538,6 +646,7 @@ pub(crate) async fn facts(
             locked: head.locked,
             display_type: text(kinds[index].clone()),
             downpayment: downpayments[index],
+            coupon: codes[index].is_some(),
             product: products[index],
             unit: units[index],
             ordered: ordered[index],
@@ -547,6 +656,27 @@ pub(crate) async fn facts(
         });
     }
     Ok(rows)
+}
+
+/// Whether each line of `this` only lowers the price of its order: no product and a negative
+/// unit price, as the discount and coupon dialogs create and as sellers type by hand.
+pub(crate) async fn discount_lines(
+    this: &RecordSet<SaleOrderLine>,
+    tx: &mut Transaction,
+) -> Result<Vec<bool>> {
+    let kinds = this.mapped(tx, SaleOrderLine::DISPLAY_TYPE).await?;
+    let advances = this.mapped(tx, SaleOrderLine::IS_DOWNPAYMENT).await?;
+    let products = this.mapped(tx, SaleOrderLine::PRODUCT_ID).await?;
+    let prices = this.mapped(tx, SaleOrderLine::PRICE_UNIT).await?;
+    Ok(kinds
+        .iter()
+        .zip(advances)
+        .zip(products)
+        .zip(prices)
+        .map(|(((kind, advance), product), price)| {
+            kind.is_none() && !advance && product.is_none() && price < Decimal::ZERO
+        })
+        .collect())
 }
 
 /// The type, unit and invoicing policy of each product of `products`.
@@ -685,8 +815,8 @@ impl SaleOrderLine {
         tx: &mut Transaction,
         names: Vec<String>,
         sup: Super,
-    ) -> Result<erp_sdk::ValueMap> {
-        let mut values: erp_sdk::ValueMap = sup.call(tx, this.as_records(), (names,)).await?;
+    ) -> Result<ValueMap> {
+        let mut values: ValueMap = sup.call(tx, this.as_records(), (names,)).await?;
         if values.contains_key("purchase_price")
             && !crate::settings::read_bool(tx, crate::settings::DISPLAY_MARGINS).await?
         {
@@ -902,8 +1032,9 @@ impl SaleOrderLine {
         Ok(())
     }
 
-    /// The product's policy, else the company's.
-    #[compute(depends = ["product_id", "company_id"])]
+    /// The product's policy, else the company's. A discount line is billed as ordered: nobody
+    /// delivers it, and `create_invoice` keeps it back until goods are billed.
+    #[compute(depends = ["product_id", "company_id", "price_unit", "display_type", "is_downpayment"])]
     async fn _compute_invoice_policy(
         this: &RecordSet<SaleOrderLine>,
         tx: &mut Transaction,
@@ -915,9 +1046,11 @@ impl SaleOrderLine {
         let company_policy =
             crate::product::company_policies(tx, this.env(), companies.iter().flatten().copied())
                 .await?;
+        let discounts = discount_lines(this, tx).await?;
         for (index, (product, company)) in products.into_iter().zip(companies).enumerate() {
             let policy = match product.and_then(|product| facts.get(&product)) {
                 Some(facts) => facts.policy.clone(),
+                None if discounts[index] => Some("order".to_owned()),
                 None => company.and_then(|company| company_policy.get(&company).cloned()),
             };
             out.set(
@@ -948,7 +1081,8 @@ impl SaleOrderLine {
     }
 
     /// On a confirmed order, the ordered (policy `order`) or delivered (policy `delivery`)
-    /// quantity less the invoiced one; zero otherwise (
+    /// quantity less the invoiced one. An ordered unit that was both returned and
+    /// credited stays off the next invoice until a replacement is sent.
     #[compute(depends = ["state", "product_uom_qty", "qty_delivered", "qty_invoiced", "invoice_policy", "invoice_item_link_ids", "invoice_item_link_ids.invoice_item_id.quantity", "invoice_item_link_ids.invoice_item_id.move_id.state", "invoice_item_link_ids.invoice_item_id.move_id.move_type"])]
     async fn _compute_qty_to_invoice(
         this: &RecordSet<SaleOrderLine>,
@@ -964,6 +1098,25 @@ impl SaleOrderLine {
         let invoiced = this.mapped(tx, SaleOrderLine::QTY_INVOICED).await?;
         let snapshots = this.as_records().cells(tx, "bundle_snapshot").await?;
         let records = this.as_records();
+        let candidates =
+            records.browse_ids(records.rec_ids().iter().copied().enumerate().filter_map(
+                |(i, id)| {
+                    if states[i].as_deref() == Some("sale")
+                        && policies[i].as_deref() == Some("order")
+                        && ordered[i] > invoiced[i]
+                        && ordered[i] > delivered[i]
+                    {
+                        id.as_real().or(id.origin()).map(RecId::from)
+                    } else {
+                        None
+                    }
+                },
+            ));
+        let credited: BTreeMap<RecId, Decimal> = if candidates.is_empty() {
+            BTreeMap::new()
+        } else {
+            candidates.call(tx, "_credited_returns", ()).await?
+        };
         let rows = states
             .into_iter()
             .zip(kinds)
@@ -977,6 +1130,17 @@ impl SaleOrderLine {
                     Error::validation("A sales order line quantity is out of range.")
                 })
             };
+            let on_order = || -> Result<Decimal> {
+                let pending = left(ordered)?;
+                let id = records.rec_ids()[index];
+                let returned = id
+                    .as_real()
+                    .or(id.origin())
+                    .and_then(|id| credited.get(&RecId::from(id)))
+                    .copied()
+                    .unwrap_or_default();
+                Ok(pending - returned.min(pending.max(Decimal::ZERO)))
+            };
             let quantity = match (open, policy.as_deref()) {
                 (true, Some(policy)) if matches!(snapshots[index], Cell::Json(_)) => {
                     let snap = crate::bundle::snapshot(&snapshots[index])?
@@ -986,16 +1150,14 @@ impl SaleOrderLine {
                         let quantities =
                             crate::bundle::invoice_balance(tx, &line, policy, &snap).await?;
                         crate::bundle::pending_packages(&snap, &quantities.outstanding)?
+                    } else if policy == "delivery" {
+                        left(delivered)?
                     } else {
-                        left(if policy == "delivery" {
-                            delivered
-                        } else {
-                            ordered
-                        })?
+                        on_order()?
                     }
                 }
                 (true, Some("delivery")) => left(delivered)?,
-                (true, _) => left(ordered)?,
+                (true, _) => on_order()?,
                 (false, _) => Decimal::ZERO,
             };
             out.set(index, SaleOrderLine::QTY_TO_INVOICE, quantity)?;
@@ -1061,6 +1223,7 @@ impl SaleOrderLine {
             {
                 "upselling"
             } else if line.invoiced >= line.ordered
+                || (policy.as_deref() == Some("order") && !packages.contains(&rec_id.get()))
                 || (billed_packages.contains(&rec_id.get())
                     && (policy.as_deref() == Some("order")
                         || finished_deliveries.contains(&rec_id)))
@@ -1117,6 +1280,15 @@ impl SaleOrderLine {
         Ok(BTreeMap::new())
     }
 
+    /// Stock can match returned goods to credit quantities on their original sale lines.
+    #[method]
+    async fn _credited_returns(
+        _this: &RecordSet<SaleOrderLine>,
+        _tx: &mut Transaction,
+    ) -> Result<BTreeMap<RecId, Decimal>> {
+        Ok(BTreeMap::new())
+    }
+
     /// The invoiced quantity of each line, keyed by line: invoices less credit notes once orders
     /// link to invoice items. Cancelled documents contribute nothing.
     #[method]
@@ -1165,14 +1337,23 @@ impl SaleOrderLine {
         Ok(amounts)
     }
 
-    /// The lines that may be invoiced without the others: all of
-    /// them in `sale`; the discount, delivery and reward addons take theirs out.
+    /// The lines that may be invoiced without the others: all of them except the discount
+    /// lines, which go on an invoice with goods. Delivery and reward addons take theirs out.
     #[method]
     async fn _can_be_invoiced_alone(
         this: &RecordSet<SaleOrderLine>,
-        _tx: &mut Transaction,
+        tx: &mut Transaction,
     ) -> Result<Records> {
-        Ok(this.as_records().clone())
+        let discounts = discount_lines(this, tx).await?;
+        let records = this.as_records();
+        Ok(records.browse_ids(
+            records
+                .rec_ids()
+                .iter()
+                .zip(discounts)
+                .filter(|(_, discount)| !discount)
+                .map(|(id, _)| *id),
+        ))
     }
 
     /// The line fields a locked order refuses to change (R7): the
@@ -1260,7 +1441,7 @@ impl SaleOrderLine {
                 &env,
                 vals,
                 "sale.order.line",
-                &crate::amounts::LINE_DERIVED_ON_CREATE,
+                &crate::amounts::LINE_DERIVED_BUT_TECHNICAL,
             )?;
             orders.extend(given_id(&env, vals, "order_id")?);
             products.extend(given_id(&env, vals, "product_id")?);
@@ -1333,7 +1514,14 @@ impl SaleOrderLine {
             this.env(),
             &vals,
             "sale.order.line",
-            &crate::amounts::LINE_DERIVED,
+            if crate::amounts::LINE_PRICED
+                .iter()
+                .any(|field| vals.contains(field))
+            {
+                &crate::amounts::LINE_DERIVED_BUT_TECHNICAL
+            } else {
+                &crate::amounts::LINE_DERIVED
+            },
         )?;
         let records = this.as_records();
         if records.is_empty() || vals.is_empty() {
@@ -1419,20 +1607,15 @@ impl SaleOrderLine {
             .await?;
         }
         refuse_closed(&line_orders(tx, &env, &lines).await?, "changed", false)?;
-        // a new product, unit or quantity prices the line again unless its price is given or was
-        // set by hand; a new product takes its taxes unless they are given
-        let reprice = !vals.contains("price_unit")
-            && ["product_id", "product_uom_id", "product_uom_qty"]
+        // a new product, unit or quantity prices the line again unless its price is typed now or
+        // was set by hand; a new product takes its taxes unless they are given
+        let reprice = !crate::amounts::price_given(&vals)?
+            && crate::amounts::LINE_PRICED
                 .iter()
                 .any(|field| vals.contains(field));
         let retax = vals.contains("product_id")
             && !vals.contains("tax_ids")
             && vals.commands("tax_ids").is_none();
-        let manual = if reprice {
-            crate::amounts::manual_prices(tx, records).await?
-        } else {
-            BTreeSet::new()
-        };
         if let Some(new_type) = vals.get("display_type") {
             let new_type = match new_type {
                 Cell::Str(kind) => Some(kind.to_string()),
@@ -1475,6 +1658,7 @@ impl SaleOrderLine {
                 })
                 .filter(|line| {
                     line.downpayment
+                        || line.coupon
                         || line.state == "cancel"
                         || line.downstream()
                         || (line.state == "sale" && line.locked)
@@ -1486,7 +1670,22 @@ impl SaleOrderLine {
             })
             .await?;
         }
-        if let Some(new_quantity) = quantity(&vals)? {
+        let new_quantity = quantity(&vals)?;
+        if new_quantity.is_some_and(|quantity| !quantity.is_zero()) {
+            // a coupon that was dropped, and may be on another order by now, does not come back
+            let coupons: Vec<LineFacts> = lines
+                .iter()
+                .filter(|line| line.coupon && Some(line.ordered) != new_quantity)
+                .cloned()
+                .collect();
+            refuse(tx, &env, &coupons, |listed| {
+                format!(
+                    "The quantity of a coupon line can only be set to 0, which takes the coupon off the order: {listed}. Apply the code on a quotation to use it again."
+                )
+            })
+            .await?;
+        }
+        if let Some(new_quantity) = new_quantity {
             // stricter than the reference, which checks only the delivered quantity: an invoiced
             // quantity is a consequence too, and the floor holds whatever the order's state; a
             // raise or an unchanged quantity passes, even while still below the floor
@@ -1583,13 +1782,45 @@ impl SaleOrderLine {
             }
         }
         sup.call(tx, records, (vals,)).await?;
+        if new_quantity == Some(Decimal::ZERO) && lines.iter().any(|line| line.coupon) {
+            crate::loyalty::release(tx, records).await?;
+        }
         if reprice || retax {
+            // the price a form proposed is not one set by hand, also where the old price was
+            let manual = crate::amounts::manual_prices(tx, records).await?;
             crate::amounts::reprice(tx, &env, records, &manual, reprice, retax).await?;
         }
         if edit_bundle {
             crate::bundle::update(tx, records).await?;
         }
         crate::amounts::sync_lines(tx, &env, records).await
+    }
+
+    /// A copied order leaves out what belongs to the original alone: its down payments and the
+    /// discount of a coupon or promo code. A price set by hand is one on the copy too.
+    #[method(override)]
+    async fn copy_data(
+        this: &RecordSet<SaleOrderLine>,
+        tx: &mut Transaction,
+        defaults: Option<ValueMap>,
+        sup: Super,
+    ) -> Result<Vec<Option<ValueMap>>> {
+        let mut copies: Vec<Option<ValueMap>> =
+            sup.call(tx, this.as_records(), (defaults,)).await?;
+        let codes = this.mapped(tx, SaleOrderLine::LOYALTY_CODE).await?;
+        let advances = this.mapped(tx, SaleOrderLine::IS_DOWNPAYMENT).await?;
+        let listed = this.mapped(tx, SaleOrderLine::TECHNICAL_PRICE_UNIT).await?;
+        let manual = crate::amounts::manual_prices(tx, this.as_records()).await?;
+        for (i, (copy, id)) in copies.iter_mut().zip(this.ids()).enumerate() {
+            if codes[i].is_some() || advances[i] {
+                *copy = None;
+            } else if manual.contains(&id)
+                && let Some(values) = copy
+            {
+                values.insert("technical_price_unit".into(), Value::Decimal(listed[i]));
+            }
+        }
+        Ok(copies)
     }
 
     /// Lines of a cancelled or locked order are not deleted; product lines of a confirmed order
@@ -1624,12 +1855,16 @@ impl SaleOrderLine {
             })
             .await?;
         }
-        let orders: BTreeSet<i64> = facts(this, tx)
-            .await?
-            .into_iter()
+        let orders: BTreeSet<i64> = lines
+            .iter()
             .filter_map(|line| line.order.map(RecId::get))
             .collect();
+        this.as_records()
+            .check_access(tx, erp_sdk::Operation::Unlink)
+            .await?;
+        crate::loyalty::release(tx, this.as_records()).await?;
         sup.call(tx, this.as_records(), ()).await?;
+        crate::template::release_options(tx, &env, &lines).await?;
         crate::amounts::sync_orders(tx, this.env(), &orders).await
     }
 }

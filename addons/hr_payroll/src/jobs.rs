@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::models::Run;
 use erp_sdk::{
-    Operation,
+    ErrorKind, Operation,
     jobs::{EnqueueRequest, HandlerRef, JobKey, JobKindDecl, OnDuplicate, StepArgs, StepOutcome},
     prelude::*,
     serde_json::json,
@@ -46,6 +46,8 @@ impl Request {
                     "Select draft payroll batches to queue computation.",
                 ));
             }
+            run.write(tx, RawVals::new().set_cell("compute_failed_at", Cell::Null))
+                .await?;
             let id = run.int()?;
             let key = JobKey::new(&format!("batch:{id}"))?;
             let job = EnqueueRequest::new(KIND)
@@ -67,11 +69,33 @@ impl Run {
         let id = args.payload["run_id"]
             .as_i64()
             .ok_or_else(|| Error::validation("Missing payroll batch in the job."))?;
-        this.as_records()
-            .browse([id])?
-            .call::<_, ()>(tx, "action_compute", ())
+        let run = this.as_records().browse([id])?;
+        let computed = tx
+            .savepoint(async |tx| run.call::<_, ()>(tx, "action_compute", ()).await)
+            .await;
+        let Err(error) = computed else {
+            return Ok(StepOutcome::done(json!({"run_id":id}), 1));
+        };
+        // What the officer has to correct is shown on the batch. The queue retries the rest.
+        if !matches!(
+            error.kind(),
+            ErrorKind::Validation | ErrorKind::UserError | ErrorKind::Missing
+        ) {
+            return Err(error);
+        }
+        let run = run.exists(tx).await?;
+        if !run.is_empty() && run.cell(tx, "state").await? == Cell::Str("draft".into()) {
+            let now = tx.now().unwrap_or_else(DateTime::now);
+            run.write(
+                tx,
+                RawVals::new().set_cell("compute_failed_at", Cell::DateTime(now)),
+            )
             .await?;
-        Ok(StepOutcome::done(json!({"run_id":id}), 1))
+        }
+        Ok(StepOutcome::done(
+            json!({"run_id":id,"outcome":"refused"}),
+            1,
+        ))
     }
 }
 /// Ensure the payroll worker is linked into each server.

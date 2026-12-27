@@ -5,6 +5,8 @@
     <field name="name">My Support Tickets</field>
     <field name="tag">helpdesk.my_tickets</field>
   </record>
+  <menuitem id="menu_my_tickets" parent="menu_helpdesk" action="portal_tickets_action" sequence="20"/>
+  <record id="menu_my_tickets" model="ir.ui.menu"><field name="web_icon">lucide:message-square</field></record>
   <record id="portal_grant_list" model="ir.ui.view">
     <field name="name">helpdesk.portal.grant.list</field>
     <field name="model">helpdesk.portal.grant</field>

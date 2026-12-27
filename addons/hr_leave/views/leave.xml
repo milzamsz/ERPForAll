@@ -88,11 +88,11 @@
   </record>
   <record id="type_list" model="ir.ui.view">
     <field name="name">type_list</field><field name="model">hr.leave.type</field>
-    <field name="arch" type="xml"><list string="Leave types"><field name="name"/><field name="company_id"/><field name="needs_balance"/><field name="hr_first"/><field name="needs_hr"/></list></field>
+    <field name="arch" type="xml"><list string="Leave types"><field name="name"/><field name="company_id"/><field name="unpaid"/><field name="needs_balance"/><field name="hr_first"/><field name="needs_hr"/></list></field>
   </record>
   <record id="type_form" model="ir.ui.view">
     <field name="name">type_form</field><field name="model">hr.leave.type</field>
-    <field name="arch" type="xml"><form string="Leave types"><sheet><group><field name="name"/><field name="company_id"/><field name="needs_balance"/><field name="hr_first"/><field name="needs_hr"/><field name="active"/></group></sheet></form></field>
+    <field name="arch" type="xml"><form string="Leave types"><sheet><group><field name="name"/><field name="company_id"/><field name="unpaid" help="Payroll receives the approved hours of this type as unpaid leave. The Indonesian salary rules deduct them from the basic wage; in your own salary rules a formula deducts them."/><field name="needs_balance"/><field name="hr_first"/><field name="needs_hr"/><field name="active"/></group></sheet></form></field>
   </record>
   <record id="type_action" model="ir.actions.act_window">
     <field name="name">Leave types</field><field name="res_model">hr.leave.type</field>

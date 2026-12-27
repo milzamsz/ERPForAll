@@ -385,6 +385,35 @@ async fn the_location_form_writes_only_its_own_policy_and_keeps_hard_limits() {
     assert_eq!(picking_state(&mut tx, id).await, "draft");
 }
 
+/// The form sends the switch with a new location, whose policy row comes from a trigger.
+#[tokio::test]
+async fn a_new_location_takes_its_negative_stock_switch() {
+    let f = fixture().await;
+    let mut tx = f.h.begin().await.unwrap();
+    for enabled in [true, false] {
+        let location = create(
+            &mut tx,
+            "stock.location",
+            RawVals::new()
+                .set_cell("name", text("Bin"))
+                .set_cell("usage", text("internal"))
+                .set_cell("location_id", Cell::Id(f.l))
+                .set_cell("forbid_negative", Cell::Bool(enabled)),
+        )
+        .await;
+        tx.flush().await.unwrap();
+        let policy = tx
+            .query(
+                "SELECT forbid_negative FROM stock_location_policy WHERE location_id = $1",
+                &[&location],
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy.len(), 1);
+        assert_eq!(policy[0].get::<_, bool>(0), enabled);
+    }
+}
+
 #[tokio::test]
 async fn receipts_and_automatic_validations_keep_their_normal_outcome() {
     let f = fixture().await;

@@ -242,6 +242,23 @@ fn employee_reviewers_check_identity_company_and_access_again_on_use() {
             rejected(&mut tx, manager, "timesheet_reviewer_id", other).await,
             ErrorKind::Validation
         );
+        // A manager who has left is no manager, so HR takes over instead of an error.
+        for (active, expected) in [(false, None), (true, Some(officer))] {
+            records(&tx, "hr.employee", manager)
+                .write(
+                    &mut tx,
+                    RawVals::new().set_cell("active", Cell::Bool(active)),
+                )
+                .await
+                .unwrap();
+            tx.flush().await.unwrap();
+            assert_eq!(
+                reviewer_for(&mut tx, person, company, ReviewKind::Leave)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
         tx.rollback().await.unwrap();
     });
 }

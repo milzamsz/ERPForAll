@@ -94,7 +94,7 @@ fn describe(
         FieldType::Integer | FieldType::Float { .. } | FieldType::Monetary { .. }
     );
     if numeric && has_column && !field.encrypted && field.name != "sequence" {
-        put("aggregator", Value::str("sum"));
+        put("aggregator", Value::str(field.aggregator));
     }
     match &field.ty {
         FieldType::Char { size } => {

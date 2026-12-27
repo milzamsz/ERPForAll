@@ -24,7 +24,8 @@ pub fn compute_on_time_rate(on_time_count: i64, total_done_count: i64) -> Decima
 /// Extension of `res.partner` exposing vendor delivery reliability metrics.
 #[extend(ResPartner, addon = "purchase_stock")]
 pub struct ResPartnerPurchaseOnTime {
-    /// Percentage of completed purchase receipts delivered on or before the scheduled date.
+    /// Percentage of completed purchase receipts delivered on or before the scheduled day, in the
+    /// company's time zone.
     #[field(
         float,
         digits = (16, 1),
@@ -83,9 +84,11 @@ impl ResPartnerPurchaseOnTime {
                              JOIN receipt_picks rp ON p.backorder_id = rp.picking_id \
                          ) \
                          SELECT DISTINCT rp.picking_id, o.partner_id::int8, \
-                                (p.date_done <= COALESCE(p.scheduled_date, p.date_done)) AS on_time \
+                                ((p.date_done AT TIME ZONE 'UTC') AT TIME ZONE c.tz)::date <= \
+                                ((COALESCE(p.scheduled_date, p.date_done) AT TIME ZONE 'UTC') AT TIME ZONE c.tz)::date AS on_time \
                          FROM receipt_picks rp \
                          JOIN purchase_order o ON o.id = rp.order_id \
+                         JOIN res_company c ON c.id = o.company_id \
                          JOIN stock_picking p ON p.id = rp.picking_id \
                          WHERE p.state = 'done'",
                         &[&order_ids],

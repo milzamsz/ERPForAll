@@ -17,7 +17,7 @@ import {
   type ClientActionEnvironment,
   type ClientActionHandle,
 } from "@erpforall/client";
-import { PosApi, readOptionalParamId, type PosRegisterRecord, type PosSessionRecord } from "../../../point_of_sale/static/src/api.js";
+import { PosApi, readOptionalParamId, type PosRegisterRecord } from "../../../point_of_sale/static/src/api.js";
 import { Decimal, formatMoney, parseUserDecimal } from "../../../point_of_sale/static/src/decimal.js";
 import {
   BrowserDeviceBridge,
@@ -26,27 +26,33 @@ import {
   createPrintJobId,
   type BridgeCapabilities,
   type PosDeviceBridge,
+  type PrinterInfo,
   type PrintJobRecord,
+  type PrintJobRequest,
 } from "../../../point_of_sale/static/src/devices.js";
 import { positions, placeTables, serializePlan, type Positions } from "./floor.js";
 import { ensurePosTranslations } from "../../../point_of_sale/static/src/i18n.js";
-import { applyCatalogDelta, frozenUnitPrice, type StoredCatalog } from "../../../point_of_sale/static/src/offline-pricing.js";
+import { applyCatalogDelta, frozenUnitPrice, paymentTotal, type StoredCatalog } from "../../../point_of_sale/static/src/offline-pricing.js";
 import { CatalogPage } from "../../../point_of_sale/static/src/catalog-page.js";
 import { compactNavigation } from "../../../point_of_sale/static/src/navigation.js";
 import { createPosStandaloneController } from "../../../point_of_sale/static/src/pwa.js";
 import {
   buildReceiptDocument,
+  maskMemberCard,
+  printedAt,
   renderReceiptElement,
   type KitchenTicketDocument,
   type PaperWidthMm,
   type ReceiptDocument,
 } from "../../../point_of_sale/static/src/receipt.js";
-import type { RestaurantQuoteBillsResponse, RestaurantSplitPlan, TenderInput } from "../../../point_of_sale/static/src/wire.js";
+import { MAX_TENDERS, type QuotedLine, type RestaurantQuoteBillsResponse, type RestaurantSplitPlan, type TenderInput } from "../../../point_of_sale/static/src/wire.js";
 import {
   RestaurantApi,
+  type HandoverShift,
   type RestaurantCheck,
   type RestaurantFloor,
   type RestaurantLine,
+  type RestaurantShift,
   type RestaurantStation,
   type RestaurantTable,
   type RestaurantTicket,
@@ -57,6 +63,13 @@ type RestaurantView = "floors" | "check" | "checkout" | "receipt" | "kitchen";
 interface PendingConflictAction {
   readonly description: string;
   readonly retry: (latestRevision: number) => Promise<void>;
+}
+
+/** A kitchen slip that did not come out, or that nobody can vouch for. */
+interface FailedSlip {
+  readonly request: PrintJobRequest & { readonly kitchenTicket: KitchenTicketDocument };
+  readonly status: "failed_before_send" | "uncertain";
+  readonly reason: string;
 }
 
 export interface RestaurantTestOverrides {
@@ -70,6 +83,14 @@ function ensureRestaurantTranslations(): void {
   if (restI18nRegistered) return;
   restI18nRegistered = true;
   registerTranslations("id", {
+    "Number of guests": "Jumlah tamu",
+    "Set guests": "Ubah jumlah tamu",
+    "Enter 1 to 1000 guests.": "Masukkan 1 hingga 1000 tamu.",
+    "All served": "Semua sudah disajikan",
+    "Enter the voucher code and an amount up to the balance due.": "Masukkan kode voucer dan nominal hingga sebesar sisa tagihan.",
+    "Use at most {count} tenders.": "Gunakan paling banyak {count} pembayaran.",
+    "No matching customer or member.": "Pelanggan atau member tidak ditemukan.",
+    "Ask a Retail Manager to add a Preparation Station for this register.": "Minta Manajer Ritel menambahkan Stasiun Persiapan untuk kasir ini.",
     "No receipt printer is configured.": "Printer struk belum diatur.",
     "Check the printer before reprinting.": "Periksa printer sebelum mencetak ulang.",
     "Print job sent. Check the paper.": "Perintah cetak dikirim. Periksa hasil cetak.",
@@ -105,7 +126,31 @@ function ensureRestaurantTranslations(): void {
     "Finish or cancel the payment before leaving the register.": "Selesaikan atau batalkan pembayaran sebelum meninggalkan register.",
     "Apply or clear the pending item change before leaving the register.": "Terapkan atau hapus perubahan item sebelum meninggalkan register.",
     "Resolve or dismiss the conflicting change before leaving the register.": "Selesaikan atau abaikan konflik perubahan sebelum meninggalkan register.",
-    "Reroute or dismiss the kitchen print job before leaving the register.": "Alihkan atau abaikan pencetakan tiket dapur sebelum meninggalkan register.",
+    "Print or dismiss the failed kitchen slips before leaving the register.": "Cetak atau abaikan slip dapur yang gagal sebelum meninggalkan register.",
+    "Slip #{ticket} for {station} did not print: {reason}": "Slip #{ticket} untuk {station} tidak tercetak: {reason}",
+    "Slip #{ticket} for {station} may not have printed. Check the paper: {reason}": "Slip #{ticket} untuk {station} mungkin tidak tercetak. Periksa kertasnya: {reason}",
+    "Print again": "Cetak lagi",
+    "Print on {printer}": "Cetak di {printer}",
+    "Print slip": "Cetak slip",
+    "Cancelled: {count}": "Dibatalkan: {count}",
+    "New kitchen tickets: {count}": "Pesanan dapur baru: {count}",
+    "Only {cashier} or a retail manager takes payments on this shift.": "Hanya {cashier} atau manajer retail yang menerima pembayaran pada shift ini.",
+    "Handed over to {shift}. Take the payment once that shift is open.": "Sudah diserahkan ke {shift}. Terima pembayaran setelah shift itu dibuka.",
+    "Hand over checks": "Serahkan pesanan",
+    "Hand over": "Serahkan",
+    "Next shift": "Shift berikutnya",
+    "Open and unserved checks move to the shift you choose. Receipts and cash stay in this shift.": "Pesanan yang masih terbuka atau belum disajikan pindah ke shift yang dipilih. Struk dan uang kas tetap di shift ini.",
+    "Schedule the next shift of this register first, then hand over the checks.": "Jadwalkan dulu shift berikutnya untuk register ini, lalu serahkan pesanannya.",
+    "Checks handed over: {count}. You can close this shift now.": "Pesanan yang diserahkan: {count}. Shift ini sekarang dapat ditutup.",
+    "Bill {n}": "Tagihan {n}",
+    "Quantity of {name} on bill {n}": "Jumlah {name} di tagihan {n}",
+    "Enter what each further guest pays for. Bill 1 keeps the rest.": "Isi yang dibayar tamu berikutnya. Tagihan 1 menampung sisanya.",
+    "Enter positive amounts separated by commas.": "Isi nominal positif yang dipisahkan koma.",
+    "Bills 2 and up can hold at most {qty} × {name}. Correct the quantities.": "Tagihan 2 dan seterusnya paling banyak memuat {qty} × {name}. Perbaiki jumlahnya.",
+    "Bill {n} has no items. Enter a quantity for it or lower the number of bills.": "Tagihan {n} belum berisi menu. Isi jumlahnya atau kurangi jumlah tagihan.",
+    "The bills changed. Choose Preview Bills first.": "Tagihan berubah. Tekan Pratinjau Tagihan dahulu.",
+    "Print bills": "Cetak tagihan",
+    "Print split bills": "Cetak tagihan terpisah",
     "Clear item": "Hapus isian item",
     "Cancel payment": "Batalkan pembayaran",
     "Return to current register": "Kembali ke register aktif",
@@ -267,7 +312,8 @@ export async function restaurantTerminal(
   let operationPending = false;
   let navigating = false;
   let register: PosRegisterRecord | null = null;
-  let session: PosSessionRecord | null = null;
+  let session: RestaurantShift | null = null;
+  let shiftSeenAt = 0;
   let currency: { symbol: string; position: "before" | "after" };
   let catalog: StoredCatalog | null = null;
   let bridgeCaps: BridgeCapabilities | null = null;
@@ -281,7 +327,10 @@ export async function restaurantTerminal(
   let activeFloorId: number | null = null;
   let activeChecks: RestaurantCheck[] = [];
   let tickets: RestaurantTicket[] = [];
-  let knownSentTicketIds = new Set<number>();
+  /** Null until the first load, so that an empty kitchen still announces its next order. */
+  let knownSentTicketIds: ReadonlySet<number> | null = null;
+  let handoverShifts: HandoverShift[] | null = null;
+  let handoverTarget: number | null = null;
 
   // Check editor state
   let currentCheck: RestaurantCheck | null = null;
@@ -299,22 +348,30 @@ export async function restaurantTerminal(
   let conflictAction: PendingConflictAction | null = null;
   let kitchenStationFilter: number | null = null;
   let kitchenStateFilter: "all" | "sent" | "ready" | "served" = "all";
-  const kitchenPrintJobs: PrintJobRecord[] = [];
-  let rerouteJob: { ticketDoc: KitchenTicketDocument; originalPrinterId: string } | null = null;
+  let failedSlips: FailedSlip[] = [];
 
   // Split & Checkout state
   let splitMode: "none" | "amounts" | "items" = "none";
   let splitAmountsInput = "";
   let splitItemSharesCount = 2;
+  /** Per receipt line the quantities typed for bills 2 and up. */
+  let splitAllocation = new Map<string, string[]>();
+  let quotedPlan = "";
   let billQuote: RestaurantQuoteBillsResponse | null = null;
   let checkoutTenders: (TenderInput & { methodName: string })[] = [];
   let checkoutMethodId: number | null = null;
   let checkoutAmountInput = "";
+  let reservation: string | null = null;
   let checkoutPromoCode = "";
+  type Customer = { label: string; partnerId: number; memberId: number | null };
+  let customer: Customer | null = null;
+  let customerResults: Customer[] | null = null;
+  let invoice = false;
   let checkoutSubmitting = false;
   let settledReceiptDoc: ReceiptDocument | null = null;
   let settledOrderId: number | null = null;
   let lastReceiptPrint: PrintJobRecord | null = null;
+  let settledBillDocs: ReceiptDocument[] = [];
 
   // Polling state (visibility-aware with offline backoff)
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -349,7 +406,7 @@ export async function restaurantTerminal(
     if (draft) return t("Save or discard the floor plan first.");
     if (view === "checkout") return t("Finish or cancel the payment before leaving the register.");
     if (conflictAction) return t("Resolve or dismiss the conflicting change before leaving the register.");
-    if (rerouteJob) return t("Reroute or dismiss the kitchen print job before leaving the register.");
+    if (failedSlips.length) return t("Print or dismiss the failed kitchen slips before leaving the register.");
     if (itemNoteInput.trim() || itemQtyInput !== "1") {
       return t("Apply or clear the pending item change before leaving the register.");
     }
@@ -389,7 +446,7 @@ export async function restaurantTerminal(
     const previous = env.restored && typeof env.restored === "object" ? env.restored as Record<string, unknown> : {};
     const remembered = readOptionalParamId(previous, "configId");
     const request = explicit ?? remembered;
-    // Takeaway registers can operate without any floor or kitchen station.
+    // Takeaway registers can operate without a floor. Every dish needs a station.
     availableRegisters = await posApi.listRegisters(companyId);
     register = (request ? availableRegisters.find(r => r.id === request)
       : availableRegisters.length === 1 ? availableRegisters[0] : null) ?? null;
@@ -404,14 +461,11 @@ export async function restaurantTerminal(
       render();
       return;
     }
-    const paramSession = readOptionalParamId(env.action.params, "session_id");
     decorate = await printLayouts()?.receipt(env.rpc, register.company_id[0], env.editorLocale.lang).catch(() => {
       env.notice(t("Custom receipt unavailable. Using the standard layout."));
       return undefined;
     });
     currency = await posApi.readCurrencySymbol(register.currency_id[0], register.company_id[0]);
-    const sessions = await posApi.listTerminalSessions(register.id, register.company_id[0]);
-    session = (paramSession ? sessions.find(s => s.id === paramSession) : sessions.find(s => s.state === "open")) ?? null;
     paperWidth = paperPreference(register.company_id[0], register.id);
     floors = await restApi.listFloors(register.id, register.company_id[0]);
     activeFloorId = floors[0]?.id ?? null;
@@ -420,48 +474,79 @@ export async function restaurantTerminal(
     selectedStationId = stations[0]?.id ?? null;
     bridgeCaps = await bridge.capabilities();
 
-    if (session && session.state === "open") {
-      try {
-        const cat = await posApi.loadCatalog(session.id, register.company_id[0]);
-        catalog = applyCatalogDelta(null, cat);
-        selectedProductId = catalog.products[0]?.product_id ?? null;
-        checkoutMethodId = catalog.payment_methods[0]?.id ?? null;
-      } catch (err) {
-        // Waiters can read shared checks even when the shift owner's cashier catalog is restricted.
-        if (!(err instanceof ClientError) || err.status !== 403) throw err;
-      }
-      await refreshBoardData();
-      const check = remembered === register.id && readOptionalParamId(previous, "sessionId") === session.id
-        ? activeChecks.find(c => c.id === readOptionalParamId(previous, "checkId")) : null;
-      if (check && previous["view"] === "check") { await reloadCurrentCheck(check.id); view = "check"; }
-    }
+    await loadShift();
+    await refreshBoardData();
+    const check = session && remembered === register.id
+      ? activeChecks.find(c => c.id === readOptionalParamId(previous, "checkId")) : null;
+    if (check && previous["view"] === "check") { await reloadCurrentCheck(check.id); view = "check"; }
     render();
     schedulePoll();
   }
 
+  /** Waiters and kitchen screens share the open shift of the register, whoever runs it. */
+  async function loadShift(signal?: AbortSignal): Promise<void> {
+    if (!register) return;
+    const { shift, catalog: menu } = await restApi.diningShift(register.id, register.company_id[0], session?.id ?? null, signal);
+    if (disposed || signal?.aborted) return;
+    shiftSeenAt = Date.now();
+    if (shift?.id !== session?.id) handoverShifts = null;
+    session = shift;
+    if (!shift && view === "check") { view = "floors"; currentCheck = null; }
+    if (!menu) return;
+    catalog = applyCatalogDelta(null, menu);
+    selectedProductId = menuProducts()[0]?.product_id ?? null;
+  }
+
+  /** A check has no place for a lot, a serial number or bundle choices, so the server refuses such items. */
+  function menuProducts() {
+    return (catalog?.products ?? []).filter(p => !p.bundle && !p.bundle_unavailable
+      && (!p.storable || !p.tracking || p.tracking === "none"));
+  }
+
+  /** Several floors can each have a table 1. */
+  function tableLabel(id: number, name: string): string {
+    const floor = floors.length > 1 ? tables.find(tb => tb.id === id)?.floor_id[1] : undefined;
+    return floor ? `${floor} · ${name}` : name;
+  }
+
+  function checkLabel(check: RestaurantCheck): string {
+    if (!check.table_id) return check.name;
+    const table = tableLabel(...check.table_id);
+    return check.name === check.table_id[1] ? table : `${table} · ${check.name}`;
+  }
+
   async function refreshBoardData(): Promise<void> {
-    if (!register || !session || disposed) return;
+    if (!register || disposed) return;
     pollAbort?.abort();
     const ac = new AbortController();
     pollAbort = ac;
     try {
-      const checks = await restApi.listActiveChecks(session.id, register.company_id[0], ac.signal);
+      const checks = await restApi.listActiveChecks(register.id, register.company_id[0], ac.signal);
       if (ac.signal.aborted || disposed) return;
-      const checkIds = checks.map(c => c.id);
-      if (checkIds.length > 0) {
-        const latestTickets = await restApi.listTickets(register.company_id[0], { checkIds }, ac.signal);
+      // Open checks keep their shift open. Look for the next shift when they moved on or none are left.
+      const shiftId = session?.id;
+      const movedOn = shiftId !== undefined && checks.some(c => c.session_id[0] !== shiftId);
+      if (movedOn || ((!shiftId || !checks.length) && Date.now() - shiftSeenAt >= 30_000)) {
+        await loadShift(ac.signal);
         if (ac.signal.aborted || disposed) return;
-        // Announce & optional chime on newly arrived sent tickets in KDS
-        const newlySent = latestTickets.filter(tk => tk.state === "sent" && !knownSentTicketIds.has(tk.id));
-        if (knownSentTicketIds.size > 0 && newlySent.length > 0) {
-          announce(`${newlySent.length} new kitchen ticket(s) arrived.`);
-          if (soundEnabled) playKitchenChime();
-        }
-        knownSentTicketIds = new Set(latestTickets.filter(tk => tk.state === "sent").map(tk => tk.id));
-        tickets = latestTickets;
-      } else {
-        tickets = [];
       }
+      const checkIds = checks.map(c => c.id);
+      const company = register.company_id[0];
+      const [pending, served] = checkIds.length ? await Promise.all([
+        restApi.listTickets(company, { checkIds, states: ["sent", "ready"] }, ac.signal),
+        restApi.listTickets(company, { checkIds, states: ["served"] }, ac.signal),
+      ]) : [[], []] as const;
+      // A ticket can become served between the two reads.
+      const latestTickets = [...new Map([...pending, ...served].map(tk => [tk.id, tk])).values()];
+      if (ac.signal.aborted || disposed) return;
+      const sent = latestTickets.filter(tk => tk.state === "sent").map(tk => tk.id);
+      const arrived = sent.filter(id => knownSentTicketIds && !knownSentTicketIds.has(id)).length;
+      if (arrived > 0) {
+        announce(t("New kitchen tickets: {count}", { count: arrived }));
+        if (soundEnabled) playKitchenChime();
+      }
+      knownSentTicketIds = new Set(sent);
+      tickets = latestTickets;
       activeChecks = checks;
       if (currentCheck && !ac.signal.aborted && !disposed) {
         await reloadCurrentCheck(currentCheck.id, ac.signal);
@@ -516,65 +601,97 @@ export async function restaurantTerminal(
     } finally { operationPending = false; }
   }
 
-  async function dispatchKitchenPrintJobs(
-    ticketIds: readonly number[],
-    course: number,
+  async function printSentTickets(check: RestaurantCheck, ticketIds: readonly number[]): Promise<void> {
+    if (!register || ticketIds.length === 0) return;
+    const sent = (await restApi.listTickets(register.company_id[0], { checkIds: [check.id] }))
+      .filter(ticket => ticketIds.includes(ticket.id));
+    await printSlips(check, sent.map(ticket => ({ ticket, qty: Decimal.parse(ticket.qty) })));
+  }
+
+  /** One slip per station and course. */
+  async function printSlips(
+    check: RestaurantCheck,
+    portions: readonly { readonly ticket: RestaurantTicket; readonly qty: Decimal }[],
+    kind?: "copy" | "cancel",
   ): Promise<void> {
-    if (!register || !currentCheck || ticketIds.length === 0) return;
-    await reloadCurrentCheck(currentCheck.id);
-    const created = currentTickets.filter(tk => ticketIds.includes(tk.id));
-    const byStation = new Map<number, RestaurantTicket[]>();
-    for (const tk of created) {
-      const list = byStation.get(tk.station_id[0]) ?? [];
-      list.push(tk);
-      byStation.set(tk.station_id[0], list);
+    const slips = new Map<string, (typeof portions)[number][]>();
+    for (const portion of portions) {
+      const key = `c${portion.ticket.course}-s${portion.ticket.station_id[0]}`;
+      slips.set(key, [...(slips.get(key) ?? []), portion]);
     }
-    for (const [stationId, stTickets] of byStation.entries()) {
-      const stationName = stTickets[0]!.station_id[1];
+    for (const [key, group] of slips) {
+      const { id, course, station_id: [stationId, stationName] } = group[0]!.ticket;
       const printer = bridgeCaps?.printers.find(p => p.role === "kitchen" && p.stationId === stationId)
         ?? bridgeCaps?.printers.find(p => p.role === "kitchen")
         ?? bridgeCaps?.printers[0];
-      const printerId = printer?.id ?? `station-${stationId}`;
-      const doc: KitchenTicketDocument = {
+      await submitSlip(slipRequest({
+        ...(kind ? { kind } : {}),
         stationName,
-        tableLabel: currentCheck.table_id ? currentCheck.table_id[1] : "Takeaway",
-        checkName: currentCheck.name,
+        tableLabel: check.table_id ? tableLabel(...check.table_id) : t("Takeaway"),
+        checkName: check.name,
         course,
-        ticketId: stTickets[0]!.id,
-        timestamp: new Date().toISOString().slice(11, 19),
-        items: stTickets.map(tk => {
-          const line = currentLines.find(l => l.id === tk.line_id[0]);
-          return {
-            name: line ? line.product_id[1] : tk.line_id[1],
-            qty: tk.qty,
-            note: tk.note || null,
-          };
-        }),
-      };
-      const job = await bridge.submitPrint({
-        job_id: createPrintJobId({
-          printerId,
-          kind: "kitchen_ticket",
-          documentId: `${currentCheck.id}-c${course}-s${stationId}-t${stTickets[0]!.id}`,
-          attemptKey: "send",
-        }),
-        register_id: register.id,
-        printer_id: printerId,
-        document_kind: "kitchen_ticket",
-        document_id: stTickets[0]!.id,
-        template_version: 1,
-        content_hash: JSON.stringify(doc),
-        copy_status: "original",
-        open_drawer: false,
-        width_mm: bridgeCaps?.adapter === "browser" ? paperWidth : printer?.widthMm ?? 80,
-        kitchenTicket: doc,
-      });
-      kitchenPrintJobs.unshift(job);
-      if (job.status === "failed_before_send" || job.status === "uncertain") {
-        rerouteJob = { ticketDoc: doc, originalPrinterId: printerId };
-        alertMsg = { kind: "warn", text: `Kitchen printer "${stationName}" issue (${job.error ?? job.status}). You can reroute this ticket to another printer.` };
-      }
+        ticketId: id,
+        timestamp: printedAt(env.editorLocale.tz).slice(11),
+        items: group.map(({ ticket, qty }) => ({
+          name: ticket.line_id[1], qty: qty.normalize().toString(), note: ticket.note || null,
+        })),
+      }, `${check.id}-${key}-t${id}`, printer ?? { id: `station-${stationId}`, widthMm: 80 }));
     }
+  }
+
+  function slipRequest(
+    doc: KitchenTicketDocument,
+    documentId: string,
+    printer: Pick<PrinterInfo, "id" | "widthMm">,
+  ): FailedSlip["request"] {
+    return {
+      job_id: createPrintJobId({
+        printerId: printer.id, kind: "kitchen_ticket", documentId, attemptKey: doc.kind ? newRequestId() : "send",
+      }),
+      register_id: register!.id,
+      printer_id: printer.id,
+      document_kind: "kitchen_ticket",
+      document_id: documentId,
+      template_version: 1,
+      content_hash: JSON.stringify(doc),
+      copy_status: doc.kind === "copy" ? "duplicate" : "original",
+      open_drawer: false,
+      width_mm: bridgeCaps?.adapter === "browser" ? paperWidth : printer.widthMm,
+      kitchenTicket: doc,
+    };
+  }
+
+  /** The order is already saved, so a slip that fails must neither stop the others nor get lost. */
+  async function submitSlip(request: FailedSlip["request"]): Promise<void> {
+    let job: Pick<PrintJobRecord, "status" | "error">;
+    try {
+      job = await bridge.submitPrint(request);
+    } catch (err) {
+      job = { status: "uncertain", error: errorMessage(err) };
+    }
+    if (job.status === "failed_before_send" || job.status === "uncertain") {
+      failedSlips = [...failedSlips, { request, status: job.status, reason: job.error ?? job.status }];
+    }
+  }
+
+  /** Tell a kitchen that works from paper what it no longer has to cook. */
+  async function withCancelSlips(check: RestaurantCheck, change: () => Promise<unknown>): Promise<void> {
+    const read = () => restApi.listTickets(register!.company_id[0], { checkIds: [check.id] });
+    const before = new Map((await read()).map(ticket => [ticket.id, Decimal.parse(ticket.cancelled_qty)]));
+    await change();
+    await printSlips(check, (await read()).flatMap(ticket => {
+      const qty = Decimal.parse(ticket.cancelled_qty).sub(before.get(ticket.id) ?? Decimal.ZERO);
+      return qty.isPositive() ? [{ ticket, qty }] : [];
+    }), "cancel");
+  }
+
+  async function changeQuantity(line: RestaurantLine, step: Decimal): Promise<void> {
+    const next = Decimal.parse(line.qty).add(step).max(Decimal.ZERO);
+    await withConflictHandling(`Set ${line.product_id[1]} qty to ${next.toString()}`, async rev => {
+      const check = currentCheck!;
+      const change = () => restApi.changeQuantity(check.id, register!.company_id[0], rev, line.id, next.toString());
+      await (step.isNegative() ? withCancelSlips(check, change) : change());
+    });
   }
 
   // A background redraw replaces the entire terminal. Never interrupt typing or checkout.
@@ -603,8 +720,8 @@ export async function restaurantTerminal(
 
   function schedulePoll(): void {
     if (pollTimer !== null) clearTimeout(pollTimer);
-    if (draft || disposed || !register || session?.state !== "open" || document.visibilityState === "hidden") return;
-    pollTimer = setTimeout(() => { void refreshBoard(); }, pollBackoffMs);
+    if (draft || disposed || !register || document.visibilityState === "hidden") return;
+    pollTimer = setTimeout(() => { void refreshBoard(); }, session ? pollBackoffMs : Math.max(30_000, pollBackoffMs));
   }
 
   const onVisibilityChange = () => {
@@ -697,7 +814,7 @@ export async function restaurantTerminal(
 
   function renderFloorsView(): HTMLElement {
     const shell = el("div", undefined, "pos-floor-shell");
-    const serving = session?.state === "open";
+    const serving = session !== null;
     const manager = env.action.params["can_manager"] === true;
     if (!serving && !(manager && tables.length)) {
       const body = el("div", undefined, "pos-body");
@@ -735,8 +852,8 @@ export async function restaurantTerminal(
     leftGroup.append(floorRail, stats);
 
     const takeawayBtn = button(t("New Takeaway"), () => runOperation(async () => {
-      const num = activeChecks.filter(c => c.service_mode === "takeaway").length + 1;
-      const opened = await restApi.openCheck(session!.id, register!.company_id[0], `Takeaway #${num}`, 1, null);
+      // The server gives a nameless takeaway the next number of the shift.
+      const opened = await restApi.openCheck(session!.id, register!.company_id[0], "", 1, null);
       await reloadCurrentCheck(opened.check_id);
       await refreshBoardData();
       tableOpsOpen = false;
@@ -824,10 +941,18 @@ export async function restaurantTerminal(
       tools.prepend(zoom);
       scale(0);
     }
+    if (!draft && serving && runsShift() && activeChecks.some(c => c.session_id[0] === session!.id)) {
+      tools.append(button(t("Hand over checks"), () => runOperation(async () => {
+        handoverShifts = await restApi.listHandoverShifts(session!.id, register!.company_id[0]);
+        handoverTarget = handoverShifts[0]?.id ?? null;
+        render();
+      }), "pos-btn"));
+    }
     if (!draft && serving) tools.append(takeawayBtn);
     if (draft) toolbar.classList.add("pos-plan-editing");
     toolbar.append(leftGroup, tools);
     shell.append(toolbar);
+    if (handoverShifts && serving && !draft) shell.append(renderHandover(handoverShifts));
     if (editor) shell.append(editor, el("div", t("Drag a table to move it. Drag its corner to resize."), "pos-arrange-hint"));
 
     const canvas = el("div", undefined, "pos-floor-canvas");
@@ -938,6 +1063,75 @@ export async function restaurantTerminal(
     return shell;
   }
 
+  /** The cashier who counts the drawer, or a manager. */
+  function runsShift(): boolean {
+    return session?.cashier_id[0] === uid || env.action.params["can_manager"] === true;
+  }
+
+  function renderHandover(shifts: readonly HandoverShift[]): HTMLElement {
+    const box = el("div", undefined, "pos-alert pos-alert-warn");
+    const close = () => { handoverShifts = null; render(); };
+    if (!shifts.length) {
+      box.append(el("span", t("Schedule the next shift of this register first, then hand over the checks.")),
+        button(t("Dismiss"), close, "pos-btn"));
+      return box;
+    }
+    const choice = document.createElement("select");
+    choice.className = "pos-select";
+    choice.setAttribute("aria-label", t("Next shift"));
+    for (const shift of shifts) {
+      const start = printedAt(env.editorLocale.tz, new Date(`${shift.starts_at.replace(" ", "T")}Z`)).slice(0, 16);
+      const option = document.createElement("option");
+      option.value = String(shift.id);
+      option.textContent = `${shift.name} · ${shift.cashier} · ${start}`;
+      choice.append(option);
+    }
+    choice.value = String(handoverTarget);
+    choice.addEventListener("change", () => { handoverTarget = Number(choice.value); });
+    box.append(
+      el("span", t("Open and unserved checks move to the shift you choose. Receipts and cash stay in this shift.")),
+      choice,
+      button(t("Hand over"), () => runOperation(async () => {
+        const count = await restApi.handOverChecks(session!.id, register!.company_id[0], handoverTarget!);
+        handoverShifts = null;
+        await refreshBoardData();
+        const done = t("Checks handed over: {count}. You can close this shift now.", { count });
+        alertMsg = { kind: "warn", text: done };
+        announce(done);
+        render();
+      }), "pos-btn pos-btn-primary"),
+      button(t("Dismiss"), close, "pos-btn"),
+    );
+    return box;
+  }
+
+  function renderFailedSlip(slip: FailedSlip): HTMLElement {
+    const { request, status, reason } = slip;
+    const doc = request.kitchenTicket;
+    const box = el("div", undefined, "pos-alert pos-alert-warn");
+    box.setAttribute("role", "alert");
+    const drop = () => { failedSlips = failedSlips.filter(other => other !== slip); };
+    // Paper may already hang in the kitchen, so a second print says that it is a copy.
+    const printOn = (printer: Pick<PrinterInfo, "id" | "widthMm">) => runOperation(async () => {
+      drop();
+      await submitSlip(status === "failed_before_send" && printer.id === request.printer_id ? request : slipRequest(
+        status === "uncertain" && !doc.kind ? { ...doc, kind: "copy" } : doc, String(request.document_id), printer));
+      render();
+    });
+    const values = { ticket: doc.ticketId, station: doc.stationName, reason };
+    box.append(
+      el("span", status === "uncertain"
+        ? t("Slip #{ticket} for {station} may not have printed. Check the paper: {reason}", values)
+        : t("Slip #{ticket} for {station} did not print: {reason}", values)),
+      button(t("Print again"), () => printOn({ id: request.printer_id, widthMm: request.width_mm }), "pos-btn pos-btn-primary"),
+    );
+    for (const printer of (bridgeCaps?.printers ?? []).filter(p => p.id !== request.printer_id && p.connected)) {
+      box.append(button(t("Print on {printer}", { printer: printer.name }), () => printOn(printer), "pos-btn"));
+    }
+    box.append(button(t("Dismiss"), () => { drop(); render(); }, "pos-btn pos-btn-ghost"));
+    return box;
+  }
+
   function renderCheckView(): HTMLElement {
     const shell = el("div", undefined, "pos-floor-shell");
     if (!currentCheck || !register || !session) return shell;
@@ -958,37 +1152,12 @@ export async function restaurantTerminal(
       shell.append(cBox);
     }
 
-    if (rerouteJob && bridgeCaps) {
-      const rBox = el("div", undefined, "pos-alert pos-alert-warn");
-      rBox.append(el("span", `Ticket #${rerouteJob.ticketDoc.ticketId} failed on ${rerouteJob.originalPrinterId}. Reroute to:`));
-      for (const p of bridgeCaps.printers.filter(pr => pr.id !== rerouteJob!.originalPrinterId && pr.connected)) {
-        rBox.append(button(p.name, () => runOperation(async () => {
-          const doc = rerouteJob!.ticketDoc;
-          const job = await bridge.submitPrint({
-            job_id: createPrintJobId({ printerId: p.id, kind: "kitchen_ticket", documentId: doc.ticketId, attemptKey: `reroute-${p.id}` }),
-            register_id: register!.id,
-            printer_id: p.id,
-            document_kind: "kitchen_ticket",
-            document_id: doc.ticketId,
-            template_version: 1,
-            content_hash: JSON.stringify(doc),
-            copy_status: "original",
-            open_drawer: false,
-            width_mm: p.widthMm,
-            kitchenTicket: doc,
-          });
-          kitchenPrintJobs.unshift(job);
-          rerouteJob = null;
-          alertMsg = null;
-          render();
-        }), "pos-btn pos-btn-sm"));
-      }
-      rBox.append(button(t("Dismiss"), () => { rerouteJob = null; render(); }, "pos-btn pos-btn-ghost"));
-      shell.append(rBox);
-    }
-
     const addDish = (productId: number, qtyStr = itemQtyInput) => {
-      if (!selectedStationId || currentCheck?.state !== "open") return;
+      if (currentCheck?.state !== "open") return;
+      if (!selectedStationId) {
+        setError(new Error(t("Ask a Retail Manager to add a Preparation Station for this register.")));
+        return;
+      }
       const parsed = parseUserDecimal(qtyStr, locale);
       if (!parsed || !parsed.isPositive()) {
         setError(new Error("Enter a positive quantity."));
@@ -1053,6 +1222,24 @@ export async function restaurantTerminal(
     // Collapsible Table Ops drawer (Move Table, Merge Check, Cancel Check)
     if (currentCheck.state === "open" && tableOpsOpen) {
       const opsDrawer = el("div", undefined, "pos-rest-ops-drawer");
+      const count = document.createElement("input");
+      count.type = "number";
+      count.min = "1";
+      count.max = "1000";
+      count.value = String(currentCheck.guests);
+      count.className = "pos-input";
+      count.setAttribute("aria-label", t("Number of guests"));
+      opsDrawer.append(count, button(t("Set guests"), () => {
+        const guests = count.valueAsNumber;
+        if (!Number.isInteger(guests) || guests < 1 || guests > 1000) {
+          setError(new Error(t("Enter 1 to 1000 guests.")));
+          return;
+        }
+        void withConflictHandling(t("Set guests"), async rev => {
+          await restApi.setGuests(currentCheck!.id, register!.company_id[0], rev, guests);
+          tableOpsOpen = false;
+        });
+      }, "pos-btn pos-btn-sm"));
       const freeTables = tables.filter(tb => !activeChecks.some(c => c.table_id?.[0] === tb.id));
       if (freeTables.length > 0) {
         const moveSel = document.createElement("select");
@@ -1060,7 +1247,7 @@ export async function restaurantTerminal(
         for (const ft of freeTables) {
           const opt = document.createElement("option");
           opt.value = String(ft.id);
-          opt.textContent = ft.name;
+          opt.textContent = tableLabel(ft.id, ft.name);
           moveSel.append(opt);
         }
         opsDrawer.append(
@@ -1082,7 +1269,7 @@ export async function restaurantTerminal(
         for (const mc of mergeCandidates) {
           const opt = document.createElement("option");
           opt.value = `${mc.id}:${mc.revision}`;
-          opt.textContent = `${mc.name} (rev ${mc.revision})`;
+          opt.textContent = `${checkLabel(mc)} (rev ${mc.revision})`;
           mergeSel.append(opt);
         }
         opsDrawer.append(
@@ -1103,7 +1290,8 @@ export async function restaurantTerminal(
           button(t("Confirm Cancel?"), () => {
             confirmCancelCheck = false;
             void withConflictHandling("Cancel check", async rev => {
-              await restApi.cancelCheck(currentCheck!.id, register!.company_id[0], rev);
+              const check = currentCheck!;
+              await withCancelSlips(check, () => restApi.cancelCheck(check.id, register!.company_id[0], rev));
               currentCheck = null;
               tableOpsOpen = false;
               view = "floors";
@@ -1171,7 +1359,7 @@ export async function restaurantTerminal(
         cHead.append(button(t("Send Course {n}", { n: course }), () => {
           void withConflictHandling(`Send course ${course} to kitchen`, async rev => {
             const res = await restApi.sendCourse(currentCheck!.id, register!.company_id[0], rev, course);
-            await dispatchKitchenPrintJobs(res.ticket_ids, course);
+            await printSentTickets(currentCheck!, res.ticket_ids);
           });
         }, courseUnsent.isPositive() ? "pos-btn pos-btn-sm pos-btn-primary" : "pos-btn pos-btn-sm"));
       }
@@ -1212,19 +1400,9 @@ export async function restaurantTerminal(
           const ctrls = el("div", undefined, "pos-cart-row-controls");
           const qRow = el("div", undefined, "pos-qty-group");
           qRow.append(
-            button("−", () => {
-              const next = Decimal.parse(line.qty).sub(Decimal.ONE).max(Decimal.ZERO);
-              void withConflictHandling(`Set ${line.product_id[1]} qty to ${next.toString()}`, async rev => {
-                await restApi.changeQuantity(currentCheck!.id, register!.company_id[0], rev, line.id, next.toString());
-              });
-            }, "pos-btn"),
+            button("−", () => { void changeQuantity(line, Decimal.ONE.neg()); }, "pos-btn"),
             el("span", Decimal.parse(line.qty).normalize().toString(), "pos-qty-input"),
-            button("+", () => {
-              const next = Decimal.parse(line.qty).add(Decimal.ONE);
-              void withConflictHandling(`Set ${line.product_id[1]} qty to ${next.toString()}`, async rev => {
-                await restApi.changeQuantity(currentCheck!.id, register!.company_id[0], rev, line.id, next.toString());
-              });
-            }, "pos-btn"),
+            button("+", () => { void changeQuantity(line, Decimal.ONE); }, "pos-btn"),
           );
           qRow.firstElementChild!.setAttribute("aria-label", t("Decrease quantity of {name}", { name: line.product_id[1] }));
           qRow.lastElementChild!.setAttribute("aria-label", t("Increase quantity of {name}", { name: line.product_id[1] }));
@@ -1248,6 +1426,18 @@ export async function restaurantTerminal(
       el("span", activeLines.every(line => productById.has(line.product_id[0])) ? money(estSubtotal) : "—", "pos-summary-grand pos-num"),
     );
     checkFoot.append(sumGrid);
+    if ((currentCheck.state === "open" || currentCheck.state === "paid") && !totalUnsentQty.isPositive()
+        && currentTickets.some(ticket => ticket.state === "sent" || ticket.state === "ready")) {
+      checkFoot.append(button(t("All served"), () => {
+        void withConflictHandling(t("All served"), async rev => {
+          await restApi.serveAll(currentCheck!.id, register!.company_id[0], rev);
+          if (currentCheck!.state === "paid") {
+            currentCheck = null;
+            view = "floors";
+          }
+        });
+      }, "pos-btn pos-btn-lg"));
+    }
 
     if (currentCheck.state === "open") {
       const padGrid = el("div", undefined, "pos-actionpad-grid");
@@ -1257,7 +1447,7 @@ export async function restaurantTerminal(
         () => {
           void withConflictHandling(`Send course ${fireCourse} to kitchen`, async rev => {
             const res = await restApi.sendCourse(currentCheck!.id, register!.company_id[0], rev, fireCourse);
-            await dispatchKitchenPrintJobs(res.ticket_ids, fireCourse);
+            await printSentTickets(currentCheck!, res.ticket_ids);
           });
         },
         totalUnsentQty.isPositive() ? "pos-btn pos-btn-primary pos-btn-lg" : "pos-btn pos-btn-lg",
@@ -1266,18 +1456,21 @@ export async function restaurantTerminal(
       fireBtn.prepend(icon("coffee"));
 
       const payBtn = button(t("Split & Pay"), () => runOperation(async () => {
-        splitMode = "none";
-        checkoutTenders = [];
-        billQuote = await restApi.quoteBills(currentCheck!.id, register!.company_id[0], currentCheck!.revision, { payments: [] }, null);
-        checkoutAmountInput = billQuote.quote.total;
+        resetCheckout();
+        await quoteBills(null);
         view = "checkout";
         render();
       }), totalUnsentQty.isPositive() ? "pos-btn pos-btn-lg" : "pos-btn pos-btn-primary pos-btn-lg");
-      payBtn.disabled = activeLines.length === 0;
+      const payHint = currentCheck.session_id[0] !== session.id
+        ? t("Handed over to {shift}. Take the payment once that shift is open.", { shift: currentCheck.session_id[1] })
+        : runsShift() ? null
+          : t("Only {cashier} or a retail manager takes payments on this shift.", { cashier: session.cashier_id[1] });
+      payBtn.disabled = activeLines.length === 0 || payHint !== null;
       payBtn.prepend(icon("credit-card"));
 
       padGrid.append(fireBtn, payBtn);
       checkFoot.append(padGrid);
+      if (payHint) checkFoot.append(el("p", payHint, "pos-subtitle"));
     }
     checkPane.append(checkFoot);
 
@@ -1337,10 +1530,10 @@ export async function restaurantTerminal(
     qtyGroup.append(qtyIn);
 
     const quickAddBtn = button(t("Add Item"), () => {
-      const targetId = selectedProductId ?? catalog?.products[0]?.product_id ?? null;
+      const targetId = selectedProductId ?? menuProducts()[0]?.product_id ?? null;
       if (targetId) addDish(targetId, itemQtyInput);
     }, "pos-btn pos-btn-sm");
-    quickAddBtn.disabled = currentCheck.state !== "open" || !catalog?.products.length;
+    quickAddBtn.disabled = currentCheck.state !== "open" || !menuProducts().length;
     quickAddBtn.prepend(icon("plus"));
     noteRow.append(noteIn, qtyGroup, quickAddBtn);
 
@@ -1368,7 +1561,7 @@ export async function restaurantTerminal(
     const renderMenuGrid = () => {
       menuGrid.replaceChildren();
       const q = menuSearchQuery.trim().toLowerCase();
-      const all = catalog?.products ?? [];
+      const all = menuProducts();
       const filtered = q
         ? all.filter(p => p.name.toLowerCase().includes(q) || (p.barcode ?? "").toLowerCase().includes(q))
         : all;
@@ -1413,33 +1606,249 @@ export async function restaurantTerminal(
     return shell;
   }
 
+  /** How many of a line each bill gets: bills 2 and up as typed, bill 1 the rest. Null when that is not possible. */
+  function lineShares(line: QuotedLine): Decimal[] | null {
+    let rest = Decimal.parse(line.qty);
+    const further: Decimal[] = [];
+    for (let i = 0; i < splitItemSharesCount - 1; i++) {
+      const typed = splitAllocation.get(line.key)?.[i]?.trim();
+      const qty = typed ? parseUserDecimal(typed, locale) : Decimal.ZERO;
+      if (!qty || qty.isNegative()) return null;
+      rest = rest.sub(qty);
+      further.push(qty);
+    }
+    return rest.isNegative() ? null : [rest, ...further];
+  }
+
   function buildCurrentSplitPlan(): RestaurantSplitPlan | null {
     if (splitMode === "none") return null;
     if (splitMode === "amounts") {
-      const amounts = splitAmountsInput
-        .split(",")
-        .map(s => parseUserDecimal(s, locale))
-        .filter((d): d is Decimal => d !== null && d.isPositive())
-        .map(d => d.normalize().toString());
-      return amounts.length > 0 ? { amounts } : null;
+      return {
+        amounts: splitAmountsInput.split(",").map(text => {
+          const amount = parseUserDecimal(text, locale);
+          if (!amount?.isPositive()) throw new Error(t("Enter positive amounts separated by commas."));
+          return amount.normalize().toString();
+        }),
+      };
     }
-    // Equal split across `splitItemSharesCount` guests allocating every line & gift
-    const n = Math.max(1, Math.min(20, splitItemSharesCount));
-    const shares: Record<string, string>[] = Array.from({ length: n }, () => ({}));
+    const bills = Array.from({ length: splitItemSharesCount }, (): Record<string, string> => ({}));
     for (const line of billQuote?.quote.lines ?? []) {
-      const totalQty = Decimal.parse(line.qty);
-      const baseShare = totalQty.div(Decimal.fromInt(n)).floor();
-      let allocated = Decimal.ZERO;
-      for (let i = 0; i < n; i++) {
-        const part = i === n - 1 ? totalQty.sub(allocated) : baseShare;
-        if (part.isPositive()) {
-          shares[i]![line.key] = part.normalize().toString();
-          allocated = allocated.add(part);
-        }
+      const shares = lineShares(line);
+      if (!shares) {
+        throw new Error(t("Bills 2 and up can hold at most {qty} × {name}. Correct the quantities.", { qty: line.qty, name: line.name }));
       }
+      shares.forEach((qty, i) => { if (qty.isPositive()) bills[i]![line.key] = qty.normalize().toString(); });
     }
-    const nonEmpty = shares.filter(s => Object.keys(s).length > 0);
-    return nonEmpty.length > 0 ? { items: nonEmpty } : null;
+    const empty = bills.findIndex(bill => Object.keys(bill).length === 0);
+    if (empty >= 0) {
+      throw new Error(t("Bill {n} has no items. Enter a quantity for it or lower the number of bills.", { n: empty + 1 }));
+    }
+    return { items: bills };
+  }
+
+  function checkoutOptions() {
+    return {
+      payments: checkoutTenders.map(({ methodName: _, ...payment }) => payment),
+      code: checkoutPromoCode.trim() || null,
+      partner_id: customer?.partnerId ?? null,
+      member_id: customer?.memberId ?? null,
+      invoice,
+    };
+  }
+
+  function planKey(plan: RestaurantSplitPlan | null): string {
+    return JSON.stringify([checkoutPromoCode.trim(), customer?.partnerId, customer?.memberId, invoice, plan]);
+  }
+
+  async function quoteBills(plan: RestaurantSplitPlan | null): Promise<void> {
+    const check = currentCheck!;
+    const key = planKey(plan);
+    billQuote = await restApi.quoteBills(check.id, register!.company_id[0], check.revision, checkoutOptions(), plan);
+    quotedPlan = key;
+    if (!checkoutTenders.length) {
+      checkoutAmountInput = paymentTotal(billQuote.quote, catalog?.payment_methods ?? [], checkoutTenders, checkoutMethodId).toString();
+    }
+  }
+
+  /** The split on screen, only if it is the one that the shown amounts belong to. */
+  function previewedPlan(): RestaurantSplitPlan | null {
+    const plan = buildCurrentSplitPlan();
+    if (planKey(plan) !== quotedPlan) throw new Error(t("The bills changed. Choose Preview Bills first."));
+    return plan;
+  }
+
+  async function removeTender(tender: (typeof checkoutTenders)[number]): Promise<void> {
+    if (tender.voucher_id && tender.reservation) {
+      await posApi.releaseVoucher(tender.voucher_id, tender.reservation, register!.company_id[0]);
+    }
+    checkoutTenders = checkoutTenders.filter(item => item !== tender);
+  }
+
+  function resetCheckout(): void {
+    reservation = null;
+    checkoutMethodId = catalog?.payment_methods.find(m => m.kind !== "voucher" || register?.membership_program_id)?.id ?? null;
+    customer = null;
+    customerResults = null;
+    invoice = false;
+    checkoutTenders = [];
+    checkoutAmountInput = "";
+    checkoutPromoCode = "";
+    splitMode = "none";
+    splitAmountsInput = "";
+    splitItemSharesCount = 2;
+    splitAllocation = new Map();
+    billQuote = null;
+  }
+
+  /** What each guest is asked to pay, or paid as a part of the receipt named. */
+  function billDocuments(quoted: RestaurantQuoteBillsResponse, originalReceipt?: string): ReceiptDocument[] {
+    const check = currentCheck!;
+    return quoted.bills.map((bill, i) => {
+      let subtotal = Decimal.ZERO;
+      let discount = Decimal.ZERO;
+      const lines = quoted.quote.lines.flatMap(line => {
+        const share = bill.lines[line.key];
+        if (!share) return [];
+        const total = Decimal.parse(share.total);
+        const net = total.sub(Decimal.parse(share.tax));
+        if (!line.is_gift) {
+          // Work back from the shares the server rounded, so that the slip adds up to the bill.
+          const taxOnTop = Decimal.parse(line.qty).mul(Decimal.parse(line.unit_price)).sub(Decimal.parse(line.discount))
+            .eq(Decimal.parse(line.net));
+          subtotal = subtotal.add(taxOnTop ? net : total).add(Decimal.parse(share.discount));
+          discount = discount.add(Decimal.parse(share.discount));
+        }
+        return [{ ...line, ...share, net: net.toString() }];
+      });
+      const count = quoted.bills.length;
+      return {
+        ...buildReceiptDocument({
+          decorate,
+          storeName: register!.name,
+          registerCode: register!.code,
+          cashierName: session!.cashier_id[1],
+          referenceKey: `restaurant-${check.id}${count > 1 ? `-${i + 1}` : ""}`,
+          receipt: {
+            order_id: 0,
+            receipt: `${checkLabel(check)}${count > 1 ? ` · ${i + 1}/${count}` : ""}`,
+            state: "paid",
+            currency_id: register!.currency_id[0],
+            business_date: quoted.quote.business_date,
+            rounding: quoted.quote.rounding,
+            partner_id: quoted.quote.partner_id,
+            lines,
+            total: bill.total,
+            signed_total: bill.total,
+            tax: bill.tax,
+            discount: discount.toString(),
+            change: "0",
+            payments: [],
+          },
+          paymentMethods: [],
+          timestamp: printedAt(env.editorLocale.tz),
+          currencySymbol: currency.symbol,
+          currencyPosition: currency.position,
+          locale,
+          ...(originalReceipt ? { originalReceipt } : {}),
+        }),
+        // A split by amount does not say who had what.
+        subtotal: lines.length ? subtotal.toString() : bill.net,
+        ...(originalReceipt ? {} : { state: "bill" as const }),
+      };
+    });
+  }
+
+  function printBills(documents: () => readonly ReceiptDocument[]): void {
+    runOperation(async () => {
+      try {
+        const printer = bridgeCaps?.printers.find(p => p.role === "receipt");
+        if (!printer) throw new Error(t("No receipt printer is configured."));
+        alertMsg = null;
+        for (const doc of documents()) {
+          const result = await bridge.submitPrint(buildReceiptPrintJob({
+            registerId: register!.id,
+            printerId: printer.id,
+            documentId: doc.referenceKey,
+            receipt: doc,
+            widthMm: paperWidth,
+            copyStatus: "original",
+            attemptKey: newRequestId(),
+          }));
+          if (result.status === "failed_before_send") throw new Error(t("Printing failed. Check the printer and try again."));
+          if (result.status === "uncertain") throw new Error(t("Check the printer before reprinting."));
+        }
+        render();
+      } catch (err) {
+        setError(err);
+      }
+    });
+  }
+
+  async function previewBills(): Promise<void> {
+    try {
+      // A promo code or member change can alter the lines that must be split.
+      if (splitMode === "items") await quoteBills(null);
+      await quoteBills(buildCurrentSplitPlan());
+      alertMsg = null;
+      render();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  function changeCustomer(next: Customer | null, issueInvoice: boolean): void {
+    runOperation(async () => {
+      customer = next;
+      invoice = issueInvoice;
+      customerResults = null;
+      billQuote = null;
+      await previewBills();
+    });
+  }
+
+  function customerControls(config: PosRegisterRecord): HTMLElement {
+    const box = el("div", undefined, "pos-field");
+    box.append(el("strong", t("Customer & Member")));
+    const row = el("div", undefined, "pos-search-inline");
+    if (customer) {
+      row.append(el("span", customer.label), button(t("Remove"), () => changeCustomer(null, false), "pos-btn pos-btn-sm"));
+      const label = el("label", undefined, "pos-checkbox-row");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.checked = invoice;
+      check.addEventListener("change", () => changeCustomer(customer, check.checked));
+      label.append(check, el("span", t("Issue customer invoice")));
+      box.append(row, label);
+      return box;
+    }
+    const input = document.createElement("input");
+    input.className = "pos-input";
+    input.placeholder = t("Find member card or customer…");
+    const company = config.company_id[0];
+    const program = config.membership_program_id?.[0];
+    const lookup = (member: boolean) => runOperation(async () => {
+      try {
+        customerResults = member && program
+          ? (await posApi.searchMemberCards(input.value, program, company)).map(card => ({
+            label: [card.partner_id[1], t("Member"), maskMemberCard(card.name)].filter(Boolean).join(" · "),
+            partnerId: card.partner_id[0], memberId: card.id,
+          }))
+          : (await posApi.searchPartners(input.value, company)).map(p => ({
+            label: p.phone ? `${p.name} (${p.phone})` : p.name, partnerId: p.id, memberId: null,
+          }));
+        render();
+      } catch (err) {
+        setError(err);
+      }
+    });
+    row.append(input, button(t("Customer"), () => lookup(false), "pos-btn pos-btn-sm"));
+    if (program) row.append(button(t("Member"), () => lookup(true), "pos-btn pos-btn-sm"));
+    box.append(row);
+    if (customerResults?.length === 0) box.append(el("span", t("No matching customer or member.")));
+    for (const entry of customerResults ?? []) {
+      box.append(button(entry.label, () => changeCustomer(entry, false), "pos-btn pos-btn-sm"));
+    }
+    return box;
   }
 
   function renderCheckoutView(): HTMLElement {
@@ -1451,14 +1860,20 @@ export async function restaurantTerminal(
     const left = el("div", undefined, "pos-card");
     const head = el("div", undefined, "pos-card-header");
     const headLeft = el("div", undefined, "pos-row");
-    const backCheck = button(t("Cancel payment"), () => {
-      checkoutTenders = []; checkoutAmountInput = ""; checkoutPromoCode = ""; splitAmountsInput = "";
-      splitMode = "none"; splitItemSharesCount = 2; billQuote = null; view = "check"; alertMsg = null; render();
-    }, "pos-btn pos-btn-ghost");
+    const backCheck = button(t("Cancel payment"), () => runOperation(async () => {
+      try {
+        for (const tender of checkoutTenders) {
+          if (tender.voucher_id) await removeTender(tender);
+        }
+        resetCheckout(); view = "check"; alertMsg = null; render();
+      } catch (err) {
+        setError(err);
+      }
+    }), "pos-btn pos-btn-ghost");
     backCheck.prepend(icon("chevron-left"));
     headLeft.append(backCheck, el("h2", t("Split & Pay"), "pos-title"));
     head.append(headLeft);
-    left.append(head);
+    left.append(head, customerControls(register));
 
     const modeSeg = el("div", undefined, "pos-segmented");
     modeSeg.append(
@@ -1487,9 +1902,41 @@ export async function restaurantTerminal(
       inGuests.max = "20";
       inGuests.className = "pos-input";
       inGuests.value = String(splitItemSharesCount);
-      inGuests.addEventListener("input", () => { splitItemSharesCount = Math.max(2, Number(inGuests.value) || 2); });
+      inGuests.addEventListener("change", () => {
+        splitItemSharesCount = Math.max(2, Math.min(20, Math.trunc(Number(inGuests.value)) || 2));
+        render();
+      });
       fGuests.append(inGuests);
-      left.append(fGuests);
+      left.append(fGuests, el("p", t("Enter what each further guest pays for. Bill 1 keeps the rest."), "pos-subtitle"));
+      for (const line of billQuote?.quote.lines ?? []) {
+        const row = el("div", undefined, "pos-cart-row");
+        const shares = el("div", undefined, "pos-row");
+        const rest = el("span", undefined, "pos-num");
+        const showRest = () => {
+          rest.textContent = `${t("Bill {n}", { n: 1 })}: ${lineShares(line)?.[0]?.normalize().toString() ?? "—"}`;
+        };
+        showRest();
+        shares.append(rest);
+        for (let bill = 2; bill <= splitItemSharesCount; bill++) {
+          const group = el("label", undefined, "pos-inline-group");
+          const input = document.createElement("input");
+          input.className = "pos-input";
+          input.style.inlineSize = "3.75rem";
+          input.inputMode = "decimal";
+          input.value = splitAllocation.get(line.key)?.[bill - 2] ?? "";
+          input.setAttribute("aria-label", t("Quantity of {name} on bill {n}", { name: line.name, n: bill }));
+          input.addEventListener("input", () => {
+            const typed = splitAllocation.get(line.key) ?? [];
+            typed[bill - 2] = input.value;
+            splitAllocation.set(line.key, typed);
+            showRest();
+          });
+          group.append(el("span", t("Bill {n}", { n: bill }), "pos-inline-label"), input);
+          shares.append(group);
+        }
+        row.append(el("span", `${Decimal.parse(line.qty).normalize().toString()} × ${line.name}`, "pos-cart-row-name"), shares);
+        left.append(row);
+      }
     }
 
     const promoField = el("div", undefined, "pos-field");
@@ -1502,19 +1949,7 @@ export async function restaurantTerminal(
     promoField.append(promoIn);
     left.append(promoField);
 
-    left.append(button(t("Preview Bills"), () => runOperation(async () => {
-      billQuote = await restApi.quoteBills(
-        currentCheck!.id,
-        register!.company_id[0],
-        currentCheck!.revision,
-        {
-          payments: checkoutTenders.map(item => ({ method_id: item.method_id, amount: item.amount })),
-          code: checkoutPromoCode.trim() || null,
-        },
-        buildCurrentSplitPlan(),
-      );
-      render();
-    }), "pos-btn"));
+    left.append(button(t("Preview Bills"), () => runOperation(previewBills), "pos-btn"));
 
     if (billQuote) {
       for (let i = 0; i < billQuote.bills.length; i++) {
@@ -1524,14 +1959,22 @@ export async function restaurantTerminal(
           el("strong", t("Bill {n}: {total}", { n: i + 1, total: money(b.total) })),
           el("span", t("Net {net} · Tax {tax} · Disc {disc}", { net: money(b.net), tax: money(b.tax), disc: money(b.discount) }), "pos-subtitle"),
         );
+        if (splitMode === "items") {
+          row.append(el("span", billQuote.quote.lines.flatMap(line => b.items[line.key] ? [`${b.items[line.key]} × ${line.name}`] : []).join(", "), "pos-subtitle"));
+        }
         left.append(row);
       }
+      left.append(button(t("Print bills"), () => printBills(() => {
+        previewedPlan();
+        return billDocuments(billQuote!);
+      }), "pos-btn"));
     }
 
     // Right: Shared retail tender payment & single checkout
     const right = el("div", undefined, "pos-card");
     const totalVal = billQuote?.quote.total ?? "0";
-    const totalDec = Decimal.parse(totalVal);
+    const totalDec = paymentTotal(billQuote?.quote, catalog?.payment_methods ?? [], checkoutTenders, checkoutMethodId);
+    const adjustment = totalDec.sub(Decimal.parse(totalVal));
     let paidDec = Decimal.ZERO;
     for (const tnd of checkoutTenders) paidDec = paidDec.add(Decimal.parse(tnd.amount));
     const remDec = totalDec.sub(paidDec).max(Decimal.ZERO);
@@ -1543,6 +1986,7 @@ export async function restaurantTerminal(
 
     const kpiBox = el("div", undefined, "pos-kpi-box");
     const sum = el("div", undefined, "pos-summary-grid");
+    if (!adjustment.isZero()) sum.append(el("span", t("Cash rounding")), el("span", money(adjustment), "pos-num"));
     sum.append(
       el("span", t("Total")), el("strong", money(totalDec), "pos-num"),
       el("span", t("Total paid")), el("span", money(paidDec), "pos-num"),
@@ -1561,8 +2005,16 @@ export async function restaurantTerminal(
     }
 
     const mRow = el("div", undefined, "pos-row");
-    for (const m of (catalog?.payment_methods ?? []).filter(m => m.kind !== "voucher")) {
-      mRow.append(button(m.name, () => { checkoutMethodId = m.id; render(); }, checkoutMethodId === m.id ? "pos-btn pos-btn-active" : "pos-btn"));
+    for (const m of catalog?.payment_methods ?? []) {
+      if (m.kind === "voucher" && !register.membership_program_id) continue;
+      mRow.append(button(m.name, () => {
+        checkoutMethodId = m.id;
+        if (billQuote?.quote.cash_rule) {
+          const due = paymentTotal(billQuote.quote, catalog?.payment_methods ?? [], checkoutTenders, checkoutMethodId);
+          checkoutAmountInput = due.sub(paidDec).max(Decimal.ZERO).toString();
+        }
+        render();
+      }, checkoutMethodId === m.id ? "pos-btn pos-btn-active" : "pos-btn"));
     }
 
     const quickRow = el("div", undefined, "pos-quick-grid");
@@ -1582,25 +2034,52 @@ export async function restaurantTerminal(
     amtIn.className = "pos-input pos-input-grow pos-input-amount pos-num";
     amtIn.value = checkoutAmountInput;
     amtIn.addEventListener("input", () => { checkoutAmountInput = amtIn.value; });
-    const applyRestTender = () => {
-      const m = catalog?.payment_methods.find(x => x.id === checkoutMethodId);
-      const parsed = parseUserDecimal(amtIn.value, locale);
-      if (!m || !parsed || !parsed.isPositive()) return;
-      checkoutTenders = [...checkoutTenders, { method_id: m.id, methodName: m.name, amount: parsed.normalize().toString() }];
-      checkoutAmountInput = "";
-      render();
-    };
+    const method = catalog?.payment_methods.find(x => x.id === checkoutMethodId);
+    const voucher = method?.kind === "voucher";
+    const code = document.createElement("input");
+    code.className = "pos-input";
+    code.placeholder = t("Voucher code");
+    code.autocomplete = "off";
+    if (voucher) amtRow.append(code);
+    const applyRestTender = () => runOperation(async () => {
+      if (!method) return;
+      try {
+        if (checkoutTenders.length >= MAX_TENDERS) throw new Error(t("Use at most {count} tenders.", { count: MAX_TENDERS }));
+        const parsed = parseUserDecimal(amtIn.value, locale);
+        if (voucher && (!code.value.trim() || !parsed?.isPositive() || parsed.gt(remDec))) {
+          throw new Error(t("Enter the voucher code and an amount up to the balance due."));
+        }
+        if (!parsed?.isPositive()) return;
+        const amount = parsed.normalize().toString();
+        const payment = { method_id: method.id, methodName: method.name, amount };
+        if (voucher) {
+          previewedPlan();
+          // Reuse the reference if the server accepted the reservation but the reply was lost.
+          reservation ??= newRequestId();
+          const id = await posApi.reserveVoucher(code.value.trim(), reservation, amount, register!.company_id[0]);
+          checkoutTenders.push({ ...payment, voucher_id: id, reservation });
+          reservation = null;
+        } else {
+          checkoutTenders.push(payment);
+        }
+        checkoutAmountInput = "";
+        alertMsg = null;
+        render();
+      } catch (err) {
+        setError(err);
+      }
+    });
     amtIn.addEventListener("keydown", e => {
       if (e.key === "Enter") {
         e.preventDefault();
         applyRestTender();
       }
     });
-    const addTnd = button(t("Add Tender"), applyRestTender, "pos-btn pos-btn-primary pos-btn-lg");
+    const addTnd = button(voucher ? t("Reserve Voucher") : t("Add Tender"), applyRestTender, "pos-btn pos-btn-primary pos-btn-lg");
     amtRow.append(amtIn, addTnd);
     right.append(mRow, quickRow, amtRow);
 
-    if (remDec.isPositive()) {
+    if (!voucher && remDec.isPositive()) {
       const hint = el("div", undefined, "pos-step-hint");
       hint.append(
         icon("credit-card"),
@@ -1614,10 +2093,14 @@ export async function restaurantTerminal(
       for (let i = 0; i < checkoutTenders.length; i++) {
         const tnd = checkoutTenders[i]!;
         const r = el("div", undefined, "pos-tender-row");
-        r.append(el("span", `${tnd.methodName}: ${money(tnd.amount)}`), button(t("Remove"), () => {
-          checkoutTenders = checkoutTenders.filter((_, idx) => idx !== i);
-          render();
-        }, "pos-btn pos-btn-sm pos-btn-danger"));
+        r.append(el("span", `${tnd.methodName}: ${money(tnd.amount)}`), button(tnd.voucher_id ? t("Release Voucher") : t("Remove"), () => runOperation(async () => {
+          try {
+            await removeTender(tnd);
+            render();
+          } catch (err) {
+            setError(err);
+          }
+        }), "pos-btn pos-btn-sm pos-btn-danger"));
         tList.append(r);
       }
       right.append(tList);
@@ -1625,6 +2108,9 @@ export async function restaurantTerminal(
 
     const confirmBtn = button(t("Confirm Checkout"), () => {
       if (operationPending || navigating || checkoutSubmitting || !billQuote) return;
+      const quoted = billQuote;
+      let plan: RestaurantSplitPlan | null;
+      try { plan = previewedPlan(); } catch (err) { setError(err); return; }
       checkoutSubmitting = true;
       render();
       void withConflictHandling("Checkout restaurant check", async rev => {
@@ -1634,11 +2120,10 @@ export async function restaurantTerminal(
             register!.company_id[0],
             rev,
             {
-              payments: checkoutTenders.map(item => ({ method_id: item.method_id, amount: item.amount })),
-              code: checkoutPromoCode.trim() || null,
-              expected_total: billQuote!.quote.total,
+              ...checkoutOptions(), expected_total: quoted.quote.total,
+              ...(quoted.quote.cash_rule ? { expected_cash_rounding: adjustment.toString() } : {}),
             },
-            buildCurrentSplitPlan(),
+            plan,
           );
           settledOrderId = res.order_id;
           lastReceiptPrint = null;
@@ -1655,6 +2140,7 @@ export async function restaurantTerminal(
             paymentMethods: catalog?.payment_methods ?? [],
             locale,
           });
+          settledBillDocs = quoted.bills.length > 1 ? billDocuments(quoted, official.receipt) : [];
           view = "receipt";
         } finally {
           checkoutSubmitting = false;
@@ -1710,7 +2196,7 @@ export async function restaurantTerminal(
           registerId: register.id,
           printerId: printer.id,
           documentId: settledOrderId ?? settledReceiptDoc.referenceKey,
-          receipt: duplicate ? { ...settledReceiptDoc, duplicate: true, duplicateAt: new Date().toISOString() } : settledReceiptDoc,
+          receipt: duplicate ? { ...settledReceiptDoc, duplicate: true, duplicateAt: printedAt(env.editorLocale.tz) } : settledReceiptDoc,
           widthMm: paperWidth,
           copyStatus: duplicate ? "duplicate" : "original",
           attemptKey: duplicate ? newRequestId() : "orig",
@@ -1724,6 +2210,7 @@ export async function restaurantTerminal(
         }
         render();
       }), "pos-btn pos-btn-primary pos-btn-lg"),
+      ...(settledBillDocs.length ? [button(t("Print split bills"), () => printBills(() => settledBillDocs), "pos-btn pos-btn-lg")] : []),
       button(t("Floor Plan"), () => {
         currentCheck = null;
         view = "floors";
@@ -1791,13 +2278,14 @@ export async function restaurantTerminal(
     for (const tk of visible) {
       const cls = tk.state === "ready" ? "pos-kds-card pos-kds-ready" : tk.state === "served" ? "pos-kds-card pos-kds-served" : "pos-kds-card";
       const card = el("article", undefined, cls);
-      const ownerCheck = activeChecks.find(c => c.id === currentCheck?.id) ?? activeChecks[0];
-      const tableText = ownerCheck?.table_id ? ownerCheck.table_id[1] : (ownerCheck?.name ?? t("Order"));
+      const owner = checkById.get(tk.check_id[0]);
+      const cancelled = Decimal.parse(tk.cancelled_qty);
+      const qty = Decimal.parse(tk.qty).sub(cancelled);
       const elapsed = formatElapsed(tk.create_date);
 
       const banner = el("div", undefined, "pos-kds-card-banner");
       banner.append(
-        el("span", tableText, "pos-kds-banner-title"),
+        el("span", owner ? checkLabel(owner) : tk.check_id[1], "pos-kds-banner-title"),
         el("span", `#${tk.id} · ${t("Course {n}", { n: tk.course })}${elapsed ? ` · ${elapsed}` : ""}`, "pos-kds-banner-meta"),
       );
       card.append(banner);
@@ -1809,20 +2297,16 @@ export async function restaurantTerminal(
         el("span", tk.station_id[1], "pos-badge"),
         el("span", stateLabel, tk.state === "ready" ? "pos-badge pos-badge-ok" : "pos-badge pos-badge-accent"),
       );
-      cardBody.append(metaRow, el("div", `${Decimal.parse(tk.qty).normalize().toString()} × ${tk.line_id[1]}`, "pos-kds-item"));
+      cardBody.append(metaRow, el("div", `${qty.normalize().toString()} × ${tk.line_id[1]}`, "pos-kds-item"));
+      if (cancelled.isPositive()) {
+        cardBody.append(el("div", t("Cancelled: {count}", { count: cancelled.normalize().toString() }), "pos-kds-note"));
+      }
       if (tk.note) cardBody.append(el("div", `${t("Kitchen note")}: ${tk.note}`, "pos-kds-note"));
       card.append(cardBody);
 
       const advance = (nextState: "ready" | "served") => runOperation(async () => {
         if (!register) return;
-        const lineRows = (await env.rpc.call("pos.restaurant.line", "read", {
-          ids: [tk.line_id[0]],
-          fields: ["check_id"],
-          context: { ...baseCtx, allowed_company_ids: [register.company_id[0]] },
-        })) as { check_id?: [number, string] }[];
-        const checkId = lineRows[0]?.check_id?.[0] ?? ownerCheck?.id;
-        if (!checkId) return;
-        const freshCheck = checkById.get(checkId) ?? (await restApi.readCheck(checkId, register.company_id[0]));
+        const freshCheck = owner ?? (await restApi.readCheck(tk.check_id[0], register.company_id[0]));
         try {
           await restApi.updateTicket(freshCheck.id, register.company_id[0], freshCheck.revision, tk.id, nextState);
         } catch (err) {
@@ -1837,15 +2321,17 @@ export async function restaurantTerminal(
         render();
       });
 
-      if (tk.state === "sent" || tk.state === "ready") {
-        const foot = el("div", undefined, "pos-kds-card-foot");
-        if (tk.state === "sent") {
-          foot.append(button(t("Mark Ready"), () => advance("ready"), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block"));
-        } else {
-          foot.append(button(t("Mark Served"), () => advance("served"), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block"));
-        }
-        card.append(foot);
+      const foot = el("div", undefined, "pos-kds-card-foot");
+      if (tk.state === "sent") {
+        foot.append(button(t("Mark Ready"), () => advance("ready"), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block"));
+      } else if (tk.state === "ready") {
+        foot.append(button(t("Mark Served"), () => advance("served"), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block"));
       }
+      foot.append(button(t("Print slip"), () => runOperation(async () => {
+        await printSlips(owner ?? (await restApi.readCheck(tk.check_id[0], register!.company_id[0])), [{ ticket: tk, qty }], "copy");
+        render();
+      }), "pos-btn pos-btn-block"));
+      card.append(foot);
       grid.append(card);
     }
     container.append(grid);
@@ -1892,6 +2378,7 @@ export async function restaurantTerminal(
       root.append(chooser);
       return;
     }
+    root.append(...failedSlips.map(renderFailedSlip));
     switch (view) {
       case "floors": root.append(renderFloorsView()); break;
       case "check": root.append(renderCheckView()); break;
@@ -1909,12 +2396,13 @@ export async function restaurantTerminal(
 
   return {
     edits: {
-      busy: () => operationPending || checkoutSubmitting,
+      // The host discards synchronously. Release reservations here before leaving.
+      busy: () => operationPending || checkoutSubmitting || (view === "checkout" && checkoutTenders.some(p => p.voucher_id)),
       dirty: () => pendingChange() !== null,
       async save() { throw new Error(pendingChange() ?? t("Finish the current operation before leaving the register.")); },
       discard() {
-        itemQtyInput = "1"; itemNoteInput = ""; checkoutTenders = []; checkoutAmountInput = ""; checkoutPromoCode = "";
-        splitMode = "none"; splitAmountsInput = ""; splitItemSharesCount = 2; conflictAction = null; rerouteJob = null;
+        itemQtyInput = "1"; itemNoteInput = ""; conflictAction = null; failedSlips = [];
+        resetCheckout();
         if (view === "checkout") view = "check";
       },
     },
@@ -1922,7 +2410,6 @@ export async function restaurantTerminal(
       return {
         view,
         ...(register ? { configId: register.id } : {}),
-        ...(session ? { sessionId: session.id } : {}),
         ...(currentCheck ? { checkId: currentCheck.id } : {}),
       };
     },

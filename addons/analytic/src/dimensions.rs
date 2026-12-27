@@ -145,6 +145,20 @@ pub async fn validate_combinations(
     combinations: &[&[i64]],
     usage: Usage,
 ) -> Result<()> {
+    check_combinations(tx, env, company_id, date, combinations, usage, None).await
+}
+
+/// Only an allocation from posted facts can reuse historical dimension values.
+/// The sender or receiver itself must pass all current checks.
+pub(crate) async fn check_combinations(
+    tx: &mut Transaction,
+    env: &Env,
+    company_id: i64,
+    date: Date,
+    combinations: &[&[i64]],
+    usage: Usage,
+    allocation_center: Option<i64>,
+) -> Result<()> {
     let ids: Vec<i64> = combinations
         .iter()
         .flat_map(|members| members.iter().copied())
@@ -165,7 +179,9 @@ pub async fn validate_combinations(
         let plan: i64 = row.try_get(0).map_err(db)?;
         match row.try_get::<_, String>(1).map_err(db)?.as_str() {
             "mandatory" => {
-                required.insert(plan, row.try_get::<_, String>(2).map_err(db)?);
+                if allocation_center.is_none() {
+                    required.insert(plan, row.try_get::<_, String>(2).map_err(db)?);
+                }
                 allowed.insert(plan);
             }
             "optional" => {
@@ -185,6 +201,10 @@ pub async fn validate_combinations(
     for row in rows {
         let id: i64 = row.try_get(0).map_err(db)?;
         let plan: i64 = row.try_get(1).map_err(db)?;
+        if allocation_center.is_some_and(|center| center != id) {
+            plans.insert(id, plan);
+            continue;
+        }
         let name: String = row.try_get(2).map_err(db)?;
         if !allowed.contains(&plan) {
             return Err(Error::validation(format!(
@@ -244,6 +264,9 @@ pub async fn validate_combinations(
         for rule in &blocked {
             let first: i64 = rule.try_get(0).map_err(db)?;
             let second: i64 = rule.try_get(1).map_err(db)?;
+            if allocation_center.is_some_and(|center| center != first && center != second) {
+                continue;
+            }
             if members.contains(&first) && members.contains(&second) {
                 let reason: String = rule.try_get(2).map_err(db)?;
                 return Err(Error::validation(format!(

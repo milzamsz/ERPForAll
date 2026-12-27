@@ -37,8 +37,14 @@ pub struct ProductSupplierinfo {
     )]
     pub product_tmpl_id: Option<RecId>,
 
-    /// Optional specific variant.
-    #[field(many2one, comodel = "product.product", index = true)]
+    /// Optional specific variant. Its price goes with it: without a variant the row would become
+    /// the price of every other variant.
+    #[field(
+        many2one,
+        comodel = "product.product",
+        ondelete = "cascade",
+        index = true
+    )]
     pub product_id: Option<RecId>,
 
     /// Vendor-specific product description.

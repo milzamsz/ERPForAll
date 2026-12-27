@@ -14,6 +14,7 @@ import {
 } from "./fixtures.js";
 
 afterEach(() => {
+  vi.useRealTimers();
   document.body.replaceChildren();
 });
 
@@ -37,10 +38,15 @@ async function openTestShift(options: {
   manager?: boolean;
   select?: boolean;
   journalReadable?: boolean;
+  expectedOpening?: string;
+  earlierEntries?: number[];
   restoredSession?: number;
   otherCashier?: "open" | "scheduled";
   ownVisible?: boolean;
   longHistory?: boolean;
+  memberService?: boolean;
+  /** Answers before the ordinary fixture does. */
+  rpc?: (path: string, body: Record<string, unknown>, init?: RequestInit) => Response | undefined;
 } = {}) {
   const host = document.createElement("main");
   const controls = document.createElement("div");
@@ -62,6 +68,7 @@ async function openTestShift(options: {
     starts_at: "2026-11-29 08:00:00",
     ends_at: "2026-11-29 17:00:00",
     opening_cash: "200000",
+    expected_opening: options.expectedOpening ?? "200000",
     counted_cash: sessionState === "closed" ? "290000" : "0",
     expected_cash: sessionState === "closed" ? "290000" : "0",
     cash_difference: "0",
@@ -69,12 +76,15 @@ async function openTestShift(options: {
     refunds: "0",
     closing_note: "",
     closing_journal_id: sessionState === "closed" && options.journalReadable !== false ? [500, "GPOS/2026/0001"] : null,
+    earlier_entry_ids: sessionState === "closed" ? options.earlierEntries ?? [] : [],
   });
 
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     const ok = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+    const special = options.rpc?.(path, body, init);
+    if (special) return special;
 
     if (path.endsWith("/pos.config/search_read")) {
       return ok([{
@@ -95,7 +105,7 @@ async function openTestShift(options: {
       return ok([...other, ...(options.ownVisible === false ? [] : [sessionRow()])]);
     }
     if (path.endsWith("/pos.session/read")) return ok([sessionRow()]);
-    if (path.endsWith("/pos.session/action_open")) { sessionState = "open"; return ok(null); }
+    if (path.endsWith("/pos.session/open_v1")) { sessionState = "open"; return ok(null); }
     if (path.endsWith("/res.currency/read")) return ok([{ id: 12, symbol: "Rp", position: "before" }]);
     if (path.endsWith("/membership.program/read")) return ok([{ id: 2, earn_step: "10000", point_value: "100" }]);
     if (path.endsWith("/pos.session/catalog_v2")) {
@@ -117,6 +127,7 @@ async function openTestShift(options: {
       return options.cashMovement(new Headers(init?.headers).get("idempotency-key"));
     }
     if (path.endsWith("/pos.cash.event/search_read")) return ok([]);
+    if (path.endsWith("/pos.session/expected_cash_v1")) return ok("300000");
     if (path.endsWith("/pos.session/close_v1")) {
       expect(body["counted"]).toBe("290000");
       sessionState = "closed";
@@ -142,7 +153,7 @@ async function openTestShift(options: {
       id: 1,
       name: "POS Terminal",
       tag: "point_of_sale.terminal",
-      params: { can_returns: true, can_manager: options.manager !== false, can_member_service: false, restaurant_installed: false },
+      params: { can_returns: true, can_manager: options.manager !== false, can_member_service: options.memberService === true, restaurant_installed: false },
     },
     restored: options.restoredSession ? { configId: 7, sessionId: options.restoredSession } : null,
     run: (job: () => Promise<void>) => { tasks.push(job()); },
@@ -175,7 +186,7 @@ async function openTestShift(options: {
     expect(sessionState).toBe("open");
   }
 
-  return { host, findBtn, flush, bridge, handle, storage, openAction: env.openAction, openMenuAction, fetcher,
+  return { host, findBtn, flush, bridge, handle, storage, open: env.open, openAction: env.openAction, openMenuAction, fetcher,
     get submitCalls() { return submitCalls; },
     get lastSubmitKey() { return lastSubmitKey; },
     get closeCalled() { return closeCalled; },
@@ -252,6 +263,8 @@ test("Jakarta end-to-end shift flow: open shift, scan 2x, member + DEMO10, exact
   expect(bridge.executedJobs[0]!.copy_status).toBe("original");
   expect(bridge.executedJobs[1]!.copy_status).toBe("duplicate");
   expect(bridge.executedJobs[1]!.open_drawer).toBe(false);
+  const reprinted = Date.parse(bridge.executedJobs[1]!.receipt!.duplicateAt!.replace(" ", "T") + "+07:00");
+  expect(Math.abs(reprinted - Date.now())).toBeLessThan(60_000);
 
   // 6. Close shift with Rp290.000
   findBtn("Cash & Close").click();
@@ -469,7 +482,7 @@ test("multiple schedules require an explicit choice and one tap opens only that 
     open.click();
     open.click();
     await shift.flush();
-    const requests = shift.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/pos.session/action_open"));
+    const requests = shift.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/pos.session/open_v1"));
     expect(requests).toHaveLength(1);
     expect(JSON.parse(String(requests[0]![1]?.body)).ids).toEqual([31]);
   } finally {
@@ -504,12 +517,56 @@ test("Returns can read another shift but cannot open or resume it, including res
   expect(busy.host.textContent).not.toContain("Open Shift");
   busy.handle.dispose();
   const own = await openTestShift({ manager: false, otherCashier: "scheduled" });
-  const opened = own.fetcher.mock.calls.find(([url]) => String(url).endsWith("/pos.session/action_open"))!;
+  const opened = own.fetcher.mock.calls.find(([url]) => String(url).endsWith("/pos.session/open_v1"))!;
   expect(JSON.parse(String(opened[1]?.body)).ids).toEqual([31]);
   own.handle.dispose();
   const manager = await openTestShift({ select: false, otherCashier: "open", ownVisible: false });
   expect(manager.host.textContent).toContain("Resume Shift");
   manager.handle.dispose();
+});
+
+test("a float that differs from the last count opens only with the cashier's reason", async () => {
+  const shift = await openTestShift({ select: false, manager: false, expectedOpening: "750000" });
+  const sent = () => shift.fetcher.mock.calls
+    .filter(([url]) => String(url).endsWith("/pos.session/open_v1"))
+    .map(([, request]) => JSON.parse(String(request?.body)));
+  try {
+    const card = shift.host.querySelector(".pos-card-register")!;
+    expect(card.querySelector(".pos-card-meta")!.textContent).toContain("IDR 750000");
+    const [counted, reason] = [...card.querySelectorAll<HTMLInputElement>(".pos-form-grid input")] as [HTMLInputElement, HTMLInputElement];
+    const type = (box: HTMLInputElement, value: string) => { box.value = value; box.dispatchEvent(new Event("input")); };
+    expect(counted.value).toBe("200000");
+    expect(reason.closest("label")!.hidden).toBe(false);
+    type(counted, "750000");
+    expect(reason.closest("label")!.hidden).toBe(true);
+    type(counted, "200000");
+    type(reason, " Taken to the bank ");
+    shift.findBtn("Open Shift").click();
+    await shift.flush();
+    expect(sent()).toMatchObject([{ ids: [31], counted: "200000", reason: "Taken to the bank" }]);
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("only a manager sees the expected cash and the variance while counting", async () => {
+  for (const manager of [true, false]) {
+    const shift = await openTestShift({ alreadyOpen: true, manager });
+    shift.findBtn("Cash & Close").click();
+    await shift.flush();
+    const tiles = () => shift.host.querySelector(".pos-stat-tiles")!.textContent!;
+    const counted = shift.host.querySelector<HTMLInputElement>('input[placeholder="Counted cash"]')!;
+    counted.value = "290000";
+    counted.dispatchEvent(new Event("input"));
+    if (manager) {
+      expect(tiles()).toContain("Expected cashRp300,000");
+      expect(tiles()).toContain("Variance-Rp10,000");
+    } else {
+      expect(tiles()).not.toMatch(/Expected cash|Variance/);
+      expect(shift.fetcher.mock.calls.some(([url]) => String(url).endsWith("/pos.session/expected_cash_v1"))).toBe(false);
+    }
+    shift.handle.dispose();
+  }
 });
 
 test("closing a shift without access to its accounting entry does not offer the journal", async () => {
@@ -532,6 +589,24 @@ test("closing a shift without access to its accounting entry does not offer the 
   shift.handle.dispose();
 });
 
+
+test("a shift over midnight offers the entries of both days", async () => {
+  for (const earlierEntries of [[], [499]]) {
+    const shift = await openTestShift({ alreadyOpen: true, earlierEntries });
+    shift.findBtn("Cash & Close").click();
+    await shift.flush();
+    const counted = shift.host.querySelector<HTMLInputElement>('input[placeholder="Counted cash"]')!;
+    counted.value = "290000";
+    counted.dispatchEvent(new Event("input"));
+    shift.findBtn("Close Shift").click();
+    await shift.flush();
+    shift.findBtn("View Closing Journal").click();
+    expect(shift.open).toHaveBeenCalledWith(expect.objectContaining(earlierEntries.length
+      ? { domain: [["id", "in", [499, 500]]], views: [[false, "list"], [false, "form"]] }
+      : { res_id: 500, views: [[false, "form"]] }));
+    shift.handle.dispose();
+  }
+});
 
 test("a full page of history still finds the cashier’s live shift", async () => {
   const shift = await openTestShift({ manager: false, alreadyOpen: true, longHistory: true });
@@ -588,5 +663,379 @@ test("retail stepper keeps rapid taps and compact navigation exposes its state",
     expect(host.querySelector(".pos-pane-cart h2")?.textContent).toBe("Cart (3)");
   } finally {
     handle.dispose();
+  }
+});
+
+type Shift = Awaited<ReturnType<typeof openTestShift>>;
+
+const scan = async (shift: Shift, id: string, value = "8990000000018") => {
+  shift.bridge.emitScan({ device_id: "usb-1", scan_event_id: id, value });
+  await shift.flush();
+};
+const press = async (shift: Shift, label: string) => {
+  shift.findBtn(label).click();
+  await shift.flush();
+};
+const type = (shift: Shift, placeholder: string, value: string) => {
+  const input = shift.host.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!;
+  input.value = value;
+  input.dispatchEvent(new Event("input"));
+};
+const closeShift = async (shift: Shift) => {
+  await press(shift, "Cash & Close");
+  type(shift, "Counted cash", "290000");
+  [...shift.host.querySelectorAll("button")].filter(b => b.textContent?.trim() === "Close Shift").at(-1)!.click();
+  await shift.flush();
+};
+const alertText = (shift: Shift) => shift.host.querySelector('[role="alert"]')?.textContent;
+const lines = (shift: Shift) => [...shift.host.querySelectorAll(".pos-cart-row")].map(row => row.textContent);
+
+test("a refund whose answer was lost is sent again as the same request and counts once", async () => {
+  const sent: { payload: string; key: string | null }[] = [];
+  const answers: (() => Response)[] = [];
+  let returned = "0";
+  const shift = await openTestShift({
+    alreadyOpen: true,
+    rpc: (path, body, init) => {
+      if (path.endsWith("/pos.order/search_read")) {
+        return Response.json([{
+          id: 81, name: "POS/10/31/reg-jkt-6c425ac0", key: "k", session_id: [31, "Shift"], partner_id: null, member_id: null,
+          state: "paid", business_date: "2026-11-29", total: "90000", tax: "0", discount: "10000", change: "0",
+          original_id: null, settlement_session_id: null,
+        }]);
+      }
+      if (path.endsWith("/pos.order.line/search_read")) {
+        return Response.json([{
+          id: 11, key: "line-1", name: "Kelas Seduh Kopi", product_id: [47, "Kelas Seduh Kopi"], qty: "2", returned_qty: returned,
+          unit_price: "50000", total: "90000", is_gift: false,
+        }]);
+      }
+      if (path.endsWith("/pos.order/refund_v1")) {
+        sent.push({ payload: String(body["payload"]), key: new Headers(init?.headers).get("idempotency-key") });
+        return answers.shift()!();
+      }
+      return undefined;
+    },
+  });
+  const refunded = () => Response.json({ order_id: 82, receipt: "POS/10/31/ret-1", state: "refund", total: "-45000", change: "0" });
+  const qty = () => shift.host.querySelector<HTMLInputElement>(".pos-table .pos-qty-input")!;
+  const begin = async () => {
+    await press(shift, "Returns");
+    await press(shift, "POS/10/31/reg-jkt-6c425ac0");
+    expect(qty().value).toBe("2");
+    qty().value = "1";
+    qty().dispatchEvent(new Event("input"));
+  };
+  try {
+    // A form without a reason is not kept as a request.
+    await begin();
+    await press(shift, "Process Refund");
+    expect(sent).toHaveLength(0);
+    expect(await shift.storage.getMeta(partition, "refund")).toBeNull();
+
+    type(shift, "Refund reason", "Berubah pikiran");
+    answers.push(() => Response.json({}, { status: 503 }));
+    const process = shift.findBtn("Process Refund");
+    process.click();
+    process.click();
+    await shift.flush();
+    expect(sent).toHaveLength(1);
+    expect(shift.host.textContent).toContain("The refund of POS/10/31/reg-jkt-6c425ac0 is not confirmed yet.");
+
+    // The shift stays open while money may have left the drawer without a known receipt.
+    await press(shift, "Cash & Close");
+    type(shift, "Counted cash", "290000");
+    [...shift.host.querySelectorAll("button")].filter(b => b.textContent?.trim() === "Close Shift").at(-1)!.click();
+    await shift.flush();
+    expect(shift.closeCalled).toBe(false);
+
+    // A server that is too busy to look did not decide anything, so the request stays.
+    answers.push(() => Response.json({ message: "Too many requests." }, { status: 429 }));
+    await press(shift, "Returns");
+    await press(shift, "Send Refund Again");
+    expect(sent).toHaveLength(2);
+    expect(await shift.storage.getMeta(partition, "refund")).not.toBeNull();
+
+    // The saved answer has expired meanwhile: a new request key, the same receipt key.
+    answers.push(() => Response.json({ name: "erp.idempotency_result_expired", message: "expired" }, { status: 409 }), refunded);
+    await press(shift, "Send Refund Again");
+    expect(sent).toHaveLength(4);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[2]).toEqual(sent[0]);
+    expect(sent[3]!.payload).toBe(sent[0]!.payload);
+    expect(sent[3]!.key).not.toBe(sent[0]!.key);
+    expect(JSON.parse(sent[0]!.payload).lines).toEqual([{ line_id: 11, qty: "1" }]);
+    expect(shift.host.querySelector(".pos-receipt-paper")).not.toBeNull();
+    expect(await shift.storage.getMeta(partition, "refund")).toBeNull();
+
+    // A clear refusal releases the request: the next one is new.
+    await begin();
+    type(shift, "Refund reason", "Rusak");
+    answers.push(() => Response.json({ message: "Enter a refund reason." }, { status: 422 }));
+    await press(shift, "Process Refund");
+    expect(await shift.storage.getMeta(partition, "refund")).toBeNull();
+    expect(shift.findBtn("Process Refund").disabled).toBe(false);
+    expect(JSON.parse(sent[4]!.payload).key).not.toBe(JSON.parse(sent[0]!.payload).key);
+
+    // The form keeps the entered quantity: the next click must not return the whole receipt.
+    expect(qty().value).toBe("1");
+    returned = "2";
+    answers.push(() => Response.json({ message: "Nothing is left to return." }, { status: 422 }));
+    await press(shift, "Process Refund");
+    expect(JSON.parse(sent[5]!.payload).lines).toEqual([{ line_id: 11, qty: "1" }]);
+    // Another till returned the rest meanwhile, so nothing can be entered any more.
+    expect(qty().value).toBe("0");
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("after a lost request the terminal finds the server again by itself and sends the offline receipt", async () => {
+  let down = false;
+  const shift = await openTestShift({
+    alreadyOpen: true,
+    rpc: () => {
+      if (down) throw new TypeError("Failed to fetch");
+      return undefined;
+    },
+  });
+  const badge = () => shift.host.querySelector(".pos-status-dot")?.parentElement?.textContent;
+  try {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    down = true;
+    await scan(shift, "o1");
+    expect(badge()).toBe("Offline");
+    await press(shift, "Pay Rp50,000");
+    expect(shift.findBtn("QRIS").disabled).toBe(true);
+    await press(shift, "Add Tender");
+    await press(shift, "Receive Rp50,000");
+    expect((await shift.storage.getQueue(partition))[0]?.status).toBe("queued");
+    expect(shift.submitCalls).toBe(0);
+
+    // Still unreachable: ask again later.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(badge()).toBe("Offline");
+    down = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await shift.flush();
+    expect(badge()).toBe("Online");
+    expect(shift.submitCalls).toBe(1);
+    expect((await shift.storage.getQueue(partition))[0]?.status).toBe("acknowledged");
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("Resume holds the cart on screen, and tenders keep their cart", async () => {
+  const shift = await openTestShift({ alreadyOpen: true });
+  try {
+    await scan(shift, "a");
+    const hold = shift.findBtn("Hold Draft");
+    hold.click();
+    hold.click();
+    await shift.flush();
+    expect((await shift.storage.getDrafts(partition)).filter(d => d.id !== "active")).toHaveLength(1);
+    await scan(shift, "b", "8990000000025");
+    const resume = shift.findBtn("Resume");
+    resume.click();
+    resume.click();
+    await shift.flush();
+    expect(lines(shift)).toHaveLength(1);
+    expect(lines(shift)[0]).toContain("Kelas Seduh Kopi");
+    const drafts = await shift.storage.getDrafts(partition);
+    expect(drafts.find(d => d.id === "active")?.lines[0]?.productId).toBe(47);
+    expect(drafts.filter(d => d.id !== "active").map(d => d.lines[0]?.productId)).toEqual([48]);
+
+    await press(shift, "Pay Rp90,000");
+    await press(shift, "Add Tender");
+    await press(shift, "Back to Cart");
+    for (const label of ["Hold Draft", "Resume", "Clear Cart"]) {
+      await press(shift, label);
+      expect(shift.host.querySelector('[role="alert"]')?.textContent).toContain("Finish the payment or remove its tenders first.");
+      expect(lines(shift)[0]).toContain("Kelas Seduh Kopi");
+    }
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("a refused offline receipt shows its items and comes back as a cart, or is closed with a reason", async () => {
+  let refuse = true;
+  const shift = await openTestShift({
+    alreadyOpen: true,
+    submit: () => refuse
+      ? Response.json({ message: "The product is archived." }, { status: 422 })
+      : Response.json(JAKARTA_SUBMIT_FIXTURE),
+  });
+  const sellOffline = async (id: string) => {
+    window.dispatchEvent(new Event("offline"));
+    await press(shift, "Sell");
+    await scan(shift, id);
+    await press(shift, "Pay Rp50,000");
+    await press(shift, "Add Tender");
+    await press(shift, "Receive Rp50,000");
+    window.dispatchEvent(new Event("online"));
+    await shift.flush();
+    await press(shift, "Sync Queue");
+  };
+  try {
+    await sellOffline("r1");
+    const [refused] = await shift.storage.getQueue(partition);
+    expect(refused?.status).toBe("rejected");
+    expect(shift.host.textContent).toContain("1 × Kelas Seduh Kopi");
+    expect(shift.host.textContent).toContain("Tunai: Rp50,000");
+
+    await press(shift, "Reopen as Cart");
+    expect(shift.host.textContent).toContain("The customer paid Rp50,000 for this receipt.");
+    expect(lines(shift)[0]).toContain("Kelas Seduh Kopi");
+    const draft = (await shift.storage.getDrafts(partition)).find(d => d.id === "active");
+    expect(draft?.cartKey).toBe(refused!.cartKey);
+    // Asking for it twice adds neither a second cart nor a second payment.
+    await press(shift, "Sync Queue");
+    await press(shift, "Reopen as Cart");
+    expect(lines(shift)).toHaveLength(1);
+    expect((await shift.storage.getDrafts(partition)).filter(d => d.id !== "active")).toHaveLength(0);
+    await press(shift, "Pay Rp90,000");
+    expect(shift.host.querySelector(".pos-tender-row")?.textContent).toContain("Tunai: Rp50,000");
+    refuse = false;
+    await press(shift, "Add Tender");
+    await press(shift, "Receive Rp90,000");
+    const settled = await shift.storage.getQueue(partition);
+    expect(settled.map(item => [item.cartKey, item.status])).toEqual([[refused!.cartKey, "acknowledged"]]);
+    // The money of the first attempt counts; the customer paid only the rest.
+    expect(JSON.parse(settled[0]!.payloadJson).payments.map((p: { amount: string }) => p.amount)).toEqual(["50000", "40000"]);
+
+    refuse = true;
+    await sellOffline("r2");
+    await closeShift(shift);
+    expect(alertText(shift)).toContain("ERP refused 1 receipt(s) that customers already paid.");
+    expect(shift.closeCalled).toBe(false);
+    await press(shift, "Sync Queue");
+    await press(shift, "Close with Reason");
+    expect(shift.host.querySelector('[role="alert"]')?.textContent).toContain("Enter why this receipt will not be recorded.");
+    type(shift, "Why it will not be recorded", "Uang dikembalikan");
+    await press(shift, "Close with Reason");
+    expect(shift.host.textContent).toContain("Closed: Uang dikembalikan");
+    expect([...shift.host.querySelectorAll("button")].some(b => b.textContent === "Reopen as Cart")).toBe(false);
+
+    // A payment that is refused at the till keeps its cart, so it does not hold up the shift.
+    await press(shift, "Sell");
+    await scan(shift, "r3");
+    await press(shift, "Pay Rp90,000");
+    await press(shift, "Add Tender");
+    await press(shift, "Receive Rp90,000");
+    expect(alertText(shift)).toContain("The product is archived.");
+    expect((await shift.storage.getQueue(partition)).at(-1)?.status).toBe("rejected");
+    await closeShift(shift);
+    expect(shift.closeCalled).toBe(true);
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("a voucher bought with points shows its code and value, and a lost answer does not spend the points twice", async () => {
+  const references: unknown[] = [];
+  const rewards: unknown[] = [];
+  const shift = await openTestShift({
+    alreadyOpen: true,
+    memberService: true,
+    rpc: (path, body) => {
+      if (path.endsWith("/membership.reward/search_read")) {
+        return Response.json([{ id: 4, name: "Tumbler", kind: "gift", points_cost: 50, quota: 0, consumed: 0 }]);
+      }
+      if (path.endsWith("/membership.card/redeem_reward_v1")) {
+        rewards.push(body["reference"]);
+        return rewards.length === 1 ? Response.json(78) : Response.json({}, { status: 503 });
+      }
+      if (path.endsWith("/membership.card/refresh_balance_v1")) return Response.json("0");
+      if (path.endsWith("/membership.card/redeem_voucher_v1")) {
+        references.push(body["reference"]);
+        expect(body["points"]).toBe(10);
+        return references.length === 1 ? Response.json({}, { status: 503 }) : Response.json(77);
+      }
+      if (path.endsWith("/membership.entry/read")) return Response.json([{ id: 77, voucher_id: [9, "VC/0009"] }]);
+      if (path.endsWith("/membership.voucher/read")) {
+        return Response.json([{ id: 9, name: "VC/0009", bearer_code: "KOPI-9F2A", issued: "1000", expires: "2027-11-29" }]);
+      }
+      return undefined;
+    },
+  });
+  const redeem = () => {
+    type(shift, "Points to Voucher", "10");
+    shift.findBtn("Redeem Voucher").click();
+    shift.findBtn("Redeem Voucher").click();
+  };
+  try {
+    // The answer to this reward was lost before the page was loaded again.
+    await shift.storage.putMeta(partition, "redeem:12:reward:4", "POS-RWD-earlier");
+    await scan(shift, "v1");
+    type(shift, "Find member card or customer…", "SAHABAT-0001");
+    await press(shift, "Member");
+    redeem();
+    await expect(shift.flush()).rejects.toThrow();
+    expect(references).toHaveLength(1);
+    await shift.flush();
+    redeem();
+    await shift.flush();
+    expect(references).toHaveLength(2);
+    expect(references[1]).toBe(references[0]);
+    const paper = shift.host.querySelector(".pos-receipt-paper")!.textContent;
+    expect(paper).toContain("KOPI-9F2A");
+    expect(paper).toContain("Rp1,000");
+    expect(paper).toContain("Valid through 2027-11-29");
+    expect(paper).not.toContain("Subtotal");
+    expect(shift.findBtn("Print").disabled).toBe(false);
+    // The cart of the customer is still there.
+    await press(shift, "Next Transaction");
+    expect(lines(shift)).toHaveLength(1);
+
+    // The button says when the next click repeats an earlier reward instead of taking points again.
+    await press(shift, "Send Redemption Again");
+    expect(rewards).toEqual(["POS-RWD-earlier"]);
+    [...shift.host.querySelectorAll("button")].find(b => b.textContent === "Redeem")!.click();
+    await expect(shift.flush()).rejects.toThrow();
+    expect(rewards).toHaveLength(2);
+    expect(rewards[1]).not.toBe("POS-RWD-earlier");
+    expect(shift.findBtn("Send Redemption Again").disabled).toBe(false);
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("the shift closes only after its paid receipts arrived in ERP", async () => {
+  let answer = () => Response.json({}, { status: 503 });
+  const shift = await openTestShift({
+    submit: () => answer(),
+    rpc: path => path.endsWith("/pos.order/search_read") ? Response.json([]) : undefined,
+  });
+  try {
+    await tenderJakartaSale(shift);
+    await press(shift, "Receive Rp90,000");
+    await closeShift(shift);
+    expect(shift.closeCalled).toBe(false);
+    expect(alertText(shift)).toContain("1 paid receipt(s) of this shift are not in ERP yet.");
+
+    // The answer is a refusal. The customer has left, and a second refusal of the corrected cart changes nothing.
+    answer = () => Response.json({ message: "The product is archived." }, { status: 422 });
+    await closeShift(shift);
+    expect(alertText(shift)).toContain("ERP refused 1 receipt(s) that customers already paid.");
+    await press(shift, "Sync Queue");
+    await press(shift, "Reopen as Cart");
+    await press(shift, "Pay Rp90,000");
+    await press(shift, "Receive Rp90,000");
+    expect(alertText(shift)).toContain("The product is archived.");
+    await closeShift(shift);
+    expect(alertText(shift)).toContain("ERP refused 1 receipt(s) that customers already paid.");
+    expect(shift.closeCalled).toBe(false);
+
+    answer = () => Response.json(JAKARTA_SUBMIT_FIXTURE);
+    await press(shift, "Sell");
+    await press(shift, "Pay Rp90,000");
+    await press(shift, "Receive Rp90,000");
+    await closeShift(shift);
+    expect((await shift.storage.getQueue(partition))[0]?.status).toBe("acknowledged");
+    expect(shift.closeCalled).toBe(true);
+  } finally {
+    shift.handle.dispose();
   }
 });

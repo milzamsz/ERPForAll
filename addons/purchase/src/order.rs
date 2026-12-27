@@ -9,14 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erp_addon_account::budget::avc::{PurchaseItem, Resolve, purchase_accounts};
 use erp_sdk::prelude::*;
 use erp_sdk::sequence::draw_by_code;
 use erp_sdk::{CompanyId, Operation, ValueMap};
 
 use crate::MANAGER_GROUP;
 use crate::line::{
-    amount, in_company_currency, orders_without_product, reprice_orders, resync_orders,
+    HeadChange, amount, in_company_currency, orders_without_product, price_given, reprice_orders,
+    resync_orders,
 };
 use crate::settings::OrderPolicy;
 
@@ -26,15 +26,16 @@ pub const SEQUENCE_CODE: &str = "purchase.order";
 /// The number a caller gives to ask for the next one, as the reference's default does.
 pub const NEW_NAME: &str = "New";
 
-/// The deadline too: it
+/// What a confirmed order keeps: the terms it was approved with. The deadline too: it
 /// sets the day the company-currency total converts at, which the approval question reads.
+/// The vendor's reference is not among them: it arrives after the order was sent.
 pub const CONFIRMED_FIELDS: [&str; 6] = [
     "partner_id",
     "currency_id",
     "company_id",
     "date_order",
     "payment_term_id",
-    "partner_ref",
+    "requisition_id",
 ];
 
 /// The posted vendor bills of the orders (a linked bill is always a vendor bill: the source guard
@@ -53,14 +54,21 @@ const DRAFT_BILLS: &str =
     WHERE k.order_id = ANY($1) AND m.state = 'draft' ORDER BY 1";
 
 /// Fields only the operations write (5).
-const OPERATION_FIELDS: [&str; 4] = ["state", "locked", "date_approve", "mail_reminder_confirmed"];
-
-/// Fields a client write never sets: the operation fields and the number, given only at create.
-const WRITE_REFUSED: [&str; 5] = [
+const OPERATION_FIELDS: [&str; 5] = [
     "state",
     "locked",
     "date_approve",
     "mail_reminder_confirmed",
+    "rfq_group_key",
+];
+
+/// Fields a client write never sets: the operation fields and the number, given only at create.
+const WRITE_REFUSED: [&str; 6] = [
+    "state",
+    "locked",
+    "date_approve",
+    "mail_reminder_confirmed",
+    "rfq_group_key",
     "name",
 ];
 
@@ -92,6 +100,9 @@ const AMOUNT_FIELDS: [&str; 7] = [
 /// A change of these fields on an order prices its lines' amounts again; the company too, so the
 /// total in the company currency follows the new company.
 const RESYNC_FIELDS: [&str; 3] = ["currency_id", "date_order", "company_id"];
+
+/// A change of these fields prices the lines of an order again.
+const PRICING_FIELDS: [&str; 4] = ["partner_id", "currency_id", "date_order", "requisition_id"];
 
 /// `purchase.order`: vendor, company, currency, deadline, buyer and the lifecycle state.
 #[model(
@@ -274,22 +285,6 @@ pub struct PurchaseOrder {
         string = "Billed"
     )]
     pub advance_invoiced: Decimal,
-    /// What payment requests still ask for.
-    #[field(
-        monetary,
-        currency_field = "currency_id",
-        compute = "_compute_advance_amounts",
-        readonly = true,
-        string = "Requested"
-    )]
-    pub advance_requested: Decimal,
-    #[field(
-        integer,
-        compute = "_compute_advance_amounts",
-        readonly = true,
-        string = "Payment Requests"
-    )]
-    pub payment_request_count: i32,
     #[field(
         monetary,
         currency_field = "currency_id",
@@ -366,6 +361,7 @@ pub struct PurchaseOrder {
     #[field(
         many2one,
         comodel = "purchase.requisition",
+        copy = false,
         check_company = true,
         ondelete = "set null",
         index = true,
@@ -373,7 +369,13 @@ pub struct PurchaseOrder {
     )]
     pub requisition_id: Option<RecId>,
     /// Shared comparison group key linking alternative RFQs for vendor comparison.
-    #[field(char, copy = false, index = true, string = "Alternative Group")]
+    #[field(
+        char,
+        readonly = true,
+        copy = false,
+        index = true,
+        string = "Alternative Group"
+    )]
     pub rfq_group_key: Option<Arc<str>>,
     /// Number of sibling alternative RFQs in the same comparison group.
     #[field(
@@ -382,6 +384,13 @@ pub struct PurchaseOrder {
         string = "Alternatives"
     )]
     pub alternative_count: i32,
+    /// Whether a confirmed order has visible draft or sent alternatives still to settle.
+    #[field(
+        boolean,
+        compute = "_compute_alternative_count",
+        string = "Open Alternatives"
+    )]
+    pub has_open_alternatives: bool,
     /// Automatically remind the vendor before expected receipt date.
     #[field(boolean, default = false, string = "Ask Confirmation")]
     pub receipt_reminder_email: bool,
@@ -401,6 +410,11 @@ pub struct PurchaseOrder {
 
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
+    #[constrains("requisition_id", "partner_id")]
+    async fn _check_agreement(this: &RecordSet<PurchaseOrder>, tx: &mut Transaction) -> Result<()> {
+        check_agreements(tx, this.as_records()).await
+    }
+
     /// Snapshot on changes to the order's pricing inputs, independently of later rate-table edits.
     #[compute(depends = ["currency_id", "company_id", "date_order"])]
     async fn _compute_currency_rate(
@@ -435,7 +449,7 @@ impl PurchaseOrder {
                             tx,
                             company,
                             date.date(),
-                            RateDateRule::OnOrBefore,
+                            RateDateRule::StrictlyBefore,
                             &[reference, currency],
                         )
                         .await?;
@@ -471,14 +485,39 @@ impl PurchaseOrder {
         crate::line::onchange_order_totals(tx, this.as_records()).await
     }
 
-    /// Live `onchange` when vendor, currency or order deadline changes on a draft RFQ: reprices
-    /// lines whose unit price has not been edited by hand and refreshes order totals before Save.
-    #[onchange("partner_id", "currency_id", "date_order")]
+    /// Proposes the new vendor's prices, discounts, taxes and arrival dates before Save.
+    #[onchange("partner_id")]
+    async fn _onchange_order_vendor(
+        this: &RecordSet<PurchaseOrder>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let change = HeadChange {
+            vendor: true,
+            ..HeadChange::default()
+        };
+        crate::line::onchange_order_pricing(tx, this.as_records(), change).await
+    }
+
+    /// Proposes the line prices in the new currency before Save.
+    #[onchange("currency_id", "requisition_id")]
     async fn _onchange_order_pricing(
         this: &RecordSet<PurchaseOrder>,
         tx: &mut Transaction,
     ) -> Result<OnchangeResult> {
-        crate::line::onchange_order_pricing(tx, this.as_records()).await
+        crate::line::onchange_order_pricing(tx, this.as_records(), HeadChange::default()).await
+    }
+
+    /// Proposes the prices and arrival dates of the new deadline before Save.
+    #[onchange("date_order")]
+    async fn _onchange_order_deadline(
+        this: &RecordSet<PurchaseOrder>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let change = HeadChange {
+            deadline: true,
+            ..HeadChange::default()
+        };
+        crate::line::onchange_order_pricing(tx, this.as_records(), change).await
     }
 
     /// The values a new order form starts with: the active company, its currency, the user as
@@ -556,12 +595,13 @@ impl PurchaseOrder {
     }
 
     /// Refuses the operation fields and the number, then the frozen fields of confirmed,
-    /// cancelled and locked orders, naming the orders.
+    /// cancelled and locked orders, naming the orders. A new vendor, currency or deadline prices
+    /// the lines again, before the line changes of the same write, so what those give stays.
     #[method(override)]
     async fn write(
         this: &RecordSet<PurchaseOrder>,
         tx: &mut Transaction,
-        vals: RawVals,
+        mut vals: RawVals,
         sup: Super,
     ) -> Result<()> {
         // the write right first: what follows reads numbers and states of the caller's ids
@@ -592,12 +632,55 @@ impl PurchaseOrder {
                     .await?;
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await?;
         let env = this.env().clone();
         let orders: BTreeSet<i64> = this.ids().into_iter().collect();
-        // a new vendor prices the lines again, as the reference's price computation reads it
-        if written.iter().any(|f| f.as_str() == "partner_id") && !orders.is_empty() {
-            reprice_orders(tx, &env, &orders).await?;
+        if PRICING_FIELDS.iter().any(|f| vals.contains(f)) && !orders.is_empty() {
+            let lines = vals.remove_commands("order_line");
+            let before = pricing_cells(tx, this.as_records()).await?;
+            sup.call(tx, this.as_records(), (vals,)).await?;
+            let after = pricing_cells(tx, this.as_records()).await?;
+            let mut changed = BTreeMap::new();
+            for (id, [partner, currency, deadline, agreement]) in &after {
+                let [was_partner, was_currency, was_deadline, was_agreement] = &before[id];
+                let former = match (
+                    id_cell(Some(was_partner), "partner_id")?,
+                    id_cell(Some(was_currency), "currency_id")?,
+                    was_deadline,
+                ) {
+                    (Some(partner), Some(currency), Cell::DateTime(at)) => {
+                        Some((partner, currency, *at))
+                    }
+                    _ => None,
+                };
+                let change = HeadChange {
+                    vendor: partner != was_partner,
+                    deadline: deadline != was_deadline,
+                    former_agreement: id_cell(Some(was_agreement), "requisition_id")?,
+                    former,
+                };
+                if change.vendor
+                    || change.deadline
+                    || currency != was_currency
+                    || agreement != was_agreement
+                {
+                    changed.insert(*id, change);
+                }
+            }
+            let mut typed = BTreeSet::new();
+            for command in lines.iter().flatten() {
+                if let Command::Update(id, vals) = command
+                    && price_given(vals)?
+                {
+                    typed.extend(id.as_real().map(|id| id.get()));
+                }
+            }
+            reprice_orders(tx, &env, &changed, &typed).await?;
+            if let Some(lines) = lines {
+                let vals = RawVals::new().set_commands("order_line", lines);
+                this.as_records().write_base(tx, vals).await?;
+            }
+        } else {
+            sup.call(tx, this.as_records(), (vals,)).await?;
         }
         if resync && !orders.is_empty() {
             resync_orders(tx, &env, &orders).await?;
@@ -740,6 +823,7 @@ impl PurchaseOrder {
             return Ok(());
         };
         refuse_states(&heads, &["cancel"], "set to draft")?;
+        check_agreements(tx, &orders).await?;
         orders
             .write_base(
                 tx,
@@ -800,6 +884,15 @@ impl PurchaseOrder {
             .collect())
     }
 
+    /// Called in the transaction of a change that raises the total of confirmed or waiting orders,
+    /// or gives a waiting order another vendor or currency, after the amounts were written. An
+    /// addon whose approval does not cover the new figures refuses here; never callable over RPC.
+    #[method]
+    async fn _check_raise(this: &RecordSet<PurchaseOrder>, tx: &mut Transaction) -> Result<()> {
+        let _ = (this, tx);
+        Ok(())
+    }
+
     /// The approval step: the orders become purchase orders with today's approval date, and are
     /// locked when their company locks confirmed orders. The one extension
     /// point for what happens when an order is confirmed (receipts: `purchase_stock`).
@@ -810,8 +903,7 @@ impl PurchaseOrder {
         // record Purchase Commitments before approving orders.
         let order_ids = sorted_ids(orders);
         if !order_ids.is_empty() {
-            reconcile_procurement(tx, orders.env(), &order_ids, &order_ids, &[], &[], false)
-                .await?;
+            reconcile_procurement(tx, orders.env(), &order_ids, &order_ids, &[]).await?;
         }
         orders
             .write_base(
@@ -872,19 +964,39 @@ impl PurchaseOrder {
             .iter()
             .map(|row| row.try_get(0).map_err(db))
             .collect::<Result<_>>()?;
+        // Never cancel another order's draft or an independently entered charge with this PO.
+        if !drafts.is_empty()
+            && !tx
+                .query(
+                    "SELECT 1 FROM account_move_line l
+             WHERE l.move_id=ANY($1::int8[]) AND l.display_type='product'
+               AND NOT EXISTS (SELECT 1 FROM purchase_direct_bill_line s
+                               WHERE s.bill_line_id=l.id AND s.order_id=ANY($2::int8[]))
+               AND NOT EXISTS (SELECT 1 FROM purchase_deposit_item a
+                               WHERE a.bill_line_id=l.id AND a.order_id=ANY($2::int8[])) LIMIT 1",
+                    &[&drafts, &records.ids()],
+                )
+                .await?
+                .is_empty()
+        {
+            return Err(Error::user(
+                "A draft vendor bill also contains other items. Review and cancel the shared bill in Accounting before cancelling this purchase order.",
+            ));
+        }
         tx.savepoint(async |tx| {
             erp_addon_account::moves::cancel_document_drafts(tx, records.env(), &drafts).await?;
             for id in records.ids() {
                 let order = records.browse([id])?;
-                if let Some((refund, count)) = crate::deposit::POLICY.cancel(tx, &order).await? {
+                if let Some((refund, sources)) = crate::deposit::POLICY.cancel(tx, &order).await? {
                     let Cell::Id(company) = order.cell(tx, "company_id").await? else {
                         return Err(Error::invariant("The purchase order requires a company."));
                     };
-                    crate::deposit::link(tx, company, id, refund, count).await?;
+                    crate::deposit::link(tx, company, id, refund, sources.len(), Some(sources))
+                        .await?;
                 }
             }
             let ids = records.ids();
-            reconcile_procurement(tx, records.env(), &ids, &[], &ids, &[], false).await?;
+            reconcile_procurement(tx, records.env(), &ids, &[], &ids).await?;
             records
                 .write_base(
                     tx,
@@ -960,8 +1072,8 @@ impl PurchaseOrder {
             .await
     }
 
-    /// The fields a locked order keeps (5). The base holds vendor, currency and
-    /// company; the lines slice and the bridges add theirs by overriding this method.
+    /// The fields a locked order keeps (5). The base holds those of a confirmed order, the vendor's
+    /// reference and the lines; the bridges add theirs by overriding this method.
     #[method]
     async fn _protected_fields(
         this: &RecordSet<PurchaseOrder>,
@@ -970,7 +1082,7 @@ impl PurchaseOrder {
         let _ = (this, tx);
         Ok(CONFIRMED_FIELDS
             .iter()
-            .chain(&["order_line"])
+            .chain(&["partner_ref", "order_line"])
             .map(|f| (*f).to_owned())
             .collect())
     }
@@ -1258,6 +1370,68 @@ async fn protect_billed_identity(
     Ok(())
 }
 
+/// New references and reopened quotations must use an active agreement. Confirming a
+/// quotation already issued under the agreement is allowed after its deadline.
+async fn check_agreements(tx: &mut Transaction, orders: &Records) -> Result<()> {
+    let agreements = orders.related(tx, "requisition_id").await?;
+    if agreements.is_empty() {
+        return Ok(());
+    }
+    agreements.check_access(tx, Operation::Read).await?;
+    crate::requisition::touch_agreements(tx, &agreements.ids()).await?;
+    for order in orders.iter() {
+        let agreement = order.related(tx, "requisition_id").await?;
+        if agreement.is_empty() {
+            continue;
+        }
+        if !matches!(agreement.cell(tx, "state").await?, Cell::Str(s) if s.as_ref()=="confirmed") {
+            return Err(Error::validation("Select a confirmed purchase agreement."));
+        }
+        if matches!(agreement.cell(tx, "requisition_type").await?, Cell::Str(s) if s.as_ref()=="blanket_order")
+            && agreement.cell(tx, "vendor_id").await? != order.cell(tx, "partner_id").await?
+        {
+            return Err(Error::validation(
+                "The vendor must match the blanket order.",
+            ));
+        }
+        let Cell::Id(company) = agreement.cell(tx, "company_id").await? else {
+            return Err(Error::invariant("Agreement has no company."));
+        };
+        let today = erp_addon_base::company_calendar::business_date(tx, company).await?;
+        if let Cell::Date(start) = agreement.cell(tx, "date_start").await?
+            && start > today
+        {
+            return Err(Error::validation(format!(
+                "The purchase agreement starts on {start}."
+            )));
+        }
+        if let Cell::Date(end) = agreement.cell(tx, "date_end").await?
+            && end < today
+        {
+            return Err(Error::validation(format!(
+                "The purchase agreement expired on {end}."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The [`PRICING_FIELDS`] of each order.
+async fn pricing_cells(tx: &mut Transaction, orders: &Records) -> Result<BTreeMap<i64, [Cell; 4]>> {
+    let mut cells = BTreeMap::new();
+    for order in orders.iter() {
+        let [partner, currency, deadline, agreement] = PRICING_FIELDS;
+        let row = [
+            order.cell(tx, partner).await?,
+            order.cell(tx, currency).await?,
+            order.cell(tx, deadline).await?,
+            order.cell(tx, agreement).await?,
+        ];
+        cells.insert(order.int()?, row);
+    }
+    Ok(cells)
+}
+
 /// Refuses a move to another company while the order has lines: their taxes and prices belong to
 /// the company they were made for, and are not made again for the new one (V10). A
 /// confirmed order is refused by `refuse_frozen`.
@@ -1391,25 +1565,13 @@ async fn fill_defaults(tx: &mut Transaction, env: &Env, vals: &mut RawVals) -> R
 }
 
 /// Validates Cost Center commitment locks and records/updates real-time Budget AVC Purchase
-/// Commitments for all lines of `order_ids` in exact company currency. `added` are the lines just
-/// added to them.
+/// Commitments for all lines of `order_ids` in exact company currency.
 pub(crate) async fn sync_order_commitments(
     tx: &mut Transaction,
     env: &Env,
     order_ids: &[i64],
-    added: &[i64],
 ) -> Result<()> {
-    reconcile_procurement(tx, env, order_ids, &[], &[], added, false).await
-}
-
-/// [`sync_order_commitments`] for orders recorded without an account: resolve it now. The caller
-/// has authorized the count, so the orders are read whatever Purchase rights the reader has.
-pub(crate) async fn recount_commitments(
-    tx: &mut Transaction,
-    env: &Env,
-    order_ids: &[i64],
-) -> Result<()> {
-    reconcile_procurement(tx, env, order_ids, &[], &[], &[], true).await
+    reconcile_procurement(tx, env, order_ids, &[], &[]).await
 }
 
 async fn reconcile_procurement(
@@ -1418,25 +1580,106 @@ async fn reconcile_procurement(
     order_ids: &[i64],
     confirming: &[i64],
     cancelling: &[i64],
-    added: &[i64],
-    recount: bool,
 ) -> Result<()> {
     if order_ids.is_empty() {
         return Ok(());
     }
-    let reader = if recount { env.sudo(true) } else { env.clone() };
+    let (requests, request_lines) = order_exposure(tx, env, order_ids, cancelling, true).await?;
+    let reservations =
+        request_reservations(tx, env, &request_lines, confirming, cancelling).await?;
+    erp_addon_account::budget::avc::sync_procurement_exposure(tx, env, &reservations, &requests)
+        .await?;
+    // A confirmed order stays editable when its account or budget changed since then.
+    if !confirming.is_empty() && !reservations.is_empty() {
+        tx.flush().await?;
+        let missing = tx.query("SELECT o.name::text FROM purchase_order_line l
+            JOIN purchase_order o ON o.id=l.order_id
+            JOIN purchase_request_line s ON s.id=l.request_line_id
+            WHERE l.order_id=ANY($1) AND l.price_subtotal>0
+            AND s.budget_line_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM account_budget_commitment c
+                WHERE c.source_model='purchase.order.line' AND c.source_id=l.id AND c.company_id=s.company_id
+                AND COALESCE(c.matched_budget_line_id,c.budget_line_id)=s.budget_line_id
+                AND c.state IN ('open','partially_billed','closed'))
+            ORDER BY l.id LIMIT 1", &[&confirming]).await?;
+        if let Some(row) = missing.first() {
+            let order: String = row.try_get(0).map_err(db)?;
+            return Err(Error::validation(format!(
+                "Order {order} cannot use the budget line of its purchase request. Check that the item still has the cost center of the request and that the budget is active and controls purchases. Otherwise close the request and approve a new one on an active budget line.",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Record orders and approved request lines that their budget missed, without refusing any.
+pub(crate) async fn record_earlier_exposure(
+    tx: &mut Transaction,
+    env: &Env,
+    order_ids: &[i64],
+    request_lines: &[i64],
+) -> Result<()> {
+    let (orders, mut lines) = order_exposure(tx, env, order_ids, &[], false).await?;
+    lines.extend(request_lines);
+    let reservations = request_reservations(tx, env, &lines, &[], &[]).await?;
+    erp_addon_account::budget::avc::record_procurement_exposure(tx, env, &reservations, &orders)
+        .await
+}
+
+async fn request_reservations(
+    tx: &mut Transaction,
+    env: &Env,
+    lines: &BTreeSet<i64>,
+    confirming: &[i64],
+    cancelling: &[i64],
+) -> Result<Vec<erp_addon_account::budget::avc::ReservationRequest>> {
+    let lines: Vec<i64> = lines.iter().copied().collect();
+    let demand =
+        crate::request_exposure::load_demand(tx, env, &lines, confirming, cancelling).await?;
+    if !lines.is_empty() {
+        // Locking alone would let two buyers count the same unconsumed request quantity from
+        // their respective snapshots when no budget or stock posting serializes them.
+        tx.execute(
+            "UPDATE purchase_request SET write_date=write_date WHERE id IN (
+                SELECT request_id FROM purchase_request_line WHERE id=ANY($1))",
+            &[&lines],
+        )
+        .await?;
+    }
+    Ok(demand.into_iter().map(|s| s.reservation).collect())
+}
+
+/// The amount of every order item in company currency, and the request lines that the items
+/// convert. `open_centers` refuses a cost center that is closed to new commitments.
+async fn order_exposure(
+    tx: &mut Transaction,
+    env: &Env,
+    order_ids: &[i64],
+    cancelling: &[i64],
+    open_centers: bool,
+) -> Result<(
+    Vec<erp_addon_account::budget::avc::CommitmentRequest>,
+    BTreeSet<i64>,
+)> {
     tx.flush().await?;
+    let budgeting =
+        erp_addon_base::feature_gate::group_enabled(tx, erp_addon_account::BUDGET_AVC_GROUP)
+            .await?;
+    // A budget line selected on the request belongs to the period of the request's budget date,
+    // also when the order follows after the year end.
     let line_rows = tx
         .query(
             "SELECT l.id::int8, o.name::text, o.company_id::int8, o.currency_id::int8, \
                     o.date_order, l.analytic_account_id::int8, l.asset_id::int8, \
                     COALESCE(l.price_subtotal, 0), COALESCE(a.account_asset_id, b.account_id)::int8, \
                     a.company_id::int8, l.request_line_id::int8, o.id::int8, l.analytic_distribution, \
-                    l.product_id::int8 \
+                    l.product_id::int8, c.tz::text, CASE WHEN b.id IS NOT NULL THEN q.date END \
              FROM purchase_order_line l \
              JOIN purchase_order o ON o.id = l.order_id \
+             JOIN res_company c ON c.id = o.company_id \
              LEFT JOIN account_asset a ON a.id = l.asset_id \
              LEFT JOIN purchase_request_line s ON s.id=l.request_line_id \
+             LEFT JOIN purchase_request q ON q.id=s.request_id \
              LEFT JOIN account_budget_line b ON b.id=s.budget_line_id AND b.company_id=o.company_id \
              WHERE l.order_id = ANY($1::int8[]) AND l.display_type IS NULL \
              ORDER BY l.id",
@@ -1457,49 +1700,11 @@ async fn reconcile_procurement(
     if !referenced_assets.is_empty() {
         referenced_assets.sort_unstable();
         referenced_assets.dedup();
-        reader
-            .records("account.asset")?
+        env.records("account.asset")?
             .browse(referenced_assets)?
             .check_access(tx, Operation::Read)
             .await?;
     }
-    let mut unassigned = Vec::new();
-    for r in &line_rows {
-        let line: i64 = r.try_get(0).map_err(db)?;
-        let order: i64 = r.try_get(11).map_err(db)?;
-        if cancelling.contains(&order) {
-            continue;
-        }
-        // Record every line the order takes on, also a free one or one with an asset: a later
-        // price, or an asset taken off, must not slip past the budget.
-        let taken_on = confirming.contains(&order) || added.contains(&line);
-        let counts = r.try_get::<_, Option<i64>>(8).map_err(db)?.is_none()
-            && r.try_get::<_, Decimal>(7).map_err(db)? > Decimal::ZERO;
-        if !counts && !taken_on {
-            continue;
-        }
-        let company: i64 = r.try_get(2).map_err(db)?;
-        unassigned.push(PurchaseItem {
-            source_model: "purchase.order.line",
-            source_id: line,
-            source_ref: r.try_get(1).map_err(db)?,
-            company_id: company,
-            product_id: r.try_get(13).map_err(db)?,
-            date: match r.try_get::<_, Option<DateTime>>(4).map_err(db)? {
-                Some(at) => at.date(),
-                None => erp_addon_base::company_calendar::business_date(tx, company).await?,
-            },
-            resolve: if taken_on {
-                Resolve::Fresh
-            } else if recount {
-                Resolve::Missing
-            } else {
-                Resolve::Recorded
-            },
-            counts,
-        });
-    }
-    let accounts = purchase_accounts(tx, env, &unassigned).await?;
     for r in line_rows {
         let lid: i64 = r.try_get(0).map_err(db)?;
         let oname: String = r.try_get(1).map_err(db)?;
@@ -1511,13 +1716,10 @@ async fn reconcile_procurement(
         let subtotal: Decimal = r.try_get(7).map_err(db)?;
         let analytic_distribution: Option<erp_sdk::serde_json::Value> =
             r.try_get(12).map_err(db)?;
-        // the asset's or chosen budget's account, or the one the vendor bill will use: the
-        // product's accounts may have changed since the request reserved its own
-        let gl_account: Option<i64> = r
-            .try_get::<_, Option<i64>>(8)
-            .map_err(db)?
-            .or_else(|| accounts.get(&lid).copied());
+        let asset_acc: Option<i64> = r.try_get(8).map_err(db)?;
         let asset_company: Option<i64> = r.try_get(9).map_err(db)?;
+        let zone: String = r.try_get(14).map_err(db)?;
+        let budget_date: Option<Date> = r.try_get(15).map_err(db)?;
 
         if asset_id.is_some() && asset_company != Some(cid) {
             return Err(Error::validation(
@@ -1525,11 +1727,11 @@ async fn reconcile_procurement(
             ));
         }
         let odate = match date_order {
-            Some(dt) => dt.date(),
+            Some(dt) => erp_addon_base::company_calendar::business_day_at(dt, &zone)?.date,
             None => erp_addon_base::company_calendar::business_date(tx, cid).await?,
         };
         let releasing = cancelling.contains(&r.try_get::<_, i64>(11).map_err(db)?);
-        if !releasing {
+        if open_centers && !releasing {
             if let Some(raw) = &analytic_distribution {
                 let shares = erp_addon_analytic::dimensions::parse_distribution(Some(raw), cc_id)?;
                 erp_addon_analytic::dimensions::validate_distribution(
@@ -1546,13 +1748,7 @@ async fn reconcile_procurement(
                     .await?;
             }
         }
-        let cc_amount = if releasing
-            || (cc_id.is_none()
-                && analytic_distribution.is_none()
-                && asset_id.is_none()
-                && gl_account.is_none())
-            || subtotal <= Decimal::ZERO
-        {
+        let cc_amount = if releasing || !budgeting || subtotal <= Decimal::ZERO {
             Decimal::ZERO
         } else {
             let cur_rec = RecId::from_real(cur_id)
@@ -1574,50 +1770,17 @@ async fn reconcile_procurement(
             source_id: lid,
             source_ref: oname,
             company_id: cid,
-            account_id: gl_account,
+            account_id: asset_acc,
+            product_id: r.try_get(13).map_err(db)?,
             analytic_account_id: cc_id,
             analytic_distribution,
             asset_id,
-            date: odate,
+            request_line_id: r.try_get(10).map_err(db)?,
+            date: budget_date.unwrap_or(odate),
             amount: cc_amount,
         });
     }
-    let reservations = crate::request_exposure::load_demand(
-        tx,
-        &reader,
-        &request_lines.into_iter().collect::<Vec<_>>(),
-        confirming,
-        cancelling,
-        if recount {
-            Resolve::Missing
-        } else {
-            Resolve::Recorded
-        },
-    )
-    .await?
-    .into_iter()
-    .map(|s| s.reservation)
-    .collect::<Vec<_>>();
-    erp_addon_account::budget::avc::sync_procurement_exposure(tx, env, &reservations, &requests)
-        .await?;
-    if !reservations.is_empty() {
-        tx.flush().await?;
-        let missing = tx.query("SELECT 1 FROM purchase_order_line l
-            JOIN purchase_request_line s ON s.id=l.request_line_id
-            WHERE l.order_id=ANY($1) AND NOT (l.order_id=ANY($2)) AND l.price_subtotal>0
-            AND s.budget_line_id IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM account_budget_commitment c
-                WHERE c.source_model='purchase.order.line' AND c.source_id=l.id AND c.company_id=s.company_id
-                AND COALESCE(c.matched_budget_line_id,c.budget_line_id)=s.budget_line_id
-                AND c.state IN ('open','partially_billed','closed'))
-            LIMIT 1", &[&order_ids, &cancelling]).await?;
-        if !missing.is_empty() {
-            return Err(Error::validation(
-                "This order would release the request reservation without committing to its selected budget line. Check the order date and budget controls.",
-            ));
-        }
-    }
-    Ok(())
+    Ok((requests, request_lines))
 }
 
 fn db(error: impl std::fmt::Display) -> Error {

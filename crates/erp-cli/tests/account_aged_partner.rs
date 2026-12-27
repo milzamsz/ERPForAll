@@ -220,6 +220,60 @@ async fn buckets() {
         ],
     )
     .await;
+    // Both documents are fully paid today, but only 40 had been matched at February close.
+    let history_partner = partner(&mut tx, "Settled customer").await;
+    let payable = xml_id(&mut tx, "account_reporting", "report_aged_payable").await;
+    let mut history = Vec::new();
+    for (report, account, partner, amount, first_paid, rest) in [
+        (
+            f.report,
+            f.books.receivable,
+            history_partner,
+            "100",
+            "-40",
+            "-60",
+        ),
+        (payable, f.books.payable, f.books.vendor, "-100", "40", "60"),
+    ] {
+        let doc = posted_entry(
+            &mut tx,
+            &f.books,
+            account,
+            f.books.income,
+            Some(partner),
+            amount,
+            d(2024, 2, 5),
+        )
+        .await;
+        let early = posted_entry(
+            &mut tx,
+            &f.books,
+            account,
+            f.books.bank,
+            Some(partner),
+            first_paid,
+            d(2024, 2, 10),
+        )
+        .await;
+        let late = posted_entry(
+            &mut tx,
+            &f.books,
+            account,
+            f.books.bank,
+            Some(partner),
+            rest,
+            d(2024, 3, 1),
+        )
+        .await;
+        let item = items_on(&mut tx, &[&doc], account).await;
+        for payment in [&early, &late] {
+            let lines = item
+                .union(&items_on(&mut tx, &[payment], account).await)
+                .unwrap();
+            try_call(&lines, &mut tx, "reconcile").await.unwrap();
+        }
+        history.push((report, partner, item.int().unwrap()));
+    }
     let first_items = items_on(&mut tx, &[&first], f.books.receivable).await.ids();
     let gl = xml_id(&mut tx, "account_reporting", "report_general_ledger").await;
     tx.commit().await.unwrap();
@@ -367,19 +421,57 @@ async fn buckets() {
         assert_eq!(got, message);
     }
 
-    // a past cutoff is refused, never answered with today's residuals: the report is current
-    // only, so opening it falls back to today and a request for a past date is refused by name
-    let mut past = options(
-        &mut tx,
-        &f,
-        json!({"date": {"preset": "custom", "to": "2024-02-28"}}),
+    for (report, partner, item) in history {
+        let past = runtime::report_options(&env, &mut tx, report,
+            &json!({"report":report,"companies":[f.company],"date":{"preset":"custom","to":"2024-02-29"}}),
+        ).await.unwrap();
+        let past = &past["options"];
+        assert_eq!(past["date"]["to"], "2024-02-29");
+        let lines = rows(&runtime::report_lines(&env, &mut tx, past).await.unwrap());
+        let partner = partner_row(&lines, partner);
+        assert_eq!(amount(&partner, total), num("60"));
+        let details = rows(
+            &runtime::report_expand(&env, &mut tx, past, id_of(&partner), 0)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(details.len(), 1);
+        assert_eq!(amount(&details[0], total), num("60"));
+        let action =
+            runtime::report_drill(&env, &mut tx, past, id_of(&partner), &json!({"cell":total}))
+                .await
+                .unwrap();
+        assert_eq!(drilled(&mut tx, &action).await, (Decimal::ZERO, vec![item]));
+    }
+    // Simulate a company that upgraded on February 1. The fresh installation's
+    // coverage marker is immutable, so keep this fixture local to the reader.
+    tx.execute(
+        "CREATE TEMP TABLE account_reconcile_coverage
+         (LIKE public.account_reconcile_coverage INCLUDING ALL) ON COMMIT DROP",
+        &[],
     )
     .await
     .unwrap();
-    assert_eq!(past["date"]["preset"], "today", "{past}");
-    past["date"] = json!({"mode": "single", "preset": "custom", "from": null, "to": "2024-02-28"});
-    let got = refusal(runtime::report_lines(&env, &mut tx, &past).await).await;
-    assert!(got.contains("reads current stock or balances"), "{got}");
+    tx.execute(
+        "INSERT INTO account_reconcile_coverage (name, safe_from)
+         VALUES ('partial_matches', '2024-02-01')",
+        &[],
+    )
+    .await
+    .unwrap();
+    // A date earlier than certified history must still be refused.
+    let early = options(
+        &mut tx,
+        &f,
+        json!({"date":{"preset":"custom","to":"2024-01-31"}}),
+    )
+    .await
+    .unwrap();
+    let got = refusal(runtime::report_lines(&env, &mut tx, &early).await).await;
+    assert!(
+        got.contains("Reconciliation history is available from 2024-02-01"),
+        "{got}"
+    );
 
     // line id and target refusals
     let root = format!("root~reporting.report~{}", f.report);

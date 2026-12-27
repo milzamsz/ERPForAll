@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use erp_sdk::blob::{AttachmentRuntime, AttachmentStore, BlobError, Namespace};
+use erp_sdk::blob::{AttachmentRuntime, AttachmentStore, BlobError, ContentKey, Namespace};
 use erp_sdk::prelude::*;
 use erp_sdk::{Env, ErrorKind};
 
@@ -104,6 +104,22 @@ pub(crate) struct StoreRef {
     pub key: String,
     pub namespace: Namespace,
     pub store: Arc<dyn AttachmentStore>,
+}
+
+impl StoreRef {
+    /// Where the bytes of a blob row are. `object_id` is the upload that brought them, so an
+    /// address is never used twice; a row from before it was recorded has none.
+    pub(crate) fn content_key(
+        &self,
+        sha256: [u8; 32],
+        object_id: Option<&str>,
+    ) -> Result<ContentKey> {
+        let key = ContentKey::new(self.namespace.clone(), sha256);
+        match object_id {
+            Some(id) => key.with_object(id).map_err(blob_error),
+            None => Ok(key),
+        }
+    }
 }
 
 #[derive(Default)]

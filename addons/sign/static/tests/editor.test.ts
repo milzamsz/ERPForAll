@@ -55,6 +55,53 @@ it("keeps unsaved recipients in the draft and sends only after saving their orde
   handle.dispose();
 });
 
+it("removes a wrong PDF only after a confirmation, in every selected company", async () => {
+  const root = document.createElement("div"),
+    jobs: Promise<void>[] = [];
+  let files = [
+    { id: 21, name: "Contract.pdf", source_attachment_id: [31, "PDF"], fields: [] },
+    { id: 22, name: "Internal margin.pdf", source_attachment_id: [32, "PDF"], fields: [] },
+  ];
+  const call = vi.fn(async (model: string, method: string, args: Record<string, unknown>, _options?: unknown) => {
+    if (method === "erp_remove_document") files = files.filter((file) => file.id !== args["document_id"]);
+    if (method !== "web_search_read") return null;
+    const records = model === "sign.document" ? files : [];
+    return { length: records.length, records };
+  });
+  const answers = ["cancel", "confirm"];
+  const confirm = vi.fn((_options: { message: string }) => ({ result: Promise.resolve(answers.shift()) }));
+  const env = {
+    host: root,
+    action: { params: { request: 6 } },
+    currentCompanyId: 2,
+    activeCompanyIds: [2, 3],
+    editorLocale: { lang: "en" },
+    rpc: { call, getFile: vi.fn().mockRejectedValue(new Error("No preview")) },
+    messages: { dialogs: { confirm } },
+    run: (job: () => Promise<void>) => { jobs.push(job()); },
+  } as unknown as ClientActionEnvironment;
+  const handle = await editor(env);
+  const select = root.querySelector<HTMLSelectElement>('select[aria-label="PDF document"]')!;
+  const remove = [...root.querySelectorAll("button")].find((item) => item.textContent === "Remove PDF")!;
+  const removals = () => call.mock.calls.filter((entry) => entry[1] === "erp_remove_document");
+  select.value = "22";
+  select.dispatchEvent(new Event("change"));
+  await jobs.at(-1);
+  remove.click();
+  await jobs.at(-1);
+  expect(confirm.mock.calls[0]?.[0].message).toContain("Internal margin.pdf");
+  expect(removals()).toHaveLength(0);
+  remove.click();
+  await jobs.at(-1);
+  expect(removals()).toEqual([
+    ["sign.request", "erp_remove_document", { ids: [6], context: { allowed_company_ids: [2, 3] }, document_id: 22 }, { write: true }],
+  ]);
+  expect([...select.options].map((option) => option.textContent)).toEqual(["Contract.pdf"]);
+  // A request needs a PDF, so the last one stays.
+  expect(remove.disabled).toBe(true);
+  handle.dispose();
+});
+
 it("groups pasted spreadsheet recipients into independent requests and rejects malformed rows", async () => {
   const { batchFromRows } = await import("../src/batch.js");
   const rows =

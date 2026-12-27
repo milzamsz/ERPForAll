@@ -726,7 +726,8 @@ pub struct FieldDecl {
     pub context: Option<&'static str>,
     /// `check_company` (REL §4.12).
     pub check_company: Option<bool>,
-    /// `bypass_search_access` (REL §4.2).
+    /// `bypass_search_access` (REL §4.2): the field shows its links and the names behind them
+    /// whatever the reader may read of the targets, and accepts them on write.
     pub bypass_search_access: Option<bool>,
     /// `delegate` of a many2one (REL §4.4.7).
     pub delegate: Option<bool>,
@@ -738,6 +739,8 @@ pub struct FieldDecl {
     /// `company_default_for = "<model>.<field>"` (`res.company` only, supplement of
     /// 2026-11-15): the field mirrors the per-company `ir.default` of that company-dependent field.
     pub company_default_for: Option<&'static str>,
+    /// `aggregator`: how grouped lists total the field; see [`FieldDecl::aggregator`].
+    pub aggregator: Option<&'static str>,
     /// `change_default`.
     pub change_default: Option<bool>,
     /// `user_writeable` (`res.users` only): a user may write the field on their
@@ -837,6 +840,7 @@ impl FieldDecl {
             server_set: None,
             company_dependent: None,
             company_default_for: None,
+            aggregator: None,
             change_default: None,
             user_writeable: None,
             secret: None,
@@ -1276,6 +1280,13 @@ impl FieldDecl {
         self.company_default_for = Some(target);
         self
     }
+    /// How grouped lists total a stored number: `"sum"` (the default) or `"avg"` for values that
+    /// do not add up, such as percentages. Registry build refuses anything else.
+    pub const fn aggregator(mut self, name: &'static str) -> Self {
+        self.aggregator = Some(name);
+        self
+    }
+
     /// Set `change_default`.
     pub const fn change_default(mut self, on: bool) -> Self {
         self.change_default = Some(on);

@@ -8,6 +8,7 @@ use erp_addon_product::ProductProduct;
 use erp_addon_product::product::ProductProductMethods;
 use erp_addon_uom::conversion::price_exact;
 use erp_addon_uom::models::load_unit;
+use erp_sdk::money::{ExactRatio, Increment};
 use erp_sdk::prelude::*;
 
 use crate::line::SaleOrderLine;
@@ -41,7 +42,7 @@ pub fn compute_order_margin_percent(margin: Decimal, amount_untaxed: Decimal) ->
 #[methods(SaleOrderLine, addon = "sale")]
 impl SaleOrderLine {
     /// Default unit cost from the product's standard cost (Hook N6, company-scoped), converted
-    /// to the line's UoM and order currency.
+    /// to the line's UoM and order currency and rounded once, to "Product Price".
     #[compute(depends = [
         "product_id",
         "product_uom_id",
@@ -63,7 +64,7 @@ impl SaleOrderLine {
         let orders = this.mapped(tx, SaleOrderLine::ORDER_ID).await?;
         let env = this.env().clone();
 
-        // Batch-read order company, currency, and rate.
+        // Batch-read order company and rate.
         let order_ids: Vec<RecId> = orders
             .iter()
             .flatten()
@@ -71,20 +72,12 @@ impl SaleOrderLine {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut order_meta: BTreeMap<RecId, (Option<RecId>, Option<RecId>, Decimal)> =
-            BTreeMap::new();
-        let mut cur_ids: BTreeSet<RecId> = BTreeSet::new();
+        let mut order_meta: BTreeMap<RecId, (Option<RecId>, Decimal)> = BTreeMap::new();
         if !order_ids.is_empty() {
             let ord_recs = env.records("sale.order")?.browse_ids(order_ids.clone());
             let companies = ord_recs.cells(tx, "company_id").await?;
-            let currencies = ord_recs.cells(tx, "currency_id").await?;
             let rates = ord_recs.cells(tx, "currency_rate").await?;
-            for (((oid, comp), cur), rate) in order_ids
-                .into_iter()
-                .zip(companies)
-                .zip(currencies)
-                .zip(rates)
-            {
+            for ((oid, comp), rate) in order_ids.into_iter().zip(companies).zip(rates) {
                 let cid = match comp {
                     Cell::Id(id) => RecId::from_real(id),
                     Cell::Null => None,
@@ -94,18 +87,6 @@ impl SaleOrderLine {
                         )));
                     }
                 };
-                let cur_id = match cur {
-                    Cell::Id(id) => RecId::from_real(id),
-                    Cell::Null => None,
-                    other => {
-                        return Err(Error::programming(format!(
-                            "sale.order.currency_id returned {other:?}"
-                        )));
-                    }
-                };
-                if let Some(c) = cur_id {
-                    cur_ids.insert(c);
-                }
                 let r = match rate {
                     Cell::Decimal(d) if d > Decimal::ZERO => d,
                     Cell::Decimal(_) | Cell::Null => Decimal::ONE,
@@ -115,15 +96,9 @@ impl SaleOrderLine {
                         )));
                     }
                 };
-                order_meta.insert(oid, (cid, cur_id, r));
+                order_meta.insert(oid, (cid, r));
             }
         }
-        let cur_vec: Vec<RecId> = cur_ids.into_iter().collect();
-        let rounding = if cur_vec.is_empty() {
-            None
-        } else {
-            Some(RoundingTable::load(&env, tx, &cur_vec).await?)
-        };
 
         // Batch-read product base UoMs and company-scoped standard costs (Hook N6).
         let prod_ids: Vec<RecId> = products
@@ -157,7 +132,7 @@ impl SaleOrderLine {
                 let cid = order
                     .as_ref()
                     .and_then(|o| order_meta.get(o))
-                    .and_then(|(c, _, _)| *c)
+                    .and_then(|(c, _)| *c)
                     .map(RecId::get);
                 by_company.entry(cid).or_default().insert(*pid);
             }
@@ -181,7 +156,7 @@ impl SaleOrderLine {
 
         let price_digits =
             erp_addon_base::decimal_precision::precision_get(&env, tx, "Product Price").await?;
-        let price_inc = erp_sdk::money::Increment::from_places(price_digits)?;
+        let price_inc = Increment::from_places(price_digits)?;
 
         let mut unit_cache = BTreeMap::new();
         for (index, ((prod, line_uom), order)) in
@@ -191,18 +166,18 @@ impl SaleOrderLine {
                 out.set(index, SaleOrderLine::PURCHASE_PRICE, Decimal::ZERO)?;
                 continue;
             };
-            let (cid_rec, cur_rec, rate) = order
+            let (cid_rec, rate) = order
                 .as_ref()
                 .and_then(|o| order_meta.get(o))
                 .copied()
-                .unwrap_or((None, None, Decimal::ONE));
+                .unwrap_or((None, Decimal::ONE));
             let cid = cid_rec.map(RecId::get);
-            let mut unit_cost = std_costs
+            let unit_cost = std_costs
                 .get(&(cid, *pid))
                 .copied()
                 .unwrap_or(Decimal::ZERO);
 
-            if let (Some(base_uom), Some(target_uom)) = (
+            let cost = if let (Some(base_uom), Some(target_uom)) = (
                 prod_base_uom.get(pid).copied().flatten(),
                 line_uom.map(RecId::get),
             ) && base_uom != target_uom
@@ -216,21 +191,13 @@ impl SaleOrderLine {
                 }
                 let src = &unit_cache[&base_uom];
                 let dst = &unit_cache[&target_uom];
-                unit_cost = price_exact(src, dst, unit_cost)?
-                    .quantize(&price_inc, CURRENCY_ROUNDING_MODE)?;
-            }
-
-            let converted = unit_cost
-                .checked_mul(rate)
-                .ok_or_else(|| Error::validation("Margin cost conversion overflowed."))?;
-            let cost = if let (Some(table), Some(cur)) = (&rounding, cur_rec) {
-                table
-                    .get(cur)?
-                    .increment()
-                    .quantize(converted, CURRENCY_ROUNDING_MODE)?
+                price_exact(src, dst, unit_cost)?
             } else {
-                converted.round_dp(2)
+                ExactRatio::from_decimal(unit_cost)?
             };
+            let cost = cost
+                .checked_mul(&ExactRatio::from_decimal(rate)?)?
+                .quantize(&price_inc, CURRENCY_ROUNDING_MODE)?;
             out.set(index, SaleOrderLine::PURCHASE_PRICE, cost)?;
         }
         Ok(())

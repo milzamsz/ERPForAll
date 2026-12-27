@@ -343,7 +343,7 @@ impl AccountBudgetAmendment {
                  FROM account_budget_amendment a \
                  JOIN account_budget b ON b.id = a.budget_id \
                  JOIN res_currency cur ON cur.id = a.currency_id \
-                 WHERE a.id = $1 FOR UPDATE OF a",
+                 WHERE a.id = $1 FOR UPDATE OF a, b",
                 &[&doc_id],
             )
             .await?;
@@ -570,33 +570,67 @@ impl AccountBudgetAmendment {
                             "Budget line '{bl_name}' has no available budget, open reservation or commitment to carry forward."
                         )));
                     };
+                    let target = doc.env().records("account.budget")?.browse([tgt_bid])?;
+                    target.check_access(tx, Operation::Write).await?;
                     let tgt_rows = tx
                         .query(
-                            "SELECT b.date_from, b.date_to, b.company_id::int8, COALESCE(p.check_commitments,true) \
-                             FROM account_budget b LEFT JOIN account_budget_profile p ON p.id=b.profile_id \
-                             WHERE b.id=$1 FOR UPDATE OF b",
-                            &[&tgt_bid],
+                            "SELECT b.date_from, b.date_to, COALESCE(p.check_commitments,true)
+                             FROM account_budget b
+                             JOIN account_budget src ON src.id=$2
+                             LEFT JOIN account_budget_profile p ON p.id=b.profile_id
+                             WHERE b.id=$1 AND b.company_id=$3 AND b.budget_type=src.budget_type
+                               AND b.state IN ('draft','confirm','validate')
+                               AND b.date_from > src.date_to AND b.date_to >= b.date_from
+                             FOR UPDATE OF b",
+                            &[&tgt_bid, &budget_id, &company_id],
                         )
                         .await?;
                     let Some(td) = tgt_rows.first() else {
-                        return Err(Error::missing("Target Next-Year Budget does not exist."));
+                        return Err(Error::validation(
+                            "Choose a later budget of the same company and type that is not closed or cancelled.",
+                        ));
                     };
                     let t_from: Date = td.try_get(0).map_err(db)?;
                     let t_to: Date = td.try_get(1).map_err(db)?;
-                    let t_company_id: i64 = td.try_get(2).map_err(db)?;
-                    if t_company_id != company_id {
+                    // A second carryforward with an older snapshot must see the line this one adds.
+                    tx.execute(
+                        "UPDATE account_budget SET write_date = write_date WHERE id=$1",
+                        &[&tgt_bid],
+                    )
+                    .await?;
+                    let matches = tx
+                        .query(
+                            "SELECT l.id::bigint, l.date_from, l.date_to, l.revision_amount,
+                                l.planned_amount, l.released_amount
+                         FROM account_budget_line l JOIN account_budget_line src ON src.id=$1
+                         WHERE l.budget_id=$2
+                           AND l.account_id IS NOT DISTINCT FROM src.account_id
+                           AND l.account_group_id IS NOT DISTINCT FROM src.account_group_id
+                           AND l.analytic_account_id IS NOT DISTINCT FROM src.analytic_account_id
+                           AND l.asset_id IS NOT DISTINCT FROM src.asset_id
+                           AND ARRAY(SELECT account_id FROM account_budget_line_dimension
+                                     WHERE budget_line_id=l.id ORDER BY account_id)
+                             = ARRAY(SELECT account_id FROM account_budget_line_dimension
+                                     WHERE budget_line_id=src.id ORDER BY account_id)
+                         ORDER BY l.id FOR UPDATE OF l",
+                            &[&bl_id, &tgt_bid],
+                        )
+                        .await?;
+                    if let Some(existing) = matches.first()
+                        && (matches.len() > 1
+                            || existing.try_get::<_, Date>(1).map_err(db)? != t_from
+                            || existing.try_get::<_, Date>(2).map_err(db)? != t_to)
+                    {
                         return Err(Error::validation(
-                            "Target Next-Year Budget must belong to the same company.",
+                            "Use one line for this scope covering the full target budget period before carrying forward.",
                         ));
                     }
-
-                    // Deduct BOTH carried residual AND re-pointed open commitments from old-year
-                    // line so total budget across FY(N) + FY(N+1) is strictly conserved (no doubling!).
+                    // Deduct the same funds that are released on the receiving line.
                     let total_moved = carryforward_amount(
                         carry,
                         reserved,
                         committed,
-                        td.try_get(3).map_err(db)?,
+                        td.try_get(2).map_err(db)?,
                     )?;
                     if total_moved > Decimal::ZERO {
                         let next_rev = rev - total_moved;
@@ -613,59 +647,79 @@ impl AccountBudgetAmendment {
                         .await?;
                     }
 
-                    // Create carryforward budget line in target fiscal year budget (via sudo so it
-                    // works whether the target FY budget is draft or already validated).
+                    // Use the normal line hooks so a target pending review remains protected.
                     let env = crate::moves::post::strip_default_context(doc.env()).sudo(true);
-                    let mut new_bl = RawVals::new();
-                    new_bl.insert("budget_id".into(), Cell::Id(tgt_bid));
-                    new_bl.insert(
-                        "name".into(),
-                        Cell::Str(format!("Carryforward: {bl_name}").into()),
-                    );
-                    if let Some(a) = bl_acc {
-                        new_bl.insert("account_id".into(), Cell::Id(a));
-                    }
-                    if let Some(group) = bl.try_get::<_, Option<i64>>(12).map_err(db)? {
-                        new_bl.insert("account_group_id".into(), Cell::Id(group));
-                    }
-                    if let Some(cc) = bl_cc {
-                        new_bl.insert("analytic_account_id".into(), Cell::Id(cc));
-                    }
-                    let dimensions = env
-                        .records("account.budget.line")?
-                        .browse([bl_id])?
-                        .related(tx, "dimension_account_ids")
-                        .await?;
-                    if !dimensions.is_empty() {
-                        new_bl.insert_commands(
-                            "dimension_account_ids".into(),
-                            vec![erp_sdk::Command::set(
-                                dimensions
-                                    .ids()
-                                    .into_iter()
-                                    .map(|id| {
-                                        RecId::from_real(id).ok_or_else(|| {
-                                            Error::invariant("Invalid saved budget dimension.")
-                                        })
-                                    })
-                                    .collect::<Result<Vec<_>>>()?,
-                            )],
+                    let new_bl_id = if let Some(existing) = matches.first() {
+                        let id: i64 = existing.try_get(0).map_err(db)?;
+                        let revised = existing.try_get::<_, Decimal>(3).map_err(db)? + total_moved;
+                        let planned = existing.try_get::<_, Decimal>(4).map_err(db)? + total_moved;
+                        let released = existing.try_get::<_, Decimal>(5).map_err(db)? + total_moved;
+                        env.records("account.budget.line")?
+                            .browse([id])?
+                            .write(
+                                tx,
+                                RawVals::new()
+                                    .set_cell("revision_amount", Cell::Decimal(revised))
+                                    .set_cell("released_amount", Cell::Decimal(released))
+                                    .set_cell(
+                                        "release_pct",
+                                        Cell::Decimal(calc_release_pct(released, planned)),
+                                    ),
+                            )
+                            .await?;
+                        id
+                    } else {
+                        let mut new_bl = RawVals::new();
+                        new_bl.insert("budget_id".into(), Cell::Id(tgt_bid));
+                        new_bl.insert(
+                            "name".into(),
+                            Cell::Str(format!("Carryforward: {bl_name}").into()),
                         );
-                    }
-                    if let Some(aid) = bl_asset {
-                        new_bl.insert("asset_id".into(), Cell::Id(aid));
-                    }
-                    new_bl.insert("date_from".into(), Cell::Date(t_from));
-                    new_bl.insert("date_to".into(), Cell::Date(t_to));
-                    new_bl.insert("original_amount".into(), Cell::Decimal(Decimal::ZERO));
-                    new_bl.insert("revision_amount".into(), Cell::Decimal(total_moved));
-                    new_bl.insert("planned_amount".into(), Cell::Decimal(total_moved));
-                    new_bl.insert("released_amount".into(), Cell::Decimal(total_moved));
-                    let created_bl = env
-                        .records("account.budget.line")?
-                        .create(tx, vec![new_bl])
-                        .await?;
-                    let new_bl_id = created_bl.ids()[0];
+                        if let Some(a) = bl_acc {
+                            new_bl.insert("account_id".into(), Cell::Id(a));
+                        }
+                        if let Some(group) = bl.try_get::<_, Option<i64>>(12).map_err(db)? {
+                            new_bl.insert("account_group_id".into(), Cell::Id(group));
+                        }
+                        if let Some(cc) = bl_cc {
+                            new_bl.insert("analytic_account_id".into(), Cell::Id(cc));
+                        }
+                        let dimensions = env
+                            .records("account.budget.line")?
+                            .browse([bl_id])?
+                            .related(tx, "dimension_account_ids")
+                            .await?;
+                        if !dimensions.is_empty() {
+                            new_bl.insert_commands(
+                                "dimension_account_ids".into(),
+                                vec![erp_sdk::Command::set(
+                                    dimensions
+                                        .ids()
+                                        .into_iter()
+                                        .map(|id| {
+                                            RecId::from_real(id).ok_or_else(|| {
+                                                Error::invariant("Invalid saved budget dimension.")
+                                            })
+                                        })
+                                        .collect::<Result<Vec<_>>>()?,
+                                )],
+                            );
+                        }
+                        if let Some(aid) = bl_asset {
+                            new_bl.insert("asset_id".into(), Cell::Id(aid));
+                        }
+                        new_bl.insert("date_from".into(), Cell::Date(t_from));
+                        new_bl.insert("date_to".into(), Cell::Date(t_to));
+                        new_bl.insert("original_amount".into(), Cell::Decimal(Decimal::ZERO));
+                        new_bl.insert("revision_amount".into(), Cell::Decimal(total_moved));
+                        new_bl.insert("planned_amount".into(), Cell::Decimal(total_moved));
+                        new_bl.insert("released_amount".into(), Cell::Decimal(total_moved));
+                        let created_bl = env
+                            .records("account.budget.line")?
+                            .create(tx, vec![new_bl])
+                            .await?;
+                        created_bl.ids()[0]
+                    };
 
                     // Preserve the matching year while moving open PR and PO exposure to the new line.
                     tx.execute(
@@ -679,6 +733,13 @@ impl AccountBudgetAmendment {
                         "UPDATE account_budget_reservation SET matched_budget_line_id=COALESCE(matched_budget_line_id,budget_line_id), budget_line_id=$2, write_uid=$3, write_date=now() AT TIME ZONE 'UTC' WHERE budget_line_id=$1 AND open_amount>0",
                         &[&bl_id, &new_bl_id, &uid],
                     ).await?;
+                    for ledger in ["account.budget.commitment", "account.budget.reservation"] {
+                        tx.invalidate_model(
+                            ledger,
+                            Some(&["budget_line_id", "matched_budget_line_id"]),
+                        )
+                        .await?;
+                    }
                     touched.push(new_bl_id);
                 }
                 other => {

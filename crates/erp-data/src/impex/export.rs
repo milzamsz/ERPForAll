@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use erp_fields::rows::RowRef;
 use erp_fields::{Cell, Error, FieldType, RecId, Result, Value};
-use erp_orm::{BoxFuture, Env, Records, Transaction};
+use erp_orm::{BoxFuture, Env, Records, Spec, SpecItem, Transaction};
 use erp_registry::{FieldSpec, ModelId};
 
 use super::path::checked_path;
@@ -101,7 +102,7 @@ pub async fn export_data(
             super::selection::Choices::for_paths(records, tx, &paths).await?
         },
     };
-    let blocks = exporter.rows(tx, records, &paths).await?;
+    let blocks = exporter.rows(tx, records, &paths, None).await?;
     let mut lines: Vec<Vec<XCell>> = blocks.into_iter().flatten().collect();
     resolve_xids(tx, &env, &mut lines).await?;
     let datas = lines
@@ -201,13 +202,51 @@ struct Exporter {
     tz: String,
 }
 
+/// The names of the targets of relation `field` by id, as the form shows them. The caller sees
+/// the name behind a link also where the target itself is not theirs to read.
+async fn linked_names(
+    tx: &mut Transaction,
+    records: &Records,
+    field: &FieldSpec,
+) -> Result<HashMap<i64, Cell>> {
+    let spec = Spec::new().with(
+        field.name,
+        SpecItem::fields(Spec::new().field("display_name")),
+    );
+    let mut names = HashMap::new();
+    for row in records.web_read(tx, spec).await? {
+        let Value::Row(row) = row else {
+            return Err(Error::programming(format!(
+                "web_read gave {row}, not a row"
+            )));
+        };
+        let targets: Vec<RowRef> = match row.get(field.name)? {
+            Value::Row(target) => vec![target],
+            Value::Rows(targets) => targets.iter()?.collect(),
+            _ => continue,
+        };
+        for target in targets {
+            if let Value::Int(id) = target.get("id")? {
+                let name = match target.get("display_name")? {
+                    Value::Str(name) => Cell::Str(name),
+                    _ => Cell::Null,
+                };
+                names.insert(id, name);
+            }
+        }
+    }
+    Ok(names)
+}
+
 impl Exporter {
-    /// One block (the record's line, then its extra lines) per record of `records`.
+    /// One block (the record's line, then its extra lines) per record of `records`. `names` are
+    /// their display names when a relation leads to them.
     fn rows<'a>(
         &'a self,
         tx: &'a mut Transaction,
         records: &'a Records,
         paths: &'a [Vec<String>],
+        names: Option<&'a HashMap<i64, Cell>>,
     ) -> BoxFuture<'a, Result<Vec<Block>>> {
         Box::pin(async move {
             let n = paths.len();
@@ -257,7 +296,13 @@ impl Exporter {
                 let field = spec.field(fname).ok_or_else(|| {
                     Error::programming(format!("Invalid field '{fname}' on model '{}'", spec.name))
                 })?;
-                let cells = records.cells(tx, field.name).await?;
+                let cells = match names.filter(|_| field.name == "display_name") {
+                    Some(names) => ids
+                        .iter()
+                        .map(|id| names.get(&id.get()).cloned().unwrap_or(Cell::Null))
+                        .collect(),
+                    None => records.cells(tx, field.name).await?,
+                };
                 let relational = matches!(
                     field.ty,
                     FieldType::Many2one { .. }
@@ -345,13 +390,11 @@ impl Exporter {
                                 XCell::Xids(comodel.id, rel.iter().map(|r| r.get()).collect());
                         }
                     } else {
-                        let names = targets.cells(tx, "display_name").await?;
+                        let names = linked_names(tx, records, field).await?;
                         for (block, rel) in blocks.iter_mut().zip(&related) {
-                            // every related id is in the union by construction
                             let joined = rel
                                 .iter()
-                                .filter_map(|r| position.get(r))
-                                .map(|&p| match names.get(p) {
+                                .map(|r| match names.get(&r.get()) {
                                     Some(Cell::Str(s)) => Ok(s.to_string()),
                                     // a record without display name shows as empty text
                                     Some(Cell::Null) => Ok(String::new()),
@@ -366,7 +409,12 @@ impl Exporter {
                     }
                     continue;
                 }
-                let sub_blocks = self.rows(tx, &targets, &sub_paths).await?;
+                let names = if sub_paths.iter().any(|path| *path == ["display_name"]) {
+                    Some(linked_names(tx, records, field).await?)
+                } else {
+                    None
+                };
+                let sub_blocks = self.rows(tx, &targets, &sub_paths, names.as_ref()).await?;
                 for (block, rel) in blocks.iter_mut().zip(&related) {
                     // every related id is in the union by construction
                     let lines: Vec<Line> = rel

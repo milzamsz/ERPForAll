@@ -170,6 +170,73 @@ fn customer_sees_only_their_own_released_followups_and_retries_reopen_the_same_d
                 .any(|event| event["body"] == "Replacement shipped")
         );
 
+        // A return that was deleted or cancelled makes room for a new one, and so does a quotation.
+        ticket
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("followup_delivery_id", Cell::Id(exchange)),
+            )
+            .await
+            .unwrap();
+        let pickings = env.records("stock.picking").unwrap();
+        let deleted = action(&mut tx, &ticket, "action_helpdesk_return").await;
+        let row = pickings.browse([deleted]).unwrap();
+        row.unlink(&mut tx).await.unwrap();
+        let cancelled = action(&mut tx, &ticket, "action_helpdesk_return").await;
+        assert_ne!(cancelled, deleted);
+        let row = pickings.browse([cancelled]).unwrap();
+        row.call::<(), ()>(&mut tx, "action_cancel", ())
+            .await
+            .unwrap();
+        let refused = ticket
+            .call::<(), Value>(&mut tx, "action_helpdesk_exchange", ())
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("Create the ticket's return"),
+            "{refused}"
+        );
+        let fresh = action(&mut tx, &ticket, "action_helpdesk_return").await;
+        assert_ne!(fresh, cancelled);
+        assert_eq!(
+            fresh,
+            action(&mut tx, &ticket, "action_helpdesk_return").await
+        );
+        for step in ["action_confirm", "action_cancel"] {
+            order.call::<(), ()>(&mut tx, step, ()).await.unwrap();
+        }
+        let second = action(&mut tx, &ticket, "action_helpdesk_quotation").await;
+        assert_ne!(second, quotation);
+        let row = env.records("sale.order").unwrap().browse([second]).unwrap();
+        // The customer learns that their order was cancelled. They never saw the second one.
+        row.call::<(), ()>(&mut tx, "action_cancel", ())
+            .await
+            .unwrap();
+        let trail = milestones(&mut tx, &ticket).await;
+        let sales: Vec<_> = trail
+            .iter()
+            .filter(|event| event["kind"] == "sale_order")
+            .map(|event| event["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            sales,
+            ["Quotation sent", "Order confirmed", "Order cancelled"]
+        );
+        row.unlink(&mut tx).await.unwrap();
+        let third = action(&mut tx, &ticket, "action_helpdesk_quotation").await;
+        assert_ne!(third, second);
+        // An order that the agent selects opens, also a cancelled one.
+        let select = |order: Cell| RawVals::new().set_cell("followup_order_id", order);
+        ticket
+            .write(&mut tx, select(Cell::Id(quotation)))
+            .await
+            .unwrap();
+        assert_eq!(
+            action(&mut tx, &ticket, "action_helpdesk_quotation").await,
+            quotation
+        );
+        ticket.write(&mut tx, select(Cell::Null)).await.unwrap();
+
         let project = env
             .records("project.project")
             .unwrap()
@@ -210,6 +277,43 @@ fn customer_sees_only_their_own_released_followups_and_retries_reopen_the_same_d
                 .contains("Private engineering detail")
         );
 
+        // A project that every company shares serves the ticket too. Its task has no company.
+        let shared = env
+            .records("project.project")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![RawVals::new().set_cell("name", Cell::Str("Shared repairs".into()))],
+            )
+            .await
+            .unwrap();
+        ticket
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("followup_project_id", Cell::Id(shared.ids()[0])),
+            )
+            .await
+            .unwrap();
+        let joint = action(&mut tx, &ticket, "action_helpdesk_task").await;
+        assert_eq!(
+            joint,
+            action(&mut tx, &ticket, "action_helpdesk_task").await
+        );
+        let joint = env
+            .records("project.task")
+            .unwrap()
+            .browse([joint])
+            .unwrap();
+        assert_eq!(joint.cell(&mut tx, "company_id").await.unwrap(), Cell::Null);
+        assert_eq!(
+            joint.cell(&mut tx, "project_id").await.unwrap(),
+            Cell::Id(shared.ids()[0])
+        );
+        let cancel = RawVals::new().set_cell("state", Cell::Str("cancelled".into()));
+        joint.write(&mut tx, cancel).await.unwrap();
+        let trail = milestones(&mut tx, &ticket).await;
+        assert!(trail.iter().any(|row| row["body"] == "Work cancelled"));
+
         // Transferring a source to another customer must revoke its old public history.
         let other_customer = xid(&mut tx, "base", "partner_demo_toko_maju").await;
         task.write(
@@ -222,7 +326,7 @@ fn customer_sees_only_their_own_released_followups_and_retries_reopen_the_same_d
             milestones(&mut tx, &ticket)
                 .await
                 .iter()
-                .all(|row| row["kind"] != "project_task")
+                .all(|row| row["body"] != "Work completed")
         );
         let foreign = xid(&mut tx, "sale", "sale_order_demo_1").await;
         ticket
@@ -237,6 +341,55 @@ fn customer_sees_only_their_own_released_followups_and_retries_reopen_the_same_d
             .await
             .unwrap_err();
         assert!(err.to_string().contains("customer organization"), "{err}");
+        // A contact without a company opened a ticket. The order of their company belongs to it only
+        // after a manager updated the ticket's organization, and a linked order then fixes that.
+        let partners = env.records("res.partner").unwrap();
+        let contact = RawVals::new().set_cell("name", Cell::Str("New buyer".into()));
+        let contact = partners.create(&mut tx, vec![contact]).await.unwrap();
+        let vals = RawVals::new()
+            .set_cell("name", Cell::Str("Wrong colour".into()))
+            .set_cell("team_id", ticket.cell(&mut tx, "team_id").await.unwrap())
+            .set_cell("partner_id", Cell::Id(contact.ids()[0]))
+            .set_cell("followup_order_id", Cell::Id(foreign));
+        let tickets = env.records("helpdesk.ticket").unwrap();
+        let late = tickets.create(&mut tx, vec![vals]).await.unwrap();
+        let order = env
+            .records("sale.order")
+            .unwrap()
+            .browse([foreign])
+            .unwrap();
+        let buyer = order.cell(&mut tx, "partner_id").await.unwrap();
+        contact
+            .write(&mut tx, RawVals::new().set_cell("parent_id", buyer))
+            .await
+            .unwrap();
+        let refused = tx
+            .savepoint(async |tx| {
+                late.call::<(), Value>(tx, "action_helpdesk_quotation", ())
+                    .await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("customer organization"),
+            "{refused}"
+        );
+        late.call::<(), ()>(&mut tx, "action_update_organization", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            action(&mut tx, &late, "action_helpdesk_quotation").await,
+            foreign
+        );
+        contact
+            .write(&mut tx, RawVals::new().set_cell("parent_id", Cell::Null))
+            .await
+            .unwrap();
+        let refused = late
+            .call::<(), ()>(&mut tx, "action_update_organization", ())
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("linked documents"), "{refused}");
         tx.rollback().await.unwrap();
         drop(tx);
         // Hold an older snapshot across another agent's creation. Retrying that same

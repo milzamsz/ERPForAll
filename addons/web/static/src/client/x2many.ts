@@ -6,8 +6,10 @@ import { renderFormLayout } from "./form-layout.js";
 import { renderRibbon, notificationPermissionWidget } from "./message-widgets.js";
 import { icon } from "./icons.js";
 import { array, integer, object, type Description, type Field, type Node, type Subview, type View } from "./metadata.js";
-import { applyOnchangeUpdate, lineFields, lineOnchangeValues, linePolicy, newLineKey, parentOnchangeValues, parseOnchangeWarning, specification, touchNewLine, type Line, type OnchangeWarning } from "./record.js";
+import { applyOnchangeUpdate, lineFields, lineOnchangeValues, linePolicy, mergeLines, newLineKey, parentOnchangeValues, parseOnchangeWarning, specification, touchNewLine, type Line, type OnchangeWarning } from "./record.js";
 import { effectiveField, effectiveNodes } from "./field-modifiers.js";
+import { controlDraft } from "./field-shell.js";
+import { FormUse, holdTyping, keepFocus } from "./form-changes.js";
 import { CurrencyDisplayCache } from "./field-currency.js";
 import { constantRelationContext, relationQuery } from "./field-relations.js";
 import { resolveFieldWidget, registerFieldWidget, type WidgetEnvironment, type WidgetHandle, type WidgetDraft } from "./registry.js";
@@ -18,15 +20,24 @@ import { resizeColumns } from "./columns.js";
 /** Column widths of each sub-list, kept across the redraws a line change causes (one map per field's sub-view). */
 const subListWidths = new WeakMap<Subview, Map<string, number>>();
 
+/** The lines a mounted table shows. A line's onchange can outlive the table, and goes on with the one drawn last. */
+interface LineTable {
+  readonly signal: AbortSignal | undefined;
+  /** The lines as edited here, on top of what the record holds by now. */
+  lines(): Line[];
+  /** Keeps an edit in the table; `emit` also hands the lines to the record. */
+  stage(next: Line[]): void;
+  emit(next: Line[]): void;
+}
 /** Active inline-editing row of each sub-list, kept across parent RecordForm re-renders triggered by line edits/onchange. */
 interface InlineEditState {
   rowKey: string;
   focusColumn?: string;
+  /** Added here and not edited yet, so the record does not hold it; it ends with the record's `revision`. */
   fresh?: boolean;
+  revision: object | undefined;
   pendingOnchange?: Promise<void>;
-  latestItems: Line[];
-  latestChange: (next: Line[]) => void;
-  signal?: AbortSignal;
+  table: LineTable;
 }
 const subListInlineEdit = new WeakMap<Subview, Map<string, InlineEditState>>();
 
@@ -177,47 +188,67 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
   // Every field of the line model, read-only: a cell widget may depend on a field that is not a column (a date range's
   // end, a currency), as the main list passes the whole view.
   const readonlyColumns = subview ? [...subview.fields.values()].map(candidate => ({ ...candidate, readonly: true })) : [];
-  const lineCurrencies = new CurrencyDisplayCache(), cellStops: (() => void)[] = [];
+  const lineCurrencies = environment.currencies ?? new CurrencyDisplayCache(), cellStops: (() => void)[] = [];
   let disposed = false;
-  let liveItems: Line[] = items;
+  let liveItems: Line[] = items, known: unknown = value;
+  const own: LineTable = {
+    signal: environment.signal,
+    lines: () => {
+      const held = environment.values?.[field.name];
+      if (held !== undefined && held !== known) { liveItems = mergeLines(known, liveItems, held); known = held; }
+      return liveItems;
+    },
+    stage: next => { liveItems = next; },
+    emit: next => { liveItems = next; change(next); known = environment.values?.[field.name] ?? next; },
+  };
+  const editRow = (state: Pick<InlineEditState, "rowKey" | "fresh"> & { focusColumn?: string | undefined }): void => {
+    const { focusColumn, ...rest } = state;
+    if (subview) setInlineEdit(subview, field.name, { ...rest, ...(focusColumn ? { focusColumn } : {}), revision: environment.revision, table: own });
+  };
+  let opening = false;
+  /** Opens one line form at a time: a double click asks again before the first one is there. */
+  const openForm = async (index: number | null, initial?: Line): Promise<void> => {
+    if (opening) return;
+    opening = true;
+    try { await openLine(environment, own.lines(), index, initial); } finally { opening = false; }
+  };
   const scroller = el("div", undefined, "x2many-scroll");
   const scope = environment.columnScope && JSON.stringify([environment.columnScope, field.name, subview?.model, viewRefs(field)]);
   const choices = columnChoices(subview?.list ?? [], scope, environment.messages?.popovers, () => drawTable(), environment.report);
 
-  const syncInlineBridge = (state: InlineEditState | undefined): void => {
-    if (!state) return;
-    state.latestItems = liveItems;
-    state.latestChange = change;
-    state.signal = environment.signal;
-  };
-  syncInlineBridge(inlineCapable ? getInlineEdit(subview, field.name) : undefined);
+  const kept = inlineCapable ? getInlineEdit(subview, field.name) : undefined;
+  if (kept) {
+    // A blank new row is only in the table that was replaced.
+    const blank = kept.fresh && environment.revision && kept.revision === environment.revision
+      ? kept.table.lines().find((line, index) => rowIdentity(line, index) === kept.rowKey) : undefined;
+    if (blank) liveItems = [...items, blank];
+    kept.table = own;
+  }
 
-  const exitInlineEdit = (dropIfFresh = false): void => {
+  /** Ends the edit of a line without drawing it. A new line nobody typed into goes with its edit, unless `kept` names it:
+   *  it is only in this table until its first cell edit, so the parent record has nothing to compute. */
+  const endInlineEdit = (kept?: string): void => {
     if (!subview) return;
     const current = getInlineEdit(subview, field.name);
-    if (!current) return;
     clearInlineEdit(subview, field.name);
-    if (dropIfFresh && current.fresh) {
-      const idx = liveItems.findIndex((line, i) => rowIdentity(line, i) === current.rowKey);
-      if (idx >= 0 && liveItems[idx]!["id"] === undefined) {
-        liveItems = liveItems.filter((_, i) => i !== idx);
-        // Fresh rows are staged locally until the first cell edit, so dropping one needs no parent change RPC.
-        if (!disposed) drawTable();
-        return;
-      }
-    }
+    if (current?.fresh && current.rowKey !== kept) liveItems = liveItems.filter((line, i) => rowIdentity(line, i) !== current.rowKey);
+  };
+  const exitInlineEdit = (kept?: string): void => {
+    if (!subview || !getInlineEdit(subview, field.name)) return;
+    endInlineEdit(kept);
     if (!disposed) drawTable();
   };
 
   function drawTable(): void {
     for (const stop of cellStops.splice(0)) stop();
+    own.lines();
     // Prune stale inline edit state when the line was removed, saved under a new id, or the parent reloaded.
     let editState = inlineCapable ? getInlineEdit(subview, field.name) : undefined;
     if (editState && !liveItems.some((line, i) => rowIdentity(line, i) === editState!.rowKey)) {
       clearInlineEdit(subview, field.name);
       editState = undefined;
     }
-    syncInlineBridge(editState);
+    if (editState) editState.table = own;
     // Keep mixed rows aligned, but neither mount a hidden widget nor advertise its column
     // when no row uses it. A hidden relation widget can otherwise expose a working action.
     const hiddenRows = new Map<Field, Set<Line>>();
@@ -261,15 +292,17 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
         if (editState?.focusColumn) activeFocusTarget = `x2many:${field.name}:${rKey}:${editState.focusColumn}`;
       }
       const rowPolicy = isEditingRow && subview ? linePolicy(subview, line) : undefined;
-      const rowContext = isEditingRow ? relationQuery(field, environment.values ?? {}, environment.context, environment.fields ?? [], "context").context : environment.context;
+      const rowContext = (): Record<string, unknown> => isEditingRow ? relationQuery(field, environment.values ?? {}, environment.context, environment.fields ?? [], "context").context : environment.context;
+      const position = (list: readonly Line[]): number => list.findIndex((item, i) => rowIdentity(item, i) === rKey);
+      const openRow = async (): Promise<void> => { const at = position(own.lines()); if (at >= 0) await openForm(at); };
+      const currentLine = (): Line => own.lines()[position(liveItems)] ?? line;
       const rowFormFields = isEditingRow && subview ? lineFields(subview).filter(candidate => candidate.name !== field.relationField) : undefined;
 
       const commitInlineCell = (columnName: string, next: unknown, triggerOnchange: boolean): void => {
-        if (environment.signal?.aborted || !subview) return;
+        if (disposed || environment.signal?.aborted || !subview) return;
         const bridge = getInlineEdit(subview, field.name);
-        const currentList = bridge?.latestItems ?? liveItems;
-        const currentChange = bridge?.latestChange ?? change;
-        const idx = currentList.findIndex((item, i) => rowIdentity(item, i) === rKey);
+        const latest = (): LineTable => (getInlineEdit(subview, field.name) ?? bridge)?.table ?? own;
+        const currentList = latest().lines(), idx = position(currentList);
         if (idx < 0) return;
         const current = currentList[idx]!;
         if (bridge && bridge.rowKey === rKey) bridge.fresh = false;
@@ -280,12 +313,11 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           draft["__changed"] = [...new Set([...previous, columnName])];
         }
         const stagedList = currentList.map((item, i) => i === idx ? draft : item);
-        liveItems = stagedList;
-        if (bridge) bridge.latestItems = stagedList;
         if (!triggerOnchange || !rowFormFields) {
-          currentChange(stagedList);
+          latest().emit(stagedList);
           return;
         }
+        latest().stage(stagedList);
         // Run line onchange FIRST (without locking the parent form) so derived line fields
         // (price_unit, name, currency_id, tax_ids, price_subtotal) populate before emitting a
         // single parent change/onchange — preventing double-submit "Wait for the current operation"
@@ -293,34 +325,30 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
         const prior = bridge?.pendingOnchange;
         const work = (async () => {
           if (prior) { try { await prior; } catch {} }
-          if (environment.signal?.aborted || bridge?.signal?.aborted) return;
-          const sent = draft;
+          // A line is computed from the form around it: what the server makes of the edits there comes first.
+          if (environment.settled) await environment.settled();
+          const ended = (): boolean => environment.signal?.aborted === true || bridge?.table.signal?.aborted === true;
+          if (ended()) return;
+          const before = latest().lines(), sent = before[position(before)];
+          if (!sent) return;
           let outcome: { values: Line; changedKeys: string[]; warning: OnchangeWarning | undefined } | undefined;
           try {
-            outcome = await runLineOnchange(environment, subview, rowFormFields, sent, [columnName], rowContext);
+            outcome = await runLineOnchange(environment, subview, rowFormFields, sent, [columnName], rowContext());
           } catch (error) {
-            if (!environment.signal?.aborted && !bridge?.signal?.aborted) {
-              // Preserve the edited draft, but let the owner cancel any queued save.
-              const latestBridge = getInlineEdit(subview, field.name);
-              const latestChange = latestBridge?.latestChange ?? bridge?.latestChange ?? change;
-              const latestList = latestBridge?.latestItems ?? bridge?.latestItems ?? liveItems;
-              latestChange(latestList);
-              throw error;
-            }
-            return;
+            if (ended()) return;
+            // Preserve the edited draft, but let the owner cancel any queued save.
+            latest().emit(latest().lines());
+            throw error;
           }
-          if (environment.signal?.aborted || bridge?.signal?.aborted) return;
+          if (ended()) return;
           if (outcome.warning) environment.messages?.warning(outcome.warning);
-          const latestBridge = getInlineEdit(subview, field.name);
-          const latestList = latestBridge?.latestItems ?? bridge?.latestItems ?? liveItems;
-          const latestChange = latestBridge?.latestChange ?? bridge?.latestChange ?? change;
-          const curIdx = latestList.findIndex((item, i) => rowIdentity(item, i) === rKey);
+          const table = latest(), latestList = table.lines(), curIdx = position(latestList);
           if (curIdx < 0) return;
-          const latest = latestList[curIdx]!;
-          const merged: Line = { ...latest };
+          const now = latestList[curIdx]!;
+          const merged: Line = { ...now };
           const appliedKeys: string[] = [];
           for (const key of outcome.changedKeys) {
-            if (Object.is(latest[key], sent[key]) && JSON.stringify(latest[key]) !== JSON.stringify(outcome.values[key])) {
+            if (Object.is(now[key], sent[key]) && JSON.stringify(now[key]) !== JSON.stringify(outcome.values[key])) {
               merged[key] = outcome.values[key];
               appliedKeys.push(key);
             }
@@ -332,11 +360,7 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
               merged["__changed"] = [...new Set([...previous, ...appliedKeys])];
             }
           }
-          const nextList = latestList.map((item, i) => i === curIdx ? merged : item);
-          liveItems = nextList;
-          if (latestBridge) latestBridge.latestItems = nextList;
-          else if (bridge) bridge.latestItems = nextList;
-          latestChange(nextList);
+          table.emit(latestList.map((item, i) => i === curIdx ? merged : item));
         })();
         if (bridge) {
           const tracked = work.finally(() => { if (bridge.pendingOnchange === tracked) bridge.pendingOnchange = undefined; });
@@ -370,18 +394,18 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           const formWidget = resolveFieldWidget(inlineField.widget ?? inlineField.kind, "form");
           const control = formWidget.render({
             field: inlineField,
-            value: line[column.name],
-            values: line,
+            get value() { return currentLine()[column.name]; },
+            get values() { return currentLine(); },
             model: subview.model,
             fields: rowPolicy!,
             viewContext: "form",
             mode: "edit",
-            parentValues: environment.values,
+            get parentValues() { return environment.values; },
             currencies: lineCurrencies,
             numericLocale: environment.numericLocale,
             editorLocale: environment.editorLocale,
             rpc: environment.rpc,
-            context: rowContext,
+            context: rowContext(),
             messages: environment.messages,
             ...(environment.views ? { views: environment.views } : {}),
             ...(environment.openRecord ? { openRecord: environment.openRecord } : {}),
@@ -409,9 +433,9 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           const policy = linePolicy(subview, line);
           const writable = policy.find(candidate => candidate.name === column.name && !candidate.readonly && !candidate.invisible);
           const control = listWidget.render({
-            field: { ...column, readonly: !writable }, value: line[column.name], values: line,
+            field: { ...column, readonly: !writable }, get value() { return currentLine()[column.name]; }, get values() { return currentLine(); },
             fields: policy, viewContext: "list", numericLocale: environment.numericLocale,
-            mode: writable ? "edit" : "read", parentValues: environment.values, editorLocale: environment.editorLocale,
+            mode: writable ? "edit" : "read", get parentValues() { return environment.values; }, editorLocale: environment.editorLocale,
             rpc: environment.rpc, context: environment.context, run, report: environment.report, signal: environment.signal,
             change: next => {
               if (!writable) throw new ClientError("validation", `${column.label} is read-only.`);
@@ -441,13 +465,13 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           if (event.key === "Escape" && !event.defaultPrevented) {
             event.preventDefault();
             event.stopPropagation();
-            exitInlineEdit(true);
+            exitInlineEdit();
             return;
           }
           if (event.key === "Enter" && !event.defaultPrevented && event.target instanceof HTMLInputElement && event.target.getAttribute("aria-expanded") !== "true") {
             event.preventDefault();
             event.target.blur();
-            exitInlineEdit(false);
+            exitInlineEdit(rKey);
           }
         });
       } else if (inlineCapable && subview) {
@@ -459,17 +483,8 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
             const activeEditing = document.activeElement.closest(".x2many-row-editing");
             if (activeEditing && activeEditing !== row) document.activeElement.blur();
           }
-          const prev = getInlineEdit(subview, field.name);
-          if (prev?.fresh && prev.rowKey !== rKey) {
-            const freshIdx = liveItems.findIndex((item, i) => rowIdentity(item, i) === prev.rowKey);
-            if (freshIdx >= 0 && liveItems[freshIdx]!["id"] === undefined) {
-              liveItems = liveItems.filter((_, i) => i !== freshIdx);
-              setInlineEdit(subview, field.name, { rowKey: rKey, ...(focusColumn ? { focusColumn } : {}), latestItems: liveItems, latestChange: change, signal: environment.signal });
-              drawTable();
-              return;
-            }
-          }
-          setInlineEdit(subview, field.name, { rowKey: rKey, ...(focusColumn ? { focusColumn } : {}), latestItems: liveItems, latestChange: change, signal: environment.signal });
+          endInlineEdit(rKey);
+          editRow({ rowKey: rKey, focusColumn });
           drawTable();
         };
         row.addEventListener("click", event => {
@@ -487,7 +502,7 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
         row.tabIndex = 0;
         row.classList.add("x2many-row-open");
         row.setAttribute("aria-label", `${editable ? "Edit" : "Open"} ${lineLabel(line, subview)}`);
-        const open = (): void => run(() => openLine(environment, liveItems, index));
+        const open = (): void => run(openRow);
         // A link or control inside a cell (a URL, a related record) keeps its own action.
         row.addEventListener("click", event => { if (!(event.target instanceof HTMLElement && event.target.closest(".x2many-remove,.x2many-open-form,a[href],button:not([disabled]),input:not([disabled]),select,textarea"))) open(); });
         row.addEventListener("keydown", event => { if (event.target === row && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); open(); } });
@@ -497,8 +512,8 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
         const rowActions = el("div", undefined, "x2many-row-actions");
         if (inlineCapable && subview?.form) {
           const openBtn = button("", () => {
-            clearInlineEdit(subview, field.name);
-            run(() => openLine(environment, liveItems, index));
+            exitInlineEdit(rKey);
+            run(openRow);
           }, "x2many-open-form icon-button");
           openBtn.tabIndex = -1;
           openBtn.append(icon("panels-top-left"));
@@ -508,9 +523,9 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
         }
         if (subview?.canDelete !== false) {
           const remove = button("", () => {
-            if (editState?.rowKey === rKey) clearInlineEdit(subview, field.name);
-            liveItems = liveItems.filter((_, i) => i !== index);
-            change(liveItems);
+            endInlineEdit();
+            own.emit(own.lines().filter((item, i) => rowIdentity(item, i) !== rKey));
+            if (!disposed) drawTable();
           }, "x2many-remove icon-button");
           remove.tabIndex = -1;
           remove.append(icon("trash"));
@@ -529,8 +544,8 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
       cell.colSpan = width; cell.className = "x2many-entry";
       const actions = el("div", undefined, "x2many-entry-actions");
       const detail = (): void => {
-        clearInlineEdit(subview, field.name);
-        run(() => openLine(environment, liveItems, null));
+        exitInlineEdit();
+        run(() => openForm(null));
       };
       const addInlineRow = async (): Promise<void> => {
         if (!subview || add.disabled) return;
@@ -542,18 +557,26 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
           const lineContext = relationQuery(field, environment.values ?? {}, environment.context, environment.fields ?? [], "context").context;
           const defaults = await readLineDefaults(environment, subview, lineContext);
           if (disposed || !cell.isConnected || environment.signal?.aborted) return;
+          // `default_get` gives a relation as its id alone; the first onchange names it, as in the line form.
+          const unnamed = columns.filter(column => column.kind === "many2one" && typeof defaults[column.name] === "number");
+          if (unnamed.length) {
+            const { values } = await runLineOnchange(environment, subview, lineFields(subview).filter(candidate => candidate.name !== field.relationField), defaults, [], lineContext);
+            if (disposed || !cell.isConnected || environment.signal?.aborted) return;
+            for (const { name } of unnamed) defaults[name] = values[name];
+          }
           const policy = linePolicy(subview, defaults);
           const preferred = searchColumn && policy.some(c => c.name === searchColumn.name && !c.readonly && !c.invisible) && isInlineEditableColumn(searchColumn, environment)
             ? searchColumn
             : columns.find(col => isInlineEditableColumn(col, environment) && policy.some(c => c.name === col.name && !c.readonly && !c.invisible));
           if (!preferred) {
-            await openLine(environment, liveItems, null, defaults);
+            await openForm(null, defaults);
             return;
           }
           const key = newLineKey();
           const newLine: Line = { ...defaults, __key: key };
-          liveItems = [...liveItems, newLine];
-          setInlineEdit(subview, field.name, { rowKey: `k:${key}`, focusColumn: preferred.name, fresh: true, latestItems: liveItems, latestChange: change, signal: environment.signal });
+          endInlineEdit();
+          liveItems = [...own.lines(), newLine];
+          editRow({ rowKey: `k:${key}`, focusColumn: preferred.name, fresh: true });
           // Stage the blank draft row locally first; parent change/onchange fires on the first real
           // cell edit so clicking "Add a line" never locks the form or triggers premature validation.
           if (!disposed) drawTable();
@@ -582,12 +605,14 @@ export function one2manyField(environment: WidgetEnvironment): WidgetHandle {
         if (!(target instanceof HTMLElement)) return;
         if (editingRow.contains(target)) return;
         if (target.closest(".editor-overlay,.editor-popover,.editor-autocomplete,dialog,.x2many-add,.x2many-detail-add")) return;
+        // The other lines and the header of this table act on the click; drawn again now, they would lose it.
+        if (table.contains(target) && target.closest("thead,.x2many-row-open")) return;
         const active = document.activeElement;
         if (active instanceof HTMLElement && editingRow.contains(active)) active.blur();
         // Let the blur/change event flush before redrawing the row back to resting mode.
         queueMicrotask(() => {
           if (!disposed && editingRow.isConnected && getInlineEdit(subview, field.name)?.rowKey === editState?.rowKey) {
-            exitInlineEdit(true);
+            exitInlineEdit();
           }
         });
       };
@@ -791,22 +816,39 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
     lineEpoch += 1;
     pendingChange = undefined;
     signal?.removeEventListener("abort", abort);
+    clearTimeout(waiting); use.dispose();
     closed = true; disposeWidgets(); disposeRetained(); dialog.close(); dialog.remove();
     if (committed && !discard) change(working);
     else if (prior instanceof HTMLElement && prior.isConnected) prior.focus();
   };
 
+  let waiting: ReturnType<typeof setTimeout> | undefined, submitting = false;
+  /** What the widgets still do. */
+  const jobs = new Set<Promise<void>>();
+  /** Draws the line again once that takes nothing out of the user's hands. The focus is nowhere while it goes from one field to the next. */
+  const redraw = (arrived = dialog.contains(document.activeElement)): void => {
+    clearTimeout(waiting);
+    if (arrived && !submitting && !jobs.size && !use.occupied()) render();
+    else waiting = setTimeout(() => { try { redraw(true); } catch (error) { report(error); } }, 50);
+  };
+  /** Runs a widget's job behind the edits made before it, but not on top of one the server refused (its own run reports that). */
+  const runJob = (job: () => Promise<void>): void => run(() => {
+    const work: Promise<void> = (async () => {
+      if (pendingChange) try { await pendingChange; } catch { return; }
+      if (!closed) await job();
+    })().finally(() => { jobs.delete(work); });
+    jobs.add(work);
+    return work;
+  });
+
   const applyLineChange = (names: readonly string[], patch: Readonly<Record<string, unknown>>, scalar?: string): void => {
     values = { ...values, ...patch };
     for (const name of names) changed.add(name);
     if (typeof values["__key"] === "string") touchNewLine(values["__key"], names);
-    const source = scalar === undefined ? [] : widgetHandles.filter(item => item.name === scalar);
-    if (scalar !== undefined && source.length === 1 && !presentationReads(form.nodes, scalar)) {
-      // A plain input already displays its edit. Replacing the line on blur can detach
-      // the next field before that pointer or Tab interaction has reached it.
-      source[0]!.represented = values[scalar];
-      source[0]!.handle.node.classList.remove("field-dirty");
-    } else render();
+    // Nothing else shows a plain input's edit, unless the form has the field twice or reads its value.
+    if (scalar === undefined || widgetHandles.filter(item => item.name === scalar).length !== 1 || presentationReads(form.nodes, scalar)) redraw();
+    // The widget shows the edit already: text typed from here on is a draft on top of it.
+    for (const item of widgetHandles) if (names.includes(item.name)) item.represented = values[item.name];
     const epoch = lineEpoch;
     const priorWork = pendingChange;
     const work = (async () => {
@@ -828,7 +870,7 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
       for (const key of appliedKeys) changed.add(key);
       if (typeof values["__key"] === "string" && appliedKeys.length) touchNewLine(values["__key"], appliedKeys);
       if (outcome.warning) environment.messages?.warning(outcome.warning);
-      if (appliedKeys.length) render();
+      if (appliedKeys.length) redraw();
     })();
     const tracked = work.finally(() => { if (pendingChange === tracked) pendingChange = undefined; });
     void tracked.catch(() => {});
@@ -848,10 +890,11 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
 
   const flushLineChange = async (): Promise<void> => {
     flushDrafts();
-    if (pendingChange) await pendingChange;
+    while (pendingChange) await pendingChange;
+    // The checks before a save read the controls.
+    if (waiting !== undefined) render();
   };
 
-  let submitting = false;
   const commit = (): void => {
     flushDrafts();
     for (const handle of retainedDrafts.values()) {
@@ -881,19 +924,21 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
   const currencies = new CurrencyDisplayCache();
   const render = (): void => {
     if (closed || signal?.aborted) return;
-    const focused = document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)
-      ? (document.activeElement as HTMLInputElement).name || undefined : undefined;
-    const drafts = new Map<string, WidgetDraft>(), managed = new Set<string>();
+    clearTimeout(waiting); waiting = undefined;
+    const restoreFocus = keepFocus(() => [body]);
+    const drafts = new Map<string, WidgetDraft>();
+    // A widget with its own draft policy decides whether there is anything to restore.
+    const managed = new Set(widgetHandles.filter(({ handle }) => handle.captureDraft && handle.restoreDraft).map(({ name }) => name));
     const represented = new Map(widgetHandles.map(item => [item.name, item.represented]));
     for (const control of body.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input,textarea")) {
       if (control.closest(".code-field,.html-field")) continue;
-      if (control.name && Object.is(represented.get(control.name), values[control.name])
+      if (control.name && !managed.has(control.name) && Object.is(represented.get(control.name), values[control.name])
           && (control.closest(".field-dirty,.field-invalid") || !control.validity.valid)) {
-        drafts.set(control.name, { value: control.value, message: control.validationMessage });
+        drafts.set(control.name, controlDraft(control));
       }
     }
     for (const { name, represented, handle } of widgetHandles) if (Object.is(represented, values[name])) {
-      const draft = handle.captureDraft?.(); if (draft) { drafts.set(name, draft); managed.add(name); }
+      const draft = handle.captureDraft?.(); if (draft) drafts.set(name, draft);
     }
     const nodes = effectiveNodes(form.nodes, lineFields(subview), values);
     const policy = linePolicy(subview, values);
@@ -919,15 +964,15 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
           seenDrafts.add(draftKey);
         } else {
           handle = resolveFieldWidget(node.widget, "form").render({
-            parentValues: environment.values,
+            get parentValues() { return environment.values; },
             field: effective,
             columnScope: environment.columnScope && JSON.stringify([environment.columnScope, field.name, subview.model, form.id]),
-            value: values[node.field.name], values, ...(field.relation === null ? {} : { model: field.relation }), fields: policy.map(candidate => ({ ...candidate, readonly: readonly || candidate.readonly })), numericLocale: environment.numericLocale, currencies, viewContext: "form",
+            get value() { return values[node.field.name]; }, get values() { return values; }, ...(field.relation === null ? {} : { model: field.relation }), fields: policy.map(candidate => ({ ...candidate, readonly: readonly || candidate.readonly })), numericLocale: environment.numericLocale, currencies, viewContext: "form",
             changeValues: changes => {
               for (const name of Object.keys(changes)) if (!policy.some(field => field.name === name && !field.readonly) || readonly) throw new ClientError("validation", "Readonly line fields cannot be changed.");
               applyLineChange(Object.keys(changes), changes);
             },
-            rpc, context: lineContext, run, report, signal, messages: environment.messages, editorLocale: environment.editorLocale,
+            rpc, context: lineContext, run: runJob, report, signal, messages: environment.messages, editorLocale: environment.editorLocale,
             ...(environment.views ? { views: environment.views } : {}),
             ...(environment.openRecord ? { openRecord: async (model: string, id: number) => {
               if (closed || signal?.aborted || submitting) return;
@@ -968,7 +1013,7 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
             seenDrafts.add(draftKey);
           } else {
             widgetHandles.push({ name: node.field.name, represented: values[node.field.name], handle });
-            if (managed.has(node.field.name)) handle.restoreDraft?.(drafts.get(node.field.name)!);
+            if (managed.has(node.field.name) && drafts.has(node.field.name)) handle.restoreDraft?.(drafts.get(node.field.name)!);
             disposers.push(handle.dispose);
           }
         }
@@ -1007,7 +1052,7 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
       const draft = drafts.get(control.name)!; control.value = draft.value; control.dispatchEvent(new Event("input"));
       if (draft.message && control.validity.valid) { control.setCustomValidity(draft.message); control.setAttribute("aria-invalid", "true"); const error = control.closest(".datetime-editor,.field-shell")?.querySelector<HTMLElement>(".editor-validation,.field-error"); if (error) { error.textContent = draft.message; error.hidden = false; } }
     }
-    if (focused) body.querySelector<HTMLElement>(`[name="${CSS.escape(focused)}"]`)?.focus();
+    restoreFocus();
   };
 
   const act = (job: () => Promise<void> | void): void => {
@@ -1024,6 +1069,21 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
       try { await job(); } finally { submitting = false; }
     });
   };
+  /** Takes the line with every edit and job asked for before, and goes on; not when one of them failed, which its own run reports.
+   *  Text typed meanwhile would come too late for the line, so the text fields take none. */
+  const take = (next: () => Promise<void> | void): void => submitOnce(async () => {
+    flushDrafts();
+    const letType = holdTyping([...body.querySelectorAll("input,textarea")]);
+    try {
+      // A dialog that one of them opened comes first too.
+      while (!closed && (pendingChange || jobs.size || use.covered()))
+        await (pendingChange || jobs.size ? Promise.all([pendingChange, ...jobs]) : new Promise(resolve => setTimeout(resolve, 50)));
+    } catch { return; } finally { letType(); }
+    await flushLineChange();
+    if (closed || signal?.aborted) return;
+    commit();
+    await next();
+  });
   const buttons = (): void => {
     actions.replaceChildren();
     if (readonly) {
@@ -1036,13 +1096,14 @@ async function openLine(environment: WidgetEnvironment, items: readonly Line[], 
       actions.append(actionButton("Delete", () => { const at = current!; working = working.filter((_, i) => i !== at); committed = true; close(); }, "danger"));
     }
     actions.append(actionButton("Discard", () => close()));
-    if (current === null) actions.append(button("Save & New", () => submitOnce(async () => { await flushLineChange(); if (closed || signal?.aborted) return; commit(); current = null; disposeRetained(); await load(); if (closed || signal?.aborted) return; render(); body.querySelector<HTMLElement>("input,select,textarea")?.focus(); })));
-    actions.append(button("Save & Close", () => submitOnce(async () => { await flushLineChange(); if (closed || signal?.aborted) return; commit(); close(); }), "primary"));
+    if (current === null) actions.append(button("Save & New", () => take(async () => { current = null; disposeRetained(); await load(); if (closed || signal?.aborted) return; render(); body.querySelector<HTMLElement>("input,select,textarea")?.focus(); })));
+    actions.append(button("Save & Close", () => take(() => close()), "primary"));
   };
   render();
   buttons();
+  const use = new FormUse(() => [body]);
   dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
-  body.addEventListener("submit", event => { event.preventDefault(); if (!readonly) submitOnce(async () => { await flushLineChange(); if (closed || signal?.aborted) return; commit(); close(); }); });
+  body.addEventListener("submit", event => { event.preventDefault(); if (!readonly) take(() => close()); });
   signal?.addEventListener("abort", abort, { once: true });
   document.body.append(dialog);
   dialog.showModal();

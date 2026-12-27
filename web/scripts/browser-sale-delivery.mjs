@@ -14,6 +14,7 @@ if (!output) throw new Error("SALE_DELIVERY_BROWSER_OUTPUT is required");
 await mkdir(output, { recursive: true });
 const executablePath = process.env.CHROME_BIN ?? (process.platform === "darwin"
   ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
+const actionModifier = process.platform === "darwin" ? "Control" : "Alt"; // as in the web client
 const browser = await chromium.launch({ executablePath, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 const result = { host: hostname(), utc: new Date().toISOString(), node: process.version,
   browser: browser.version(), checks: [], screenshots: [], status: "failed" };
@@ -61,7 +62,7 @@ try {
   });
   await page.getByRole("button", { name: "Save", exact: true }).waitFor();
   const saved = page.waitForResponse(response => response.url().endsWith("/sale.order/web_save") && response.request().method() === "POST");
-  await page.keyboard.press("Alt+s");
+  await page.keyboard.press(`${actionModifier}+s`);
   assert.equal((await saved).status(), 200, "keyboard save succeeds");
   const persisted = await readOrder();
   const selected = Array.isArray(persisted.warehouse_id) ? persisted.warehouse_id[0] : persisted.warehouse_id;
@@ -107,6 +108,8 @@ try {
   assert.ok((await page.locator("[data-control-breadcrumbs]").innerText()).includes(confirmedOrder.name));
   await screenshot("delivery-source-order.png");
   await sourceOrder.click();
+  // The user can also open the billing form. The Sales form keeps the warehouse and shipment together.
+  await readonly.getByText(warehouseName, { exact: true }).waitFor();
   await deliveryLink.waitFor();
   assert.equal(new URL(await page.evaluate(() => history.state?.route ?? location.href), page.url()).searchParams.get("id"), String(order));
   assert.equal((await deliveryLink.innerText()).trim(), deliveryName);

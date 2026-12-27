@@ -2,6 +2,7 @@
 //! Freeze the PO source and GRNI account on vendor-bill posting, including partial bills.
 //! The expense/GRNI substitution and its audit evidence roll back with the original posting.
 use crate::profile;
+mod cutover;
 mod variance;
 use erp_sdk::prelude::*;
 use std::collections::BTreeMap;
@@ -65,6 +66,18 @@ struct BillClearing {
         string = "Clearing debit in company currency"
     )]
     value: Decimal,
+    #[field(float, digits = 0, string = "Opening quantity in stock units")]
+    opening_quantity: Decimal,
+    #[field(float, digits = 0, string = "Opening clearing in company currency")]
+    opening_value: Decimal,
+    #[field(
+        many2one,
+        comodel = "account.move",
+        ondelete = "restrict",
+        index = true,
+        string = "Opening clearing entry"
+    )]
+    opening_move_id: Option<RecId>,
 }
 
 fn db(e: impl std::fmt::Display) -> Error {
@@ -101,6 +114,7 @@ impl InventoryBill {
             EXISTS (SELECT 1 FROM stock_cost_sale_clearing WHERE account_move_id=ANY($1) OR reversal_id=ANY($1)) OR
             EXISTS (SELECT 1 FROM stock_cost_adjustment WHERE account_move_id=ANY($1) AND state='posted') OR EXISTS (SELECT 1 FROM stock_cost_allowance WHERE account_move_id=ANY($1)) OR
             EXISTS (SELECT 1 FROM stock_cost_adjustment a JOIN account_move_line l ON l.id=a.opening_line_id WHERE a.state='posted' AND l.move_id=ANY($1)) OR
+            EXISTS (SELECT 1 FROM stock_cost_bill_clearing WHERE opening_move_id=ANY($1)) OR
             (NOT $2 AND EXISTS (SELECT 1 FROM stock_cost_bill_clearing WHERE bill_id=ANY($1)))", &[&moves.ids(),&reverse]).await?;
         if !protected.is_empty() {
             return Err(Error::validation(
@@ -166,16 +180,18 @@ impl InventoryBill {
             ""
         };
         // A stock item expensed on an unlinked bill would leave a second acquisition cost.
-        let unresolved=tx.query(&format!("SELECT l.id FROM account_move_line l JOIN account_move m ON m.id=l.move_id
+        let unresolved=tx.query(&format!("SELECT m.move_type='in_refund' FROM account_move_line l JOIN account_move m ON m.id=l.move_id
             JOIN product_product v ON v.id=l.product_id JOIN product_template t ON t.id=v.product_tmpl_id
             WHERE m.id=ANY($1) AND m.state='draft' AND m.move_type IN ('in_invoice','in_refund','in_receipt') AND t.is_storable
             AND l.display_type='product' AND l.analytic_reversal_line_id IS NULL {unlinked} AND EXISTS
             (SELECT 1 FROM stock_posting_book b WHERE b.company_id=m.company_id AND b.purpose='primary' AND b.published
              AND $2::date <@ daterange(b.effective_from,b.effective_to,'[]')) LIMIT 1"),&[&bills.ids(),&date]).await?;
-        if !unresolved.is_empty() {
-            return Err(Error::validation(
-                "Create this inventory bill from its purchase order so the stock receipt and payable can be reconciled. Use an expense or service item for a direct expense.",
-            ));
+        if let Some(row) = unresolved.first() {
+            return Err(Error::validation(if row.try_get(0).map_err(db)? {
+                "Create this inventory credit from its vendor bill, so the returned stock and the payable can be reconciled: open the posted bill and choose Credit Note. Use an expense or service item for a direct credit."
+            } else {
+                "Create this inventory bill from its purchase order so the stock receipt and payable can be reconciled. Use an expense or service item for a direct expense."
+            }));
         }
         if !has_purchase {
             return Ok(());
@@ -188,21 +204,29 @@ impl InventoryBill {
                 .await?;
         }
         // The source hooks in Purchase keep the product, parent and unit links immutable.
+        // Amounts on the generated tax items already respect the invoice rounding,
+        // exchange rates and credit signs. Only move the tax of this cleared line.
         let rows = tx.query("SELECT l.id,m.company_id,l.product_id,s.purchase_line_id,l.move_id,
                   (CASE m.move_type WHEN 'in_refund' THEN -1 ELSE 1 END * l.quantity * p.product_uom_qty / nullif(p.product_qty,0))::numeric,
-                  l.balance,original.account_id,l.analytic_reversal_line_id,
+                  l.balance+cost_tax.amount,original.account_id,l.analytic_reversal_line_id,
                   ARRAY(SELECT DISTINCT d.grni_account_id FROM stock_cost_distribution d JOIN stock_posting_book b ON b.id=d.book_id AND b.purpose='primary'
                      WHERE d.company_id=m.company_id AND d.purchase_line_id=s.purchase_line_id AND d.event IN ('receipt','vendor_return')),
                   ARRAY(SELECT DISTINCT h.account_id FROM stock_cost_bill_clearing h
                      WHERE h.company_id=m.company_id AND h.purchase_line_id=s.purchase_line_id),
                   ARRAY(SELECT DISTINCT d.site_id FROM stock_cost_distribution d JOIN stock_posting_book b ON b.id=d.book_id AND b.purpose='primary' WHERE d.site_id IS NOT NULL AND
                       d.company_id=m.company_id AND d.purchase_line_id=s.purchase_line_id),
-                  l.asset_id IS NOT NULL OR l.bill_dimension_allocation IS NOT NULL,l.account_id
+                  l.asset_id IS NOT NULL OR l.bill_dimension_allocation IS NOT NULL,l.account_id,
+                  COALESCE(cost_tax.ids,'{}'::bigint[])
              FROM account_move_line l JOIN account_move m ON m.id=l.move_id
              JOIN purchase_direct_bill_line s ON s.bill_line_id=l.id AND s.company_id=m.company_id
              JOIN purchase_order_line p ON p.id=s.purchase_line_id AND p.product_id=l.product_id AND p.company_id=m.company_id
              JOIN product_product v ON v.id=l.product_id JOIN product_template t ON t.id=v.product_tmpl_id
              LEFT JOIN stock_cost_bill_clearing original ON original.bill_line_id=l.analytic_reversal_line_id AND original.company_id=m.company_id
+             LEFT JOIN LATERAL (
+                 SELECT COALESCE(SUM(i.balance),0) AS amount, array_agg(i.id::int8) AS ids
+                 FROM account_move_line i
+                 WHERE i.stock_tax_base_line_id=l.id AND i.move_id=l.move_id AND i.display_type='tax'
+             ) cost_tax ON TRUE
              WHERE m.id=ANY($1) AND m.state='draft' AND m.move_type IN ('in_invoice','in_refund','in_receipt')
              AND l.display_type='product' AND t.is_storable ORDER BY m.company_id,p.id,l.id", &[&bills.ids()]).await?;
         let mut changes = BTreeMap::<i64, Vec<i64>>::new();
@@ -259,9 +283,33 @@ impl InventoryBill {
             if row.try_get::<_, Option<i64>>(13).map_err(db)? != Some(account) {
                 changes.entry(account).or_default().push(line);
             }
+            let tax_items: Vec<i64> = row.try_get(14).map_err(db)?;
+            if !tax_items.is_empty() {
+                changes.entry(account).or_default().extend(tax_items);
+            }
+            let opening = cutover::split(
+                bills.env(),
+                tx,
+                company,
+                po,
+                product,
+                bill,
+                date,
+                account,
+                quantity,
+                balance,
+                reversal,
+            )
+            .await?;
+            let quantity = quantity.checked_sub(opening.quantity).ok_or_else(|| {
+                Error::validation("The inventory clearing quantity exceeds decimal precision.")
+            })?;
+            let balance = balance.checked_sub(opening.value).ok_or_else(|| {
+                Error::validation("The inventory clearing value exceeds decimal precision.")
+            })?;
             tx.execute("INSERT INTO stock_cost_bill_clearing(company_id,product_id,purchase_line_id,bill_id,bill_line_id,
-              account_id,recognition_date,quantity,value) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-              &[&company,&product,&po,&bill,&line,&account,&date,&quantity,&balance]).await?;
+              account_id,recognition_date,quantity,value,opening_quantity,opening_value,opening_move_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+              &[&company,&product,&po,&bill,&line,&account,&date,&quantity,&balance,&opening.quantity,&opening.value,&opening.entry]).await?;
             touch_source(tx, company, po).await?;
         }
         for (account, ids) in changes {

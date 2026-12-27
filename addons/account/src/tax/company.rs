@@ -60,6 +60,40 @@ pub(crate) fn reject_effective(vals: &RawVals) -> Result<()> {
     }
     Ok(())
 }
+
+/// A new default for prices with or without tax changes every tax that has no choice of its own.
+pub(crate) async fn check_price_include(
+    companies: &Records,
+    tx: &mut Transaction,
+    vals: &RawVals,
+) -> Result<()> {
+    let Some(value) = vals.get("account_price_include") else {
+        return Ok(());
+    };
+    let current = companies.cells(tx, "account_price_include").await?;
+    let changed: Vec<i64> = companies
+        .ids()
+        .into_iter()
+        .zip(&current)
+        .filter(|(_, now)| *now != value)
+        .map(|(id, _)| id)
+        .collect();
+    tx.flush().await?;
+    match super::lifecycle::on_posted_entry(
+        tx,
+        "t.company_id=ANY($1::int8[]) AND COALESCE(t.price_include_override, '')=''",
+        &changed,
+    )
+    .await?
+    {
+        None => Ok(()),
+        Some(name) => Err(Error::validation(format!(
+            "Posted entries use the tax {name}, which follows this company setting: choose Price \
+             Include Override on the tax first, then change the default."
+        ))),
+    }
+}
+
 #[methods(ResCompany, addon = "account")]
 impl TaxCompany {
     #[compute(depends = ["account_sale_tax_id", "account_purchase_tax_id", "parent_id.effective_account_sale_tax_id", "parent_id.effective_account_purchase_tax_id"])]

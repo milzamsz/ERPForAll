@@ -6,7 +6,7 @@ use erp_sdk::jobs::{JobKey, RecurringSpec};
 use erp_sdk::prelude::*;
 use erp_sdk::{PrincipalKind, UserId};
 
-use super::{KIND, decode};
+use super::{KINDS, decode};
 
 const LOGIN: &str = "stock.reservation@example.invalid";
 
@@ -47,7 +47,10 @@ async fn memberships(tx: &mut Transaction) -> Result<RawVals> {
         .query(
             "WITH enabled AS (
                 SELECT DISTINCT c.id FROM res_company c JOIN stock_picking_type t ON t.company_id=c.id
-                WHERE c.active AND t.active AND t.reservation_method='by_date')
+                WHERE c.active AND t.active AND t.reservation_method='by_date'
+                UNION SELECT c.id FROM res_company c
+                JOIN stock_warehouse_orderpoint p ON p.company_id=c.id
+                WHERE c.active AND p.active AND p.trigger='auto')
              SELECT id FROM enabled UNION ALL
              (SELECT id FROM res_company WHERE active AND NOT EXISTS (SELECT 1 FROM enabled)
               ORDER BY id LIMIT 1) ORDER BY id",
@@ -109,6 +112,29 @@ pub(crate) async fn sync(tx: &mut Transaction, env: &Env) -> Result<()> {
         .await
 }
 
+/// Rules that order by themselves make their company one of the scheduler's. The next
+/// synchronization drops a company that no longer needs it.
+pub(crate) async fn cover(tx: &mut Transaction, env: &Env, rules: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    if env.registry().model("ir.model.data").is_none()
+        || tx
+            .query(
+                "SELECT 1 FROM stock_warehouse_orderpoint p
+                 JOIN ir_model_data d ON d.module='stock' AND d.name='user_reservation'
+                                     AND d.model='res.users'
+                 WHERE p.id=ANY($1) AND p.active AND p.trigger='auto' AND NOT EXISTS (
+                     SELECT 1 FROM res_company_users_rel r
+                     WHERE r.user_id=d.res_id AND r.cid=p.company_id) LIMIT 1",
+                &[&rules],
+            )
+            .await?
+            .is_empty()
+    {
+        return Ok(());
+    }
+    sync(tx, env).await
+}
+
 pub(crate) async fn provision(tx: &mut Transaction, env: &Env) -> Result<()> {
     if env.principal().kind() != PrincipalKind::System {
         return Err(Error::access(
@@ -162,17 +188,19 @@ pub(crate) async fn provision(tx: &mut Transaction, env: &Env) -> Result<()> {
             .await?;
         uid
     };
-    let jobs = tx
-        .query(
-            "SELECT 1 FROM erp_job WHERE kind=$1 AND dedup_key=$1 AND run_as_user=$2
-             AND run_as_kind='user' AND state<>'dead'",
-            &[&KIND, &uid],
-        )
-        .await?;
-    if jobs.is_empty() {
-        let user = UserId::new(uid).map_err(|e| Error::validation(e.to_string()))?;
-        let spec = RecurringSpec::new(KIND, JobKey::new(KIND)?).run_as(user);
-        tx.job_upsert_recurring(env, spec).await?;
+    for kind in KINDS {
+        let jobs = tx
+            .query(
+                "SELECT 1 FROM erp_job WHERE kind=$1 AND dedup_key=$1 AND run_as_user=$2
+                 AND run_as_kind='user' AND state<>'dead'",
+                &[&kind, &uid],
+            )
+            .await?;
+        if jobs.is_empty() {
+            let user = UserId::new(uid).map_err(|e| Error::validation(e.to_string()))?;
+            let spec = RecurringSpec::new(kind, JobKey::new(kind)?).run_as(user);
+            tx.job_upsert_recurring(env, spec).await?;
+        }
     }
     Ok(())
 }

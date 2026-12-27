@@ -15,6 +15,7 @@ mod deferrals;
 mod dimensions;
 mod discovery;
 mod feature_gates;
+mod financial_options;
 mod general_ledger;
 mod migrations;
 mod partner_ledger;

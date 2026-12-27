@@ -115,8 +115,9 @@ fn receive(
     })
 }
 
+/// Delivery waits for every older transaction of the cluster, also those of other tests.
 async fn safe_prefix(harness: &Harness) {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let mut tx = harness.begin().await.unwrap();
             let rows = tx.query("SELECT COALESCE(max(xid),'0'::xid8) < pg_snapshot_xmin(pg_current_snapshot()) FROM erp_event.ir_event_outbox", &[]).await.unwrap();

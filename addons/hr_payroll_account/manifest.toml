@@ -1,6 +1,7 @@
 name = "Payroll Accounting"
 summary = "Post approved payroll to company journals and trace reversals"
-version = "1.0.3"
+version = "1.1.0"
+required_migrations = ["migrations/1.1/pre-post-again.sql"]
 category = "Human Resources"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"

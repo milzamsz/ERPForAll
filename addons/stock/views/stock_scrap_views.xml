@@ -47,7 +47,6 @@
               <field name="lot_id" groups="stock.group_production_lot" feature_group="stock.group_production_lot" readonly="state == 'done'"/>
               <field name="package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot" readonly="state == 'done'"/>
               <field name="owner_id" groups="stock.group_tracking_owner" feature_group="stock.group_tracking_owner" readonly="state == 'done'"/>
-              <field name="should_replenish" readonly="state == 'done'"/>
             </group>
             <group>
               <field name="location_id" readonly="state == 'done'"/>

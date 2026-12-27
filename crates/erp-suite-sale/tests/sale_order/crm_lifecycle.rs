@@ -2,7 +2,7 @@
 //! Installation, workflow rollback, repeated qualification and two-session sales ownership.
 use super::*;
 
-async fn install_crm() -> (TestDb, Orm) {
+pub(super) async fn install_crm() -> (TestDb, Orm) {
     let (db, system, _) = cloned_sale_system().await;
     let installed = Box::pin(system.button_immediate_install(
         &system.system_env(Context::new()),
@@ -878,5 +878,590 @@ fn routing_uses_the_matching_team_and_never_exposes_another_companys_pipeline() 
             Cell::Id(team_id)
         );
         active.rollback().await.unwrap();
+    });
+}
+
+#[test]
+fn a_duplicate_is_an_open_deal_without_the_outcome_of_the_original() {
+    run(async {
+        let (db, installed) = install_crm().await;
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let w = world(&mut setup).await;
+        admin(&mut setup).await;
+        let seller = user(&mut setup, "crm.duplicate", "group_sale_salesman").await;
+        let team_id = team(&mut setup, "Branches", seller).await;
+        let first = xmlid(&mut setup, "crm", "stage_prospect").await;
+        let late = xmlid(&mut setup, "crm", "stage_negotiate").await;
+        setup.commit().await.unwrap();
+        drop(setup);
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm
+            .begin_with(
+                erp_orm::UserId::new(seller).unwrap(),
+                Context::new().with_company_id(w.company),
+            )
+            .await
+            .unwrap();
+        let env = tx.env();
+        for (kind, outcome) in [
+            ("lead", None),
+            ("opportunity", None),
+            ("opportunity", Some("action_win")),
+            ("opportunity", Some("action_lose")),
+        ] {
+            let original = env
+                .records("crm.lead")
+                .unwrap()
+                .create(
+                    &mut tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("name", Cell::Str("Service contract".into()))
+                            .set_cell("kind", Cell::Str(kind.into()))
+                            .set_cell("user_id", Cell::Id(seller))
+                            .set_cell("team_id", Cell::Id(team_id))
+                            .set_cell("partner_id", Cell::Id(w.customer))
+                            .set_cell("phone", Cell::Str("+62 812 3456 7890".into()))
+                            .set_cell("date_deadline", Cell::Date(erp_fields::Date::today()))
+                            .set_cell("deal_amount", Cell::Decimal(120_000_000.into())),
+                    ],
+                )
+                .await
+                .unwrap();
+            original
+                .write(&mut tx, RawVals::new().set_cell("stage_id", Cell::Id(late)))
+                .await
+                .unwrap();
+            env.records("crm.lead.contact")
+                .unwrap()
+                .create(
+                    &mut tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("lead_id", Cell::Id(original.int().unwrap()))
+                            .set_cell("partner_id", Cell::Id(w.customer)),
+                    ],
+                )
+                .await
+                .unwrap();
+            for (field, expected) in [
+                ("probability", Cell::Int(85)),
+                ("forecast_category", Cell::Str("commit".into())),
+            ] {
+                assert_eq!(
+                    original.cell(&mut tx, field).await.unwrap(),
+                    expected,
+                    "{kind} {outcome:?} {field}"
+                );
+            }
+            if let Some(action) = outcome {
+                let _: () = original
+                    .call(&mut tx, action, ("Decided".to_owned(),))
+                    .await
+                    .unwrap();
+            }
+            let copy = original.copy(&mut tx, None).await.unwrap();
+            assert_ne!(copy.ids(), original.ids());
+            for field in [
+                "kind",
+                "partner_id",
+                "phone",
+                "deal_amount",
+                "deal_currency_id",
+                "expected_revenue",
+                "date_deadline",
+                "pipeline_id",
+                "user_id",
+                "team_id",
+            ] {
+                assert_eq!(
+                    copy.cell(&mut tx, field).await.unwrap(),
+                    original.cell(&mut tx, field).await.unwrap(),
+                    "{kind} {outcome:?} {field}"
+                );
+            }
+            for (field, expected) in [
+                ("state", Cell::Str("open".into())),
+                ("stage_id", Cell::Id(first)),
+                ("forecast_category", Cell::Str("pipeline".into())),
+                ("probability", Cell::Int(10)),
+                ("weighted_revenue", Cell::Decimal(12_000_000.into())),
+                ("originated_as_lead", Cell::Bool(kind == "lead")),
+                ("closed_date", Cell::Null),
+                ("close_reason", Cell::Null),
+                ("won_user_id", Cell::Null),
+                ("won_team_id", Cell::Null),
+                ("won_currency_id", Cell::Null),
+                ("won_rate", Cell::Null),
+                ("won_count", Cell::Int(0)),
+            ] {
+                assert_eq!(
+                    copy.cell(&mut tx, field).await.unwrap(),
+                    expected,
+                    "{kind} {outcome:?} {field}"
+                );
+            }
+            assert!(!matches!(
+                copy.cell(&mut tx, "won_amount").await.unwrap(),
+                Cell::Decimal(amount) if amount != erp_fields::Decimal::ZERO
+            ));
+            let contact = copy.related(&mut tx, "contact_role_ids").await.unwrap();
+            let contact = contact.ensure_one().unwrap();
+            assert_eq!(
+                contact.cell(&mut tx, "partner_id").await.unwrap(),
+                Cell::Id(w.customer)
+            );
+            let visit = copy.related(&mut tx, "history_ids").await.unwrap();
+            let visit = visit.ensure_one().unwrap();
+            assert_eq!(visit.cell(&mut tx, "exited_at").await.unwrap(), Cell::Null);
+            assert_eq!(
+                visit.cell(&mut tx, "stage_id").await.unwrap(),
+                Cell::Id(first)
+            );
+        }
+        tx.rollback().await.unwrap();
+    });
+}
+
+/// The values the form of a new record saves: every default, and empty for the other fields.
+async fn new_form(tx: &mut Transaction, model: &Records) -> erp_sdk::ValueMap {
+    let fields = [
+        "kind",
+        "company_id",
+        "team_id",
+        "user_id",
+        "salesperson_member_id",
+        "pipeline_id",
+        "stage_id",
+        "probability",
+        "forecast_category",
+        "deal_currency_id",
+        "deal_amount",
+    ];
+    let mut values = model.default_get(tx, &fields).await.unwrap();
+    for field in fields {
+        values.entry(field.to_owned()).or_insert(Value::False);
+    }
+    values
+}
+
+#[test]
+fn rules_assign_a_lead_typed_by_a_manager_and_the_salesperson_brings_the_team() {
+    run(async {
+        let (db, installed) = install_crm().await;
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let w = world(&mut setup).await;
+        admin(&mut setup).await;
+        let manager = user(&mut setup, "crm.north.manager", "group_sale_manager").await;
+        let seller = user(&mut setup, "crm.south.seller", "group_sale_salesman").await;
+        let north = team(&mut setup, "North", manager).await;
+        let south = team(&mut setup, "South", seller).await;
+        let env = setup.env().with_company(w.company).unwrap();
+        env.records("crm.rule")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Web to South".into()))
+                        .set_cell("source", Cell::Str("Web".into()))
+                        .set_cell("team_id", Cell::Id(south))
+                        .set_cell("company_id", Cell::Id(w.company)),
+                ],
+            )
+            .await
+            .unwrap();
+        let projects = env
+            .records("crm.pipeline")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![RawVals::new().set_cell("name", Cell::Str("Projects".into()))],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let survey = env
+            .records("crm.stage")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Survey".into()))
+                        .set_cell("pipeline_id", Cell::Id(projects))
+                        .set_cell("probability", Cell::Int(35)),
+                ],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let direct = xmlid(&mut setup, "crm", "pipeline_direct").await;
+        setup.commit().await.unwrap();
+        drop(setup);
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm
+            .begin_with(
+                erp_orm::UserId::new(manager).unwrap(),
+                Context::new().with_company_id(w.company),
+            )
+            .await
+            .unwrap();
+        let leads = tx.env().records("crm.lead").unwrap();
+        let membership = tx
+            .env()
+            .records("crm.team.member")
+            .unwrap()
+            .search(
+                &mut tx,
+                &erp_sdk::Domain::field("user_id").unwrap().eq(seller),
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let form = leads.with_context([("default_kind", Value::str("lead"))]);
+        let typed = async |tx: &mut Transaction, source: &str, team: Option<i64>| {
+            let mut values = new_form(tx, &form).await;
+            values.insert("name".to_owned(), Value::str("Typed enquiry"));
+            values.insert("source".to_owned(), Value::str(source));
+            if let Some(team) = team {
+                values.insert("team_id".to_owned(), Value::Int(team));
+            }
+            let saved = form
+                .web_save(
+                    tx,
+                    erp_orm::WebSave {
+                        vals: values,
+                        specification: erp_orm::Spec::new().field("name"),
+                        next_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let Value::Int(lead) = saved[0].dict().unwrap().get("id").unwrap() else {
+                panic!("a saved lead has an id");
+            };
+            leads.browse([lead]).unwrap()
+        };
+
+        let routed = typed(&mut tx, "web", None).await;
+        for (field, expected) in [
+            ("team_id", Cell::Id(south)),
+            ("user_id", Cell::Id(seller)),
+            ("salesperson_member_id", Cell::Id(membership)),
+            ("pipeline_id", Cell::Id(direct)),
+            ("probability", Cell::Int(10)),
+        ] {
+            assert_eq!(routed.cell(&mut tx, field).await.unwrap(), expected);
+        }
+        // A team chosen on the form stays, and so does the submitter's team without a rule.
+        let chosen = typed(&mut tx, "web", Some(north)).await;
+        let unmatched = typed(&mut tx, "Phone", None).await;
+        for lead in [chosen, unmatched] {
+            assert_eq!(many2one(&mut tx, &lead, "team_id").await, Some(north));
+            assert_eq!(many2one(&mut tx, &lead, "user_id").await, None);
+        }
+
+        // The team of the rule works in its own pipeline, not in the one the form proposed.
+        tx.env()
+            .records("crm.team")
+            .unwrap()
+            .browse([south])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("crm_pipeline_id", Cell::Id(projects)),
+            )
+            .await
+            .unwrap();
+        let moved = typed(&mut tx, "web", None).await;
+        for (field, expected) in [
+            ("team_id", Cell::Id(south)),
+            ("user_id", Cell::Id(seller)),
+            ("pipeline_id", Cell::Id(projects)),
+            ("stage_id", Cell::Id(survey)),
+            ("probability", Cell::Int(35)),
+        ] {
+            assert_eq!(moved.cell(&mut tx, field).await.unwrap(), expected);
+        }
+
+        // An opportunity still starts in the manager's own team, unless it names a salesperson.
+        let opportunities = leads.with_context([("default_kind", Value::str("opportunity"))]);
+        assert_eq!(
+            opportunities
+                .default_get(&mut tx, &["team_id"])
+                .await
+                .unwrap()
+                .get("team_id"),
+            Some(&Value::Int(north))
+        );
+        let imported = leads
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Imported deal".into()))
+                        .set_cell("kind", Cell::Str("opportunity".into()))
+                        .set_cell("deal_amount", Cell::Decimal(10.into()))
+                        .set_cell("user_id", Cell::Id(seller)),
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Unowned deal".into()))
+                        .set_cell("kind", Cell::Str("opportunity".into())),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            imported.cells(&mut tx, "team_id").await.unwrap(),
+            [Cell::Id(south), Cell::Id(north)]
+        );
+        assert_eq!(
+            imported
+                .cells(&mut tx, "salesperson_member_id")
+                .await
+                .unwrap(),
+            [Cell::Id(membership), Cell::Null]
+        );
+        tx.rollback().await.unwrap();
+    });
+}
+
+#[test]
+fn a_submitted_lead_finds_its_customer_and_its_campaign_source() {
+    run(async {
+        let (db, installed) = install_crm().await;
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let w = world(&mut setup).await;
+        admin(&mut setup).await;
+        let seller = user(&mut setup, "crm.phone", "group_sale_salesman").await;
+        team(&mut setup, "Phones", seller).await;
+        let indonesia = xmlid(&mut setup, "base", "id").await;
+        let own = xmlid(&mut setup, "base", "main_partner").await;
+        setup
+            .env()
+            .with_company(w.company)
+            .unwrap()
+            .records("res.partner")
+            .unwrap()
+            .browse([own])
+            .unwrap()
+            .write(
+                &mut setup,
+                RawVals::new().set_cell("country_id", Cell::Id(indonesia)),
+            )
+            .await
+            .unwrap();
+        let mut customers = Vec::new();
+        for (name, phone) in [
+            ("Toko Makmur", "+62 812-3456-7890"),
+            ("Toko Sentosa", "0813 1111 2222"),
+        ] {
+            customers.push(
+                partner(
+                    &mut setup,
+                    RawVals::new()
+                        .set_cell("name", Cell::Str(name.into()))
+                        .set_cell("phone", Cell::Str(phone.into())),
+                )
+                .await,
+            );
+        }
+        let exhibition = setup
+            .env()
+            .records("utm.source")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![RawVals::new().set_cell("name", Cell::Str("Exhibition Jakarta".into()))],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        setup.commit().await.unwrap();
+        drop(setup);
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm
+            .begin_with(
+                erp_orm::UserId::new(seller).unwrap(),
+                Context::new().with_company_id(w.company),
+            )
+            .await
+            .unwrap();
+        let env = tx.env();
+        for (name, phone, source, customer, known) in [
+            (
+                "Written locally",
+                "0812 3456 7890",
+                " exhibition jakarta",
+                customers[0],
+                Some(exhibition),
+            ),
+            (
+                "Written internationally",
+                "+62 813-1111-2222",
+                "Exhibition%",
+                customers[1],
+                None,
+            ),
+        ] {
+            let wizard = env
+                .records("crm.submit.wizard")
+                .unwrap()
+                .create(
+                    &mut tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("name", Cell::Str(name.into()))
+                            .set_cell("company_name", Cell::Str("Toko".into()))
+                            .set_cell("phone", Cell::Str(phone.into()))
+                            .set_cell("source", Cell::Str(source.into())),
+                    ],
+                )
+                .await
+                .unwrap();
+            let _: Value = wizard.call(&mut tx, "action_submit", ()).await.unwrap();
+            let lead = env
+                .records("crm.lead")
+                .unwrap()
+                .search(&mut tx, &erp_sdk::Domain::field("name").unwrap().eq(name))
+                .await
+                .unwrap();
+            assert_eq!(many2one(&mut tx, &lead, "source_id").await, known);
+            assert_eq!(text(&mut tx, &lead, "source").await.trim(), source.trim());
+            let action: Value = lead.call(&mut tx, "action_qualify", ()).await.unwrap();
+            let wizard = env
+                .records("crm.qualify.wizard")
+                .unwrap()
+                .browse([action_record(&action)])
+                .unwrap();
+            assert_eq!(text(&mut tx, &wizard, "choice").await, "existing");
+            assert_eq!(
+                many2one(&mut tx, &wizard, "partner_id").await,
+                Some(customer)
+            );
+        }
+        tx.rollback().await.unwrap();
+    });
+}
+
+#[test]
+fn a_sales_manager_deletes_wrong_leads_but_no_win_and_no_quoted_deal() {
+    run(async {
+        let (db, installed) = install_crm().await;
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let w = world(&mut setup).await;
+        admin(&mut setup).await;
+        let manager = user(&mut setup, "crm.cleanup.manager", "group_sale_manager").await;
+        let seller = user(&mut setup, "crm.cleanup.seller", "group_sale_salesman").await;
+        let env = setup.env().with_company(w.company).unwrap();
+        let mut records = Vec::new();
+        for (name, kind) in [
+            ("Duplicate enquiry", "lead"),
+            ("Won deal", "opportunity"),
+            ("Quoted deal", "opportunity"),
+        ] {
+            records.push(
+                env.records("crm.lead")
+                    .unwrap()
+                    .create(
+                        &mut setup,
+                        vec![
+                            RawVals::new()
+                                .set_cell("name", Cell::Str(name.into()))
+                                .set_cell("kind", Cell::Str(kind.into()))
+                                .set_cell("user_id", Cell::Id(seller))
+                                .set_cell("partner_id", Cell::Id(w.customer)),
+                        ],
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let _: () = records[1]
+            .call(&mut setup, "action_win", ("Signed".to_owned(),))
+            .await
+            .unwrap();
+        let _: Value = records[2]
+            .call(&mut setup, "action_create_quotation", ())
+            .await
+            .unwrap();
+        let [wrong, won, quoted] = [0, 1, 2].map(|i: usize| records[i].int().unwrap());
+        setup.commit().await.unwrap();
+        drop(setup);
+        let orm = policy_orm(&db, &installed).await;
+        let context = Context::new().with_company_id(w.company);
+        let delete = async |tx: &mut Transaction, ids: Vec<i64>| {
+            let leads = tx.env().records("crm.lead").unwrap().browse(ids).unwrap();
+            tx.savepoint(async move |tx| {
+                leads.unlink(tx).await?;
+                tx.flush().await
+            })
+            .await
+        };
+        let mut tx = orm
+            .begin_with(erp_orm::UserId::new(seller).unwrap(), context.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            delete(&mut tx, vec![wrong])
+                .await
+                .unwrap_err()
+                .kind()
+                .http_status(),
+            403
+        );
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm
+            .begin_with(erp_orm::UserId::new(manager).unwrap(), context)
+            .await
+            .unwrap();
+        let leads = tx.env().records("crm.lead").unwrap();
+        // What Sales Conversion counts as received.
+        let received = erp_sdk::Domain::field("originated_as_lead")
+            .unwrap()
+            .eq(true);
+        let before = leads.search_count(&mut tx, &received, None).await.unwrap();
+        refused(
+            delete(&mut tx, vec![wrong, won]).await,
+            ErrorKind::UserError,
+            "Reopen it before deleting it",
+        );
+        refused(
+            delete(&mut tx, vec![quoted]).await,
+            ErrorKind::UserError,
+            "has quotations or orders",
+        );
+        delete(&mut tx, vec![wrong]).await.unwrap();
+        assert_eq!(
+            leads.search_count(&mut tx, &received, None).await.unwrap(),
+            before - 1
+        );
+        let visits: i64 = tx
+            .query(
+                "SELECT count(*)::int8 FROM crm_stage_history WHERE lead_id = $1",
+                &[&wrong],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_eq!(visits, 0);
+        let mistaken = leads.browse([won]).unwrap();
+        let _: () = mistaken.call(&mut tx, "action_reopen", ()).await.unwrap();
+        delete(&mut tx, vec![won]).await.unwrap();
+        tx.commit().await.unwrap();
     });
 }

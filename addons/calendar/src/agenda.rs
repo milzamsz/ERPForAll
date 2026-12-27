@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::{Event, company, meetings::timestamp, output};
+use crate::{Event, companies, company, meetings::timestamp, output};
 use erp_sdk::{
     prelude::*,
     serde_json::{Value as Json, json},
@@ -57,16 +57,25 @@ impl Event {
         end: String,
         team: bool,
     ) -> Result<Value> {
-        let c = company(tx, this.env()).await?;
+        let selected = companies(tx, this.env()).await?;
         let first = timestamp(&start)?;
         let last = timestamp(&end)?;
         if last <= first || last.micros() - first.micros() > 93 * 86_400_000_000 {
             return Err(Error::validation("Choose a period of at most 93 days."));
         }
+        let admin = tx.has_group(this.env(), "base.group_system").await?;
         let rows = tx
             .query(
                 include_str!("agenda.sql"),
-                &[&c, &this.env().uid(), &start, &end, &team],
+                &[
+                    &selected[0],
+                    &this.env().uid(),
+                    &start,
+                    &end,
+                    &team,
+                    &selected,
+                    &admin,
+                ],
             )
             .await?;
         let truncated = rows.len() > 1000;
@@ -136,7 +145,7 @@ impl Event {
         end: String,
         users: Vec<i64>,
     ) -> Result<Value> {
-        let c = company(tx, this.env()).await?;
+        let selected = companies(tx, this.env()).await?;
         let first = timestamp(&start)?;
         let last = timestamp(&end)?;
         let users = users
@@ -153,14 +162,14 @@ impl Event {
                 "Choose up to 100 colleagues and a period within one week.",
             ));
         }
-        let allowed=tx.query("SELECT count(*) FROM res_users u JOIN res_company_users_rel c ON c.user_id=u.id AND c.cid=$1 WHERE u.id=ANY($2::bigint[]) AND u.active AND NOT u.share",&[&c,&users]).await?;
+        let allowed=tx.query("SELECT count(*) FROM res_users u JOIN res_company_users_rel c ON c.user_id=u.id AND c.cid=$1 WHERE u.id=ANY($2::bigint[]) AND u.active AND NOT u.share",&[&selected[0],&users]).await?;
         if allowed[0].get::<_, i64>(0) != users.len() as i64 {
             return Err(Error::access("Select colleagues in the active company."));
         }
         let rows=tx.query("SELECT DISTINCT jsonb_build_object('start',to_char(e.start_at,'YYYY-MM-DD HH24:MI:SS'),'end',to_char(e.end_at,'YYYY-MM-DD HH24:MI:SS'))
-          FROM calendar_event e WHERE e.company_id=$1 AND e.cancelled IS NOT TRUE AND e.start_at<$4::text::timestamp AND e.end_at>$3::text::timestamp
+          FROM calendar_event e WHERE e.company_id=ANY($1::bigint[]) AND e.cancelled IS NOT TRUE AND e.start_at<$4::text::timestamp AND e.end_at>$3::text::timestamp
           AND (e.owner_id=ANY($2::bigint[]) OR EXISTS(SELECT 1 FROM calendar_invitation i WHERE i.event_id=e.id AND i.user_id=ANY($2::bigint[]) AND i.response<>'declined')) LIMIT 5001",
-          &[&c,&users,&start,&end]).await?;
+          &[&selected,&users,&start,&end]).await?;
         if rows.len() > 5000 {
             return Err(Error::validation(
                 "Choose fewer colleagues or a shorter period.",
@@ -205,17 +214,22 @@ impl Event {
     #[method]
     #[rpc(effect=read,model)]
     async fn my_alerts(this: &RecordSet<Event>, tx: &mut Transaction) -> Result<Value> {
-        let c = company(tx, this.env()).await?;
+        let selected = companies(tx, this.env()).await?;
         let now = tx.now().unwrap_or_else(DateTime::now);
         let rows = tx
-            .query(include_str!("alerts.sql"), &[&c, &this.env().uid(), &now])
+            .query(
+                include_str!("alerts.sql"),
+                &[&selected, &this.env().uid(), &now],
+            )
             .await?;
-        let (mut invitations, mut reminders) = (Vec::<Json>::new(), Vec::<Json>::new());
+        let (mut invitations, mut reminders, mut cancellations) =
+            (Vec::<Json>::new(), Vec::<Json>::new(), Vec::<Json>::new());
         let mut truncated = false;
         for row in rows {
             let list = match row.get::<_, &str>(0) {
                 "reminder" => &mut reminders,
                 "invitation" => &mut invitations,
+                "cancellation" => &mut cancellations,
                 _ => return Err(Error::invariant("Unknown calendar alert.")),
             };
             if list.len() < 50 {
@@ -228,7 +242,7 @@ impl Event {
             }
         }
         Ok(output(
-            json!({"company_id":c,"reminders":reminders,"invitations":invitations,"truncated":truncated}),
+            json!({"company_id":selected[0],"reminders":reminders,"invitations":invitations,"cancellations":cancellations,"truncated":truncated}),
         ))
     }
 

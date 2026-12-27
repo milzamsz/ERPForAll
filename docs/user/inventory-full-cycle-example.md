@@ -84,7 +84,7 @@ When receiving inspection spots minor carton moisture on the lot:
 ## Step 5: Perform a Cycle Count (`10 → 12`) and Scrap a Damaged Unit (`12 → 11`)
 
 1. **Physical Cycle Count (`Record Stock Count`)**:
-   * Open **Inventory → Operations → Record Stock Count**.
+   * As an **Inventory Administrator**, open **Inventory → Operations → Record Stock Count**.
    * Select **Location**: `Main/Stock`, the product, **Lot/Serial**: `LOT-UM-QA-01`, enter **Counted Quantity**: `12` (suppose 2 bonus/over-shipped units were found during binning), add an **Adjustment Note**, and apply.
    * Open **Inventory → Operations → Physical Inventory** to verify **On Hand = `12`** for `LOT-UM-QA-01`.
 2. **Scrap Damaged Unit**:
@@ -108,6 +108,6 @@ Open **Inventory → More → Reporting → Moves History** and filter by produc
 | 3. Quality Alert | `QA/00001` (`Solved`) | Inspection record | `0` | `10` | `$60.00` |
 | 4. Cycle Count | `Record Stock Count` | `Inventory Adj. → Main/Stock` | `+2` | `12` | `$60.00` |
 | 5. Scrap | Scrap (`Done`) | `Main/Stock → Scrap` | `-1` | **`11`** | `$60.00` |
-| 6. Sales Delivery / Replenishment | Outgoing `Main/OUT/...` (FIFO) | `Main/Stock → Customers` | `-qty` | `11 − qty` | Triggers Buy RFQ below Min Qty |
+| 6. Sales Delivery / Replenishment | Outgoing `Main/OUT/...` (FIFO) | `Main/Stock → Customers` | `-qty` | `11 − qty` | A reordering rule drafts an RFQ below Min Qty |
 
 ![Moves History displaying every validated receipt, stock count adjustment, scrap, and delivery line with lot traceability.](../assets/user-manual/inventory/moves-history.webp)

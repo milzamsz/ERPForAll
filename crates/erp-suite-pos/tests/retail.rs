@@ -6,6 +6,11 @@ use erp_fields::{Cell, Decimal, Value};
 use erp_orm::{Records, SUPERUSER_ID, Transaction};
 use serde_json::{Value as Json, json};
 
+const CASH_ACCOUNT: &str =
+    include_str!("../../../addons/point_of_sale/migrations/1.9/post-register-cash-account.sql");
+const AMOUNT_KEPT: &str =
+    include_str!("../../../addons/point_of_sale/migrations/1.9/post-payment-amount-kept.sql");
+
 fn body(value: Value) -> Json {
     if let Value::Json(v) = value {
         (*v).clone()
@@ -31,6 +36,541 @@ fn run(body: impl std::future::Future<Output = ()> + Send + 'static) {
         .join()
         .unwrap();
 }
+async fn decimal(row: &Records, tx: &mut Transaction, field: &'static str) -> Decimal {
+    let Cell::Decimal(value) = row.cell(tx, field).await.unwrap() else {
+        panic!("Missing {field}")
+    };
+    value
+}
+
+/// Every payment with its method, the amount handed over and the amount kept.
+async fn tenders(tx: &mut Transaction) -> Vec<(i64, i64, Decimal, Decimal)> {
+    tx.flush().await.unwrap();
+    tx.query(
+        "SELECT order_id::int8, method_id::int8, amount, net_amount FROM pos_payment ORDER BY id",
+        &[],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+    .collect()
+}
+
+#[test]
+fn cash_methods_follow_the_cash_account_of_their_register() {
+    use erp_orm::RawVals;
+    run(async {
+        let (db, orm) = support::demo().await;
+        let config = support::xid(&db, "point_of_sale", "demo_register").await;
+        let company = support::xid(&db, "membership", "demo_operator").await;
+        let product = support::xid(&db, "point_of_sale", "demo_service").await;
+        let cash = support::xid(&db, "point_of_sale", "demo_cash").await;
+        let till = support::xid(&db, "point_of_sale", "demo_till").await;
+
+        // The cash methods of a register follow its cash account, an archived one as well.
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let env = tx.env().with_company(company).unwrap();
+        let drawer = env
+            .records("account.account")
+            .unwrap()
+            .browse([till])
+            .unwrap()
+            .copy(&mut tx, None)
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let methods = env.records("pos.payment.method").unwrap();
+        let archived = methods
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Old drawer".into()))
+                        .set_cell("code", Cell::Str("OLD".into()))
+                        .set_cell("config_id", Cell::Id(config))
+                        .set_cell("account_id", Cell::Id(till))
+                        .set_cell("active", Cell::Bool(false)),
+                ],
+            )
+            .await
+            .unwrap();
+        let active = methods.browse([cash]).unwrap();
+        env.records("pos.config")
+            .unwrap()
+            .browse([config])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("cash_account_id", Cell::Id(drawer)),
+            )
+            .await
+            .unwrap();
+        for method in [&active, &archived] {
+            assert_eq!(
+                method.cell(&mut tx, "account_id").await.unwrap(),
+                Cell::Id(drawer)
+            );
+        }
+        // The upgrade repairs a register whose method stayed behind.
+        tx.flush().await.unwrap();
+        tx.execute(
+            "UPDATE pos_payment_method SET account_id=$1 WHERE id=$2",
+            &[&till, &cash],
+        )
+        .await
+        .unwrap();
+        for changed in [1, 0] {
+            assert_eq!(tx.execute(CASH_ACCOUNT, &[]).await.unwrap(), changed);
+        }
+        tx.invalidate_all().await.unwrap();
+        assert_eq!(
+            active.cell(&mut tx, "account_id").await.unwrap(),
+            Cell::Id(drawer)
+        );
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let shift = support::shift(&orm, config).await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let s = tx
+            .env()
+            .records("pos.session")
+            .unwrap()
+            .browse([shift])
+            .unwrap();
+        let mut cart = json!({"key":"change","lines":[{"key":"service","product_id":product,"qty":"2"}],"payments":[]});
+        let total: Decimal = call(&s, &mut tx, "quote_v1", &cart).await["total"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let handed = total + Decimal::from(15_000);
+        cart["payments"] = json!([{"method_id":cash,"amount":handed.to_string()}]);
+        call(&s, &mut tx, "submit_v1", &cart).await;
+
+        // Tenders, change, a cash movement and the count meet on the new account only.
+        s.call::<_, i64>(
+            &mut tx,
+            "cash_movement_v1",
+            ("Bank drop".to_owned(), "-20000".to_owned()),
+        )
+        .await
+        .unwrap();
+        let left = total - Decimal::from(20_000);
+        s.call::<_, ()>(&mut tx, "close_v1", (left.to_string(), String::new()))
+            .await
+            .unwrap();
+        assert_eq!(decimal(&s, &mut tx, "expected_cash").await, left);
+        let entry = s.related(&mut tx, "move_id").await.unwrap();
+        let mut booked = Vec::new();
+        for item in entry.related(&mut tx, "line_ids").await.unwrap().iter() {
+            let Cell::Id(account) = item.cell(&mut tx, "account_id").await.unwrap() else {
+                panic!("Missing account")
+            };
+            if [till, drawer].contains(&account) {
+                booked.push((account, decimal(&item, &mut tx, "balance").await));
+            }
+        }
+        assert_eq!(booked, [(drawer, left)]);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn tenders_leave_out_the_change_given_back() {
+    run(async {
+        let (db, orm) = support::demo().await;
+        let config = support::xid(&db, "point_of_sale", "demo_register").await;
+        let product = support::xid(&db, "point_of_sale", "demo_service").await;
+        let cash = support::xid(&db, "point_of_sale", "demo_cash").await;
+        let bank = support::xid(&db, "point_of_sale", "demo_bank").await;
+        let shift = support::shift(&orm, config).await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let s = tx
+            .env()
+            .records("pos.session")
+            .unwrap()
+            .browse([shift])
+            .unwrap();
+        let whole = |n: i64| Decimal::from(n);
+        let mut cart = json!({"key":"cash","lines":[{"key":"service","product_id":product,"qty":"2"}],"payments":[]});
+        let total: Decimal = call(&s, &mut tx, "quote_v1", &cart).await["total"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(total > whole(50_000), "{total}");
+        let mut receipts = Vec::new();
+        for (key, payments) in [
+            ("cash", vec![(cash, total + whole(15_000))]),
+            ("card", vec![(bank, total)]),
+            // Change of 15,000: all of the last note and 10,000 of the cash before it.
+            (
+                "mixed",
+                vec![
+                    (bank, whole(30_000)),
+                    (cash, total - whole(20_000)),
+                    (cash, whole(5000)),
+                ],
+            ),
+        ] {
+            cart["key"] = json!(key);
+            cart["payments"] = payments
+                .iter()
+                .map(|(method, n)| json!({"method_id":method,"amount":n.to_string()}))
+                .collect();
+            let paid = call(&s, &mut tx, "submit_v1", &cart).await;
+            receipts.push(paid["order_id"].as_i64().unwrap());
+        }
+        let sold = tx
+            .env()
+            .records("pos.order")
+            .unwrap()
+            .browse([receipts[0]])
+            .unwrap();
+        let line = sold.related(&mut tx, "line_ids").await.unwrap();
+        let refund = json!({"key":"back","reason":"Customer return","session_id":shift,
+            "lines":[{"line_id":line.int().unwrap(),"qty":"2"}],"payments":[],"refund_method_id":cash});
+        let back = call(&sold, &mut tx, "refund_v1", &refund).await;
+        receipts.push(back["order_id"].as_i64().unwrap());
+
+        let rows = tenders(&mut tx).await;
+        let kept: Vec<_> = rows
+            .iter()
+            .filter(|row| receipts.contains(&row.0))
+            .map(|row| (row.1, row.2, row.3))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (cash, total + whole(15_000), total),
+                (bank, total, total),
+                (bank, whole(30_000), whole(30_000)),
+                (cash, total - whole(20_000), total - whole(30_000)),
+                (cash, whole(5000), Decimal::ZERO),
+                (cash, -total, -total),
+            ]
+        );
+        assert_eq!(
+            kept.iter().map(|row| row.2).sum::<Decimal>(),
+            decimal(&s, &mut tx, "sales").await - decimal(&s, &mut tx, "refunds").await
+        );
+        // The upgrade fills the same amounts for receipts that were stored without them.
+        tx.execute("UPDATE pos_payment SET net_amount=0", &[])
+            .await
+            .unwrap();
+        tx.execute(AMOUNT_KEPT, &[]).await.unwrap();
+        assert_eq!(tenders(&mut tx).await, rows);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// The fields that a form offers to the current user.
+async fn form_fields(tx: &mut Transaction, model: &str) -> Json {
+    let views = erp_addon_web::metadata_test_support::test_get_views(
+        &tx.env(),
+        tx,
+        model,
+        vec![Value::list([Value::False, Value::str("form")])],
+        32 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    json!(views.fields)[model].clone()
+}
+
+#[test]
+fn a_manager_sees_the_cash_difference_before_approving_it() {
+    use erp_orm::{RawVals, UserId};
+    run(async {
+        let (db, orm) = support::demo().await;
+        let config = support::xid(&db, "point_of_sale", "demo_register").await;
+        let product = support::xid(&db, "point_of_sale", "demo_service").await;
+        let cash = support::xid(&db, "point_of_sale", "demo_cash").await;
+        let uid = support::xid(&db, "point_of_sale", "demo_cashier").await;
+        let shift = support::schedule(&orm, config, 100_000).await;
+        let application = support::application(&db, &orm).await;
+        let user = UserId::new(uid).unwrap();
+
+        support::role(&db, &orm, uid, "group_cashier").await;
+        let mut tx = application.begin(user).await.unwrap();
+        let s = tx
+            .env()
+            .records("pos.session")
+            .unwrap()
+            .browse([shift])
+            .unwrap();
+        s.call::<_, ()>(
+            &mut tx,
+            "open_v1",
+            ("100000".to_owned(), "Float from the safe".to_owned()),
+        )
+        .await
+        .unwrap();
+        let mut cart = json!({"key":"sale","lines":[{"key":"service","product_id":product,"qty":"1"}],"payments":[]});
+        let total: Decimal = call(&s, &mut tx, "quote_v1", &cart).await["total"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let handed = total + Decimal::from(40_000);
+        cart["payments"] = json!([{"method_id":cash,"amount":handed.to_string()}]);
+        call(&s, &mut tx, "submit_v1", &cart).await;
+        s.call::<_, i64>(
+            &mut tx,
+            "cash_movement_v1",
+            ("Parking".to_owned(), "-20000".to_owned()),
+        )
+        .await
+        .unwrap();
+        let expected = total + Decimal::from(80_000);
+        let short = expected - Decimal::from(10_000);
+
+        // The cashier counts without the figure and gets no hint of it.
+        let hidden = s
+            .call::<_, String>(&mut tx, "expected_cash_v1", ())
+            .await
+            .unwrap_err();
+        assert_eq!(hidden.kind(), erp_fields::ErrorKind::Access);
+        let refused = s
+            .call::<_, ()>(&mut tx, "close_v1", (short.to_string(), String::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind(), erp_fields::ErrorKind::Access);
+        assert!(refused.message().contains("Count again"), "{refused}");
+        assert!(
+            !refused.message().contains(|c: char| c.is_ascii_digit()),
+            "{refused}"
+        );
+        let fields = form_fields(&mut tx, "pos.close.wizard").await;
+        assert!(!fields["counted"].is_null());
+        for name in ["expected", "difference"] {
+            assert!(fields[name].is_null(), "{name}");
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        support::role(&db, &orm, uid, "group_manager").await;
+        let mut tx = application.begin(user).await.unwrap();
+        let env = tx.env();
+        let s = env.records("pos.session").unwrap().browse([shift]).unwrap();
+        let answer: String = s.call(&mut tx, "expected_cash_v1", ()).await.unwrap();
+        assert_eq!(answer.parse::<Decimal>().unwrap(), expected);
+        let fields = form_fields(&mut tx, "pos.close.wizard").await;
+        for name in ["expected", "difference"] {
+            assert!(!fields[name].is_null(), "{name}");
+        }
+        let dialog = env
+            .records("pos.close.wizard")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("session_id", Cell::Id(shift))
+                        .set_cell("counted", Cell::Decimal(short)),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(decimal(&dialog, &mut tx, "expected").await, expected);
+        assert_eq!(
+            decimal(&dialog, &mut tx, "difference").await,
+            Decimal::from(-10_000)
+        );
+        let refused = dialog
+            .call::<_, Value>(&mut tx, "action_confirm", ())
+            .await
+            .unwrap_err();
+        for figure in [expected, short, Decimal::from(-10_000)] {
+            assert!(
+                refused.message().contains(&figure.normalize().to_string()),
+                "{refused}"
+            );
+        }
+        dialog
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("note", Cell::Str("Wrong change given".into())),
+            )
+            .await
+            .unwrap();
+        dialog
+            .call::<_, Value>(&mut tx, "action_confirm", ())
+            .await
+            .unwrap();
+        assert_eq!(decimal(&s, &mut tx, "expected_cash").await, expected);
+        assert_eq!(decimal(&s, &mut tx, "counted_cash").await, short);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn opening_a_shift_compares_the_drawer_with_the_last_count() {
+    use erp_orm::{RawVals, UserId};
+    run(async {
+        let (db, orm) = support::demo().await;
+        let config = support::xid(&db, "point_of_sale", "demo_register").await;
+        let uid = support::xid(&db, "point_of_sale", "demo_cashier").await;
+        let whole = |n: i64| Decimal::from(n);
+        let open = |counted: &str, reason: &str| (counted.to_owned(), reason.to_owned());
+
+        // A register without an earlier count opens with its scheduled float.
+        db.client()
+            .await
+            .unwrap()
+            .execute("DELETE FROM pos_register_event", &[])
+            .await
+            .unwrap();
+        let first = support::schedule(&orm, config, 500_000).await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let s = tx
+            .env()
+            .records("pos.session")
+            .unwrap()
+            .browse([first])
+            .unwrap();
+        assert_eq!(
+            decimal(&s, &mut tx, "expected_opening").await,
+            whole(500_000)
+        );
+        let refused = s
+            .call::<_, ()>(&mut tx, "open_v1", open("450000", " "))
+            .await
+            .unwrap_err();
+        for figure in ["500000", "450000"] {
+            assert!(refused.message().contains(figure), "{refused}");
+        }
+        s.call::<_, ()>(&mut tx, "action_open", ()).await.unwrap();
+        s.call::<_, ()>(&mut tx, "close_v1", open("750000", "Old takings found"))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        // The next cashier cannot read that shift, but sees what it left.
+        let second = support::schedule(&orm, config, 100_000).await;
+        support::role(&db, &orm, uid, "group_cashier").await;
+        let application = support::application(&db, &orm).await;
+        let user = UserId::new(uid).unwrap();
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let other = support::xid(&db, "point_of_sale", "demo_cashier_partner").await;
+        tx.execute(
+            "UPDATE pos_session SET cashier_id=$1 WHERE id=$2",
+            &[&other, &first],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = application.begin(user).await.unwrap();
+        let s = tx
+            .env()
+            .records("pos.session")
+            .unwrap()
+            .browse([second])
+            .unwrap();
+        assert!(!form_fields(&mut tx, "pos.session").await["expected_opening"].is_null());
+        assert_eq!(
+            decimal(&s, &mut tx, "expected_opening").await,
+            whole(750_000)
+        );
+        let refused = s
+            .call::<_, ()>(&mut tx, "action_open", ())
+            .await
+            .unwrap_err();
+        for figure in ["750000", "100000"] {
+            assert!(refused.message().contains(figure), "{refused}");
+        }
+        s.call::<_, ()>(&mut tx, "open_v1", open("750000", ""))
+            .await
+            .unwrap();
+        assert_eq!(decimal(&s, &mut tx, "opening_cash").await, whole(750_000));
+        assert_eq!(
+            decimal(&s, &mut tx, "opening_difference").await,
+            Decimal::ZERO
+        );
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        // The dialog of the shift form: the float differs, so it asks for the reason and keeps it.
+        let mut tx = application.begin(user).await.unwrap();
+        let env = tx.env();
+        let s = env
+            .records("pos.session")
+            .unwrap()
+            .browse([second])
+            .unwrap();
+        let action = body(s.call(&mut tx, "action_open_wizard", ()).await.unwrap());
+        assert_eq!(action["res_model"], "pos.open.wizard");
+        assert_eq!(action["context"]["default_session_id"], json!(second));
+        let float: Decimal = action["context"]["default_counted"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(float, whole(100_000));
+        assert!(!form_fields(&mut tx, "pos.open.wizard").await["reason"].is_null());
+        let dialog = env
+            .records("pos.open.wizard")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("session_id", Cell::Id(second))
+                        .set_cell("counted", Cell::Decimal(float)),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(decimal(&dialog, &mut tx, "expected").await, whole(750_000));
+        let refused = dialog
+            .call::<_, Value>(&mut tx, "action_confirm", ())
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("reason"), "{refused}");
+        dialog
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("reason", Cell::Str("Taken to the bank".into())),
+            )
+            .await
+            .unwrap();
+        dialog
+            .call::<_, Value>(&mut tx, "action_confirm", ())
+            .await
+            .unwrap();
+        for (field, figure) in [
+            ("opening_cash", 100_000),
+            ("opening_difference", -650_000),
+            ("expected_opening", 750_000),
+        ] {
+            assert_eq!(decimal(&s, &mut tx, field).await, whole(figure), "{field}");
+        }
+        assert_eq!(
+            s.cell(&mut tx, "opening_note").await.unwrap(),
+            Cell::Str("Taken to the bank".into())
+        );
+        // The shift answers for the cash that it opened with.
+        s.call::<_, ()>(&mut tx, "close_v1", open("100000", ""))
+            .await
+            .unwrap();
+        assert_eq!(decimal(&s, &mut tx, "cash_difference").await, Decimal::ZERO);
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}
+
 #[test]
 fn retail_manager_can_schedule_a_shift_but_cannot_rewrite_it() {
     use erp_fields::{DateTime, RecId};
@@ -103,23 +643,18 @@ fn retail_manager_can_schedule_a_shift_but_cannot_rewrite_it() {
         );
 
         let now = DateTime::now().micros();
-        let created = sessions
-            .create(
-                &mut tx,
-                vec![
-                    RawVals::new()
-                        .set_cell("name", Cell::Str("Scheduled at the register".into()))
-                        .set_cell("config_id", Cell::Id(config))
-                        .set_cell("cashier_id", Cell::Id(uid))
-                        .set_cell("starts_at", Cell::DateTime(DateTime::from_micros(now)))
-                        .set_cell(
-                            "ends_at",
-                            Cell::DateTime(DateTime::from_micros(now + 3_600_000_000)),
-                        ),
-                ],
-            )
-            .await
-            .unwrap();
+        let schedule = || {
+            RawVals::new()
+                .set_cell("name", Cell::Str("Scheduled at the register".into()))
+                .set_cell("config_id", Cell::Id(config))
+                .set_cell("cashier_id", Cell::Id(uid))
+                .set_cell("starts_at", Cell::DateTime(DateTime::from_micros(now)))
+                .set_cell(
+                    "ends_at",
+                    Cell::DateTime(DateTime::from_micros(now + 3_600_000_000)),
+                )
+        };
+        let created = sessions.create(&mut tx, vec![schedule()]).await.unwrap();
         assert_eq!(
             created.cell(&mut tx, "state").await.unwrap(),
             Cell::Str("scheduled".into())
@@ -132,6 +667,78 @@ fn retail_manager_can_schedule_a_shift_but_cannot_rewrite_it() {
             .await
             .unwrap_err();
         assert_eq!(denied.kind(), erp_fields::ErrorKind::Access);
+
+        // A shift scheduled by mistake is cancelled instead, and the register no longer offers it.
+        let register = env.records("pos.config").unwrap().browse([config]).unwrap();
+        assert_eq!(
+            register.cell(&mut tx, "shift_status").await.unwrap(),
+            Cell::Str("Scheduled".into())
+        );
+        let scheduled = sessions
+            .search(
+                &mut tx,
+                &(erp_sdk::Domain::field("config_id").unwrap().eq(config)
+                    & erp_sdk::Domain::field("state").unwrap().eq("scheduled")),
+            )
+            .await
+            .unwrap();
+        assert!(scheduled.ids().contains(&created.int().unwrap()));
+        for shift in scheduled.iter() {
+            shift
+                .call::<_, ()>(&mut tx, "action_cancel", ())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            created.cell(&mut tx, "state").await.unwrap(),
+            Cell::Str("cancelled".into())
+        );
+        assert_eq!(
+            register.cell(&mut tx, "shift_status").await.unwrap(),
+            Cell::Str("Closed".into())
+        );
+        let next = sessions.create(&mut tx, vec![schedule()]).await.unwrap();
+        next.call::<_, ()>(
+            &mut tx,
+            "open_v1",
+            ("0".to_owned(), "Taken to the bank".to_owned()),
+        )
+        .await
+        .unwrap();
+        for (shift, method, message) in [
+            (&created, "action_open", "Open a scheduled session."),
+            (
+                &next,
+                "action_cancel",
+                "Only a scheduled shift can be cancelled.",
+            ),
+        ] {
+            let refused = shift.call::<_, ()>(&mut tx, method, ()).await.unwrap_err();
+            assert!(refused.message().contains(message), "{refused}");
+        }
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        let cashier = support::xid(&db, "point_of_sale", "demo_cashier_partner").await;
+        let mut tx = application
+            .begin(UserId::new(cashier).unwrap())
+            .await
+            .unwrap();
+        let own = tx
+            .env()
+            .records("pos.session")
+            .unwrap()
+            .search(
+                &mut tx,
+                &erp_sdk::Domain::field("state").unwrap().eq("scheduled"),
+            )
+            .await
+            .unwrap();
+        let refused = own
+            .call::<_, ()>(&mut tx, "action_cancel", ())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind(), erp_fields::ErrorKind::Access);
         tx.rollback().await.unwrap();
         drop(tx);
         db.cleanup().await.unwrap();
@@ -158,6 +765,21 @@ fn issued_bundle_selection_posts_once_and_refunds_the_original_component() {
             .records("pos.session")
             .unwrap()
             .browse([shift])
+            .unwrap();
+        // Every transfer of the company is inspected, but a receipt completes its own transfer.
+        let company = s.cell(&mut tx, "company_id").await.unwrap();
+        tx.env()
+            .records("quality.point")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    erp_orm::RawVals::new()
+                        .set_cell("title", Cell::Str("Outgoing seal inspection".into()))
+                        .set_cell("company_id", company),
+                ],
+            )
+            .await
             .unwrap();
         let legacy = body(s.call::<_, Value>(&mut tx, "catalog_v1", ()).await.unwrap());
         assert!(
@@ -254,6 +876,23 @@ fn issued_bundle_selection_posts_once_and_refunds_the_original_component() {
             returned,
             call(&receipt, &mut tx, "refund_v1", &request).await
         );
+        let refund = tx
+            .env()
+            .records("pos.order")
+            .unwrap()
+            .browse([returned["order_id"].as_i64().unwrap()])
+            .unwrap();
+        for order in [&receipt, &refund] {
+            let transfer = order.related(&mut tx, "picking_id").await.unwrap();
+            assert_eq!(
+                transfer.cell(&mut tx, "state").await.unwrap(),
+                Cell::Str("done".into())
+            );
+            assert_eq!(
+                transfer.cell(&mut tx, "quality_check_count").await.unwrap(),
+                Cell::Int(0)
+            );
+        }
         tx.rollback().await.unwrap();
         drop(tx);
         db.cleanup().await.unwrap();
@@ -512,6 +1151,14 @@ async fn scenario() {
         .unwrap()
         .browse([late["order_id"].as_i64().unwrap()])
         .unwrap();
+    let waiting = held
+        .related(&mut tx, "session_id")
+        .await
+        .unwrap()
+        .related(&mut tx, "review_order_ids")
+        .await
+        .unwrap();
+    assert_eq!(waiting.ids(), held.ids());
     for _ in 0..2 {
         assert_eq!(
             body(
@@ -522,6 +1169,9 @@ async fn scenario() {
             "paid"
         );
     }
+    // The list of waiting receipts was read above; the next request reads it afresh.
+    tx.flush().await.unwrap();
+    tx.invalidate_all().await.unwrap();
     assert_eq!(held.related(&mut tx, "payment_ids").await.unwrap().len(), 1);
     let received = held
         .related(&mut tx, "settlement_session_id")
@@ -532,7 +1182,80 @@ async fn scenario() {
         received.cell(&mut tx, "sales").await.unwrap(),
         Cell::Decimal(total)
     );
+    // Each shift lists the receipts behind its own totals, so the late one counts once.
+    let sold_on = held.related(&mut tx, "session_id").await.unwrap();
+    assert!(
+        sold_on
+            .related(&mut tx, "review_order_ids")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (shift, listed) in [(&sold_on, 2), (&received, 1)] {
+        let receipts = shift.related(&mut tx, "settled_order_ids").await.unwrap();
+        assert_eq!(receipts.len(), listed);
+        let mut net = Decimal::ZERO;
+        for receipt in receipts.iter() {
+            net += decimal(&receipt, &mut tx, "total").await;
+        }
+        assert_eq!(
+            net,
+            decimal(shift, &mut tx, "sales").await - decimal(shift, &mut tx, "refunds").await
+        );
+    }
     tx.commit().await.unwrap();
+    drop(tx);
+    // The cashier who counts the money of the late receipt sees it, not only the one who sold it.
+    let other = support::xid(&db, "point_of_sale", "demo_cashier_partner").await;
+    let cashier = support::xid(&db, "point_of_sale", "demo_cashier").await;
+    let group = support::xid(&db, "point_of_sale", "group_cashier").await;
+    let mut tx = support::membership_setup(&orm).await.unwrap();
+    tx.env()
+        .records("res.users")
+        .unwrap()
+        .browse([cashier])
+        .unwrap()
+        .write(
+            &mut tx,
+            erp_orm::RawVals::new().set_commands(
+                "group_ids",
+                [erp_orm::Command::set([
+                    erp_fields::RecId::from_real(group).unwrap()
+                ])],
+            ),
+        )
+        .await
+        .unwrap();
+    tx.execute(
+        "UPDATE pos_session SET cashier_id=$1 WHERE id=$2",
+        &[&other, &open],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = application
+        .begin(erp_orm::UserId::new(cashier).unwrap())
+        .await
+        .unwrap();
+    let mine = tx
+        .env()
+        .records("pos.session")
+        .unwrap()
+        .browse([next])
+        .unwrap()
+        .related(&mut tx, "settled_order_ids")
+        .await
+        .unwrap();
+    assert_eq!(mine.ids(), [held.int().unwrap()]);
+    for part in ["line_ids", "payment_ids"] {
+        assert_eq!(
+            mine.related(&mut tx, part).await.unwrap().len(),
+            1,
+            "{part}"
+        );
+    }
+    tx.rollback().await.unwrap();
     drop(tx);
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
     let first = event_page(&mut tx, config, cursor, 2).await;
@@ -612,6 +1335,8 @@ async fn event_page(tx: &mut Transaction, config: i64, after: i64, limit: i64) -
     )
 }
 
+/// A Retail Manager without system rights chooses the middleware's account on the register's form,
+/// sees its name there and takes it off again. Only the chosen account reads the events.
 async fn event_reader_access(
     db: &erp_testkit::TestDb,
     orm: &erp_orm::Orm,
@@ -620,67 +1345,89 @@ async fn event_reader_access(
 ) {
     use erp_orm::{Command, RawVals};
     let company = support::xid(db, "membership", "demo_operator").await;
-    let group = support::xid(db, "point_of_sale", "group_event_reader").await;
     let other = support::xid(db, "point_of_sale", "demo_register_partner").await;
     let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
         .await
         .unwrap();
     let env = tx.env().with_company(company).unwrap();
-    let partner = env
-        .records("res.partner")
-        .unwrap()
-        .create(
-            &mut tx,
-            vec![RawVals::new().set_cell("name", Cell::Str("Register reader".into()))],
-        )
-        .await
-        .unwrap();
-    let user = env
-        .records("res.users")
-        .unwrap()
-        .create(
-            &mut tx,
-            vec![
-                RawVals::new()
-                    .set_cell("name", Cell::Str("Register reader".into()))
-                    .set_cell("login", Cell::Str("event-reader@example.invalid".into()))
-                    .set_cell("partner_id", Cell::Id(partner.int().unwrap()))
-                    .set_cell("company_id", Cell::Id(company))
-                    .set_commands(
-                        "company_ids",
-                        [Command::set([
-                            erp_fields::RecId::from_real(company).unwrap()
-                        ])],
-                    )
-                    .set_commands(
-                        "group_ids",
-                        [Command::set([erp_fields::RecId::from_real(group).unwrap()])],
-                    ),
-            ],
-        )
-        .await
-        .unwrap();
-    let uid = erp_orm::UserId::new(user.int().unwrap()).unwrap();
-    let user_record = user.rec_ids()[0];
-    tx.commit().await.unwrap();
-    drop(tx);
-    for bound in [false, true, false] {
-        let mut admin = orm.begin(SUPERUSER_ID).await.unwrap();
-        let allowed = if bound { vec![user_record] } else { vec![] };
-        admin
-            .env()
-            .records("pos.config")
+    let mut users = Vec::new();
+    for (name, group) in [
+        ("Register reader", "group_event_reader"),
+        ("Branch manager", "group_manager"),
+    ] {
+        let group = support::xid(db, "point_of_sale", group).await;
+        let partner = env
+            .records("res.partner")
             .unwrap()
-            .browse([config])
-            .unwrap()
-            .write(
-                &mut admin,
-                RawVals::new().set_commands("event_reader_ids", [Command::set(allowed)]),
+            .create(
+                &mut tx,
+                vec![RawVals::new().set_cell("name", Cell::Str(name.into()))],
             )
             .await
             .unwrap();
-        admin.commit().await.unwrap();
-        drop(admin);
+        let user = env
+            .records("res.users")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str(name.into()))
+                        .set_cell(
+                            "login",
+                            Cell::Str(format!("{group}@example.invalid").into()),
+                        )
+                        .set_cell("partner_id", Cell::Id(partner.int().unwrap()))
+                        .set_cell("company_id", Cell::Id(company))
+                        .set_commands(
+                            "company_ids",
+                            [Command::set([
+                                erp_fields::RecId::from_real(company).unwrap()
+                            ])],
+                        )
+                        .set_commands(
+                            "group_ids",
+                            [Command::set([erp_fields::RecId::from_real(group).unwrap()])],
+                        ),
+                ],
+            )
+            .await
+            .unwrap();
+        users.push(erp_orm::UserId::new(user.int().unwrap()).unwrap());
+    }
+    let (uid, manager) = (users[0], users[1]);
+    tx.commit().await.unwrap();
+    drop(tx);
+    let web = async |tx: &mut Transaction, records: Records, method: &str, args: Json| {
+        let answer = records
+            .web_call(tx, method, &erp_orm::ir_default::json_to_value(&args))
+            .await
+            .unwrap();
+        erp_fields::convert::value_to_json(&answer).unwrap()
+    };
+    for bound in [false, true, false] {
+        let mut form = erp_testkit::begin_audited_fixture(application, manager)
+            .await
+            .unwrap();
+        let env = form.env().with_company(company).unwrap();
+        let ask = json!({"name": "Register rea", "specification": {"display_name": {}}});
+        let accounts = env.records("res.users").unwrap();
+        let offered = web(&mut form, accounts, "web_name_search", ask).await;
+        assert_eq!(offered[0]["id"], uid.get());
+        let register = env.records("pos.config").unwrap().browse([config]).unwrap();
+        let save = json!({
+            "vals": {"event_reader_ids": [[if bound { 4 } else { 3 }, uid.get()]]},
+            "specification": {"event_reader_ids": {"fields": {"display_name": {}}}},
+        });
+        let saved = web(&mut form, register, "web_save", save).await;
+        let shown = if bound {
+            json!([{"id": uid.get(), "display_name": "Register reader"}])
+        } else {
+            json!([])
+        };
+        assert_eq!(saved[0]["event_reader_ids"], shown);
+        form.commit().await.unwrap();
+        drop(form);
         let mut reader = application.begin(uid).await.unwrap();
         let env = reader.env().with_company(company).unwrap();
         let register = env.records("pos.config").unwrap().browse([config]).unwrap();

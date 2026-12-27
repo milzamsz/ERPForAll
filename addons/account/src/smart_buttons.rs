@@ -48,7 +48,7 @@ fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Reading linked accounting documents failed.").with_source(error)
 }
 
-fn row_of(id: &RecId) -> Option<i64> {
+pub(crate) fn row_of(id: &RecId) -> Option<i64> {
     id.as_real().or(id.origin()).map(|id| id.get())
 }
 
@@ -158,7 +158,7 @@ pub fn window(name: &str, model: &str, views: Vec<(i64, &str)>, ids: Vec<i64>) -
     ])))
 }
 
-async fn named_views(
+pub(crate) async fn named_views(
     tx: &mut Transaction,
     list_name: &str,
     form_name: &str,

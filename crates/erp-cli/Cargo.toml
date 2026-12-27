@@ -121,6 +121,7 @@ erp-addon-purchase-hr.workspace = true
 erp-addon-account-approvals.workspace = true
 erp-addon-documents-business.workspace = true
 erp-addon-documents-hr.workspace = true
+erp-addon-documents-mail.workspace = true
 erp-addon-documents-sign.workspace = true
 erp-server.workspace = true
 # `erp report-worker`: the render worker the report pool starts

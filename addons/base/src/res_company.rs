@@ -24,8 +24,9 @@ pub struct ResCompany {
     /// Active direct branches.
     #[field(one2many, comodel = "res.company", inverse_name = "parent_id")]
     pub child_ids: Vec<RecId>,
-    /// Direct branches, including archived companies.
-    #[field(one2many, comodel = "res.company", inverse_name = "parent_id", context = [("active_test", false)])]
+    /// Direct branches, including archived companies. Read-only: `child_ids` takes the edits, and
+    /// a form that holds both lists would save every new branch twice.
+    #[field(one2many, comodel = "res.company", inverse_name = "parent_id", context = [("active_test", false)], readonly = true)]
     pub all_child_ids: Vec<RecId>,
     /// Materialized path of the company hierarchy.
     #[field(char, index = true)]
@@ -180,6 +181,25 @@ async fn link_to_creators(tx: &mut Transaction, created: &Records) -> Result<()>
         .browse(users)?
         .write(tx, RawVals::new().set_commands("company_ids", links))
         .await
+}
+
+/// The contacts of those of `companies` that `name` renames: documents print the contact's name as
+/// the address of the company. Elevated like the company's address fields, which are the contact's
+/// as well: whoever may write the company need not have rights on contacts.
+async fn contacts_to_rename(
+    companies: &Records,
+    tx: &mut Transaction,
+    name: &Cell,
+) -> Result<Records> {
+    let companies = companies.sudo(true);
+    let held = companies.cells(tx, "name").await?;
+    let renamed = companies
+        .ids()
+        .into_iter()
+        .zip(held)
+        .filter(|(_, held)| held != name)
+        .map(|(id, _)| id);
+    companies.browse(renamed)?.related(tx, "partner_id").await
 }
 
 #[methods(ResCompany, addon = "base")]
@@ -450,7 +470,21 @@ impl ResCompany {
             }
             None => records.browse([])?,
         };
+        let name = vals.get("name").filter(|_| !vals.contains("partner_id"));
+        let contacts = match name {
+            Some(name) => Some((contacts_to_rename(records, tx, name).await?, name)),
+            None => None,
+        };
         sup.call(tx, records, (vals.clone(),)).await?;
+        if let Some((contacts, name)) = contacts {
+            for ids in contacts.ids().chunks(1000) {
+                let vals = RawVals::new().set_cell("name", name.clone());
+                contacts
+                    .browse(ids.iter().copied())?
+                    .write(tx, vals)
+                    .await?;
+            }
+        }
         if archives && !descendants.is_empty() {
             // Direct children recurse through normal overrides; preflight above included the entire tree.
             let direct = records.related(tx, "all_child_ids").await?;

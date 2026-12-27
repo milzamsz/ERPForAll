@@ -36,6 +36,7 @@ function setup(
     rpc: { call },
     change,
     report,
+    run: (job: () => Promise<void>) => void job(),
     ...extra,
   } as WidgetEnvironment);
   document.body.append(handle.node);
@@ -135,6 +136,43 @@ describe("bank statement document matching", () => {
         id: 44,
         display_name: "BILL/044",
       });
+    } finally {
+      handle.dispose();
+      handle.node.remove();
+    }
+  });
+  it("opens after the form's own changes, on the amount they left", async () => {
+    const values = {
+      amount: "600000" as string | false,
+      currency_id: [2, "IDR"],
+      company_id: [3, "Gerai"],
+    };
+    const jobs: (() => Promise<void>)[] = [];
+    const call = vi.fn(
+      async (model: string, _method: string, _args: Record<string, unknown>) =>
+        model === "res.company" ? [{ currency_id: [2, "IDR"] }] : [row],
+    );
+    const { handle } = setup(call, { values, run: (job) => jobs.push(job) });
+    try {
+      find(handle.node, "Find invoice or bill").click();
+      expect(document.querySelector("dialog")).toBeNull();
+      values.amount = "-700000";
+      await jobs[0]!();
+      const modal = document.querySelector("dialog")!;
+      expect(modal.textContent).toContain("Money out · 700,000 IDR");
+      await vi.waitFor(() => expect(modal.textContent).toContain("BILL/044"));
+      expect(call.mock.calls.at(-1)![2]["domain"]).toContainEqual([
+        "move_type",
+        "in",
+        ["in_invoice", "out_refund", "in_receipt"],
+      ]);
+      modal.dispatchEvent(new Event("cancel", { cancelable: true }));
+      values.amount = false;
+      await jobs[0]!();
+      expect(document.querySelector("dialog")).toBeNull();
+      expect(handle.node.textContent).toContain(
+        "enter a nonzero statement amount",
+      );
     } finally {
       handle.dispose();
       handle.node.remove();

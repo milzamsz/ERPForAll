@@ -28,11 +28,33 @@
     <field name="model">account.move</field>
     <field name="inherit_id" ref="account.view_invoice_form"/>
     <field name="arch" type="xml">
+      <xpath expr="//header" position="inside">
+        <button name="action_add_purchase_order" type="object" string="Add Purchase Order Lines" groups="account.group_account_user" invisible="state != 'draft' or move_type != 'in_invoice' or not partner_id"/>
+      </xpath>
       <xpath expr="//div[@name='button_box']" position="inside">
         <button name="action_view_purchase_orders" type="object" class="oe_stat_button" icon="lucide:shopping-cart" invisible="purchase_order_count == 0">
           <field name="purchase_order_count" widget="statinfo" string="Purchase Orders"/>
         </button>
       </xpath>
+    </field>
+  </record>
+  <record id="purchase_bill_order_form" model="ir.ui.view">
+    <field name="name">purchase.bill.order.form</field>
+    <field name="model">purchase.bill.order</field>
+    <field name="arch" type="xml">
+      <form string="Add Purchase Order Lines" record_mode="record">
+        <group>
+          <field name="bill_id" readonly="1"/>
+          <field name="company_id" invisible="1"/>
+          <field name="partner_id" invisible="1"/>
+          <field name="currency_id" invisible="1"/>
+          <field name="order_id" domain="[('state', '=', 'purchase'), ('invoice_status', '=', 'to invoice'), ('company_id', '=', company_id), ('partner_id', '=', partner_id), ('currency_id', '=', currency_id)]"/>
+        </group>
+        <footer>
+          <button name="action_apply" type="object" string="Add Lines" class="btn-primary"/>
+          <button string="Cancel" special="cancel" class="btn-secondary"/>
+        </footer>
+      </form>
     </field>
   </record>
 </erp>

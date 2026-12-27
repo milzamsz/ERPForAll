@@ -39,6 +39,8 @@ ERPForAll tracks employment terms using versioned history records so promotions,
 2. Open **Employees → More → Reporting → Contract History** to inspect contracts across all employees—including employee name, department, job position, effective start/end dates, working schedule, wage/terms, and contract status.
 3. When an employee receives a promotion or renewal, create a new dated version rather than overwriting historical dates so prior periods remain accurate for HR and payroll audits.
 
+**Contract History** decides the terms. The **Payroll** tab of an employee shows the **Current Contract**: the one in force today, else the next one, else the last one. Change the wage or the dates on the contract, or add a new contract from the day they change; payroll pays only these contracts. For an employee without a contract the tab has its own wage and dates, for example for terms agreed before the first day. They are not paid.
+
 ![Contract History provides a centralized view of versioned employment contracts, effective dates, departments, and statuses.](../assets/user-manual/hr/contract-history.webp)
 
 <a id="hr-analytics"></a>

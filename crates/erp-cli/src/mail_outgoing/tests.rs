@@ -247,3 +247,40 @@ async fn two_workers_submit_each_frozen_document_once_via_its_company_relay() {
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn only_an_email_with_an_opt_out_address_offers_one_click_unsubscribe() {
+    let url =
+        "https://newsletter.erpforall.example.id/erp/mailing/u/0123456789abcdef0123456789abcdef";
+    for unsubscribe in [Some(url.to_owned()), None] {
+        let offered = unsubscribe.is_some();
+        let (port, server) = smtp::tests::listen("250 OK\r\n", Some("250 queued\r\n")).await;
+        let relay: Box<dyn PreparedSender> = Box::new(smtp::tests::relay(port));
+        let outcome = relay
+            .send(Envelope {
+                recipient: "reader@example.test".into(),
+                reply_to: None,
+                subject: "News".into(),
+                body: "Hello".into(),
+                html: Some("<p>Hello</p>".into()),
+                unsubscribe,
+                message_id: "news-1@example.test".into(),
+                attachments: Vec::new(),
+            })
+            .await;
+        assert!(matches!(outcome, Delivery::Accepted));
+        let content = server.await.unwrap();
+        // Each header is one line; a folded or encoded address would not be recognised.
+        for line in [
+            format!("\r\nList-Unsubscribe: <{url}>\r\n"),
+            "\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n".to_owned(),
+        ] {
+            assert_eq!(
+                content.matches(&line).count(),
+                usize::from(offered),
+                "{content}"
+            );
+        }
+        assert_eq!(content.contains("List-Unsubscribe"), offered, "{content}");
+    }
+}

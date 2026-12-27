@@ -5,7 +5,9 @@ use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
 use erp_sdk::{Operation, ValueMap};
 
-use crate::moves::{AccountMove, post};
+use std::collections::BTreeMap;
+
+use crate::moves::{AccountMove, credit, post};
 use crate::reconcile::reconcile_lines;
 
 /// Transient dialog for creating a credit note or reversing a posted journal entry.
@@ -35,6 +37,23 @@ pub struct AccountMoveReversal {
         string = "Company"
     )]
     pub company_id: Option<RecId>,
+    /// Type of the source; a journal entry is always reversed in full.
+    #[field(
+        selection,
+        selection = [
+            ("entry", "Journal Entry"),
+            ("out_invoice", "Customer Invoice"),
+            ("out_refund", "Customer Credit Note"),
+            ("in_invoice", "Vendor Bill"),
+            ("in_refund", "Vendor Credit Note"),
+            ("out_receipt", "Sales Receipt"),
+            ("in_receipt", "Purchase Receipt"),
+        ],
+        related = "move_id.move_type",
+        readonly = true,
+        string = "Type"
+    )]
+    pub move_type: Option<Arc<str>>,
     /// Refund mode: draft credit note (partial) or post & reconcile immediately (full).
     #[field(
         selection,
@@ -139,14 +158,15 @@ impl AccountMoveReversal {
             if full {
                 source.check_access(tx, Operation::Write).await?;
                 source.lock_for_update(tx, true).await?;
+                // reverse_with_method checks a journal entry, whatever the method
                 if !tx.query(
-                    "SELECT 1 FROM account_move WHERE full_reversal_of_id=$1 AND state <> 'cancel' LIMIT 1",
+                    "SELECT 1 FROM account_move WHERE full_reversal_of_id=$1 AND move_type <> 'entry' AND state <> 'cancel' LIMIT 1",
                     &[&move_id],
                 ).await?.is_empty() {
                     return Err(Error::user("A full reversal already exists for this entry."));
                 }
             }
-            let id = post::reverse_with_method(tx, &source, date, journal_id, reason.as_deref(), &method).await?;
+            let id = post::reverse_with_method(tx, &source, date, journal_id, reason.as_deref(), post::Reversal::Manual(&method)).await?;
             if full {
                 let reversal = env.records("account.move")?.browse([id])?;
                 reversal.write_base(
@@ -202,7 +222,40 @@ impl AccountMoveReversal {
 
 #[methods(AccountMove, addon = "account")]
 impl AccountMove {
-    /// Opens the Credit Note / Entry Reversal wizard for a posted invoice, bill, or entry.
+    /// The entry that reverses each journal entry, unless it was cancelled. The links of the items
+    /// are written by SQL; `post::reverse_with_method` drops this value with them.
+    #[compute(depends = ["move_type", "state"])]
+    async fn _compute_reversal_id(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, AccountMove>,
+    ) -> Result<()> {
+        let kinds = this.mapped(tx, AccountMove::MOVE_TYPE).await?;
+        let sources: Vec<Option<i64>> = this
+            .as_records()
+            .rec_ids()
+            .iter()
+            .zip(kinds)
+            .map(|(id, kind)| {
+                let row = id.as_real().or(id.origin()).map(|row| row.get());
+                row.filter(|_| kind.as_deref() == Some("entry"))
+            })
+            .collect();
+        let known: Vec<i64> = sources.iter().copied().flatten().collect();
+        let found = reversals(tx, &known).await?;
+        for (index, source) in sources.iter().enumerate() {
+            let reversal = source.and_then(|id| found.get(&id)).map(|r| r.id);
+            out.set(
+                index,
+                AccountMove::REVERSAL_ID,
+                reversal.and_then(RecId::from_real),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Opens the Credit Note / Entry Reversal wizard for a posted invoice, bill, or entry. An
+    /// entry is reversed in full: the wizard posts the reversal and matches the open items.
     #[method]
     #[rpc(effect = read)]
     pub async fn action_open_reversal_wizard(
@@ -223,15 +276,196 @@ impl AccountMove {
         if let Some(jid) = journal_id {
             ctx.insert("default_journal_id".to_owned(), json!(jid));
         }
+        let entry = rec.get(tx, AccountMove::MOVE_TYPE).await?.as_deref() == Some("entry");
+        if entry {
+            ctx.insert("default_refund_method".to_owned(), json!("cancel"));
+        }
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.act_window",
-            "name": "Credit Note",
+            "name": if entry { "Reverse Entry" } else { "Credit Note" },
             "res_model": "account.move.reversal",
             "target": "new",
             "views": [[false, "form"]],
             "context": ctx,
         }))))
     }
+}
+
+pub(super) struct Reversal {
+    id: i64,
+    name: Option<String>,
+    draft: bool,
+}
+
+/// The first reversal of each entry of `sources` that is not cancelled, linked by the wizard or by
+/// the items it copied.
+pub(super) async fn reversals(
+    tx: &mut Transaction,
+    sources: &[i64],
+) -> Result<BTreeMap<i64, Reversal>> {
+    if sources.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let unreadable = |e| Error::db(format!("The reversal of an entry could not be read: {e}"));
+    tx.query(
+        "SELECT DISTINCT ON (x.source) x.source::int8, r.id::int8, r.name::text, r.state = 'draft' \
+         FROM (SELECT full_reversal_of_id AS source, id FROM account_move \
+               WHERE full_reversal_of_id = ANY($1::int8[]) \
+               UNION ALL \
+               SELECT o.move_id, l.move_id FROM account_move_line o \
+               JOIN account_move_line l ON l.analytic_reversal_line_id = o.id \
+               WHERE o.move_id = ANY($1::int8[])) x \
+         JOIN account_move r ON r.id = x.id WHERE r.state <> 'cancel' ORDER BY x.source, r.id",
+        &[&sources],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        let reversal = Reversal {
+            id: row.try_get(1).map_err(unreadable)?,
+            name: row.try_get(2).map_err(unreadable)?,
+            draft: row.try_get(3).map_err(unreadable)?,
+        };
+        Ok((row.try_get(0).map_err(unreadable)?, reversal))
+    })
+    .collect()
+}
+
+/// Refuses to reverse the posted entry `source` a second time and names its reversal.
+pub(super) async fn refuse_second(tx: &mut Transaction, source: i64) -> Result<()> {
+    // of two reversals at once, the second has to start again and then sees the first
+    credit::hold(tx, &[source]).await?;
+    let Some(found) = reversals(tx, &[source]).await?.remove(&source) else {
+        return Ok(());
+    };
+    let label = found.name.unwrap_or_else(|| found.id.to_string());
+    Err(Error::user(if found.draft {
+        format!(
+            "The draft entry {label} already reverses this entry. Post that draft, or cancel it \
+             before you reverse this entry again."
+        )
+    } else {
+        format!(
+            "{label} already reverses this entry. If the entry is needed again, reverse {label} \
+             instead. Enter a further correction as a new journal entry."
+        )
+    }))
+}
+
+fn db(error: impl std::fmt::Display) -> Error {
+    Error::db(format!("A journal entry could not be read: {error}"))
+}
+
+/// Refuses to reverse one of `moves` by itself while it belongs to a payment or to a bank
+/// transaction: the ledger would change, and the invoice would stay paid.
+pub(super) async fn refuse_owned_entries(tx: &mut Transaction, moves: &[i64]) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT found.kind, found.name FROM account_move m CROSS JOIN LATERAL ( \
+                 SELECT CASE WHEN p.state = 'canceled' THEN 2 ELSE 1 END AS kind, \
+                        COALESCE(p.name, p.id::text) AS name FROM account_payment p \
+                 WHERE p.move_id IN (m.id, m.full_reversal_of_id) \
+                    OR p.writeoff_move_id IN (m.id, m.full_reversal_of_id) \
+                 UNION ALL SELECT 3, l.payment_ref::text FROM account_bank_statement_line l \
+                 WHERE l.move_id = m.id AND l.history_adoption IS NULL) found \
+             WHERE m.id = ANY($1::int8[]) ORDER BY m.id LIMIT 1",
+            &[&moves],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let name: String = row.try_get(1).map_err(db)?;
+    Err(Error::user(match row.try_get::<_, i32>(0).map_err(db)? {
+        1 => format!(
+            "This entry books payment {name}. Use Undo Payment on the payment, so that its \
+             invoices become due again."
+        ),
+        2 => format!(
+            "This entry belongs to payment {name}, which was undone. Register a new payment \
+             instead."
+        ),
+        _ => format!(
+            "This entry books the bank transaction \"{name}\". Use Undo Reconciliation on the \
+             bank transaction, so that it can be matched again."
+        ),
+    }))
+}
+
+/// Takes the posted `entry` back for the payment or bank transaction it belongs to: its matches
+/// go, and its full reversal is posted on `date` (the first open day when that is locked), which
+/// settles what the two leave open. An entry that a release without [`refuse_owned_entries`] let
+/// somebody reverse by hand is paired with that reversal and not reversed twice.
+pub(crate) async fn take_back(
+    tx: &mut Transaction,
+    env: &Env,
+    entry: i64,
+    date: Date,
+    reason: &str,
+) -> Result<()> {
+    let env = post::strip_default_context(env);
+    let source = env.records("account.move")?.browse([entry])?;
+    source.check_access(tx, Operation::Write).await?;
+    source.lock_for_update(tx, true).await?;
+    let company = super::id_cell(Some(&source.cell(tx, "company_id").await?), "company_id")?
+        .ok_or_else(|| Error::invariant("A posted entry has no company."))?;
+    let env = env.with_company(company)?;
+    let source = env.records("account.move")?.browse([entry])?;
+    tx.flush().await?;
+    if let Some(found) = reversals(tx, &[entry]).await?.remove(&entry)
+        && found.draft
+    {
+        return Err(Error::user(format!(
+            "The draft entry {} already reverses the journal entry. Cancel that draft first, or \
+             the entry would be reversed twice.",
+            found.name.unwrap_or_else(|| found.id.to_string())
+        )));
+    }
+    let matched = tx
+        .query(
+            "SELECT l.id::int8 FROM account_move_line l WHERE l.move_id = $1 \
+             AND EXISTS (SELECT 1 FROM account_partial_reconcile p \
+                         WHERE p.debit_move_id = l.id OR p.credit_move_id = l.id) ORDER BY l.id",
+            &[&entry],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0).map_err(db))
+        .collect::<Result<Vec<i64>>>()?;
+    let (reversal, _) = crate::asset::undo::standing_reversal(tx, entry).await?;
+    if !matched.is_empty() {
+        env.records("account.move.line")?
+            .browse(matched)?
+            .call::<_, ()>(tx, "remove_move_reconcile", ())
+            .await?;
+    }
+    if let Some(reversal) = reversal {
+        tx.execute(
+            "UPDATE account_move SET full_reversal_of_id = $2 WHERE id = $1",
+            &[&reversal, &entry],
+        )
+        .await?;
+        tx.invalidate_model("account.move", Some(&["full_reversal_of_id"]))
+            .await?;
+        return reconcile_full(tx, &env, entry, reversal).await;
+    }
+    let reversal = post::reverse_with_method(
+        tx,
+        &source,
+        Some(date),
+        None,
+        Some(reason),
+        post::Reversal::TakeBack,
+    )
+    .await?;
+    let reversal = source.browse([reversal])?;
+    reversal
+        .write_base(
+            tx,
+            RawVals::new().set_cell("full_reversal_of_id", Cell::Id(entry)),
+        )
+        .await?;
+    reversal.call::<_, ()>(tx, "_post_generated", ()).await
 }
 
 /// Invoked only after the reversal actually posts, in the same transaction.
@@ -261,7 +495,7 @@ pub(super) async fn reconcile_full(
     // Reconcile open receivable/payable items shared between source and credit note.
     let rows = tx
         .query(
-            "SELECT l.id::int8, l.account_id::int8 \
+            "SELECT l.id::int8, l.account_id::int8, l.partner_id::int8, l.currency_id::int8 \
                      FROM account_move_line l \
                      JOIN account_account a ON a.id = l.account_id \
                      LEFT JOIN account_open_item o ON o.line_id = l.id \
@@ -269,24 +503,25 @@ pub(super) async fn reconcile_full(
                        AND a.reconcile = true \
                        AND l.full_reconcile_id IS NULL \
                        AND (COALESCE(o.amount_residual, l.balance) <> 0 \
-                       OR COALESCE(o.amount_residual_currency, l.amount_currency) <> 0) \
+                            OR COALESCE(o.amount_residual_currency, l.amount_currency) <> 0) \
                      ORDER BY l.account_id, l.id",
             &[&vec![move_id, rev_id]],
         )
         .await?;
-    let mut by_account: std::collections::BTreeMap<i64, Vec<i64>> =
-        std::collections::BTreeMap::new();
+    // The items of a journal entry can name several partners and currencies on one account.
+    let mut groups = BTreeMap::<(i64, Option<i64>, i64), Vec<i64>>::new();
     for row in rows {
-        let lid: i64 = row
-            .try_get(0)
-            .map_err(|e| Error::db(format!("Reversal line id unreadable: {e}")))?;
-        let aid: i64 = row
-            .try_get(1)
-            .map_err(|e| Error::db(format!("Reversal account id unreadable: {e}")))?;
-        by_account.entry(aid).or_default().push(lid);
+        let unreadable = |e| Error::db(format!("A reversal item could not be read: {e}"));
+        let key = (
+            row.try_get(1).map_err(unreadable)?,
+            row.try_get(2).map_err(unreadable)?,
+            row.try_get(3).map_err(unreadable)?,
+        );
+        let line = row.try_get(0).map_err(unreadable)?;
+        groups.entry(key).or_default().push(line);
     }
     let lines_model = env.records("account.move.line")?;
-    for (_, ids) in by_account {
+    for ids in groups.into_values() {
         if ids.len() >= 2 {
             reconcile_lines(tx, &lines_model.browse(ids)?).await?;
         }

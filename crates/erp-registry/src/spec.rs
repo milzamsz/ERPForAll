@@ -382,6 +382,8 @@ pub struct FieldSpec {
     pub collation_declared: bool,
     /// Resolved HTML policy, present exactly for Html fields. Raw text is never markup-trusted.
     pub html_policy: Option<erp_fields::html::FieldPolicy>,
+    /// `aggregator`: how grouped lists total the field, `sum` unless declared.
+    pub aggregator: &'static str,
     /// `change_default`.
     pub change_default: bool,
     /// `user_writeable`: a user may write this field of their own `res.users` record.

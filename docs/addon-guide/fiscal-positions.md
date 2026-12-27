@@ -96,6 +96,8 @@ identifier. Equal normalized foreign identifiers can be used by several position
 a different identifier in the checked ancestor scope is refused. A refusal names the
 existing position only when the caller can read it.
 
-The dedicated configuration screens, document-line application, price adaptation,
-chart-driven foreign-tax creation, provider integration and optional date windows are
-separate deliveries. No process-global matching cache or measured speed claim is made.
+Invoice and bill lines take the mapped taxes and the mapped default account of the
+partner's position when the product is chosen. A later change of the partner does not map
+the lines again, and budget checks before the bill use the account without its mapping.
+Price adaptation, chart-driven foreign-tax creation, provider integration and optional
+date windows are separate deliveries. No process-global matching cache or measured speed claim is made.

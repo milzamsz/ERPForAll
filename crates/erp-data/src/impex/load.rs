@@ -28,10 +28,11 @@ use std::sync::Arc;
 
 use erp_domain::{Domain, Operator, Value as DValue};
 use erp_fields::{Cell, Error, ErrorKind, FieldType, Result, Value};
-use erp_orm::{Env, NameSearch, RawVals, Records, Transaction};
+use erp_orm::web::{Spec, WebNameSearch};
+use erp_orm::{Command, Env, NAME_SEARCH_LIMIT, RawVals, Records, Transaction};
 use erp_registry::{ModelId, ModelSpec, Registry};
 
-use super::convert::{Answers, Collector, Converter, FieldIssue, LiftedLine, Settings};
+use super::convert::{Answers, Collector, Converter, Decimals, FieldIssue, LiftedLine, Settings};
 use super::extract::{self, Extracted, Key, Path, Raw, RawRecord};
 use super::message::{ImportMessage, LoadResult, MessageType, RowSpan};
 use super::path::checked_path;
@@ -80,8 +81,10 @@ fn is_import_failed(e: &Error) -> bool {
 /// Context keys: `module` (prefix of unqualified external ids, default `__import__`),
 /// `noupdate` (flag of new external ids), `mode` (`init`, the default, or `update`, which keeps
 /// records whose external id is `noupdate`), `import_file` (reference errors carry their column
-/// path, type and value), `update_many2many` (many2many references are added, not replaced),
-/// `_import_limit` (stop after that many rows; `nextrow` tells where to resume).
+/// path, type and value), `import_decimal` (how a file writes its numbers: `,` or `.` is the sign
+/// before the decimals and the other one groups thousands, `unknown` refuses a number that can be
+/// read in two ways; without the key numbers are plain literals with a point),
+/// `update_many2many` (many2many references are added, not replaced), `_import_limit` (stop after that many rows; `nextrow` tells where to resume).
 pub async fn load(
     records: &Records,
     tx: &mut Transaction,
@@ -146,6 +149,7 @@ pub async fn load_rows<'a, R: RowSource<'a>>(
         group: Vec::new(),
         group_first_message: 0,
         pending_xids: HashSet::new(),
+        own_ids: HashSet::new(),
     };
     let mut last_processed_row = 0;
     let outcome = tx
@@ -304,12 +308,24 @@ impl Options {
                 )));
             }
         };
+        let decimals = match context_str(env, "import_decimal")?.as_deref() {
+            None => Decimals::Plain,
+            Some("unknown") => Decimals::Unknown,
+            Some(",") => Decimals::Mark(','),
+            Some(".") => Decimals::Mark('.'),
+            Some(other) => {
+                return Err(Error::programming(format!(
+                    "context key 'import_decimal' must be ',', '.' or 'unknown', got '{other}'"
+                )));
+            }
+        };
         Ok(Self {
             settings: Settings {
                 module: context_str(env, "module")?.unwrap_or_else(|| "__import__".to_owned()),
                 import_file: context_flag(env, "import_file")?,
                 update_many2many: context_flag(env, "update_many2many")?,
                 tz: env.tz().to_owned(),
+                decimals,
                 choices: Default::default(),
             },
             mode,
@@ -375,6 +391,12 @@ fn collect_declared_xids(record: &RawRecord<'_>, settings: &Settings, out: &mut 
     }
 }
 
+#[derive(Eq, PartialEq, Hash)]
+enum OwnId {
+    External(String),
+    Database(ModelId, i64),
+}
+
 struct Loader<'a, 'opt> {
     records: &'a Records,
     registry: &'a Registry,
@@ -388,6 +410,8 @@ struct Loader<'a, 'opt> {
     group_first_message: usize,
     /// Qualified external ids of the open group's records.
     pending_xids: HashSet<String>,
+    /// The own ids (external, else database) of every record of this load.
+    own_ids: HashSet<OwnId>,
 }
 
 /// The record's own text entry for `key` (`id`, `.id`), when non-empty.
@@ -396,6 +420,72 @@ fn own<'a>(extracted: &Extracted<'a>, key: &str) -> Option<&'a str> {
         Some(Raw::Text(t)) if !t.is_empty() => Some(*t),
         _ => None,
     }
+}
+
+/// One2many lines are imported records too. A repeated id can silently overwrite
+/// the first line or move it to another parent. References to the same customer
+/// or product, on the other hand, may be used on as many lines as needed.
+fn duplicate_line<'a>(
+    registry: &Registry,
+    spec: &ModelSpec,
+    record: &RawRecord<'a>,
+    settings: &Settings,
+    seen: &mut HashSet<OwnId>,
+) -> Result<Option<(String, &'a str)>> {
+    for (key, raw) in &record.entries {
+        let Raw::Records(lines) = raw else { continue };
+        let Some(field) = key.field().and_then(|name| spec.field(name)) else {
+            continue;
+        };
+        if !matches!(field.ty, FieldType::One2many { .. }) {
+            continue;
+        }
+        let child = extract::comodel(registry, field)?;
+        for line in lines {
+            // A reference-only cell may list several lines separated by commas.
+            let inline = lines.len() == 1 && line.entries.iter().all(|(key, _)| key.is_reference());
+            for column in ["id", ".id"] {
+                let Some(Raw::Text(text)) = line.get_field(column) else {
+                    continue;
+                };
+                for id in text
+                    .split(|character| inline && character == ',')
+                    .filter(|id| !id.is_empty())
+                {
+                    let key = if column == "id" {
+                        OwnId::External(settings.qualify(id))
+                    } else if let Ok(dbid) = id.trim().parse::<i64>()
+                        && dbid > 0
+                    {
+                        OwnId::Database(child.id, dbid)
+                    } else {
+                        continue;
+                    };
+                    if !seen.insert(key) {
+                        return Ok(Some((format!("{}/{column}", field.name), id)));
+                    }
+                }
+            }
+            if let Some((path, id)) = duplicate_line(registry, child, line, settings, seen)? {
+                return Ok(Some((format!("{}/{path}", field.name), id)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The path of a one2many field whose values add a line without an external id to a record that
+/// exists: `exists` tells it of the record itself, a line that is updated exists as well.
+fn unnamed_line(vals: &RawVals, exists: bool) -> Option<String> {
+    vals.iter_commands().find_map(|(field, commands)| {
+        commands.iter().find_map(|command| match command {
+            Command::Create(_) => exists.then(|| field.to_owned()),
+            Command::Update(_, vals) => {
+                unnamed_line(vals, true).map(|line| format!("{field}/{line}"))
+            }
+            _ => None,
+        })
+    })
 }
 
 /// Errors about the data: reported as messages. Everything else aborts the import.
@@ -531,6 +621,46 @@ impl Loader<'_, '_> {
                     .push(field_message(item.rows, item_record_index, issue));
             }
             let xid = own(item, "id").map(|x| self.options.settings.qualify(x));
+            let own_id = xid
+                .clone()
+                .map(OwnId::External)
+                .or_else(|| dbid.map(|id| OwnId::Database(self.spec().id, id)));
+            if let Some(id) = own_id
+                && !self.own_ids.insert(id)
+            {
+                let (column, shown) = match own(item, "id") {
+                    Some(id) => ("id", id),
+                    None => (".id", own(item, ".id").unwrap_or_default()),
+                };
+                self.messages.push(
+                    ImportMessage::at(
+                        MessageType::Error,
+                        item.rows,
+                        item_record_index,
+                        format!(
+                            "The ID '{shown}' is already on an earlier row. Leave the record's own \
+                             columns empty on the rows of its other lines, and give every other \
+                             record its own ID."
+                        ),
+                    )
+                    .with_field(column),
+                );
+                continue;
+            }
+            if let Some((column, id)) = duplicate_line(
+                self.registry,
+                self.records.spec(),
+                &item.record,
+                &self.options.settings,
+                &mut self.own_ids,
+            )? {
+                self.messages.push(
+                    ImportMessage::at(MessageType::Error, item.rows, item_record_index,
+                        format!("The line ID '{id}' is repeated in '{column}'. Give each line its own ID."))
+                        .with_field(column),
+                );
+                continue;
+            }
             pending.push(Pending {
                 // an external id wins over `.id`
                 dbid: if xid.is_some() { None } else { dbid },
@@ -541,7 +671,50 @@ impl Loader<'_, '_> {
                 lifted,
             });
         }
+        self.refuse_repeated_lines(tx, &pending).await?;
         self.group.extend(pending);
+        Ok(())
+    }
+
+    /// A line without its own external id is always a new line, so importing the file of an
+    /// existing record again would add all of its lines a second time.
+    async fn refuse_repeated_lines(
+        &mut self,
+        tx: &mut Transaction,
+        pending: &[Pending],
+    ) -> Result<()> {
+        let with_lines: Vec<&Pending> = pending
+            .iter()
+            .filter(|p| unnamed_line(&p.vals, true).is_some())
+            .collect();
+        let xids: Vec<XmlId> = with_lines
+            .iter()
+            .filter_map(|p| XmlId::parse(p.xid.as_deref()?).ok())
+            .collect();
+        let known = model_data::lookup_with_target(tx, self.records, &xids).await?;
+        let update = self.options.mode == Mode::Update;
+        let exists: HashSet<String> = known
+            .iter()
+            // `update` leaves a `noupdate` record and its lines alone
+            .filter(|(_, row)| row.exists && !(update && row.noupdate))
+            .map(|(xid, _)| xid.to_string())
+            .collect();
+        for item in with_lines {
+            let known =
+                item.dbid.is_some() || item.xid.as_ref().is_some_and(|x| exists.contains(x));
+            let Some(line) = unnamed_line(&item.vals, known) else {
+                continue;
+            };
+            let field = line.split('/').next().unwrap_or(&line).to_owned();
+            let text = format!(
+                "This record already exists. Give each of its lines an External ID in the column \
+                 '{line}/id', otherwise the import would add the lines a second time. A new line \
+                 takes a new External ID."
+            );
+            let mut message = item.message(MessageType::Error, text);
+            message.field_name = self.spec().field(&field).map(|f| f.string.clone());
+            self.messages.push(message.with_field(field));
+        }
         Ok(())
     }
 
@@ -601,13 +774,28 @@ impl Loader<'_, '_> {
                 }
             }
         }
-        let options = NameSearch::new().operator(Operator::Eq);
         for (model, name) in names {
             let comodel = env.records(self.registry.model_by_id(model).name)?;
-            let found = comodel.name_search_with(tx, &name, &options).await?;
-            answers
-                .names
-                .insert((model, name), found.into_iter().map(|(id, _)| id).collect());
+            // the search of the form's picker, which also finds a colleague the caller may not read
+            let search = WebNameSearch {
+                name: name.clone(),
+                specification: Spec::new(),
+                domain: Domain::TRUE,
+                operator: Operator::Eq,
+                limit: Some(NAME_SEARCH_LIMIT),
+            };
+            let mut ids = Vec::new();
+            for row in comodel.web_name_search(tx, search).await? {
+                let id = row.dict().map(|row| row.get("id")).transpose()?;
+                let Some(Value::Int(id)) = id else {
+                    return Err(Error::programming(format!(
+                        "web_name_search of {} gave a row without an id: {row:?}",
+                        comodel.model_name()
+                    )));
+                };
+                ids.push(id);
+            }
+            answers.names.insert((model, name), ids);
         }
         for (model, list) in xids.into_values() {
             let comodel = env.records(self.registry.model_by_id(model).name)?;

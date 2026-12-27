@@ -448,6 +448,28 @@ async fn a_credit_note_keeps_the_service_period_and_offsets_the_deferral() {
             (d(2024, 4, 14), dec("140")),
         ]
     );
+    // the analysis takes the credit note off what its invoice recognizes in the same month
+    let analysis: Vec<(Decimal, Decimal)> = tx
+        .query(
+            "SELECT SUM(net_amount), SUM(amount) FROM account_recurring_period \
+             WHERE entry_kind = 'deferred_revenue' \
+             GROUP BY date_trunc('month', date) ORDER BY date_trunc('month', date)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        analysis,
+        vec![
+            (dec("170"), dec("170")),
+            (dec("-170"), dec("750")),
+            (dec("0"), dec("620")),
+            (dec("0"), dec("280")),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -534,4 +556,636 @@ async fn each_company_follows_its_own_deferral_policy() {
         "{}",
         refused.message()
     );
+}
+
+fn year() -> (Option<Date>, Option<Date>) {
+    (Some(d(2024, 1, 1)), Some(d(2024, 12, 31)))
+}
+
+/// Changes the lines of a draft document.
+async fn enter(tx: &mut Transaction, document: &Records, vals: RawVals) {
+    document
+        .related(tx, "invoice_line_ids")
+        .await
+        .unwrap()
+        .write(tx, vals)
+        .await
+        .unwrap();
+}
+
+/// Credits `document` in full on `date` and posts the credit note.
+async fn credit(tx: &mut Transaction, b: &Books, document: &Records, date: Date) -> Records {
+    let note = draft_credit(tx, b, document, date).await;
+    post(tx, &note).await;
+    note
+}
+
+/// The draft credit note for the whole of `document`, dated `date`.
+async fn draft_credit(tx: &mut Transaction, b: &Books, document: &Records, date: Date) -> Records {
+    let wizard = co_env(tx, b.company)
+        .records("account.move.reversal")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("move_id", Cell::Id(document.ids()[0]))
+                    .set_cell("date", Cell::Date(date)),
+            ],
+        )
+        .await
+        .unwrap();
+    let Value::Json(action) = wizard
+        .call::<_, Value>(tx, "reverse_moves", ())
+        .await
+        .unwrap()
+    else {
+        panic!("the credit note opens");
+    };
+    record(tx, b, "account.move", action["res_id"].as_i64().unwrap())
+}
+
+async fn cost_center(tx: &mut Transaction, b: &Books, plan: i64, name: &str) -> i64 {
+    co_env(tx, b.company)
+        .records("account.analytic.account")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", Cell::Str(name.into()))
+                    .set_cell("company_id", Cell::Id(b.company))
+                    .set_cell("plan_id", Cell::Id(plan)),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0]
+}
+
+/// `(balance, cost center)` of the items of the posted `journal` on `account`, by balance.
+async fn centers(tx: &mut Transaction, journal: i64, account: i64) -> Vec<(Decimal, Option<i64>)> {
+    tx.query(
+        "SELECT l.balance, COALESCE(l.analytic_account_id::int8, \
+                (SELECT MIN(k::int8) FROM jsonb_object_keys( \
+                    CASE WHEN jsonb_typeof(l.analytic_distribution) = 'object' \
+                         THEN l.analytic_distribution END) k)) \
+         FROM account_move_line l JOIN account_move m ON m.id = l.move_id \
+         WHERE m.id = $1 AND m.state = 'posted' AND l.account_id = $2 ORDER BY l.balance",
+        &[&journal, &account],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+/// Posts the next period of `schedule` and returns its journal.
+async fn post_next(tx: &mut Transaction, b: &Books, schedule: i64) -> i64 {
+    record(tx, b, "account.recurring.entry", schedule)
+        .call::<_, ()>(tx, "action_post_next_entry", ())
+        .await
+        .unwrap();
+    tx.query(
+        "SELECT last_move_id::int8 FROM account_recurring_entry WHERE id = $1",
+        &[&schedule],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+/// The posted balance of `account` in every month that has items on it.
+async fn by_month(tx: &mut Transaction, account: i64) -> Vec<Decimal> {
+    tx.query(
+        "SELECT SUM(l.balance) FROM account_move_line l JOIN account_move m ON m.id = l.move_id \
+         WHERE m.state = 'posted' AND l.account_id = $1 \
+         GROUP BY date_trunc('month', m.date) ORDER BY date_trunc('month', m.date)",
+        &[&account],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get(0))
+    .collect()
+}
+
+/// A bill that posts its cost centers to the ledger has the cost on the items of its dimensions,
+/// not on its own line. It is deferred like any other bill, and its center goes along.
+#[tokio::test]
+async fn a_bill_that_posts_its_dimensions_is_deferred_with_its_cost_center() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Dimensioned bill").await;
+    policy(&mut tx, &b, "automatic", "equal").await;
+    record(&tx, &b, "res.company", b.company)
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("native_bill_dimensions", Cell::Bool(true)),
+        )
+        .await
+        .unwrap();
+    let plan_id = make_plan(&mut tx, "Cost Center").await;
+    let outlet = cost_center(&mut tx, &b, plan_id, "Outlet").await;
+    let warehouse = cost_center(&mut tx, &b, plan_id, "Warehouse").await;
+    let (rent, month) = (dec("120000000"), dec("10000000"));
+
+    let bill = document(
+        &mut tx,
+        &b,
+        "in_invoice",
+        d(2024, 1, 5),
+        "120000000",
+        year(),
+    )
+    .await;
+    enter(
+        &mut tx,
+        &bill,
+        RawVals::new().set_cell("analytic_account_id", Cell::Id(outlet)),
+    )
+    .await;
+    post(&mut tx, &bill).await;
+    let found = schedules(&mut tx, &bill).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let entered = &found[0];
+    assert_eq!(
+        (entered.state.as_str(), entered.total, entered.periods),
+        ("running", rent, 12)
+    );
+    let planned = plan(&mut tx, entered.id).await;
+    assert!(planned.iter().all(|(_, amount)| *amount == month));
+    let opening = entered.opening.unwrap();
+    assert_eq!(
+        centers(&mut tx, opening, b.expense).await,
+        vec![(-rent, Some(outlet))]
+    );
+    assert_eq!(
+        centers(&mut tx, opening, b.prepaid).await,
+        vec![(rent, None)]
+    );
+    let january = post_next(&mut tx, &b, entered.id).await;
+    assert_eq!(
+        centers(&mut tx, january, b.expense).await,
+        vec![(month, Some(outlet))]
+    );
+    // the analytic view follows: the bill, its deferral entry and January leave January's cost
+    let analytic: Decimal = tx
+        .query(
+            "SELECT SUM(amount) FROM account_analytic_line WHERE account_id = $1",
+            &[&outlet],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(analytic, -month);
+
+    // the credit note of the bill offsets its schedule on the same center
+    let note = credit(&mut tx, &b, &bill, d(2024, 2, 10)).await;
+    let found = schedules(&mut tx, &note).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let mirror = &found[0];
+    assert_eq!(
+        (mirror.debit, mirror.credit, mirror.total, mirror.periods),
+        (b.prepaid, b.expense, rent, 12)
+    );
+    assert_eq!(
+        centers(&mut tx, mirror.opening.unwrap(), b.expense).await,
+        vec![(rent, Some(outlet))]
+    );
+
+    // a default rule gives the center when the bill has none
+    co_env(&tx, b.company)
+        .records("account.analytic.distribution.model")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", Cell::Str("Insurance".into()))
+                    .set_cell("company_id", Cell::Id(b.company))
+                    .set_cell("account_prefix", Cell::Str("611".into()))
+                    .set_cell("analytic_account_id", Cell::Id(warehouse)),
+            ],
+        )
+        .await
+        .unwrap();
+    let bill = document(
+        &mut tx,
+        &b,
+        "in_invoice",
+        d(2024, 1, 5),
+        "120000000",
+        year(),
+    )
+    .await;
+    post(&mut tx, &bill).await;
+    let ruled = &schedules(&mut tx, &bill).await[0];
+    assert_eq!((ruled.state.as_str(), ruled.total), ("running", rent));
+    assert_eq!(
+        centers(&mut tx, ruled.opening.unwrap(), b.expense).await,
+        vec![(-rent, Some(warehouse))]
+    );
+
+    // such a bill posts without the cost center feature too, and so do its running schedules
+    tx.execute(
+        "DELETE FROM res_groups_implied_rel \
+         WHERE gid = (SELECT res_id FROM ir_model_data \
+                      WHERE module = 'base' AND name = 'group_user') \
+           AND hid = (SELECT res_id FROM ir_model_data \
+                      WHERE module = 'account' AND name = 'group_cost_center_controlling')",
+        &[],
+    )
+    .await
+    .unwrap();
+    let bill = document(
+        &mut tx,
+        &b,
+        "in_invoice",
+        d(2024, 1, 5),
+        "120000000",
+        year(),
+    )
+    .await;
+    enter(
+        &mut tx,
+        &bill,
+        RawVals::new().set_cell("analytic_account_id", Cell::Id(outlet)),
+    )
+    .await;
+    post(&mut tx, &bill).await;
+    let without = &schedules(&mut tx, &bill).await[0];
+    for (schedule, center) in [(without.id, outlet), (ruled.id, warehouse)] {
+        let january = post_next(&mut tx, &b, schedule).await;
+        assert_eq!(
+            centers(&mut tx, january, b.expense).await,
+            vec![(month, Some(center))]
+        );
+    }
+}
+
+/// An 11% purchase tax whose tax goes to `account`, or stays with the cost of its line.
+async fn purchase_tax(tx: &mut Transaction, b: &Books, country: i64, account: Option<i64>) -> i64 {
+    let tax: i64 = tx
+        .query(
+            "WITH g AS (INSERT INTO account_tax_group (name, sequence, company_id) \
+                        VALUES (jsonb_build_object('en_US', 'VAT'), 10, $1) RETURNING id) \
+             INSERT INTO account_tax (name, type_tax_use, amount_type, active, company_id, \
+                 root_company_id, sequence, amount, include_base_amount, is_base_affected, \
+                 tax_group_id, country_id, repartition_serial, analytic) \
+             SELECT jsonb_build_object('en_US', $3::text), 'purchase', 'percent', true, $1, $1, \
+                    1, 11, false, true, g.id, $2, 0, false FROM g RETURNING id::int8",
+            &[&b.company, &country, &format!("VAT 11% {account:?}")],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    tx.execute(
+        "INSERT INTO account_tax_repartition_line (factor_percent, repartition_type, \
+             document_type, account_id, tax_id, company_id, sequence, use_in_tax_closing) \
+         SELECT 100, part.kind, doc.kind, CASE WHEN part.kind = 'tax' THEN $3::int8 END, $1, $2, \
+                part.seq, part.kind = 'tax' \
+         FROM (VALUES ('base', 1), ('tax', 2)) part(kind, seq), \
+              (VALUES ('invoice'), ('refund')) doc(kind)",
+        &[&tax, &b.company, &account],
+    )
+    .await
+    .unwrap();
+    tax
+}
+
+fn taxed(tax: i64) -> RawVals {
+    RawVals::new().set_commands("tax_ids", [Command::set([RecId::from_real(tax).unwrap()])])
+}
+
+/// VAT that is not creditable is part of the cost of the service, so it is spread with it.
+#[tokio::test]
+async fn a_tax_that_stays_a_cost_is_deferred_with_its_line() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Taxed bill").await;
+    policy(&mut tx, &b, "automatic", "equal").await;
+    let creditable = make_account(&mut tx, b.company, "VAT in", "131000", "asset_current").await;
+    let country = tx
+        .env()
+        .records("res.country")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", Cell::Str("Testland".into()))
+                    .set_cell("code", Cell::Str("TL".into())),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let cost_tax = purchase_tax(&mut tx, &b, country, None).await;
+
+    let bill = document(
+        &mut tx,
+        &b,
+        "in_invoice",
+        d(2024, 1, 5),
+        "120000000",
+        year(),
+    )
+    .await;
+    enter(&mut tx, &bill, taxed(cost_tax)).await;
+    post(&mut tx, &bill).await;
+    let s = &schedules(&mut tx, &bill).await[0];
+    assert_eq!((s.total, s.periods), (dec("133200000"), 12));
+    assert!(
+        plan(&mut tx, s.id)
+            .await
+            .iter()
+            .all(|(_, amount)| *amount == dec("11100000"))
+    );
+    post_next(&mut tx, &b, s.id).await;
+    assert_eq!(by_month(&mut tx, b.expense).await, vec![dec("11100000")]);
+    // the credit note takes back the same amount
+    let note = credit(&mut tx, &b, &bill, d(2024, 1, 20)).await;
+    let mirror = &schedules(&mut tx, &note).await[0];
+    assert_eq!(
+        (mirror.debit, mirror.credit, mirror.total),
+        (b.prepaid, b.expense, dec("133200000"))
+    );
+
+    // a tax with its own account is not a cost
+    let own = purchase_tax(&mut tx, &b, country, Some(creditable)).await;
+    let bill = document(
+        &mut tx,
+        &b,
+        "in_invoice",
+        d(2024, 1, 5),
+        "120000000",
+        year(),
+    )
+    .await;
+    enter(&mut tx, &bill, taxed(own)).await;
+    post(&mut tx, &bill).await;
+    assert_eq!(schedules(&mut tx, &bill).await[0].total, dec("120000000"));
+
+    // two lines share one tax item, and one of them has a service period: only its share is
+    // deferred, and the cost center of the line stays on the line's own amount
+    let plan_id = make_plan(&mut tx, "Cost Center").await;
+    let outlet = cost_center(&mut tx, &b, plan_id, "Outlet").await;
+    let start = d(2024, 2, 1);
+    let bill = document(
+        &mut tx,
+        &b,
+        "in_invoice",
+        start,
+        "1000",
+        (Some(start), Some(d(2024, 4, 30))),
+    )
+    .await;
+    enter(
+        &mut tx,
+        &bill,
+        taxed(cost_tax).set_cell("analytic_account_id", Cell::Id(outlet)),
+    )
+    .await;
+    let repair = RawVals::new()
+        .set_cell("name", Cell::Str("Repair".into()))
+        .set_cell("account_id", Cell::Id(b.expense))
+        .set_cell("quantity", Cell::Decimal(Decimal::ONE))
+        .set_cell("price_unit", Cell::Decimal(dec("500")))
+        .set_commands(
+            "tax_ids",
+            [Command::set([RecId::from_real(cost_tax).unwrap()])],
+        );
+    bill.write(
+        &mut tx,
+        RawVals::new().set_commands("invoice_line_ids", [Command::create(repair)]),
+    )
+    .await
+    .unwrap();
+    post(&mut tx, &bill).await;
+    let shared: i64 = tx
+        .query(
+            "SELECT count(*) FROM account_move_line WHERE move_id = $1 AND display_type = 'tax' \
+             AND balance = 165",
+            &[&bill.ids()[0]],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(shared, 1);
+    let found = schedules(&mut tx, &bill).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let s = &found[0];
+    assert_eq!((s.total, s.periods), (dec("1110"), 3));
+    assert_eq!(
+        centers(&mut tx, s.opening.unwrap(), b.expense).await,
+        vec![(dec("-1000"), Some(outlet)), (dec("-110"), None)]
+    );
+    // the shares are rounded on the running total, so the last period leaves nothing behind
+    let mut recognized = Vec::new();
+    for _ in 0..3 {
+        let journal = post_next(&mut tx, &b, s.id).await;
+        recognized.extend(centers(&mut tx, journal, b.expense).await);
+    }
+    assert_eq!(
+        recognized,
+        vec![
+            (dec("36.67"), None),
+            (dec("333.33"), Some(outlet)),
+            (dec("36.66"), None),
+            (dec("333.34"), Some(outlet)),
+            (dec("36.67"), None),
+            (dec("333.33"), Some(outlet)),
+        ]
+    );
+}
+
+/// The credit note follows the schedule of its invoice, not what the company defers by now.
+#[tokio::test]
+async fn a_credit_note_offsets_a_running_deferral_after_the_policy_changed() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Policy changed").await;
+    policy(&mut tx, &b, "automatic", "equal").await;
+    let invoice = document(&mut tx, &b, "out_invoice", d(2024, 1, 1), "1200", year()).await;
+    post(&mut tx, &invoice).await;
+    let original = schedules(&mut tx, &invoice).await[0].id;
+    let elsewhere = make_account(&mut tx, b.company, "Other", "215900", "liability_current").await;
+    record(&tx, &b, "res.company", b.company)
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("deferral_from_lines", Cell::Bool(false))
+                .set_cell("deferral_start", Cell::Str("draft".into()))
+                .set_cell("deferral_method", Cell::Str("daily".into()))
+                .set_cell("revenue_accrual_account_id", Cell::Id(elsewhere)),
+        )
+        .await
+        .unwrap();
+
+    let note = credit(&mut tx, &b, &invoice, d(2024, 3, 1)).await;
+    let found = schedules(&mut tx, &note).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let mirror = &found[0];
+    assert_eq!(
+        (
+            mirror.state.as_str(),
+            mirror.method.as_str(),
+            mirror.debit,
+            mirror.credit,
+            mirror.total,
+            mirror.periods
+        ),
+        ("running", "equal", b.income, b.unearned, dec("1200"), 12)
+    );
+    for _ in 0..12 {
+        post_next(&mut tx, &b, original).await;
+        post_next(&mut tx, &b, mirror.id).await;
+    }
+    // March takes back January and February; nothing is earned after it
+    let mut expected = vec![dec("-100"), dec("-100"), dec("200")];
+    expected.resize(12, Decimal::ZERO);
+    assert_eq!(by_month(&mut tx, b.income).await, expected);
+    let left: Decimal = by_month(&mut tx, b.unearned).await.into_iter().sum();
+    assert_eq!(left, Decimal::ZERO);
+
+    // an invoice posted now is not deferred, and neither is its credit note once the policy is
+    // back: March earned all of it, so April takes all of it back
+    let plain = document(&mut tx, &b, "out_invoice", d(2024, 3, 1), "1200", year()).await;
+    post(&mut tx, &plain).await;
+    assert!(schedules(&mut tx, &plain).await.is_empty());
+    policy(&mut tx, &b, "automatic", "equal").await;
+    let note = credit(&mut tx, &b, &plain, d(2024, 4, 10)).await;
+    assert!(schedules(&mut tx, &note).await.is_empty());
+    expected[2] -= dec("1200");
+    expected[3] += dec("1200");
+    assert_eq!(by_month(&mut tx, b.income).await, expected);
+}
+
+/// The accountant may change the terms of a draft schedule before it starts. The credit note
+/// offsets the schedule as it runs, not as the service period would have planned it.
+#[tokio::test]
+async fn a_credit_note_takes_the_terms_of_the_schedule_it_offsets() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Edited terms").await;
+    policy(&mut tx, &b, "draft", "equal").await;
+    let invoice = document(&mut tx, &b, "out_invoice", d(2024, 1, 1), "1200", year()).await;
+    post(&mut tx, &invoice).await;
+    let original = schedules(&mut tx, &invoice).await[0].id;
+    let schedule = record(&tx, &b, "account.recurring.entry", original);
+    schedule
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("start_date", Cell::Date(d(2024, 2, 1)))
+                .set_cell("total_periods", Cell::Int(3))
+                .set_cell("period_months", Cell::Int(2))
+                .set_cell("total_amount", Cell::Decimal(dec("600"))),
+        )
+        .await
+        .unwrap();
+    schedule
+        .call::<_, ()>(&mut tx, "action_start", ())
+        .await
+        .unwrap();
+    let note = credit(&mut tx, &b, &invoice, d(2024, 3, 10)).await;
+    let mirror = &schedules(&mut tx, &note).await[0];
+    assert_eq!(
+        (mirror.state.as_str(), mirror.total, mirror.periods),
+        ("running", dec("600"), 3)
+    );
+    assert_eq!(
+        plan(&mut tx, mirror.id).await,
+        vec![
+            (d(2024, 3, 10), dec("200")),
+            (d(2024, 4, 1), dec("200")),
+            (d(2024, 6, 1), dec("200")),
+        ]
+    );
+    for _ in 0..3 {
+        post_next(&mut tx, &b, original).await;
+        post_next(&mut tx, &b, mirror.id).await;
+    }
+    // January keeps the 600 that is not deferred, February earns 200, March takes both back
+    assert_eq!(
+        by_month(&mut tx, b.income).await,
+        vec![
+            dec("-600"),
+            dec("-200"),
+            dec("800"),
+            Decimal::ZERO,
+            Decimal::ZERO
+        ]
+    );
+
+    // while the original waits as a draft its credit note waits too, whatever the policy is now
+    let waiting = document(&mut tx, &b, "out_invoice", d(2024, 1, 1), "1200", year()).await;
+    post(&mut tx, &waiting).await;
+    policy(&mut tx, &b, "automatic", "equal").await;
+    let note = credit(&mut tx, &b, &waiting, d(2024, 3, 10)).await;
+    let drafts = [
+        &schedules(&mut tx, &waiting).await[0],
+        &schedules(&mut tx, &note).await[0],
+    ]
+    .map(|s| (s.state.clone(), s.opening));
+    assert_eq!(
+        drafts,
+        [("draft".to_owned(), None), ("draft".to_owned(), None)]
+    );
+
+    // a credit for the second half of the year has a service period of its own
+    let cancelled = document(&mut tx, &b, "out_invoice", d(2024, 1, 1), "1200", year()).await;
+    post(&mut tx, &cancelled).await;
+    let note = draft_credit(&mut tx, &b, &cancelled, d(2024, 3, 10)).await;
+    enter(
+        &mut tx,
+        &note,
+        RawVals::new()
+            .set_cell("price_unit", Cell::Decimal(dec("600")))
+            .set_cell("service_start_date", Cell::Date(d(2024, 7, 1))),
+    )
+    .await;
+    post(&mut tx, &note).await;
+    let half = &schedules(&mut tx, &note).await[0];
+    assert_eq!((half.state.as_str(), half.total), ("running", dec("600")));
+    let planned = plan(&mut tx, half.id).await;
+    assert_eq!(
+        (planned.len(), planned[0]),
+        (6, (d(2024, 7, 1), dec("100")))
+    );
+}
+
+/// Stopping the schedule of an invoice recognizes the rest at once, so a later credit note has
+/// nothing to defer.
+#[tokio::test]
+async fn a_stopped_deferral_recognizes_the_rest_and_its_credit_note_at_once() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Stopped deferral").await;
+    policy(&mut tx, &b, "automatic", "equal").await;
+    let service = (Some(d(2024, 1, 1)), Some(d(2033, 12, 31)));
+    let invoice = document(&mut tx, &b, "out_invoice", d(2024, 1, 1), "1200", service).await;
+    post(&mut tx, &invoice).await;
+    let id = schedules(&mut tx, &invoice).await[0].id;
+    let schedule = record(&tx, &b, "account.recurring.entry", id);
+    schedule
+        .call::<_, ()>(&mut tx, "action_stop", ())
+        .await
+        .unwrap();
+    let rest = plan(&mut tx, id).await;
+    assert_eq!(rest.len(), 1, "{rest:?}");
+    let (today, amount) = rest[0];
+    assert!(today > d(2024, 1, 1));
+    assert_eq!(amount, dec("1200"));
+    post_next(&mut tx, &b, id).await;
+    assert_eq!(schedules(&mut tx, &invoice).await[0].state, "done");
+    let left: Decimal = by_month(&mut tx, b.unearned).await.into_iter().sum();
+    assert_eq!(left, Decimal::ZERO);
+
+    let note = credit(&mut tx, &b, &invoice, today).await;
+    assert!(schedules(&mut tx, &note).await.is_empty());
+    let earned: Decimal = by_month(&mut tx, b.income).await.into_iter().sum();
+    assert_eq!(earned, Decimal::ZERO);
 }

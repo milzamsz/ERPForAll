@@ -194,6 +194,7 @@ impl MrpForecast {
                     warehouse,
                     start: today,
                     end: Date::from_days(last),
+                    today,
                 };
                 let env = scoped(this.env(), company)?;
                 let skus: Vec<_> = wanted.keys().copied().collect();

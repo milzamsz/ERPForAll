@@ -408,6 +408,115 @@ async fn test_variant_lst_price_compute() {
     assert_eq!(after, Cell::Decimal(Decimal::new(30000, 2) + extra));
 }
 
+/// A price typed on the only variant goes to the product less the extra price; with several
+/// variants another price is refused, because the next change of the product's price would drop it.
+#[tokio::test]
+async fn a_price_typed_on_a_variant_is_kept_or_refused() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let env = tx.env();
+    let price = |field: &'static str, amount: i64| {
+        RawVals::new().set_cell(field, Cell::Decimal(Decimal::from(amount)))
+    };
+    let named = |name: &str| RawVals::new().set_cell("name", Cell::Str(name.into()));
+    let attribute = env
+        .records("product.attribute")
+        .unwrap()
+        .create(&mut tx, vec![named("Memory")])
+        .await
+        .unwrap()
+        .ids()[0];
+    let sizes = env
+        .records("product.attribute.value")
+        .unwrap()
+        .create(
+            &mut tx,
+            [("8 GB", 500_000), ("16 GB", 900_000), ("32 GB", 1_500_000)]
+                .into_iter()
+                .map(|(name, extra)| {
+                    named(name)
+                        .set_cell("attribute_id", Cell::Id(attribute))
+                        .set_cell("default_extra_price", Cell::Decimal(Decimal::from(extra)))
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+    let laptop = env
+        .records("product.template")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                named("Laptop").set_cell("list_price", Cell::Decimal(Decimal::from(3_000_000_i64))),
+            ],
+        )
+        .await
+        .unwrap();
+    let line = env
+        .records("product.template.attribute.line")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("product_tmpl_id", Cell::Id(laptop.ids()[0]))
+                    .set_cell("attribute_id", Cell::Id(attribute))
+                    .set_cell("value_ids", Cell::Ids(sizes.rec_ids()[..1].to_vec().into())),
+            ],
+        )
+        .await
+        .unwrap();
+    let domain = Domain::condition("product_tmpl_id", Operator::Eq, laptop.ids()[0]).unwrap();
+    let products = env.records("product.product").unwrap();
+    let only = products.search(&mut tx, &domain).await.unwrap();
+    let amount = |value: i64| Cell::Decimal(Decimal::from(value));
+    only.write(&mut tx, price("lst_price", 3_600_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        laptop.cell(&mut tx, "list_price").await.unwrap(),
+        amount(3_100_000)
+    );
+    assert_eq!(
+        only.cell(&mut tx, "lst_price").await.unwrap(),
+        amount(3_600_000)
+    );
+    laptop
+        .write(&mut tx, price("list_price", 3_200_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        only.cell(&mut tx, "lst_price").await.unwrap(),
+        amount(3_700_000)
+    );
+
+    line.write(
+        &mut tx,
+        RawVals::new().set_commands("value_ids", [Command::set(sizes.rec_ids().to_vec())]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        products.search_count(&mut tx, &domain, None).await.unwrap(),
+        3
+    );
+    let error = tx
+        .savepoint(async |tx| only.write(tx, price("lst_price", 3_900_000)).await)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), erp_sdk::ErrorKind::UserError);
+    assert!(error.message().contains("Extra Prices"), "{error}");
+    // the price that follows from the product is no change, so an import may repeat it
+    only.write(&mut tx, price("lst_price", 3_700_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        only.cell(&mut tx, "lst_price").await.unwrap(),
+        amount(3_700_000)
+    );
+}
+
 /// Template `is_storable` is reset when the type is not `consu` (spec field table, product.md 4.1)
 #[tokio::test]
 async fn test_is_storable_reset_for_non_goods() {

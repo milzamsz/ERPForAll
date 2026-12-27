@@ -10,10 +10,31 @@
           <field name="session_id" readonly="1"/>
           <field name="currency_id" invisible="1"/>
           <field name="counted"/>
+          <field name="expected"/>
+          <field name="difference"/>
           <field name="note" placeholder="Explain any difference in the cash count"/>
         </group>
         <footer>
           <button name="action_confirm" type="object" string="Close register" class="btn-primary" data-hotkey="q"/>
+          <button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/>
+        </footer>
+      </form>
+    </field>
+  </record>
+  <record id="view_open_wizard" model="ir.ui.view">
+    <field name="name">pos.open.wizard.form</field>
+    <field name="model">pos.open.wizard</field>
+    <field name="arch" type="xml">
+      <form string="Open shift">
+        <group>
+          <field name="session_id" readonly="1"/>
+          <field name="currency_id" invisible="1"/>
+          <field name="expected"/>
+          <field name="counted"/>
+          <field name="reason" invisible="counted == expected" required="counted != expected" placeholder="For example: the manager took the takings to the bank"/>
+        </group>
+        <footer>
+          <button name="action_confirm" type="object" string="Open shift" class="btn-primary" data-hotkey="q"/>
           <button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/>
         </footer>
       </form>
@@ -33,6 +54,23 @@
         </group>
         <footer>
           <button name="action_confirm" type="object" string="Record movement" class="btn-primary" data-hotkey="q"/>
+          <button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/>
+        </footer>
+      </form>
+    </field>
+  </record>
+  <record id="view_invoice_wizard" model="ir.ui.view">
+    <field name="name">pos.invoice.wizard.form</field>
+    <field name="model">pos.invoice.wizard</field>
+    <field name="arch" type="xml">
+      <form string="Create customer invoice">
+        <group>
+          <field name="order_id" readonly="1"/>
+          <field name="company_id" invisible="1"/>
+          <field name="partner_id" domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]"/>
+        </group>
+        <footer>
+          <button name="action_confirm" type="object" string="Create invoice" class="btn-primary" data-hotkey="q"/>
           <button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/>
         </footer>
       </form>

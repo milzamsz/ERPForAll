@@ -13,6 +13,8 @@
 )]
 #[path = "support/accounting.rs"]
 mod accounting;
+#[path = "support/workbook.rs"]
+mod workbook;
 
 use accounting::*;
 use erp_addon_reporting::line::{LineId, Segment};
@@ -456,8 +458,12 @@ async fn profit_loss() {
     let b = books(&mut tx, company).await;
     let equity = account(&mut tx, b.company, "310015", "equity").await;
     posted_entry(&mut tx, &b, b.bank, equity, None, "1000", d(2024, 1, 10)).await;
-    posted_entry(&mut tx, &b, b.bank, b.income, None, "128", d(2024, 2, 1)).await;
-    posted_entry(&mut tx, &b, b.income, b.bank, None, "8", d(2024, 2, 2)).await;
+    posted_entry(&mut tx, &b, b.bank, b.income, None, "50", d(2024, 1, 31)).await;
+    let sale = posted_entry(&mut tx, &b, b.bank, b.income, None, "128", d(2024, 2, 1)).await;
+    let refund = posted_entry(&mut tx, &b, b.income, b.bank, None, "8", d(2024, 2, 2)).await;
+    let mut income_items = items_on(&mut tx, &[&sale, &refund], b.income).await.ids();
+    income_items.sort_unstable();
+    assert_eq!(income_items.len(), 2);
     posted_entry(&mut tx, &b, b.expense, b.bank, None, "40", d(2024, 2, 10)).await;
     let report = xml_id(&mut tx, "account_reporting", "report_profit_loss").await;
     let result_line = xml_id(&mut tx, "account_reporting", "profit_loss_result").await;
@@ -487,11 +493,11 @@ async fn profit_loss() {
             .find(|line| line["name"] == label)
             .unwrap_or_else(|| panic!("no line {label}"))
     };
-    // February only: the January opening equity (1000 on an equity account) is no part of it.
+    // February earnings exclude the January opening equity and the prior month's income.
     for (label, expected, drillable) in [
         ("Income", "120", false),
         ("Gross Profit", "120", false),
-        ("Operating Income", "120", false),
+        ("Operating Income", "120", true),
         ("Expenses", "40", false),
         ("Operating Expenses", "40", true),
         ("Net Profit", "80", false),
@@ -540,13 +546,22 @@ async fn profit_loss() {
     .unwrap();
     let account = &accounts["lines"][0];
     assert_eq!(numbers(account), [num("120")]);
-    assert_eq!(account["cells"][0]["drillable"], false);
+    assert_eq!(account["cells"][0]["drillable"], true);
     assert_eq!(account["caret"], json!(["open"]));
+    // Operating income reverses the sign of a single aggregate. Both levels
+    // must lead to the exact credit and debit that produced the February total.
+    for row in [income, account] {
+        assert_eq!(
+            drilled_ids(&env, &mut tx, &shown["options"], line_id(row), 0).await,
+            income_items
+        );
+    }
+    // Net profit combines two lines and has no single source domain.
     let error = runtime::report_drill(
         &env,
         &mut tx,
         &shown["options"],
-        account["id"].as_str().unwrap(),
+        line_id(line("Net Profit")),
         &json!({"cell": 0}),
     )
     .await
@@ -554,7 +569,7 @@ async fn profit_loss() {
     assert_eq!(error.kind(), erp_sdk::ErrorKind::Validation);
     assert_eq!(
         error.message(),
-        "The amount cell of line OP_INCOME is a formula; no records are behind it."
+        "The amount cell of line RESULT is a formula; no records are behind it."
     );
     tx.rollback().await.unwrap();
     let mut tx = orm.begin(UserId::new(admin).unwrap()).await.unwrap();
@@ -867,6 +882,42 @@ async fn trial_balance() {
         error.message(),
         "Accounting access is required to view this financial report."
     );
+    drop(tx);
+
+    // An account whose balances are all zero although it was used: hide zero is a choice of the
+    // screen and of the file, the answer keeps the line, so Show zero lines brings it back.
+    let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
+    trial_entry(&mut tx, &f, b.other_receivable, bank, "2", d(2023, 12, 31)).await;
+    trial_entry(&mut tx, &f, b.other_receivable, bank, "-2", d(2023, 12, 31)).await;
+    tx.commit().await.unwrap();
+    let mut tx = f.orm.begin(f.reader).await.unwrap();
+    let env = tx.env();
+    let settled =
+        group_line(report, "account_id", "account.account", b.other_receivable).to_string();
+    for hide_zero in [true, false] {
+        let mut options = options.clone();
+        options["hide_zero"] = json!(hide_zero);
+        let shown = runtime::report_lines(&env, &mut tx, &options)
+            .await
+            .unwrap();
+        let (rows, _) = split_total(shown["lines"].as_array().unwrap(), report);
+        assert_eq!(rows.len(), 6);
+        let row = rows.iter().find(|row| line_id(row) == settled).unwrap();
+        assert!(cell_values(row).iter().all(|value| value.is_zero()));
+        let body = json!({"report": report, "options": options, "format": "xlsx"});
+        let book = erp_addon_reporting::export::prepare(&mut tx, body.to_string().as_bytes())
+            .await
+            .unwrap()
+            .xlsx()
+            .unwrap();
+        let cells = workbook::sheet_cells(&book.bytes, "xl/worksheets/sheet1.xml");
+        let names = workbook::first_column(&cells, 3);
+        assert_eq!(
+            names.iter().any(|name| row["name"] == name.as_str()),
+            !hide_zero,
+            "{names:?}"
+        );
+    }
     drop(tx);
 
     // A source-row restriction can make visible books unbalanced; never bypass it to force totals.
@@ -1433,7 +1484,18 @@ fn partner_ledger_unreconciled_uses_the_requested_cutoff() {
 async fn partner_ledger_unreconciled() {
     let f = fixture().await;
     let mut tx = f.orm.begin(SUPERUSER_ID).await.unwrap();
-    let p = partner(&mut tx, "Historical customer").await;
+    let firm = partner(&mut tx, "Historical customer").await;
+    let p = partner(&mut tx, "Historical customer - Finance").await;
+    let below = RawVals::new().set_cell("parent_id", Cell::Id(firm));
+    let company = tx.env().with_company(f.company).unwrap();
+    let contacts = company.records("res.partner").unwrap();
+    contacts
+        .browse([p])
+        .unwrap()
+        .write(&mut tx, below)
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
     let ar = (f.books.receivable, f.books.bank);
     let invoice = partner_entry(&mut tx, &f, ar, Some(p), "120", d(2024, 1, 31)).await;
     let first = partner_entry(&mut tx, &f, ar, Some(p), "-50", d(2024, 2, 2)).await;
@@ -1441,8 +1503,6 @@ async fn partner_ledger_unreconciled() {
     let invoice = items_on(&mut tx, &[&invoice], ar.0).await;
     let first = items_on(&mut tx, &[&first], ar.0).await;
     let second = items_on(&mut tx, &[&second], ar.0).await;
-    // Matching is done in the company, as a user of that company does it.
-    let company = tx.env().with_company(f.company).unwrap();
     for payment in [&first, &second] {
         try_call(
             &invoice.union(payment).unwrap().with_env(company.clone()),
@@ -1465,6 +1525,16 @@ async fn partner_ledger_unreconciled() {
     let (year, month, day) = removed.ymd();
     let removed = format!("{year:04}-{month:02}-{day:02}");
     let report = xml_id(&mut tx, "account_reporting", "report_partner_ledger").await;
+    // An upgrade moves the items of a contact to its firm; the removed match still names the contact.
+    for table in [
+        "account_move_line SET partner_id = $1 WHERE id",
+        "account_open_item SET partner_id = $1 WHERE line_id",
+    ] {
+        let ids = invoice.union(&first).unwrap().ids();
+        tx.execute(&format!("UPDATE {table} = ANY($2)"), &[&firm, &ids])
+            .await
+            .unwrap();
+    }
     tx.commit().await.unwrap();
 
     let mut tx = f.orm.begin(f.reader).await.unwrap();

@@ -11,6 +11,13 @@ use erp_sdk::prelude::*;
 use erp_sdk::{Command, ErrorKind};
 use erp_testkit::Harness;
 
+#[path = "support/external_ids.rs"]
+mod external_ids;
+#[path = "support/onchange.rs"]
+mod onchange;
+#[path = "support/posting_groups.rs"]
+mod posting_groups;
+
 async fn harness() -> Harness {
     Harness::builder([
         &erp_addon_base::ADDON,
@@ -19,6 +26,7 @@ async fn harness() -> Harness {
         &erp_addon_product::ADDON,
         &erp_addon_analytic::ADDON,
         &erp_addon_account::ADDON,
+        &external_ids::ADDON,
     ])
     .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
     .schema_sync_options(erp_testkit::SchemaSyncOptions::inline().lifecycle(true))
@@ -442,6 +450,287 @@ async fn a_new_invoice_takes_the_partner_terms_of_its_kind() {
         Cell::Id(given.ids()[0]),
         "the context default wins over the partner's terms"
     );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+async fn due(entry: &Records, tx: &mut Transaction) -> Cell {
+    entry.cell(tx, "invoice_date_due").await.unwrap()
+}
+
+/// Without terms the due date is the invoice date, also after that date was corrected or the terms
+/// were removed. A due date that somebody typed stays.
+#[tokio::test]
+async fn the_due_date_follows_the_invoice_date_until_it_is_typed() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Due").await;
+    let month = term(&mut tx, "30 days", vec![line_vals("percent", "100", 30)])
+        .await
+        .unwrap()
+        .ids()[0];
+    let model = moves(&tx, b.company);
+    let bill = model
+        .create(
+            &mut tx,
+            vec![
+                invoice("in_invoice", b.partner, "100")
+                    .set_cell("invoice_date", Cell::Date(day("2026-12-26"))),
+            ],
+        )
+        .await
+        .unwrap();
+    let date = |text: &str| Cell::Date(day(text));
+    for (field, value, expected) in [
+        ("invoice_date", date("2026-12-10"), "2026-12-10"),
+        ("invoice_date", date("2026-12-28"), "2026-12-28"),
+        ("invoice_date_due", date("2027-01-05"), "2027-01-05"),
+        ("invoice_date", date("2026-12-08"), "2027-01-05"),
+        ("invoice_payment_term_id", Cell::Id(month), "2027-01-07"),
+        ("invoice_payment_term_id", Cell::Null, "2026-12-08"),
+    ] {
+        bill.write(&mut tx, RawVals::new().set_cell(field, value))
+            .await
+            .unwrap();
+        assert_eq!(due(&bill, &mut tx).await, date(expected), "{field}");
+        assert_eq!(
+            instalments(&bill, &mut tx).await,
+            [(expected.to_owned(), d("-100"))],
+            "{field}"
+        );
+    }
+
+    // the open form shows the same before Save
+    let shown = |text: &str| Value::Date(day(text));
+    for (changed, invoice_date, before, after) in [
+        (
+            "invoice_date",
+            "2026-12-10",
+            "2026-12-26",
+            Some("2026-12-10"),
+        ),
+        ("invoice_date", "2026-12-10", "2027-01-05", None),
+        (
+            "invoice_payment_term_id",
+            "2026-12-26",
+            "2027-01-25",
+            Some("2026-12-26"),
+        ),
+    ] {
+        let [proposed] = onchange::onchange(
+            &model,
+            &mut tx,
+            vec![
+                ("move_type", Value::str("in_invoice")),
+                ("state", Value::str("draft")),
+                ("company_id", Value::Int(b.company)),
+                ("invoice_date", shown(invoice_date)),
+                ("date", shown("2026-12-26")),
+                ("invoice_date_due", shown(before)),
+                ("invoice_payment_term_id", Value::False),
+            ],
+            changed,
+            ["invoice_date_due"],
+        )
+        .await;
+        assert_eq!(proposed, after.map(shown), "{changed} {before}");
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// Another partner on a draft brings its own terms, or none, together with the due date. A write
+/// that repeats the partner keeps the terms somebody chose.
+#[tokio::test]
+async fn another_partner_brings_its_terms_or_none() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Partners").await;
+    let company = tx.env().with_company(b.company).unwrap();
+    let mut partners = Vec::new();
+    for days in [30, 15] {
+        let terms = term(
+            &mut tx,
+            &format!("{days} days"),
+            vec![line_vals("percent", "100", days)],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+        let customer = partner(&mut tx, &format!("Pays in {days} days")).await;
+        company
+            .records("res.partner")
+            .unwrap()
+            .browse([customer])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("property_payment_term_id", Cell::Id(terms)),
+            )
+            .await
+            .unwrap();
+        partners.push((customer, terms));
+    }
+    let [(month, month_terms), (fortnight, fortnight_terms)] = partners[..] else {
+        unreachable!()
+    };
+    let model = moves(&tx, b.company);
+    let sale = model
+        .create(&mut tx, vec![invoice("out_invoice", month, "100")])
+        .await
+        .unwrap();
+    let partner_only = |id: i64| RawVals::new().set_cell("partner_id", Cell::Id(id));
+    for (vals, terms, expected) in [
+        (partner_only(b.partner), None, "2026-11-16"),
+        (partner_only(fortnight), Some(fortnight_terms), "2026-12-01"),
+        (
+            RawVals::new().set_cell("invoice_payment_term_id", Cell::Id(month_terms)),
+            Some(month_terms),
+            "2026-12-16",
+        ),
+        (partner_only(fortnight), Some(month_terms), "2026-12-16"),
+    ] {
+        sale.write(&mut tx, vals).await.unwrap();
+        assert_eq!(
+            sale.cell(&mut tx, "invoice_payment_term_id").await.unwrap(),
+            terms.map_or(Cell::Null, Cell::Id)
+        );
+        assert_eq!(due(&sale, &mut tx).await, Cell::Date(day(expected)));
+        assert_eq!(
+            instalments(&sale, &mut tx).await,
+            [(expected.to_owned(), d("100"))]
+        );
+    }
+
+    let day_of = |text: &str| Value::Date(day(text));
+    let form = |partner: i64| {
+        vec![
+            ("move_type", Value::str("out_invoice")),
+            ("state", Value::str("draft")),
+            ("company_id", Value::Int(b.company)),
+            ("partner_id", Value::Int(partner)),
+            ("invoice_date", day_of("2026-12-26")),
+            ("date", day_of("2026-12-26")),
+            ("invoice_date_due", day_of("2027-01-25")),
+            ("invoice_payment_term_id", Value::Int(month_terms)),
+        ]
+    };
+    for (model, partner, expected) in [
+        (
+            model.clone(),
+            b.partner,
+            [Some(Value::False), Some(day_of("2026-12-26"))],
+        ),
+        (
+            model.clone(),
+            fortnight,
+            [
+                Some(Value::Int(fortnight_terms)),
+                Some(day_of("2027-01-10")),
+            ],
+        ),
+        // a form that was opened with terms keeps them for a partner without any
+        (
+            model.with_context([("default_invoice_payment_term_id", Value::Int(month_terms))]),
+            b.partner,
+            [None, None],
+        ),
+    ] {
+        let shown = onchange::onchange(
+            &model,
+            &mut tx,
+            form(partner),
+            "partner_id",
+            ["invoice_payment_term_id", "invoice_date_due"],
+        )
+        .await;
+        assert_eq!(shown, expected);
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The date of a posted receivable or payable item may still move. The invoice then shows the last
+/// date of its items, which the lists, the print and the reminders read.
+#[tokio::test]
+async fn a_moved_item_date_reaches_the_posted_invoice() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    posting_groups::seed(&mut tx, false).await;
+    let b = books(&mut tx, "Extension").await;
+    let halves = term(
+        &mut tx,
+        "Half now, half in 30 days",
+        vec![
+            line_vals("percent", "50", 0),
+            line_vals("percent", "50", 30),
+        ],
+    )
+    .await
+    .unwrap()
+    .ids()[0];
+    let created = moves(&tx, b.company)
+        .create(
+            &mut tx,
+            vec![
+                invoice("out_invoice", b.partner, "100"),
+                invoice("out_invoice", b.partner, "100")
+                    .set_cell("invoice_payment_term_id", Cell::Id(halves)),
+            ],
+        )
+        .await
+        .unwrap();
+    created
+        .call::<(), ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    let [plain, halved] = created.ids()[..] else {
+        panic!("two invoices")
+    };
+    for (invoice, before, item, moved, after) in [
+        (plain, "2026-11-16", 0, Some("2026-11-30"), "2026-11-30"),
+        (plain, "2026-11-30", 0, None, "2026-11-16"),
+        (halved, "2026-12-16", 0, Some("2026-11-30"), "2026-12-16"),
+        (halved, "2026-12-16", 0, Some("2027-01-04"), "2027-01-04"),
+        (halved, "2027-01-04", 0, None, "2026-12-16"),
+        // With no remaining item dates, a term invoice still has a term deadline.
+        (halved, "2026-12-16", 1, None, "2026-12-16"),
+    ] {
+        let entry = created.browse([invoice]).unwrap();
+        assert_eq!(due(&entry, &mut tx).await, Cell::Date(day(before)));
+        let items: Vec<i64> = tx
+            .query(
+                "SELECT id::int8 FROM account_move_line \
+                 WHERE move_id = $1 AND display_type = 'payment_term' ORDER BY id",
+                &[&invoice],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        tx.env()
+            .with_company(b.company)
+            .unwrap()
+            .records("account.move.line")
+            .unwrap()
+            .browse([items[item]])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell(
+                    "date_maturity",
+                    moved.map_or(Cell::Null, |moved| Cell::Date(day(moved))),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            due(&entry, &mut tx).await,
+            Cell::Date(day(after)),
+            "{moved:?}"
+        );
+    }
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

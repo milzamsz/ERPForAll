@@ -132,8 +132,9 @@ test("select-create composes desktop and phone selection with real record save a
   const input = editor.querySelector<HTMLInputElement>("input[name='name']")!;
   input.value = "Created through picker"; input.dispatchEvent(new Event("change", { bubbles: true }));
   const save = [...editor.querySelectorAll<HTMLButtonElement>("button")].find(control => control.textContent === "Save")!;
-  await vi.waitFor(() => expect(save.disabled).toBe(false)); save.click(); save.click();
-  expect(writes).toBe(1); expect(created).not.toHaveBeenCalled(); expect(save.disabled).toBe(true);
+  // Save waits for the change made before it; a second click does not save twice.
+  save.click(); save.click(); await vi.waitFor(() => expect(save.disabled).toBe(true));
+  expect(writes).toBe(1); expect(created).not.toHaveBeenCalled();
   expect(calls.some(call => call.method === "web_read")).toBe(false);
   expect(calls.find(call => call.method === "web_save")?.args).toMatchObject({ ids: [], vals: { name: "Created through picker" }, context });
   finishSave();

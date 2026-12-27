@@ -24,4 +24,29 @@
       </form>
     </field>
   </record>
+
+  <!-- Extra prices on the product form. The values themselves come from the attribute lines. -->
+  <record id="product_template_attribute_value_tree_view" model="ir.ui.view">
+    <field name="name">product.template.attribute.value.list</field>
+    <field name="model">product.template.attribute.value</field>
+    <field name="arch" type="xml">
+      <list create="false" delete="false">
+        <field name="product_attribute_value_id" string="Attribute Value" readonly="1"/>
+        <field name="price_extra"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="product_template_attribute_value_form_view" model="ir.ui.view">
+    <field name="name">product.template.attribute.value.form</field>
+    <field name="model">product.template.attribute.value</field>
+    <field name="arch" type="xml">
+      <form create="false" delete="false">
+        <group>
+          <field name="product_attribute_value_id" string="Attribute Value" readonly="1"/>
+          <field name="price_extra"/>
+        </group>
+      </form>
+    </field>
+  </record>
 </erp>

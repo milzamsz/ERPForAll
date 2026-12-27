@@ -76,6 +76,18 @@ fn is_uuid_text(text: &str) -> bool {
         })
 }
 
+/// `text` as a part of a path, refused unless it is a UUID.
+fn uuid_part(text: &str) -> Result<String, BlobError> {
+    if is_uuid_text(text) {
+        Ok(text.to_owned())
+    } else {
+        Err(BlobError::LimitExceeded {
+            kind: LimitKind::NameBytes,
+            limit: 36,
+        })
+    }
+}
+
 /// Lowercase hex of `bytes`.
 pub fn to_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -114,17 +126,37 @@ fn nibble(byte: u8) -> Option<u8> {
     }
 }
 
-/// The address of immutable content: a namespace and the SHA-256 of the bytes.
+/// The address of immutable content: a namespace, the SHA-256 of the bytes and the object that
+/// holds them. An address that was deleted is never used again, so a delete request that the store
+/// carries out late cannot remove content that was stored after it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContentKey {
     namespace: Namespace,
     sha256: [u8; 32],
+    object: Option<String>,
 }
 
 impl ContentKey {
-    /// The key of `sha256` in `namespace`.
+    /// The key of `sha256` in `namespace` without an object identifier: the address of content
+    /// stored before objects had one.
     pub fn new(namespace: Namespace, sha256: [u8; 32]) -> Self {
-        Self { namespace, sha256 }
+        Self {
+            namespace,
+            sha256,
+            object: None,
+        }
+    }
+
+    /// The key of the object `object` (a lowercase hyphenated UUID) with this digest.
+    ///
+    /// # Errors
+    ///
+    /// `LimitExceeded` (name) when the identifier is not a UUID, as for a [`StagingKey`].
+    pub fn with_object(self, object: &str) -> Result<Self, BlobError> {
+        Ok(Self {
+            object: Some(uuid_part(object)?),
+            ..self
+        })
     }
 
     /// The namespace.
@@ -137,15 +169,18 @@ impl ContentKey {
         &self.sha256
     }
 
-    /// `<ns>/sha256/<hex[0..2]>/<hex[2..4]>/<hex>`, relative to the store root.
+    /// `<ns>/sha256/<hex[0..2]>/<hex[2..4]>/<hex>-<object>`, relative to the store root; without
+    /// `-<object>` for a key that has none.
     pub fn path(&self) -> String {
         let hex = to_hex(&self.sha256);
+        let object = self.object.as_ref().map(|id| format!("-{id}"));
         format!(
-            "{}/sha256/{}/{}/{}",
+            "{}/sha256/{}/{}/{}{}",
             self.namespace.as_str(),
             &hex[0..2],
             &hex[2..4],
-            hex
+            hex,
+            object.unwrap_or_default()
         )
     }
 }
@@ -171,15 +206,9 @@ impl StagingKey {
     /// `LimitExceeded` (name) when the identifier is not a UUID: a staging key is built from
     /// validated parts only, so a path never carries caller text.
     pub fn new(namespace: Namespace, upload_id: &str) -> Result<Self, BlobError> {
-        if !is_uuid_text(upload_id) {
-            return Err(BlobError::LimitExceeded {
-                kind: LimitKind::NameBytes,
-                limit: 36,
-            });
-        }
         Ok(Self {
             namespace,
-            upload_id: upload_id.to_owned(),
+            upload_id: uuid_part(upload_id)?,
         })
     }
 
@@ -225,6 +254,23 @@ mod tests {
         assert_eq!(from_hex::<4>(&text).unwrap_or_default(), bytes);
         assert!(from_hex::<4>("000F10FF").is_err());
         assert!(from_hex::<4>("000f10").is_err());
+    }
+
+    #[test]
+    fn an_object_identifier_is_a_part_of_the_content_key() {
+        let ns = "018f4f6e-7a3c-7c3e-8a9b-0123456789ab";
+        let object = "019aa3f2-51c0-7d11-b2ae-6f1c0d3e4a5b";
+        let digest = to_hex(&[0xab; 32]);
+        let key = || Namespace::parse(ns).map(|ns| ContentKey::new(ns, [0xab; 32]));
+        let path = |key: Result<ContentKey, BlobError>| key.map(|k| k.path()).unwrap_or_default();
+        assert_eq!(path(key()), format!("{ns}/sha256/ab/ab/{digest}"));
+        assert_eq!(
+            path(key().and_then(|k| k.with_object(object))),
+            format!("{ns}/sha256/ab/ab/{digest}-{object}")
+        );
+        for bad in ["", "../../../etc", &object.to_uppercase()] {
+            assert!(key().and_then(|k| k.with_object(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

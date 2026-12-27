@@ -21,9 +21,19 @@ pub struct Team {
     pub active: bool,
     #[field(boolean, string = "Accept portal tickets", default = false)]
     pub portal_enabled: bool,
+    #[field(boolean, string = "Accept employee tickets", default = false)]
+    pub employee_enabled: bool,
+    #[field(
+        boolean,
+        string = "Only members see the tickets",
+        default = false,
+        help = "Agents outside the team cannot read or answer its tickets. Helpdesk managers can."
+    )]
+    pub members_only: bool,
     #[field(
         many2many,
         comodel = "res.users",
+        bypass_search_access,
         relation = "helpdesk_team_user_rel",
         column1 = "team_id",
         column2 = "user_id",
@@ -209,6 +219,39 @@ pub struct Ticket {
         ondelete = "restrict"
     )]
     pub partner_id: Option<RecId>,
+    /// The From address of the email that opened the ticket. It proves nothing; an agent verifies
+    /// it and links the reporter.
+    #[field(char, string = "Sent from (unverified)", readonly = true, copy = false)]
+    pub email_from: Option<Arc<str>>,
+    /// Employees who may read and answer the ticket besides its reporter. The chatter's followers
+    /// cannot say this: agents follow the tickets they work on.
+    #[field(
+        many2many,
+        comodel = "res.partner",
+        relation = "helpdesk_ticket_shared_rel",
+        column1 = "ticket_id",
+        column2 = "partner_id",
+        tracking = true,
+        copy = false,
+        string = "Shared with"
+    )]
+    pub shared_partner_ids: Vec<RecId>,
+    /// The reporter's latest message has no public answer yet.
+    #[field(
+        boolean,
+        string = "Customer replied",
+        default = false,
+        readonly = true,
+        copy = false
+    )]
+    pub customer_replied: bool,
+    /// Shows the share on the form only where it has an effect.
+    #[field(
+        boolean,
+        related = "team_id.employee_enabled",
+        string = "Team accepts employee tickets"
+    )]
+    pub team_employee_enabled: bool,
     /// Billing organization when the reporter was linked. Moving a contact to another customer
     /// organization must never grant its supervisors access to an existing support case.
     #[field(
@@ -218,6 +261,7 @@ pub struct Ticket {
         index = true,
         copy = false,
         readonly = true,
+        tracking = true,
         string = "Reporting organization"
     )]
     pub organization_id: Option<RecId>,

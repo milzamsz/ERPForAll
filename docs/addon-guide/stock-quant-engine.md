@@ -49,8 +49,8 @@ Before it writes, a batch is checked as a whole. It is refused with nothing chan
 - a change has neither quantity nor reserved quantity;
 - a delta has more decimal digits than the Product Unit precision;
 - the product is not storable, the location is a view, or the lot belongs to another product;
-- the product, location, lot or owner belongs to another company than the key (a location of a
-  parent company is accepted);
+- the product, location, lot, package or owner belongs to another company than the key (a location of
+  a parent company is accepted);
 - the company, product, location, lot, package or owner does not exist (a defect of the caller);
 - a release would take the reserved counter below zero. This is a defect of the caller and is
   reported, never clamped.
@@ -271,8 +271,10 @@ The lines that Check Availability and validation create themselves never take th
   whole missing quantity. A make-to-order move without origins waits; a move with origin moves keeps its state
   until chained reservation exists. Every other move takes free, lot-less stock (on hand minus reserved) from its
   source location and the locations below it, oldest incoming date first, as one line per key, growing an
-  unpicked line of the same key. The quantity is converted to the move's unit rounding down, so a line never takes
-  more than is free.
+  unpicked line of the same key. What a move takes in total is rounded once, down in the move's unit, so it never
+  takes more than is free and never looks complete while something is missing. A line whose share is not exact in
+  that unit is counted in the product's unit: one dozen from shelves with 5 and 7 pieces gives lines of 5 and 7
+  units. Serial numbers are always reserved as single pieces.
 - `do_unreserve` deletes the unpicked lines of moves that are not picked, done or cancelled; a done move is refused.
 
 Concurrency follows ADR 0139 D2: the free stock is read once without a lock (the probe), then the chosen keys are
@@ -301,10 +303,20 @@ work. A transfer without a draft move is refused by name. A make-to-order move (
 an order) is refused until the procurement engine exists. `action_assign` confirms draft transfers first.
 
 A new move that names a transfer (or has `default_picking_id` in the context) takes the transfer's company,
-source, destination, operation type and contact when its values do not name them, so a client sends only the
-product and the demand; the product's unit is filled the same way (and proposed by the `product_id` onchange).
+source, destination, operation type, contact and scheduled date when its values do not name them, so a client
+sends only the product and the demand; the product's unit is filled the same way (and proposed by the `product_id` onchange).
 The transfer's values are read after the ORM's pending writes are flushed, so a row added in the same save that
 changes the transfer's header takes the new header.
+
+A `write` of the transfer's source, destination, operation type, contact or scheduled date also reaches its open
+moves that still hold the old value (`addons/stock/src/header_follow.rs`). A move with its own value keeps it, except
+that no move is due before its transfer. Lines follow: stock reserved outside the new source is released and reserved
+again below it in one engine call, and arriving lines take the new destination or its putaway bin, unless they
+already point inside it. Lines of one move that end up at the same place are joined, because two open lines of a move
+never have the same key. The write is refused, with nothing changed, when goods were already picked from the old
+source, when the transfer is a step of a warehouse route or a backorder, and when another open transfer is linked
+to it and would not fit any more: a new source must contain the place where the earlier transfer brings the goods, and
+a new destination must be inside the place where the next transfer picks them up.
 
 <a id="validation"></a>
 ## Validation
@@ -373,7 +385,9 @@ before writing a valuation. The stock hook itself supplies physical evidence onl
 ## Returns from completed stock transfers
 
 `stock.picking.action_return` creates a draft and returns its form action. It starts at the
-completed transfer's destination. An incoming return operation uses its configured destination.
+completed transfer's destination. A supplier receipt whose warehouse steps have all finished
+uses the final storage destination as the source, keeping the original receipt as the return
+reference. An incoming return operation uses its configured destination.
 Other return operations use the original source. Each completed original move supplies the
 product and unit for a linked draft movement. `action_return_all` rounds the remaining demand
 through the original unit's normal rounding method. `action_clear_return` resets the open
@@ -387,9 +401,20 @@ lines in the physical product unit, before the normal quant engine updates the s
 validation savepoint rolls the guard and stock changes back together. The completed source and
 the linked movements must be readable in the caller's company scope.
 
-`action_exchange` creates a linked replacement transfer using the actual quantities on a return
-and runs the usual confirm and assign actions. Its moves have their own stock reservations and
-keep the replacement separate from the reversal of the original stock flows.
+`action_exchange` creates a replacement transfer for the quantities on a return that no earlier
+exchange of it covers, and runs the usual confirm and assign actions. When nothing is left it
+refuses the request. The form shows the button while `can_exchange` is set. Several
+exchanges together never complete more than the return moved. The moves have their own stock
+reservations and no link to the returned moves. They name the first move of the demand as
+`backorder_root_move_id`, as a backorder does, and so do the moves of a returned return. The order
+that sent the goods first therefore counts them as delivered or received again. Inventory 1.22 adds
+this link to earlier transfers.
+
+On an open replacement, change the destination on the transfer so its moves, reservations and
+putaway suggestions follow the new destination. Choose an active internal bin of the same company
+for a receipt or another active customer location of that company or shared across companies for
+a delivery. The source stays where the return arrived. Backorders and warehouse stages keep their
+original route. No upgrade is needed for this change.
 
 <a id="not-yet"></a>
 ## Not yet available

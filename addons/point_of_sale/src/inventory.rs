@@ -56,6 +56,85 @@ fn validate_tracking(mode: &str, name: Option<&str>, qty: Decimal) -> Result<()>
     }
 }
 
+/// Free, company-owned stock of an untracked product in one bin at or below the register's location.
+struct Balance {
+    id: i64,
+    product: i64,
+    bin: i64,
+    package: Option<i64>,
+    free: Decimal,
+    used: Decimal,
+}
+
+/// What the register can take of these products. Its own location comes first, then the bins
+/// below it, loose goods before packages and the oldest stock before newer stock.
+async fn free_stock(
+    tx: &mut Transaction,
+    company: i64,
+    source: i64,
+    products: Vec<i64>,
+) -> Result<Vec<Balance>> {
+    let bad = |_| invalid("Invalid stock balance.");
+    tx.query(
+        "SELECT q.id, q.product_id, q.location_id, q.package_id, q.quantity-q.reserved_quantity
+           FROM stock_quant q JOIN stock_location site ON site.id=$3
+           JOIN stock_location bin ON bin.id=q.location_id AND bin.parent_path LIKE site.parent_path || '%'
+          WHERE q.company_id=$1 AND q.product_id=ANY($2) AND q.owner_id IS NULL AND q.lot_id IS NULL
+            AND bin.usage='internal' AND bin.active AND q.quantity>q.reserved_quantity
+          ORDER BY q.location_id<>$3, q.package_id IS NOT NULL, q.in_date, q.id",
+        &[&company, &products, &source],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Balance {
+            id: row.try_get(0).map_err(bad)?,
+            product: row.try_get(1).map_err(bad)?,
+            bin: row.try_get(2).map_err(bad)?,
+            package: row.try_get(3).map_err(bad)?,
+            free: row.try_get(4).map_err(bad)?,
+            used: Decimal::ZERO,
+        })
+    })
+    .collect()
+}
+
+/// Take an untracked item from `stock`. What no bin holds is taken from the register's own
+/// location, whose rule on negative stock decides about it.
+fn untracked_lines(
+    base: &RawVals,
+    product: i64,
+    qty: Decimal,
+    source: i64,
+    stock: &mut [Balance],
+) -> Vec<RawVals> {
+    let line = |bin: i64, package: Option<i64>, take: Decimal| {
+        base.clone()
+            .set_cell("location_id", Cell::Id(bin))
+            .set_cell("package_id", package.map_or(Cell::Null, Cell::Id))
+            .set_cell("quantity", Cell::Decimal(take))
+    };
+    let mut own = qty;
+    let mut lines = Vec::new();
+    let mut remaining = qty;
+    for balance in stock.iter_mut().filter(|b| b.product == product) {
+        let take = (balance.free - balance.used).min(remaining);
+        if take <= Decimal::ZERO {
+            continue;
+        }
+        balance.used += take;
+        remaining -= take;
+        if balance.bin != source || balance.package.is_some() {
+            own -= take;
+            lines.push(line(balance.bin, balance.package, take));
+        }
+    }
+    if own > Decimal::ZERO {
+        lines.push(line(source, None, own));
+    }
+    lines
+}
+
 /// Allocate only the register's own stock of this identity. The ordinary move-line writer
 /// reserves these exact keys, including their bins and packages, in the sale transaction.
 async fn tracked_lines(
@@ -290,15 +369,49 @@ pub(crate) async fn fulfil(
             "Inventory did not preserve POS movement membership.",
         ));
     }
-    if stocked.iter().any(|r| r.get("lot_name").is_some()) {
+    let mut free = if refund {
+        Vec::new()
+    } else {
+        let products = stocked
+            .iter()
+            .filter(|row| !row["lot_name"].is_string())
+            .map(|row| id(&row["product_id"]))
+            .collect::<Result<Vec<_>>>()?;
+        free_stock(tx, company, src, products).await?
+    };
+    // Without explicit lines Stock takes the whole demand from the register's own location.
+    if stocked.iter().any(|r| r["lot_name"].is_string())
+        || free.iter().any(|b| b.bin != src || b.package.is_some())
+    {
         let mut used = BTreeMap::new();
         let mut lines = Vec::new();
         for ((movement, item), row) in moves.iter().zip(&sale_lines).zip(&stocked) {
-            lines.extend(tracked_lines(tx, &movement, src, item, row, refund, &mut used).await?);
+            if refund || row["lot_name"].is_string() {
+                lines
+                    .extend(tracked_lines(tx, &movement, src, item, row, refund, &mut used).await?);
+            } else {
+                let base = RawVals::new().set_cell("move_id", Cell::Id(movement.int()?));
+                let (product, qty) = (id(&row["product_id"])?, positive(&row["qty"])?);
+                lines.extend(untracked_lines(&base, product, qty, src, &mut free));
+            }
         }
+        // Another sale may have emptied a bin since it was read. The lock, in the order Stock locks
+        // its balances, then fails and the receipt is tried again.
+        let taken: Vec<i64> = free
+            .iter()
+            .filter(|b| !b.used.is_zero())
+            .map(|b| b.id)
+            .collect();
+        tx.query(
+            "SELECT 1 FROM stock_quant WHERE id=ANY($1) ORDER BY product_id, location_id, package_id FOR UPDATE",
+            &[&taken],
+        )
+        .await?;
         env.records("stock.move.line")?.create(tx, lines).await?;
     }
-    picking.call::<(), ()>(tx, "button_validate", ()).await?;
+    picking
+        .call::<(), ()>(tx, "_validate_automatic_transfer", ())
+        .await?;
     // Check the settled source balances while Stock still holds its quant row locks. This
     // handles competing offline receipts even on a location that allows negative stock.
     if !refund {
@@ -307,24 +420,22 @@ pub(crate) async fn fulfil(
             .filter(|row| row.get("bundle_free_qty").is_some())
             .map(|row| id(&row["product_id"]))
             .collect::<Result<Vec<_>>>()?;
-        if !bundle_skus.is_empty() {
-            let shortage = Domain::field("company_id")?.eq(company)
-                & Domain::field("product_id")?.in_(bundle_skus)
-                & Domain::field("location_id")?.eq(src)
-                & Domain::field("lot_id")?.eq(false)
-                & Domain::field("package_id")?.eq(false)
-                & Domain::field("owner_id")?.eq(false)
-                & Domain::field("available_quantity")?.lt(0_i64);
-            if env
-                .records("stock.quant")?
-                .search_count(tx, &shortage, Some(1))
+        if !bundle_skus.is_empty()
+            && !tx
+                .query(
+                    "SELECT 1 FROM stock_quant q JOIN stock_location site ON site.id=$3
+                       JOIN stock_location bin ON bin.id=q.location_id AND bin.parent_path LIKE site.parent_path || '%'
+                      WHERE q.company_id=$1 AND q.product_id=ANY($2) AND q.owner_id IS NULL
+                        AND q.lot_id IS NULL AND bin.usage='internal'
+                      GROUP BY q.product_id HAVING sum(q.quantity-q.reserved_quantity)<0 LIMIT 1",
+                    &[&company, &bundle_skus, &src],
+                )
                 .await?
-                > 0
-            {
-                return Err(invalid(
-                    "The register no longer has enough loose, company-owned stock to fulfil this bundle.",
-                ));
-            }
+                .is_empty()
+        {
+            return Err(invalid(
+                "The register no longer has enough company-owned stock to fulfil this bundle. Receive the goods or remove the bundle.",
+            ));
         }
     }
     if picking.cell(tx, "state").await? != Cell::Str("done".into()) {

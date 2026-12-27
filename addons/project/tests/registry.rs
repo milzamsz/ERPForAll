@@ -112,6 +112,7 @@ fn the_four_models_link_with_their_fields() {
                 "parent_id",
                 "child_ids",
                 "depend_on_ids",
+                "dependency_state",
                 "company_id",
                 "date_last_stage_update",
                 "message_ids",
@@ -362,6 +363,19 @@ fn manifest_depends_match_the_descriptor() {
         .map(|d| (*d).to_owned())
         .collect();
     assert_eq!(from_manifest, from_descriptor);
+}
+
+/// The report counts tasks by the month of their deadline and shows no remaining work.
+#[test]
+fn the_deadline_report_is_named_after_what_it_shows() {
+    for file in ["project_reporting_views.xml", "project_menus.xml"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("views")
+            .join(file);
+        let views = fs::read_to_string(path).expect(file);
+        assert!(views.contains("\"Tasks by Deadline and Status\""), "{file}");
+        assert!(!views.contains("Burndown"), "{file}");
+    }
 }
 
 /// The task board shows the selected project's own stages.

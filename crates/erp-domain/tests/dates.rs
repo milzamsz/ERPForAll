@@ -198,6 +198,17 @@ fn spec_dom_016_datetime_typing_timezone() {
         cond("moment", Operator::Ge, datetime(9999, 12, 31, 0, 0, 0))
     );
     let jakarta = Fixed(UtcOffset::from_hms(7, 0, 0).unwrap(), "Asia/Jakarta");
+    // The bounds of a month from the search menu: local midnight at both ends.
+    assert_eq!(
+        opt_tz(
+            &jakarta,
+            &(c("moment", ">=", "2026-12-01") & c("moment", "<", "2027-01-01"))
+        ),
+        second_range(
+            datetime(2026, 11, 30, 17, 0, 0),
+            datetime(2026, 12, 31, 17, 0, 0)
+        )
+    );
     assert_eq!(
         opt_tz(&jakarta, &c("moment", "=", date(2024, 1, 5))),
         second_range(

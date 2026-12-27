@@ -217,8 +217,8 @@ impl MailThread {
     /// `Validation` for anything but one saved record, a `user_notification` or unknown message
     /// type, an HTML body, a body over the limits, bad mentions or ids, an unknown subtype or
     /// partner, and a `client_uid` used for another post (also when another transaction posted it
-    /// at the same moment, through the unique key); `Access` without the post access; `Invariant`
-    /// when the user has no `res.users` row or no partner (a message needs an author).
+    /// at the same moment, through the unique key); `Access` without the post access; `UserError`
+    /// when the user has no contact (a message needs an author), `Invariant` for the superuser.
     #[method]
     async fn message_post(
         this: &RecordSet<MailThread>,
@@ -259,7 +259,7 @@ impl MailThread {
     ///
     /// # Errors
     /// See [`crate::post`]: `Validation` for an unsaved or repeated record id, a body of another
-    /// record, too many records or a body over the limit; `Invariant` for a user without a partner.
+    /// record, too many records or a body over the limit; `UserError` for a user without a contact.
     #[method]
     async fn _message_log_batch(
         this: &RecordSet<MailThread>,

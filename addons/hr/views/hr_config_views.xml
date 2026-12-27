@@ -582,6 +582,8 @@
           <group>
             <field name="update_contract_end"/>
             <field name="archive_employee"/>
+            <field name="archive_user" invisible="linked_user not in ('archive', 'shared')"/>
+            <field name="linked_user" invisible="linked_user not in ('shared', 'keep')"/>
           </group>
         </group>
         <group string="Departure Notes">

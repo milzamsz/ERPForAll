@@ -7,7 +7,7 @@ use erp_sdk::blob::{digests, to_hex};
 use erp_sdk::prelude::*;
 
 use crate::operations::{VersionReceipt, current_company, one_row};
-use crate::requests::{external_submit, request_target};
+use crate::requests::{external_submit, manages_request, request_target};
 
 const MAX_LIFETIME: i64 = 7 * 24 * 60 * 60;
 const MAX_PUBLIC_BYTES: u64 = 16 * 1024 * 1024;
@@ -349,7 +349,7 @@ pub(crate) async fn issue(
     tx.execute(
         "INSERT INTO documents_public_grant
          (digest, issuer_id, company_id, version_id, request_id, expires_at, create_uid, write_uid, create_date, write_date)
-         VALUES ($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::bigint::double precision),$2,$2,now(),now())
+         VALUES ($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::bigint::double precision),$2,$2,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC')
          ON CONFLICT (issuer_id, company_id, version_id, request_id) DO UPDATE
          SET digest=excluded.digest, expires_at=excluded.expires_at, write_date=excluded.write_date",
         &[&hashed, &env.uid(), &company, &version, &request, &lifetime_seconds],
@@ -370,18 +370,23 @@ fn check_issuer(env: &Env) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn revoke(
+/// End the links of a target: those of every issuer for a caller who manages it, else their own.
+async fn revoke(
     tx: &mut Transaction,
     env: &Env,
     purpose: Purpose,
     id: i64,
+    manages: bool,
 ) -> Result<bool> {
     let (version, request) = grant_target(purpose, id);
-    let count = tx.execute(
-        "DELETE FROM documents_public_grant WHERE issuer_id=$1 AND company_id=$2
-         AND version_id IS NOT DISTINCT FROM $3::bigint AND request_id IS NOT DISTINCT FROM $4::bigint",
-        &[&env.uid(), &current_company(env)?, &version, &request],
-    ).await?;
+    let count = tx
+        .execute(
+            "DELETE FROM documents_public_grant WHERE (issuer_id=$1 OR $2)
+             AND version_id IS NOT DISTINCT FROM $3::bigint
+             AND request_id IS NOT DISTINCT FROM $4::bigint",
+            &[&env.uid(), &manages, &version, &request],
+        )
+        .await?;
     Ok(count > 0)
 }
 
@@ -417,7 +422,9 @@ impl crate::Version {
         // A link can still be revoked after the source has been archived.
         this.as_records().check_access(tx, Operation::Read).await?;
         check_issuer(this.env())?;
-        revoke(tx, this.env(), Purpose::Download, id).await
+        let document = this.as_records().related(tx, "document_id").await?;
+        let manages = document.has_access(tx, Operation::Write).await?;
+        revoke(tx, this.env(), Purpose::Download, id, manages).await
     }
 }
 
@@ -452,6 +459,7 @@ impl crate::FileRequest {
         let id = this.as_records().ensure_one()?.int()?;
         this.as_records().check_access(tx, Operation::Read).await?;
         check_issuer(this.env())?;
-        revoke(tx, this.env(), Purpose::Upload, id).await
+        let manages = manages_request(tx, this.as_records()).await?;
+        revoke(tx, this.env(), Purpose::Upload, id, manages).await
     }
 }

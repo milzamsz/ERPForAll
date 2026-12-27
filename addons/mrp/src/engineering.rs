@@ -31,7 +31,7 @@ async fn lock_definitions(
     }
     // A concurrent change to a child must invalidate a publisher's repeatable-read snapshot.
     tx.execute(
-        "UPDATE mrp_bom SET write_date=now() WHERE id=ANY($1)",
+        "UPDATE mrp_bom SET write_date=now() AT TIME ZONE 'UTC' WHERE id=ANY($1)",
         &[&ids],
     )
     .await?;
@@ -153,7 +153,10 @@ impl Bom {
             parent.insert("bom_id".into(),Value::Int(next.int()?));
             let mut operations=std::collections::BTreeMap::new();
             for op in r.related(tx,"operation_ids").await?.iter(){
-                let copy=op.copy(tx,Some(parent.clone())).await?;
+                let mut values=parent.clone();
+                let origin=match op.cell(tx,"origin_id").await? {Cell::Id(first)=>first,_=>op.int()?};
+                values.insert("origin_id".into(),Value::Int(origin));
+                let copy=op.copy(tx,Some(values)).await?;
                 operations.insert(op.int()?,copy.int()?);
             }
             for line in r.related(tx,"line_ids").await?.iter(){
@@ -230,7 +233,7 @@ impl Bom {
         // Two products can introduce a cycle when published concurrently. Touch a shared
         // company row before traversing the graph so one stale snapshot retries at commit.
         tx.execute("INSERT INTO mrp_publication_gate(company_id,create_uid,write_uid,create_date,write_date)
-            SELECT company_id,$2,$2,now(),now() FROM mrp_bom WHERE id=$1
+            SELECT company_id,$2,$2,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC' FROM mrp_bom WHERE id=$1
             ON CONFLICT(company_id) DO UPDATE SET write_uid=EXCLUDED.write_uid,write_date=EXCLUDED.write_date",&[&id,&this.env().uid()]).await?;
         let rows=tx.query("SELECT COUNT(*) FILTER(WHERE role='primary'),COUNT(*) FILTER(WHERE role='component'),
                     COALESCE(SUM(allocation_percent) FILTER(WHERE role IN ('co_product','by_product','intermediate')),0)::numeric
@@ -281,7 +284,7 @@ impl Bom {
            WHERE NOT d.cycle AND cardinality(d.path)<=64)
            SELECT id FROM dependency WHERE cycle OR cardinality(path)>64 LIMIT 1",&[&id]).await?.is_empty(){return Err(invalid("The production definition contains a cycle or exceeds 64 assembly levels."))}
         tx.execute(
-            "UPDATE mrp_bom SET state='published',write_uid=$2,write_date=now() WHERE id=$1",
+            "UPDATE mrp_bom SET state='published',write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1",
             &[&id, &this.env().uid()],
         )
         .await?;

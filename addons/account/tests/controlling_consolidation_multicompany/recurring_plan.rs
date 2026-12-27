@@ -423,5 +423,239 @@ async fn terms_a_schedule_cannot_run_with_are_refused() {
     h.cleanup().await.unwrap();
 }
 
+async fn call(tx: &mut Transaction, schedule: &Records, action: &'static str) -> Result<()> {
+    let schedule = schedule.clone();
+    tx.savepoint(async move |tx| schedule.call::<_, ()>(tx, action, ()).await)
+        .await
+}
+
+/// The reason why `action` is refused on the schedule.
+async fn refusal(tx: &mut Transaction, schedule: &Records, action: &'static str) -> String {
+    call(tx, schedule, action)
+        .await
+        .unwrap_err()
+        .message()
+        .to_owned()
+}
+
+async fn balance(tx: &mut Transaction, account: i64) -> Decimal {
+    tx.query(
+        "SELECT COALESCE(SUM(l.balance), 0) FROM account_move_line l \
+         JOIN account_move m ON m.id = l.move_id WHERE m.state = 'posted' AND l.account_id = $1",
+        &[&account],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_stopped_recurring_entry_posts_nothing_more() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Ended lease").await;
+    let lease = terms(&b, 24, "240000000").set_cell("entry_kind", Cell::Str("recurring".into()));
+    let schedule = schedule(&mut tx, &b, lease).await;
+    assert!(call(&mut tx, &schedule, "action_stop").await.is_err());
+    call(&mut tx, &schedule, "action_start").await.unwrap();
+    // nothing is posted yet, so the schedule can still be corrected
+    let refused = refusal(&mut tx, &schedule, "action_stop").await;
+    assert!(refused.contains("Reset it to draft"), "{refused}");
+    for _ in 0..6 {
+        call(&mut tx, &schedule, "action_post_next_entry")
+            .await
+            .unwrap();
+    }
+    let last = progress(&mut tx, &schedule).await.3;
+    let refused = refusal(&mut tx, &schedule, "action_reset_draft").await;
+    assert!(refused.contains("Stop it"), "{refused}");
+
+    call(&mut tx, &schedule, "action_stop").await.unwrap();
+    assert_eq!(
+        progress(&mut tx, &schedule).await,
+        ("disabled".to_owned(), 6, None, last)
+    );
+    let kept = periods(&mut tx, &schedule).await;
+    assert_eq!(kept.len(), 6);
+    assert!(kept.iter().all(|p| p.3 == "posted" && p.4.is_some()));
+    assert_eq!(balance(&mut tx, b.expense).await, dec("60000000"));
+    for action in [
+        "action_post_next_entry",
+        "action_stop",
+        "action_reset_draft",
+    ] {
+        assert!(call(&mut tx, &schedule, action).await.is_err(), "{action}");
+    }
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stopped_deferral_recognizes_the_rest_in_one_last_period() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Ended cover").await;
+    let schedule = schedule(&mut tx, &b, terms(&b, 3, "100")).await;
+    call(&mut tx, &schedule, "action_start").await.unwrap();
+    call(&mut tx, &schedule, "action_post_next_entry")
+        .await
+        .unwrap();
+
+    call(&mut tx, &schedule, "action_stop").await.unwrap();
+    let kept = periods(&mut tx, &schedule).await;
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].3, "posted");
+    let (sequence, date, amount, state, journal) = kept[1].clone();
+    assert_eq!(
+        (sequence, amount, state.as_str(), journal),
+        (2, dec("66.67"), "planned", None)
+    );
+    assert!(date > d(2024, 3, 31), "the last period is dated today");
+    let (state, posted, next, _) = progress(&mut tx, &schedule).await;
+    assert_eq!((state.as_str(), posted, next), ("running", 1, Some(date)));
+
+    // a second click has nothing left to shorten
+    let refused = refusal(&mut tx, &schedule, "action_stop").await;
+    assert!(refused.contains("already due"), "{refused}");
+    call(&mut tx, &schedule, "action_post_next_entry")
+        .await
+        .unwrap();
+    let (state, posted, next, _) = progress(&mut tx, &schedule).await;
+    assert_eq!((state.as_str(), posted, next), ("done", 2, None));
+    assert_eq!(balance(&mut tx, b.expense).await, dec("100"));
+    assert_eq!(balance(&mut tx, b.prepaid).await, dec("-100"));
+    let refused = refusal(&mut tx, &schedule, "action_stop").await;
+    assert!(refused.contains("Only a running schedule"), "{refused}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// Two schedules with the same landlord and rent account, each for its own branch.
+#[tokio::test]
+async fn each_schedule_posts_to_its_own_cost_center() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Two branches").await;
+    let env = co_env(&tx, b.company);
+    env.records("account.account")
+        .unwrap()
+        .browse([b.expense])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("cost_center_policy", Cell::Str("mandatory".into())),
+        )
+        .await
+        .unwrap();
+    let landlord = env
+        .records("res.partner")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![RawVals::new().set_cell("name", Cell::Str("Landlord".into()))],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let plan = make_plan(&mut tx, "Cost Center").await;
+    let mut centers = Vec::new();
+    for name in ["North", "South"] {
+        let center = RawVals::new()
+            .set_cell("name", Cell::Str(name.into()))
+            .set_cell("company_id", Cell::Id(b.company))
+            .set_cell("plan_id", Cell::Id(plan));
+        centers.push(
+            env.records("account.analytic.account")
+                .unwrap()
+                .create(&mut tx, vec![center])
+                .await
+                .unwrap()
+                .ids()[0],
+        );
+    }
+
+    // the account asks for a cost center: known before the schedule runs, not at its first period
+    let without = schedule(&mut tx, &b, terms(&b, 12, "120000000")).await;
+    let refused = refusal(&mut tx, &without, "action_start").await;
+    assert!(
+        refused.contains("5910") && refused.contains("on the schedule"),
+        "{refused}"
+    );
+    assert_eq!(progress(&mut tx, &without).await.0, "draft");
+
+    let split =
+        erp_sdk::serde_json::json!({ centers[0].to_string(): 40, centers[1].to_string(): 60 });
+    for (total, entered, expected) in [
+        (
+            "120000000",
+            RawVals::new().set_cell("analytic_account_id", Cell::Id(centers[0])),
+            vec![(centers[0], dec("-10000000"))],
+        ),
+        (
+            "180000000",
+            RawVals::new().set_cell("analytic_account_id", Cell::Id(centers[1])),
+            vec![(centers[1], dec("-15000000"))],
+        ),
+        (
+            "120000000",
+            RawVals::new().set_cell("analytic_distribution", Cell::Json(Arc::new(split))),
+            vec![(centers[0], dec("-4000000")), (centers[1], dec("-6000000"))],
+        ),
+    ] {
+        let rent = schedule(
+            &mut tx,
+            &b,
+            terms(&b, 12, total).set_cell("partner_id", Cell::Id(landlord)),
+        )
+        .await;
+        rent.write(&mut tx, entered).await.unwrap();
+        call(&mut tx, &rent, "action_start").await.unwrap();
+        call(&mut tx, &rent, "action_post_next_entry")
+            .await
+            .unwrap();
+        let journal = progress(&mut tx, &rent).await.3.unwrap();
+        let booked: Vec<(i64, Decimal)> = tx
+            .query(
+                "SELECT a.account_id::int8, a.amount FROM account_analytic_line a \
+                 JOIN account_move_line l ON l.id = a.move_line_id \
+                 WHERE l.move_id = $1 AND l.account_id = $2 ORDER BY a.account_id",
+                &[&journal, &b.expense],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(booked, expected);
+        let prepaid = tx
+            .query(
+                "SELECT analytic_account_id IS NULL AND analytic_distribution IS NULL \
+                 FROM account_move_line WHERE move_id = $1 AND account_id = $2",
+                &[&journal, &b.prepaid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepaid.len(), 1);
+        assert!(
+            prepaid[0].get::<_, bool>(0),
+            "the prepaid item has no center"
+        );
+    }
+
+    // a cost center that no account of the schedule would carry is refused too
+    let bank = make_account(&mut tx, b.company, "Bank", "1010", "asset_current").await;
+    let transfer = terms(&b, 12, "120")
+        .set_cell("debit_account_id", Cell::Id(bank))
+        .set_cell("analytic_account_id", Cell::Id(centers[0]));
+    let transfer = schedule(&mut tx, &b, transfer).await;
+    let refused = refusal(&mut tx, &transfer, "action_start").await;
+    assert!(refused.contains("Clear the cost center"), "{refused}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
 #[path = "deferral_run.rs"]
 mod deferral_run;

@@ -16,12 +16,24 @@ mod completion_relations;
 mod detail_moves;
 #[path = "move_flow/detail_save.rs"]
 mod detail_save;
+#[path = "support/feature_groups.rs"]
+mod feature_groups;
+#[path = "move_flow/header_follow.rs"]
+mod header_follow;
 #[path = "move_flow/lot_selection.rs"]
 mod lot_selection;
 #[path = "move_flow/operation_controls.rs"]
 mod operation_controls;
+#[path = "move_flow/product_changes.rs"]
+mod product_changes;
+#[path = "move_flow/push_rules.rs"]
+mod push_rules;
+#[path = "move_flow/reservation_units.rs"]
+mod reservation_units;
 #[path = "move_flow/serial_availability.rs"]
 mod serial_availability;
+#[path = "move_flow/stock_counts.rs"]
+mod stock_counts;
 
 use erp_addon_stock::{QuantChange, QuantKey, StockPicking, apply_quant_changes};
 use erp_sdk::ErrorKind;
@@ -155,7 +167,15 @@ async fn fixture() -> Fixture {
 /// The fixture under a record policy for the ordinary users of a test (the superuser of the
 /// fixture's own transactions is not held to it).
 async fn fixture_with(policy: Option<DomainPolicy>) -> Fixture {
-    let mut builder = Harness::builder([
+    let mut builder = fixture_builder();
+    if let Some(policy) = policy {
+        builder = builder.policy(policy);
+    }
+    build_fixture(builder).await
+}
+
+fn fixture_builder() -> erp_testkit::HarnessBuilder {
+    Harness::builder([
         &erp_addon_base::ADDON,
         &erp_addon_web::ADDON,
         &erp_addon_barcodes::ADDON,
@@ -167,10 +187,10 @@ async fn fixture_with(policy: Option<DomainPolicy>) -> Fixture {
         &ADDON,
     ])
     .require_sql_objects([&erp_addon_stock::schema_guards::MANIFEST])
-    .schema_sync_options(erp_testkit::SchemaSyncOptions::inline().lifecycle(true));
-    if let Some(policy) = policy {
-        builder = builder.policy(policy);
-    }
+    .schema_sync_options(erp_testkit::SchemaSyncOptions::inline().lifecycle(true))
+}
+
+async fn build_fixture(builder: erp_testkit::HarnessBuilder) -> Fixture {
     let h = builder.build().await.unwrap();
     let mut tx = h.begin().await.unwrap();
     tx.batch(include_str!("../../uom/src/guard_sql.sql"))
@@ -3743,7 +3763,6 @@ async fn scrap_validate_moves_exact_stock_to_scrap_location() {
     tx.commit().await.unwrap();
 
     let mut tx = f.h.begin().await.unwrap();
-    let env = f.env(&tx);
     // Schema-only harness fixture does not load XML seed data; seed the stock.scrap sequence.
     create(
         &mut tx,
@@ -3756,19 +3775,58 @@ async fn scrap_validate_moves_exact_stock_to_scrap_location() {
             .set_cell("company_id", Cell::Id(f.company)),
     )
     .await;
-    let scraps = env.records("stock.scrap").unwrap();
+    tx.execute(
+        "INSERT INTO res_users (id,name,login,active,company_id) VALUES (7,'Clerk','clerk',true,$1)",
+        &[&f.company],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO res_company_users_rel (user_id,cid) VALUES (7,$1)",
+        &[&f.company],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.h.begin_as(7).await.unwrap();
+    let scraps = f.env(&tx).records("stock.scrap").unwrap();
+    let vals = || {
+        RawVals::new()
+            .set_cell("product_id", Cell::Id(f.p))
+            .set_cell("scrap_qty", Cell::Decimal(dec("2.5")))
+            .set_cell("location_id", Cell::Id(f.l))
+            .set_cell("company_id", Cell::Id(f.company))
+    };
+    // only Validate finishes a scrap order
+    let born_done = scraps.with_context([("default_state", Value::str("done"))]);
+    for (records, vals) in [
+        (&scraps, vals().set_cell("state", text("done"))),
+        (
+            &scraps,
+            vals().set_cell("date_done", Cell::DateTime(DateTime::now())),
+        ),
+        (&born_done, vals()),
+    ] {
+        let error = tx
+            .savepoint(async |tx| records.create(tx, vec![vals]).await)
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("is a draft"), "{error}");
+    }
     let created = scraps
-        .create(
-            &mut tx,
-            vec![
-                RawVals::new()
-                    .set_cell("product_id", Cell::Id(f.p))
-                    .set_cell("scrap_qty", Cell::Decimal(dec("2.5")))
-                    .set_cell("location_id", Cell::Id(f.l))
-                    .set_cell("company_id", Cell::Id(f.company)),
-            ],
-        )
+        .create(&mut tx, vec![vals().set_cell("state", text("draft"))])
         .await
+        .unwrap();
+    let created = created.ids();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.h.begin().await.unwrap();
+    let created = f
+        .env(&tx)
+        .records("stock.scrap")
+        .unwrap()
+        .browse(created)
         .unwrap();
     created
         .call::<(), ()>(&mut tx, "action_validate", ())
@@ -3791,6 +3849,79 @@ async fn scrap_validate_moves_exact_stock_to_scrap_location() {
     tx.rollback().await.unwrap();
 }
 
+/// The Scrap button of a transfer opens the form with that transfer as a default, and the browser
+/// sends the default along with Validate.
+#[tokio::test]
+async fn goods_of_a_done_receipt_can_be_scrapped_from_its_form() {
+    let f = fixture().await;
+    let mut tx = f.h.begin().await.unwrap();
+    create(
+        &mut tx,
+        "ir.sequence",
+        RawVals::new()
+            .set_cell("name", text("Scrap"))
+            .set_cell("code", text("stock.scrap"))
+            .set_cell("prefix", text("SP/"))
+            .set_cell("padding", Cell::Int(5))
+            .set_cell("company_id", Cell::Id(f.company)),
+    )
+    .await;
+    let (receipt, _) = f.ready_receipt(&mut tx, "10").await;
+    f.validate(&mut tx, receipt).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.h.begin().await.unwrap();
+    let transfer = f
+        .env(&tx)
+        .records("stock.picking")
+        .unwrap()
+        .browse([receipt])
+        .unwrap();
+    let action: Value = transfer.call(&mut tx, "action_scrap", ()).await.unwrap();
+    let Value::Map(action) = action else {
+        panic!("the button opens a window")
+    };
+    let Value::Map(defaults) = &action["context"] else {
+        panic!("the window has defaults")
+    };
+    let env = f
+        .env(&tx)
+        .with_context(defaults.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    let scrap = env
+        .records("stock.scrap")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("product_id", Cell::Id(f.p))
+                    .set_cell("scrap_qty", Cell::Decimal(dec("3"))),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        scrap.cell(&mut tx, "picking_id").await.unwrap(),
+        Cell::Id(receipt)
+    );
+    scrap
+        .call::<(), ()>(&mut tx, "action_validate", ())
+        .await
+        .unwrap();
+    assert_eq!(scrap.cell(&mut tx, "state").await.unwrap(), text("done"));
+    assert_eq!(f.quant(&mut tx, f.p).await, Some((dec("7"), Decimal::ZERO)));
+    // the done receipt itself keeps its one product
+    let moves: i64 = tx
+        .query(
+            "SELECT count(*) FROM stock_move WHERE picking_id = $1",
+            &[&receipt],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(moves, 1);
+}
+
 #[tokio::test]
 async fn physical_inventory_apply_adjusts_quant_and_schedules_annual_count_date() {
     let f = fixture().await;
@@ -3800,27 +3931,7 @@ async fn physical_inventory_apply_adjusts_quant_and_schedules_annual_count_date(
 
     let mut tx = f.h.begin().await.unwrap();
     let env = f.env(&tx);
-    // Schema-only harness fixture does not load XML groups referenced by stock/web/reporting setting policies.
-    for (module, xml_name, label) in [
-        ("base", "group_user", "Internal User"),
-        ("base", "group_system", "Administration / Settings"),
-        ("stock", "group_stock_manager", "Inventory / Administrator"),
-    ] {
-        let gid: i64 = tx
-            .query(
-                "INSERT INTO res_groups (name) VALUES (jsonb_build_object('en_US', $1::text)) RETURNING id::int8",
-                &[&label],
-            )
-            .await
-            .unwrap()[0]
-            .get(0);
-        tx.execute(
-            "INSERT INTO ir_model_data (module, name, model, res_id) VALUES ($1, $2, 'res.groups', $3)",
-            &[&module, &xml_name, &gid],
-        )
-        .await
-        .unwrap();
-    }
+    stock_counts::count_groups(&mut tx).await;
     let quant_id: i64 = tx
         .query(
             "SELECT id::int8 FROM stock_quant WHERE product_id = $1 AND location_id = $2",
@@ -4324,4 +4435,103 @@ async fn bundle_assembly_replays_and_reverses_original_component_movements() {
             .unwrap(),
         Decimal::ZERO
     );
+}
+
+/// A stocked product can get an attribute: with one value its variant keeps the stock. Another
+/// value replaces a variant that has moves by archiving it, because its history stays.
+#[tokio::test]
+async fn attributes_on_a_stocked_product_keep_its_stock_and_history() {
+    let f = fixture().await;
+    let mut tx = f.h.begin().await.unwrap();
+    let env = f.env(&tx);
+    let (receipt, _) = f.ready_receipt(&mut tx, "40").await;
+    f.validate(&mut tx, receipt).await.unwrap();
+    let variant = env
+        .records("product.product")
+        .unwrap()
+        .browse([f.p])
+        .unwrap();
+    let template = variant.cell(&mut tx, "product_tmpl_id").await.unwrap();
+    let size = create(
+        &mut tx,
+        "product.attribute",
+        RawVals::new().set_cell("name", text("Size")),
+    )
+    .await;
+    let mut sizes = Vec::new();
+    for name in ["S", "M"] {
+        let id = create(
+            &mut tx,
+            "product.attribute.value",
+            RawVals::new()
+                .set_cell("name", text(name))
+                .set_cell("attribute_id", Cell::Id(size)),
+        )
+        .await;
+        sizes.push(RecId::from_real(id).unwrap());
+    }
+    let line = create(
+        &mut tx,
+        "product.template.attribute.line",
+        RawVals::new()
+            .set_cell("product_tmpl_id", template.clone())
+            .set_cell("attribute_id", Cell::Id(size))
+            .set_cell("value_ids", Cell::Ids(sizes[..1].to_vec().into())),
+    )
+    .await;
+    let Cell::Id(template) = template else {
+        panic!("a variant has a product")
+    };
+    let family = Domain::condition("product_tmpl_id", Operator::Eq, template).unwrap();
+    let products = env.records("product.product").unwrap();
+    assert_eq!(
+        products.search(&mut tx, &family).await.unwrap().ids(),
+        [f.p]
+    );
+    assert_eq!(
+        f.quant(&mut tx, f.p).await,
+        Some((dec("40"), Decimal::ZERO))
+    );
+
+    let (delivery, _) = f.ready_delivery(&mut tx, f.p, "40").await;
+    f.validate(&mut tx, delivery).await.unwrap();
+    env.records("product.template.attribute.line")
+        .unwrap()
+        .browse([line])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("active", Cell::Bool(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        products.search(&mut tx, &family).await.unwrap().ids(),
+        [f.p]
+    );
+    create(
+        &mut tx,
+        "product.template.attribute.line",
+        RawVals::new()
+            .set_cell("product_tmpl_id", Cell::Id(template))
+            .set_cell("attribute_id", Cell::Id(size))
+            .set_cell("value_ids", Cell::Ids(sizes.into())),
+    )
+    .await;
+    let now = products.search(&mut tx, &family).await.unwrap().ids();
+    assert_eq!(now.len(), 2);
+    assert!(!now.contains(&f.p));
+    assert_eq!(
+        variant.cell(&mut tx, "active").await.unwrap(),
+        Cell::Bool(false)
+    );
+    let moves: i64 = tx
+        .query(
+            "SELECT count(*) FROM stock_move WHERE product_id = $1 AND state = 'done'",
+            &[&f.p],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(moves, 2);
 }

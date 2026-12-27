@@ -38,7 +38,7 @@
     <field name="model">project.task</field>
     <field name="priority" eval="20"/>
     <field name="arch" type="xml">
-      <graph string="Burndown Chart" type="line" stacked="1">
+      <graph string="Tasks by Deadline and Status" type="line" stacked="1">
         <field name="date_deadline" interval="month"/>
         <field name="state"/>
       </graph>
@@ -46,7 +46,7 @@
   </record>
 
   <record id="project_task_burndown_action" model="ir.actions.act_window">
-    <field name="name">Burndown Chart</field>
+    <field name="name">Tasks by Deadline and Status</field>
     <field name="res_model">project.task</field>
     <field name="view_mode">graph,pivot,list,form</field>
     <field name="view_id" ref="project_task_burndown_view_graph"/>

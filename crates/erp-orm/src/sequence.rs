@@ -700,10 +700,6 @@ async fn lock_number_next(
     row.try_get(0).map_err(|e| Error::db(e.to_string()))
 }
 
-fn default_clock() -> Date {
-    erp_fields::DateTime::now().date()
-}
-
 async fn draw_sequence_record<F>(
     tx: &mut Transaction,
     env: &Env,
@@ -1093,7 +1089,7 @@ where
 ///   In superuser mode the check passes.
 /// - **Company:** the record of `company` wins over the shared record (no company); `company`
 ///   must be one of the companies `env` may use, else the companies' refusal.
-/// - **Date:** `date`, else the context's `ir_sequence_date`, else today.
+/// - **Date:** `date`, else the context's `ir_sequence_date`, else today in the time zone of `env`.
 /// - **Concurrency:** two transactions never receive the same number. A `standard` sequence draws
 ///   from a PostgreSQL sequence. Concurrent readers share the configuration lock. Numbers
 ///   drawn by rolled-back transactions are lost (gaps).
@@ -1143,7 +1139,8 @@ pub async fn next_by_code(
     code: &str,
     sequence_date: Option<Date>,
 ) -> Result<Option<String>> {
-    next_by_code_with_clock_and_wait_mode(tx, env, code, sequence_date, default_clock, None).await
+    let today = env.context_today()?;
+    next_by_code_with_clock_and_wait_mode(tx, env, code, sequence_date, || today, None).await
 }
 
 /// Draw the next number for sequence code with an injected clock function.
@@ -1165,15 +1162,9 @@ pub async fn next_by_code_with_wait_mode(
     sequence_date: Option<Date>,
     wait_mode: SequenceWaitMode,
 ) -> Result<Option<String>> {
-    next_by_code_with_clock_and_wait_mode(
-        tx,
-        env,
-        code,
-        sequence_date,
-        default_clock,
-        Some(wait_mode),
-    )
-    .await
+    let today = env.context_today()?;
+    next_by_code_with_clock_and_wait_mode(tx, env, code, sequence_date, || today, Some(wait_mode))
+        .await
 }
 
 /// Draw the next number for a sequence record id: `None` when the record
@@ -1185,8 +1176,8 @@ pub async fn next_by_id(
     sequence_id: i64,
     sequence_date: Option<Date>,
 ) -> Result<Option<String>> {
-    next_by_id_with_clock_and_wait_mode(tx, env, sequence_id, sequence_date, default_clock, None)
-        .await
+    let today = env.context_today()?;
+    next_by_id_with_clock_and_wait_mode(tx, env, sequence_id, sequence_date, || today, None).await
 }
 
 /// Draw the next number for a sequence record id overriding the declared wait mode.
@@ -1197,12 +1188,13 @@ pub async fn next_by_id_with_wait_mode(
     sequence_date: Option<Date>,
     wait_mode: SequenceWaitMode,
 ) -> Result<Option<String>> {
+    let today = env.context_today()?;
     next_by_id_with_clock_and_wait_mode(
         tx,
         env,
         sequence_id,
         sequence_date,
-        default_clock,
+        || today,
         Some(wait_mode),
     )
     .await

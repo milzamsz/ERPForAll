@@ -1,6 +1,6 @@
 name = "Manufacturing Planning"
 summary = "Weekly master schedule, time-phased material requirements and finite work center capacity"
-version = "1.0.6"
+version = "1.1.0"
 category = "Manufacturing"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"

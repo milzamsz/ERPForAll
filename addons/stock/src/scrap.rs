@@ -153,7 +153,8 @@ pub struct StockScrap {
     /// Timestamp when the scrap was validated.
     #[field(datetime, readonly = true, copy = false, string = "Date")]
     pub date_done: Option<DateTime>,
-    /// Flag indicating whether downstream replenishment should replace the scrapped quantity.
+    /// Whether the scrapped quantity should be replaced. No form offers it, because nothing
+    /// replenishes it yet.
     #[field(boolean, default = false, string = "Replenish Quantities")]
     pub should_replenish: bool,
     /// Owning company.
@@ -354,6 +355,24 @@ impl StockScrap {
             .check_access(tx, Operation::Create)
             .await?;
         let env = this.env();
+        let engine = ["move_id", "date_done"];
+        let done = |vals: &RawVals| {
+            vals.get("state")
+                .is_some_and(|s| *s != Cell::Str("draft".into()))
+                || engine
+                    .iter()
+                    .any(|f| vals.get(f).is_some_and(|v| !v.is_null()))
+        };
+        if !env.su()
+            && (["state", "move_id", "date_done"]
+                .iter()
+                .any(|f| env.context().contains(&format!("default_{f}")))
+                || vals_list.iter().any(done))
+        {
+            return Err(Error::user(
+                "A new scrap order is a draft. Use Validate to move the goods.",
+            ));
+        }
         let active_company = env.company_id()?;
         for vals in &mut vals_list {
             let company_id = match vals.get("company_id") {
@@ -501,7 +520,8 @@ impl StockScrap {
                     &[&ids],
                 )
                 .await?;
-            let env = records.env();
+            // the scrap form opens with the defaults of its transfer; the values below decide
+            let env = records.env().without_default_overrides();
             let uid = env.uid();
             let move_model = env.records("stock.move")?;
             let line_model = env.records("stock.move.line")?;

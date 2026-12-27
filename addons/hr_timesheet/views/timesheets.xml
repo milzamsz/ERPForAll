@@ -45,9 +45,27 @@
     </field>
   </record>
   <record id="week_action" model="ir.actions.act_window"><field name="name">Weekly Timesheets</field><field name="res_model">hr.timesheet.week</field><field name="view_mode">list,form,pivot,graph</field></record>
-  <record id="review_action" model="ir.actions.act_window"><field name="name">Awaiting My Approval</field><field name="res_model">hr.timesheet.week</field><field name="view_mode">list,form</field><field name="domain">[('state','=','submitted'),('employee_id.user_id','!=',uid),'|',('pending_reviewer_id','=',uid),'&amp;',('pending_reviewer_id','=',False),('employee_id.parent_id.user_id','=',uid)]</field></record>
+  <record id="review_action" model="ir.actions.act_window"><field name="name">Awaiting My Approval</field><field name="res_model">hr.timesheet.week</field><field name="view_mode">list,form</field><field name="domain">[('employee_id.user_id','!=',uid),'|','&amp;',('state','=','submitted'),'|',('pending_reviewer_id','=',uid),'&amp;',('pending_reviewer_id','=',False),('employee_id.parent_id.user_id','=',uid),'&amp;','&amp;',('state','=','draft'),('entry_ids','!=',False),'|',('employee_id.active','=',False),('user_active','=',False)]</field></record>
   <record id="entry_list" model="ir.ui.view"><field name="name">hr.timesheet.entry.list</field><field name="model">hr.timesheet.entry</field>
     <field name="arch" type="xml"><list string="Time entries" create="0"><field name="work_date"/><field name="employee_id"/><field name="project_id"/><field name="task_id"/><field name="name"/><field name="minutes"/><field name="billable"/><field name="state"/></list></field></record>
+  <record id="entry_search" model="ir.ui.view">
+    <field name="name">hr.timesheet.entry.search</field>
+    <field name="model">hr.timesheet.entry</field>
+    <field name="arch" type="xml">
+      <search string="Time entries">
+        <field name="name"/>
+        <field name="employee_id"/>
+        <field name="project_id"/>
+        <field name="task_id"/>
+        <filter name="billable" string="Billable" domain="[('billable', '=', True)]"/>
+        <filter name="without_cost" string="Without hourly cost" groups="hr_timesheet.group_cost" domain="[('state', '=', 'approved'), '|', ('hourly_cost', '=', 0), ('hourly_cost', '=', False)]"/>
+        <separator/>
+        <filter name="by_employee" string="Employee" context="{'group_by': 'employee_id'}"/>
+        <filter name="by_project" string="Project" context="{'group_by': 'project_id'}"/>
+        <filter name="by_month" string="Work month" context="{'group_by': 'work_date:month'}"/>
+      </search>
+    </field>
+  </record>
   <record id="entry_form" model="ir.ui.view"><field name="name">hr.timesheet.entry.form</field><field name="model">hr.timesheet.entry</field>
     <field name="arch" type="xml"><form string="Time entry" create="0" edit="0"><header><field name="state" widget="statusbar"/></header>
     <sheet><group><field name="name"/><field name="work_date"/><field name="minutes"/><field name="employee_id"/><field name="week_id"/><field name="project_id"/><field name="task_id"/><field name="billable"/><field name="correction_id"/><field name="company_id" invisible="1" readonly="1"/><field name="analytic_distribution" widget="analytic_distribution" readonly="1"/></group>
@@ -83,6 +101,14 @@
   <record id="entry_cost_pivot" model="ir.ui.view"><field name="name">hr.timesheet.entry.cost</field><field name="model">hr.timesheet.entry</field>
   <field name="arch" type="xml"><pivot string="Labour costs"><field name="project_id" type="row"/><field name="work_date" type="col" interval="month"/><field name="minutes" type="measure"/><field name="labour_cost" type="measure"/></pivot></field></record>
   <record id="cost_action" model="ir.actions.act_window"><field name="name">Approved Labour Costs</field><field name="res_model">hr.timesheet.entry</field><field name="view_mode">pivot,graph,list,form</field><field name="view_id" ref="entry_cost_pivot"/><field name="domain">[('state','=','approved'),('company_id','=',context['allowed_company_ids'][0])]</field></record>
+  <record id="action_value_selected" model="ir.actions.server">
+    <field name="name">Record labour cost</field>
+    <field name="model_id" ref="model_hr_timesheet_entry"/>
+    <field name="binding_model_id" ref="model_hr_timesheet_entry"/>
+    <field name="binding_view_types">list</field>
+    <field name="group_ids" eval="[Command.link(ref('hr_timesheet.group_cost'))]"/>
+    <field name="state">value_time</field>
+  </record>
   <record id="cost_share_pivot" model="ir.ui.view"><field name="name">hr.timesheet.cost.share.pivot</field><field name="model">hr.timesheet.cost.share</field>
     <field name="arch" type="xml"><pivot string="Labour cost by analytic distribution"><field name="dimensions" type="row"/><field name="work_date" type="col" interval="month"/><field name="minutes" type="measure"/><field name="labour_cost" type="measure"/></pivot></field></record>
   <record id="cost_share_list" model="ir.ui.view"><field name="name">hr.timesheet.cost.share.list</field><field name="model">hr.timesheet.cost.share</field>
@@ -110,9 +136,10 @@
   <record id="cost_shares" model="ir.ui.menu"><field name="web_icon">lucide:chart-pie</field></record>
   <record id="project_timesheet_form" model="ir.ui.view"><field name="name">project.project.form.timesheet</field><field name="model">project.project</field><field name="inherit_id" ref="project.project_project_view_form"/>
     <field name="arch" type="xml"><xpath expr="//sheet" position="before"><header><button type="object" name="action_log_time" string="Log time"/></header></xpath>
-      <xpath expr="//field[@name='company_id']" position="after"><field name="analytic_distribution" widget="analytic_distribution" groups="project.group_project_manager"/></xpath></field></record>
+      <xpath expr="//field[@name='company_id']" position="after"><field name="logged_hours"/><field name="analytic_distribution" widget="analytic_distribution" groups="project.group_project_manager"/></xpath></field></record>
   <record id="task_timesheet_form" model="ir.ui.view"><field name="name">project.task.form.timesheet</field><field name="model">project.task</field><field name="inherit_id" ref="project.project_task_view_form"/>
-    <field name="arch" type="xml"><xpath expr="//sheet" position="before"><header><button type="object" name="action_log_time" string="Log time"/></header></xpath></field></record>
+    <field name="arch" type="xml"><xpath expr="//sheet" position="before"><header><button type="object" name="action_log_time" string="Log time"/></header></xpath>
+      <xpath expr="//field[@name='allocated_hours']" position="after"><field name="logged_hours"/></xpath></field></record>
 
   <record id="mine" model="ir.ui.menu"><field name="web_icon">lucide:timer</field></record>
   <record id="approvals" model="ir.ui.menu"><field name="web_icon">lucide:user-check</field></record>

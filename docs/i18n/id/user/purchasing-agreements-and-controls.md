@@ -8,7 +8,7 @@ kind: "task"
 module: "purchase"
 version: "next"
 lang: "id"
-source_hash: "0b4721d55abb8c59ed71a3554c3c7b4e0ee463ef3e7199c7ef0bff504604be83"
+source_hash: "f4aa933117268353a437e912d7165d3cd8d828aecba7bf05477f635bef92f519"
 models: []
 rpc: []
 spec_ids: []
@@ -26,7 +26,7 @@ Buka **Purchase → Configuration → Settings** (membutuhkan peran Purchase Adm
 
 * **Order Approval**: Mewajibkan persetujuan kedua manajer (**Approve Order**) setiap kali nilai PO melampaui ambang batas tertentu (misalnya `$5,000`).
 * **Lock Confirmed Orders**: Mengunci PO terkonfirmasi otomatis agar tidak dapat diubah lagi, atau membiarkannya tetap dapat disunting sesuai kebutuhan operasional.
-* **Three-Way Bill Matching**: Memeriksa kesesuaian kuantitas **Dipesan (Ordered)**, **Diterima (Received)**, dan **Ditagih (Billed)** pada Tagihan Pemasok agar tim Utang langsung melihat status **Matched** sebelum membayar.
+* **Three-Way Bill Matching** membandingkan kuantitas **Dipesan (Ordered)**, **Diterima (Received)**, dan **Ditagih (Billed)** pada tagihan pemasok. Untuk jasa tanpa catatan penerimaan, sistem memakai kuantitas pesanan. Gunakan [alur tinjauan selisih](approvals-workflows-and-inbox.md#vendor-bill-match) jika perlu persetujuan sebelum posting. Jika ada selisih, klik **Block Payment** pada tagihan sampai pemeriksaan selesai. Status pencocokan saja tidak menahan pembayaran. Lihat [Menahan pembayaran](record-and-settle-invoices.md#block-payment).
 * **Days to Purchase**: Cadangan waktu tunggu yang dipakai aturan pengisian ulang otomatis agar RFQ diterbitkan sebelum stok habis.
 
 ![Pengaturan Pembelian menyatukan batas persetujuan, penguncian pesanan, pencocokan tagihan 3 arah, dan waktu tunggu pengadaan.](../../../assets/user-manual/purchasing/purchase-settings.webp)
@@ -49,9 +49,13 @@ Buka **Purchase → Configuration → Settings** (membutuhkan peran Purchase Adm
 Gunakan **Purchase Agreements** untuk mengunci harga kontrak dan target kuantitas bersama pemasok selama periode tertentu:
 
 1. Buka **Purchase → Orders → Purchase Agreements** lalu klik **New**.
-2. Pilih **Agreement Type** (*Blanket Order* atau *Purchase Template*), pilih **Vendor**, tentukan masa kontrak, dan tambahkan baris produk beserta kuantitas target dan harga satuan.
+2. Pilih **Agreement Type**. Untuk *Blanket Order*, tentukan **Vendor** sebelum konfirmasi. Untuk *Call for Tenders*, Anda bisa mengganti pemasok setiap kali membuat RFQ. Pilih mata uang kontrak (awalnya mata uang perusahaan), masukkan tanggal dan cantumkan setiap produk sekali beserta kuantitas dan harga satuannya.
 3. Klik **Save** lalu **Confirm** (mendapat nomor urut seperti `PA00001`).
-4. Saat membutuhkan pengiriman bertahap, buat RFQ yang tertaut ke perjanjian tersebut agar harga kontrak otomatis tersalin dan total pemesanan terakumulasi terhadap target perjanjian.
+4. Selama masa kontrak, klik **New Quotation**. Untuk *Blanket Order*, RFQ hanya memuat sisa kuantitas setelah dikurangi penawaran dan pesanan aktif. Kurangi lagi sesuai kebutuhan pengiriman kali ini. Untuk *Call for Tenders*, setiap pemasok menerima kuantitas yang sama.
+5. Anda juga bisa memilih **Purchase Agreement** yang sudah dikonfirmasi pada RFQ. Pemasok harus sesuai dengan *Blanket Order*. Sistem mengonversi harga kontrak ke satuan baris dan mata uang RFQ tanpa menambahkan diskon daftar harga pemasok. Produk tanpa harga kontrak positif mengikuti perhitungan harga biasa.
+6. Konfirmasi atau batalkan semua penawaran terbuka sebelum menutup atau membatalkan perjanjian. RFQ yang dibuat dalam masa kontrak tetap bisa dikonfirmasi setelah tenggat.
+
+Jika perjanjian lama memuat dua baris produk yang sama, gabungkan keduanya sebelum membuat RFQ lagi. Proses peningkatan versi mempertahankan baris asli.
 
 ![Perjanjian Pembelian (Blanket Order) terkonfirmasi melacak produk kontrak pemasok, target kuantitas, dan harga satuan yang disepakati.](../../../assets/user-manual/purchasing/purchase-agreement.webp)
 
@@ -61,9 +65,10 @@ Gunakan **Purchase Agreements** untuk mengunci harga kontrak dan target kuantita
 Untuk meminta penawaran kompetitif dari beberapa pemasok atas kebutuhan yang sama:
 
 1. Buka draf RFQ (misalnya `PO00023`) lalu klik **Alternative** (atau **Create Alternative**).
-2. Pilih **Alternative Vendor** yang berada pada perusahaan aktif (atau kontak bersama lintas perusahaan) lalu konfirmasi untuk membentuk RFQ alternatif tertaut (misalnya `PO00024`).
+2. Pilih **Alternative Vendor** lalu klik **Create Alternative**. Jika **Copy Products** aktif, RFQ baru merujuk ke permintaan pembelian yang sama dan mempertahankan alokasi biaya serta aset. *Blanket Order* untuk pemasok berbeda tetap terhubung hanya ke RFQ semula.
 3. Isi penawaran harga dan waktu kirim dari masing-masing pemasok pada RFQ terkait.
-4. Klik **Compare Product Lines** (atau buka tampilan perbandingan **Alternatives**) untuk membandingkan harga satuan, kuantitas, mata uang, dan jadwal tiba berdampingan lalu pilih penawaran terbaik untuk dikonfirmasi.
+4. Klik **Alternatives** untuk membandingkan status, harga satuan, kuantitas, mata uang dan jadwal tiba. Buka baris pilihan, lalu klik **Open Order** pada formulirnya untuk memeriksa dan mengonfirmasi RFQ pemenang.
+5. Setelah pesanan terkonfirmasi, klik **Cancel Alternatives** untuk membatalkan RFQ lain yang masih berupa draf atau sudah dikirim dalam kelompok itu. RFQ yang menunggu persetujuan dan pesanan terkonfirmasi tetap pada statusnya. RFQ yang dibatalkan tidak lagi tampil dalam perbandingan.
 
 ![Perbandingan RFQ Alternatif menampilkan penawaran beberapa pemasok secara berdampingan agar pembeli dapat memilih penawaran terbaik.](../../../assets/user-manual/purchasing/compare-alternatives.webp)
 
@@ -72,9 +77,11 @@ Untuk meminta penawaran kompetitif dari beberapa pemasok atas kebutuhan yang sam
 
 Buka **Purchase → Reporting** untuk memantau kinerja pengadaan melalui tiga tampilan:
 
-* **Purchase Report**: Laporan hierarkis dinamis yang merangkum total belanja per pemasok dan nomor PO lengkap dengan filter periode, perbandingan, drill-down, serta ekspor PDF/XLSX. Pesanan pembelian bermata uang asing dikonversi menggunakan kurs tersimpan per pesanan dan dibulatkan per pesanan dalam mata uang perusahaan agar baris rincian, subtotal pemasok, dan total keseluruhan selalu cocok.
-* **Purchases by Product**: Melacak total **Ordered**, **Received**, **Billed**, dan **Untaxed** per produk untuk mendeteksi antrean penerimaan maupun penagihan yang tertunda.
-* **Purchase Pivot & Graph**: Analisis **List**, **Pivot**, dan **Graph** interaktif untuk membedah belanja berdasarkan pemasok, pembeli, kategori produk, tanggal pesanan, atau status.
+* **Purchase Report** merangkum total belanja per pemasok dan pesanan, dengan filter periode, rincian dan ekspor PDF/XLSX. Sistem mengonversi nilai pesanan valuta asing dengan kurs tersimpan dan membulatkan nilai setiap pesanan dalam mata uang perusahaan agar rincian, subtotal pemasok, dan total keseluruhan sesuai.
+* **Purchases by Product** membandingkan total **Ordered**, **Received**, **Billed**, dan **Untaxed** per produk antarperiode untuk memantau sisa penerimaan dan penagihan. Pembulatan nilai pesanan valuta asing dilakukan per baris di sini dan per pesanan di **Purchase Report**, sehingga total keduanya dapat berselisih beberapa sen.
+* **Purchase Pivot & Graph** menyajikan analisis interaktif melalui **List**, **Pivot**, dan **Graph** per pemasok, produk, pesanan, atau perusahaan. Pilih satu perusahaan bila perusahaan Anda menggunakan mata uang berbeda.
+
+Ketiga laporan hanya menghitung pesanan pembelian yang sudah dikonfirmasi. Sistem mengecualikan RFQ, pesanan yang masih menunggu persetujuan manajer dan pesanan yang sudah dibatalkan. Nilai memakai mata uang perusahaan, sedangkan kuantitas memakai satuan produk. Misalnya, satu karton berisi 24 buah dihitung sebagai 24 buah. Hanya tampilan **List** yang menyajikan keduanya seperti yang tercantum pada pesanan.
 
 ![Purchase Report merangkum total belanja pengadaan berdasarkan pemasok dan pesanan lengkap dengan filter serta ekspor.](../../../assets/user-manual/purchasing/purchase-report.webp)
 

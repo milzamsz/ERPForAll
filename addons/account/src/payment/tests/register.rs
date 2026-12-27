@@ -19,7 +19,68 @@ fn doc(id: i64, kind: &str, residual: &str, partner: i64) -> Document {
         partner: Some(partner),
         residual: d(residual),
         account: Some(50),
+        bank: None,
     }
+}
+
+#[test]
+fn the_money_goes_to_the_bank_account_of_its_documents() {
+    let to = |bank: i64, mut document: Document| {
+        document.bank = Some(bank);
+        document
+    };
+    let docs = [
+        to(70, doc(1, "in_invoice", "1000", 9)),
+        to(80, doc(2, "in_invoice", "2000", 9)),
+        to(70, doc(3, "in_invoice", "500", 9)),
+        doc(4, "in_refund", "300", 9),
+        doc(5, "in_invoice", "40", 9),
+    ];
+    let planned = |docs: &[Document], due: &str| -> Vec<(Option<i64>, bool, Decimal, Vec<i64>)> {
+        plan(docs, true, d(due), d(due), None)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.bank, p.inbound, p.amount, p.documents))
+            .collect()
+    };
+    // the credit note lowers the highest payment; the bill without an account is paid apart
+    assert_eq!(
+        planned(&docs, "3240"),
+        [
+            (None, false, d("40"), vec![5]),
+            (Some(70), false, d("1500"), vec![1, 3]),
+            (Some(80), false, d("1700"), vec![2, 4]),
+        ]
+    );
+    assert!(
+        plan(&docs, true, d("100"), d("3240"), None)
+            .unwrap_err()
+            .message()
+            .contains("3 payments would be made (one per partner, account and recipient bank")
+    );
+    // one account among the bills is where all of them are paid
+    assert_eq!(
+        planned(
+            &[
+                to(70, doc(1, "in_invoice", "1000", 9)),
+                doc(5, "in_invoice", "40", 9)
+            ],
+            "1040"
+        ),
+        [(Some(70), false, d("1040"), vec![1, 5])]
+    );
+    // money that comes in has no recipient bank account
+    assert_eq!(
+        planned(
+            &[
+                doc(1, "out_invoice", "1000", 9),
+                to(70, doc(2, "out_refund", "100", 9)),
+                to(80, doc(3, "out_refund", "200", 9))
+            ],
+            "700"
+        ),
+        [(None, true, d("700"), vec![1, 2, 3])]
+    );
 }
 
 #[test]
@@ -79,11 +140,14 @@ fn partners_and_refusals() {
         doc(1, "out_invoice", "100", 4),
         doc(2, "out_refund", "100", 4),
     ];
+    let settled = plan(&even, true, d("0"), d("0"), None).unwrap();
+    assert_eq!((settled.len(), settled[0].amount), (1, d("0")));
+    assert_eq!(settled[0].documents, [1, 2]);
     assert!(
-        plan(&even, true, d("0"), d("0"), None)
+        plan(&even, true, d("5"), d("0"), None)
             .unwrap_err()
             .message()
-            .contains("offset each other")
+            .contains("Set the amount to zero")
     );
     let mixed = [
         doc(1, "out_invoice", "100", 4),

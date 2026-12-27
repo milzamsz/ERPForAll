@@ -3,7 +3,7 @@ summary = "Carrier shipping contract and delivery hooks for stock pickings"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.1.0"
+version = "1.2.0"
 depends = ["base", "stock", "sale", "sale_stock", "delivery"]
 data = [
     "views/stock_delivery_views.xml",

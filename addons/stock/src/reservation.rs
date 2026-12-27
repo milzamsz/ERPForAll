@@ -9,9 +9,10 @@
 //! no stock gets one line for the whole missing quantity without touching balances; a make-to-order
 //! move without origins waits; any other move takes free stock (on hand minus reserved, positive
 //! only) from its source location and the locations below it, oldest incoming date first, into one
-//! line per key, increasing an unpicked line of the same key instead of adding a second one. The
-//! quantity taken is converted to the move's unit rounding down and back HALF-UP, so a line never
-//! reserves more than was free. Unreserving deletes the unpicked lines of moves that are not picked,
+//! line per key, increasing an unpicked line of the same key instead of adding a second one. What a
+//! move takes in total is converted to its unit rounding down and back HALF-UP, so a move never
+//! reserves more than was free; a line whose share is not exact in that unit is counted in the
+//! product's unit. Unreserving deletes the unpicked lines of moves that are not picked,
 //! done or cancelled; a done move cannot be unreserved.
 //!
 //! Adopted: those rules. Modified: the free stock is read once for the whole call
@@ -34,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use erp_addon_uom::stock::{ProductUnitSnapshot, StockRounding, product_quantity_sql};
 use erp_sdk::Operation;
+use erp_sdk::money::ExactRatio;
 use erp_sdk::prelude::*;
 
 use crate::error::StockError;
@@ -44,14 +46,17 @@ use crate::move_lines::{
 };
 use crate::move_units::{product_units, snapshots};
 use crate::picking::StockPicking;
+use crate::quant_engine::QuantKey;
 use crate::warehouse_setup::without_defaults;
 
 /// The moves of `$1` that may reserve, in the order they reserve:
 /// unpicked, confirmed, waiting or partially available. A receipt-linked return may reserve
-/// from the completed source's destination. Other origin edges require chained reservation.
+/// from the completed source's destination, and a later warehouse step takes what the step before
+/// it brought. Other origin edges require chained reservation.
 const READ_CANDIDATES: &str = "SELECT m.id, m.company_id, m.product_id, m.location_id, \
        m.location_dest_id, m.uom_id, m.product_uom_qty - m.quantity, \
-       m.product_qty - m.quantity_product_uom, \
+       m.product_qty - COALESCE((SELECT sum(held.quantity_product_uom) FROM stock_move_line held \
+         WHERE held.move_id = m.id AND held.active), 0), \
        m.procure_method = 'make_to_order' \
          AND NOT EXISTS (SELECT 1 FROM stock_move_move_rel r \
                          JOIN stock_move o ON o.id = r.move_orig_id \
@@ -59,9 +64,19 @@ const READ_CANDIDATES: &str = "SELECT m.id, m.company_id, m.product_id, m.locati
        EXISTS (SELECT 1 FROM stock_move_move_rel r \
                JOIN stock_move o ON o.id = r.move_orig_id \
                WHERE r.move_dest_id = m.id AND o.state NOT IN ('done', 'cancel') \
-                 AND (source.id IS NULL OR r.move_orig_id <> source.id)), \
+                 AND (source.id IS NULL OR r.move_orig_id <> source.id)) \
+         AND NOT EXISTS (SELECT 1 FROM stock_warehouse_transfer_stage stage \
+                         WHERE stage.picking_id = m.picking_id AND stage.step > 1), \
        l.usage IN ('supplier', 'customer', 'inventory', 'production') OR NOT pt.is_storable, \
-       COALESCE(pt.tracking, 'none')::text \
+       COALESCE(pt.tracking, 'none')::text, m.product_qty, \
+       COALESCE(pt.tracking, 'none') <> 'none' AND EXISTS ( \
+         WITH RECURSIVE step AS ( \
+           SELECT m.id, m.location_dest_id \
+           UNION SELECT next.id, next.location_dest_id FROM step \
+             JOIN stock_move_move_rel r ON r.move_orig_id = step.id \
+             JOIN stock_move next ON next.id = r.move_dest_id AND next.state <> 'cancel') \
+         SELECT 1 FROM step JOIN stock_location d ON d.id = step.location_dest_id \
+         WHERE d.usage = 'customer') \
      FROM stock_move m \
      LEFT JOIN stock_picking ret ON ret.id=m.picking_id AND ret.company_id=m.company_id \
      LEFT JOIN stock_move source ON source.id=m.origin_returned_move_id AND source.state='done' \
@@ -77,11 +92,12 @@ const READ_CANDIDATES: &str = "SELECT m.id, m.company_id, m.product_id, m.locati
 
 /// The probe (1): free stock of each `(company, product, location)` of the arrays, at the
 /// location or below it, oldest incoming date first, matching the product's tracking policy
-/// (lot-less for untracked products, lot/serial quants for tracked products). A plain read, no lock.
+/// (lot-less for untracked products, lot/serial quants for tracked products). An expired lot is
+/// left out of a group that goes to a customer. A plain read, no lock.
 const PROBE: &str = "SELECT g.ord, q.location_id, q.lot_id, q.package_id, q.owner_id, \
        q.quantity - q.reserved_quantity, COALESCE(method.method,'fifo') \
-     FROM unnest($1::int8[], $2::int8[], $3::int8[]) WITH ORDINALITY \
-          AS g(company_id, product_id, location_id, ord) \
+     FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::bool[]) WITH ORDINALITY \
+          AS g(company_id, product_id, location_id, shipped, ord) \
      JOIN stock_location root ON root.id = g.location_id \
      LEFT JOIN LATERAL (SELECT r.method FROM stock_location a JOIN product_removal r ON r.id=a.removal_strategy_id \
         WHERE root.parent_path LIKE a.parent_path || '%' AND (a.company_id IS NULL OR a.company_id=g.company_id) \
@@ -95,6 +111,8 @@ const PROBE: &str = "SELECT g.ord, q.location_id, q.lot_id, q.package_id, q.owne
      JOIN stock_location l ON l.id = q.location_id \
        AND l.parent_path LIKE root.parent_path || '%' \
      LEFT JOIN stock_lot lot ON lot.id=q.lot_id \
+     WHERE NOT g.shipped OR __EXPIRATION_DATE__ IS NULL \
+       OR __EXPIRATION_DATE__ > now() AT TIME ZONE 'UTC' \
      ORDER BY g.ord, \
        CASE WHEN method.method='fefo' THEN __REMOVAL_DATE__ END ASC NULLS LAST, \
        CASE WHEN method.method='lifo' THEN q.in_date END DESC NULLS LAST, \
@@ -102,10 +120,13 @@ const PROBE: &str = "SELECT g.ord, q.location_id, q.lot_id, q.package_id, q.owne
        CASE WHEN method.method='closest' THEN l.complete_name END, \
        q.in_date ASC NULLS LAST, q.id";
 
-/// Unpicked open lines of the moves `$1` that a reservation of the same key increases:
-/// the move's unit and destination, matching lot (never merging serial-tracked lines), no
-/// pending `lot_name`, and no destination package.
-const INCREASABLE: &str = "SELECT l.id, l.move_id, l.location_id, l.lot_id, l.package_id, l.owner_id \
+/// Unpicked open lines of the moves `$1` that a reservation of the same key increases: matching
+/// unit and lot (never merging serial-tracked lines), no pending `lot_name`, and no destination
+/// package. The last column says whether the line arrives where its move does, or at the bin a
+/// putaway rule chose for it; a bin set by hand is there only for the same bin.
+const INCREASABLE: &str = "SELECT l.id, l.move_id, l.location_id, l.lot_id, l.package_id, l.owner_id, \
+       l.uom_id, l.location_dest_id, \
+       l.location_dest_id = m.location_dest_id OR l.auto_putaway IS TRUE \
      FROM stock_move_line l \
      JOIN stock_move m ON m.id = l.move_id \
      JOIN product_product pp ON pp.id = m.product_id \
@@ -113,8 +134,8 @@ const INCREASABLE: &str = "SELECT l.id, l.move_id, l.location_id, l.lot_id, l.pa
      WHERE l.move_id = ANY($1) AND l.membership = 'open' AND l.done_at IS NULL AND l.active \
        AND NOT l.picked AND NOT l.child_mode AND l.lot_name IS NULL \
        AND COALESCE(pt.tracking, 'none') <> 'serial' \
-       AND l.result_package_id IS NULL AND l.uom_id = m.uom_id \
-       AND l.location_dest_id = m.location_dest_id";
+       AND l.result_package_id IS NULL \
+     ORDER BY l.id";
 
 /// The unpicked open lines of the moves `$1` that are not picked, done or cancelled.
 const UNRESERVABLE: &str = "SELECT l.id FROM stock_move_line l JOIN stock_move m ON m.id = l.move_id \
@@ -152,15 +173,29 @@ struct Candidate {
     company: i64,
     product: i64,
     location: i64,
+    destination: i64,
     unit: i64,
+    /// Demand in the product unit.
+    demand: Decimal,
     /// Still missing, in the move's unit.
     missing_unit: Decimal,
-    /// Still missing, in the product unit.
+    /// Still missing, in the product unit, by what the lines hold.
     missing: Decimal,
     mto: bool,
     chained: bool,
     bypass: bool,
     tracking: String,
+    /// A tracked product that goes to a customer, now or in a later step of the same order.
+    shipped: bool,
+}
+
+/// Moves that share one probe: company, product, source location and whether they go to a customer.
+type Group = (i64, i64, i64, bool);
+
+impl Candidate {
+    fn group(&self) -> Group {
+        (self.company, self.product, self.location, self.shipped)
+    }
 }
 
 /// A free balance the probe found, shared by the moves that read it.
@@ -175,8 +210,19 @@ struct Slot {
 /// A free slot of one company and product.
 type SlotKey = (i64, i64, Slot);
 
-/// A line key of a reservation: move, location, lot, package, owner.
-type LineKey = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+/// A line key of a reservation: move, location, lot, package, owner, unit.
+type LineKey = (i64, i64, Option<i64>, Option<i64>, Option<i64>, i64);
+
+/// What a move takes from one slot (or, for a bypass line, from its source).
+struct Take {
+    candidate: usize,
+    slot: Option<Slot>,
+    /// The line's unit and its quantity in that unit.
+    unit: i64,
+    quantity: Decimal,
+    /// The same quantity in the product unit.
+    product: Decimal,
+}
 
 /// The probe's answer: the slots of each group in removal order, and the free quantity of each.
 struct Probed {
@@ -227,21 +273,24 @@ async fn candidates(tx: &mut Transaction, moves: &[i64]) -> Result<Vec<Candidate
             company: row.try_get(1).map_err(decode)?,
             product: row.try_get(2).map_err(decode)?,
             location: row.try_get(3).map_err(decode)?,
+            destination: row.try_get(4).map_err(decode)?,
             unit: row.try_get(5).map_err(decode)?,
+            demand: row.try_get(12).map_err(decode)?,
             missing_unit: row.try_get(6).map_err(decode)?,
             missing: row.try_get(7).map_err(decode)?,
             mto: row.try_get(8).map_err(decode)?,
             chained: row.try_get(9).map_err(decode)?,
             bypass: row.try_get(10).map_err(decode)?,
             tracking: row.try_get(11).map_err(decode)?,
+            shipped: row.try_get(13).map_err(decode)?,
         });
     }
     Ok(out)
 }
 
-/// The free slots of each `(company, product, location)` group, in removal order, and the free
+/// The free slots of each group, in removal order, and the free
 /// quantity of every slot (shared across groups whose locations nest).
-async fn probe(tx: &mut Transaction, groups: &[(i64, i64, i64)]) -> Result<Probed> {
+async fn probe(tx: &mut Transaction, groups: &[Group]) -> Result<Probed> {
     let mut lists = vec![Vec::new(); groups.len()];
     let mut free = HashMap::new();
     let mut least_packages = BTreeSet::new();
@@ -255,19 +304,26 @@ async fn probe(tx: &mut Transaction, groups: &[(i64, i64, i64)]) -> Result<Probe
     let companies: Vec<i64> = groups.iter().map(|g| g.0).collect();
     let products: Vec<i64> = groups.iter().map(|g| g.1).collect();
     let locations: Vec<i64> = groups.iter().map(|g| g.2).collect();
+    let shipped: Vec<bool> = groups.iter().map(|g| g.3).collect();
     let expiry =
         tx.env().registry().model("stock.lot").is_some_and(|m| {
             m.field("removal_date").is_some() && m.field("expiration_date").is_some()
         });
-    let sql = PROBE.replace(
-        "__REMOVAL_DATE__",
-        if expiry {
-            "COALESCE(lot.removal_date,lot.expiration_date)"
-        } else {
-            "NULL::timestamp"
-        },
-    );
-    for row in tx.query(&sql, &[&companies, &products, &locations]).await? {
+    let (removal, expiration) = if expiry {
+        (
+            "COALESCE(lot.removal_date,lot.expiration_date)",
+            "lot.expiration_date",
+        )
+    } else {
+        ("NULL::timestamp", "NULL::timestamp")
+    };
+    let sql = PROBE
+        .replace("__REMOVAL_DATE__", removal)
+        .replace("__EXPIRATION_DATE__", expiration);
+    for row in tx
+        .query(&sql, &[&companies, &products, &locations, &shipped])
+        .await?
+    {
         let ord: i64 = row.try_get(0).map_err(decode)?;
         let index = usize::try_from(ord - 1)
             .ok()
@@ -297,7 +353,7 @@ async fn probe(tx: &mut Transaction, groups: &[(i64, i64, i64)]) -> Result<Probe
             package: row.try_get(3).map_err(decode)?,
             owner: row.try_get(4).map_err(decode)?,
         };
-        let (company, product, _) = groups[index];
+        let (company, product, ..) = groups[index];
         free.insert((company, product, slot), row.try_get(5).map_err(decode)?);
         lists[index].push((company, product, slot));
     }
@@ -332,6 +388,53 @@ fn fit(snapshot: &ProductUnitSnapshot, take: Decimal) -> Result<(Decimal, Decima
     Ok((line.max(Decimal::ZERO), product.max(Decimal::ZERO)))
 }
 
+/// How much of `gathered`, free for a move with a demand of `demand` that already holds `held`
+/// (all in the product unit), it takes: all of it when that covers the demand, else what fits its
+/// unit, so the move never looks complete while something is missing.
+fn share(
+    snapshot: &ProductUnitSnapshot,
+    demand: Decimal,
+    held: Decimal,
+    gathered: Decimal,
+) -> Result<Decimal> {
+    if held + gathered >= demand {
+        return Ok(gathered);
+    }
+    let (_, reach) = fit(snapshot, held + gathered)?;
+    Ok((reach - held).max(Decimal::ZERO))
+}
+
+/// The number of serials a move of `demand` still takes when it holds `held` and `free` more are
+/// there: whole pieces up to the demand, where a demand rounded in another unit counts the pieces
+/// it stands for, and never so many that a short move rounds up to its full demand.
+fn whole_pieces(
+    snapshot: &ProductUnitSnapshot,
+    demand: Decimal,
+    held: Decimal,
+    free: usize,
+) -> Result<usize> {
+    let line = |pieces: Decimal| snapshot.product_to_line(held + pieces, StockRounding::HalfUp);
+    let full = snapshot.product_to_line(demand, StockRounding::HalfUp)?;
+    let mut wanted = (demand - held).max(Decimal::ZERO).floor();
+    if line(wanted)? < full && line(wanted + Decimal::ONE)? == full {
+        wanted += Decimal::ONE;
+    }
+    let mut pieces = Decimal::from(free as u64).min(wanted);
+    while pieces > Decimal::ZERO && pieces < wanted && line(pieces)? >= full {
+        pieces -= Decimal::ONE;
+    }
+    usize::try_from(pieces).map_err(|_| Error::internal("A serial count is out of range."))
+}
+
+/// `product` (in the product unit) in the move's unit, when that is exact.
+fn in_move_unit(snapshot: &ProductUnitSnapshot, product: Decimal) -> Result<Option<Decimal>> {
+    let line = snapshot.product_to_line(product, StockRounding::HalfUp)?;
+    let exact = snapshot.line_to_product_exact(line)?
+        == ExactRatio::from_decimal(product)
+            .map_err(|e| Error::internal("A reserved quantity is out of range.").with_source(e))?;
+    Ok(exact.then_some(line))
+}
+
 /// Moves that cannot
 /// reserve (draft, done, cancelled, picked, covered) are left as they are; the others end
 /// `assigned`, `partially_available`, `confirmed` or `waiting` by the state rule of the lines.
@@ -345,8 +448,23 @@ pub(crate) async fn assign_moves(
     tx: &mut Transaction,
     moves: &[i64],
 ) -> Result<()> {
+    assign_moves_from(records, tx, moves, HashMap::new()).await
+}
+
+/// [`assign_moves`] with the reservations `nets` the caller already took off its lines, given back
+/// in the same engine call.
+///
+/// # Errors
+///
+/// As [`assign_moves`].
+pub(crate) async fn assign_moves_from(
+    records: &Records,
+    tx: &mut Transaction,
+    moves: &[i64],
+    mut nets: HashMap<QuantKey, Decimal>,
+) -> Result<()> {
     if moves.is_empty() {
-        return Ok(());
+        return apply_reserved(tx, nets, true).await;
     }
     tx.flush().await?;
     let roots = lock_move_roots(tx, moves, &[]).await?;
@@ -366,22 +484,42 @@ pub(crate) async fn assign_moves(
         .collect::<Result<BTreeSet<_>>>()?;
     let snapshots = snapshots(env, tx, pairs).await?;
 
-    // what each move takes: (move, slot or none for a bypass line, quantity in the move unit)
-    let mut takes: Vec<(i64, Option<Slot>, Decimal)> = Vec::new();
-    let mut groups: Vec<(i64, i64, i64)> = Vec::new();
-    let mut group_of: BTreeMap<(i64, i64, i64), usize> = BTreeMap::new();
-    for c in &candidates {
+    let staged_supply = crate::trade_steps::supply(tx, moves, true).await?;
+    let mut takes: Vec<Take> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_of: BTreeMap<Group, usize> = BTreeMap::new();
+    for (index, c) in candidates.iter().enumerate() {
         if c.missing <= Decimal::ZERO || c.chained {
             continue;
         }
         if c.bypass {
-            takes.push((c.id, None, c.missing_unit));
+            let arrived = staged_supply
+                .get(&c.id)
+                .map(|slots| slots.values().sum::<Decimal>());
+            let (quantity, product) = match arrived.filter(|arrived| *arrived < c.missing) {
+                Some(arrived) => {
+                    let snapshot = snapshots
+                        .get(&unit_of(c)?)
+                        .ok_or_else(|| Error::internal("A unit snapshot was not captured."))?;
+                    fit(snapshot, arrived.max(Decimal::ZERO))?
+                }
+                None => (c.missing_unit, c.missing),
+            };
+            if quantity > Decimal::ZERO {
+                takes.push(Take {
+                    candidate: index,
+                    slot: None,
+                    unit: c.unit,
+                    quantity,
+                    product,
+                });
+            }
             continue;
         }
         if c.mto {
             continue;
         }
-        let key = (c.company, c.product, c.location);
+        let key = c.group();
         group_of.entry(key).or_insert_with(|| {
             groups.push(key);
             groups.len() - 1
@@ -392,24 +530,28 @@ pub(crate) async fn assign_moves(
         mut free,
         least_packages,
     } = probe(tx, &groups).await?;
-    let staged_supply = crate::trade_steps::supply(tx, moves, true).await?;
-    for c in &candidates {
+    for (candidate, c) in candidates.iter().enumerate() {
         if c.missing <= Decimal::ZERO || c.chained || c.bypass || c.mto {
             continue;
         }
-        let Some(&index) = group_of.get(&(c.company, c.product, c.location)) else {
+        let Some(&index) = group_of.get(&c.group()) else {
             continue;
         };
+        let units = unit_of(c)?;
         let snapshot = snapshots
-            .get(&unit_of(c)?)
+            .get(&units)
             .ok_or_else(|| Error::internal("A unit snapshot was not captured."))?;
-        let mut need = c.missing;
+        let held = c.demand - c.missing;
         let is_serial = c.tracking == "serial";
         if least_packages.contains(&index) {
             prefer_fewer_packages(&mut lists[index], &free);
         }
+        // the free slots in removal order, up to what is missing; one piece per serial
+        let mut gathered = Decimal::ZERO;
+        let mut parts: Vec<(&SlotKey, Decimal)> = Vec::new();
         for slot in &lists[index] {
-            if need <= Decimal::ZERO {
+            // one serial more than the whole pieces missing: the unit's rounding may ask for it
+            if gathered >= c.missing + Decimal::from(u8::from(is_serial)) {
                 break;
             }
             let physical = free.get(slot).copied().unwrap_or_default();
@@ -418,40 +560,53 @@ pub(crate) async fn assign_moves(
                 Some(supplied) => physical.min(supplied.get(&key).copied().unwrap_or_default()),
                 None => physical,
             };
-            if available <= Decimal::ZERO {
-                continue;
-            }
-            let cap = if is_serial {
-                if available < Decimal::ONE || need < Decimal::ONE {
-                    continue;
-                }
-                Decimal::ONE
+            let part = if is_serial {
+                available.floor().min(Decimal::ONE)
             } else {
-                available.min(need)
+                available.min(c.missing - gathered)
             };
-            let (line, taken) = fit(snapshot, cap)?;
-            if line <= Decimal::ZERO || taken <= Decimal::ZERO {
-                continue;
+            if part > Decimal::ZERO {
+                gathered += part;
+                parts.push((slot, part));
             }
-            if is_serial && taken != Decimal::ONE {
-                continue;
+        }
+        let mut left = if is_serial {
+            Decimal::from(whole_pieces(snapshot, c.demand, held, parts.len())? as u64)
+        } else {
+            share(snapshot, c.demand, held, gathered)?
+        };
+        for (slot, part) in parts {
+            let part = part.min(left);
+            if part <= Decimal::ZERO {
+                break;
             }
-            free.insert(*slot, physical - taken);
-            need -= taken;
-            takes.push((c.id, Some(slot.2), line));
+            left -= part;
+            *free.entry(*slot).or_default() -= part;
+            let (unit, quantity) = match in_move_unit(snapshot, part)? {
+                Some(line) => (units.0, line),
+                None => (units.1, part),
+            };
+            takes.push(Take {
+                candidate,
+                slot: Some(slot.2),
+                unit,
+                quantity,
+                product: part,
+            });
         }
     }
     let touched: Vec<i64> = candidates.iter().map(|c| c.id).collect();
     if takes.is_empty() {
+        apply_reserved(tx, nets, true).await?;
         recompute_states(tx, &touched).await?;
         return notify(records, tx, &touched, &roots).await;
     }
-    let reserving: BTreeSet<i64> = takes.iter().map(|t| t.0).collect();
+    let reserving: BTreeSet<i64> = takes.iter().map(|t| candidates[t.candidate].id).collect();
     let reserving: Vec<i64> = reserving.into_iter().collect();
 
     // existing lines of the same key grow; the rest are new lines
-    let location_of: HashMap<i64, i64> = candidates.iter().map(|c| (c.id, c.location)).collect();
     let mut increasable: HashMap<LineKey, i64> = HashMap::new();
+    let mut binned: HashMap<(LineKey, i64), i64> = HashMap::new();
     for row in tx.query(INCREASABLE, &[&reserving]).await? {
         let id: i64 = row.try_get(0).map_err(decode)?;
         let key = (
@@ -460,31 +615,37 @@ pub(crate) async fn assign_moves(
             row.try_get(3).map_err(decode)?,
             row.try_get(4).map_err(decode)?,
             row.try_get(5).map_err(decode)?,
+            row.try_get(6).map_err(decode)?,
         );
-        increasable.entry(key).or_insert(id);
+        if row.try_get(8).map_err(decode)? {
+            increasable.entry(key).or_insert(id);
+        } else {
+            let bin = row.try_get(7).map_err(decode)?;
+            binned.entry((key, bin)).or_insert(id);
+        }
     }
     let mut grow: BTreeMap<i64, Decimal> = BTreeMap::new();
     let mut create: BTreeMap<LineKey, Decimal> = BTreeMap::new();
-    for (move_id, slot, quantity) in takes {
-        let (location, lot, package, owner) = match slot {
-            Some(slot) => (slot.location, slot.lot, slot.package, slot.owner),
-            None => (
-                *location_of
-                    .get(&move_id)
-                    .ok_or_else(|| Error::internal("A reserving move was not read."))?,
-                None,
-                None,
-                None,
-            ),
+    for take in takes {
+        let c = &candidates[take.candidate];
+        let key = match take.slot {
+            Some(s) => (c.id, s.location, s.lot, s.package, s.owner, take.unit),
+            None => (c.id, c.location, None, None, None, take.unit),
         };
-        let key = (move_id, location, lot, package, owner);
-        match increasable.get(&key) {
-            Some(line) => *grow.entry(*line).or_default() += quantity,
-            None => *create.entry(key).or_default() += quantity,
+        let mut line = increasable.get(&key).copied();
+        if line.is_none() && binned.keys().any(|(other, _)| *other == key) {
+            // a new line would get its bin from the putaway rules: a line somebody already sent
+            // to that bin grows instead of getting a twin
+            line = suggested_bin(tx, c, take.product)
+                .await?
+                .and_then(|bin| binned.get(&(key, bin)).copied());
+        }
+        match line {
+            Some(line) => *grow.entry(line).or_default() += take.quantity,
+            None => *create.entry(key).or_default() += take.quantity,
         }
     }
     let grown: Vec<i64> = grow.keys().copied().collect();
-    let mut nets = HashMap::new();
     reservation_changes(tx, &grown, Decimal::NEGATIVE_ONE, &mut nets).await?;
     if !grown.is_empty() {
         let adds: Vec<String> = grow.values().map(Decimal::to_string).collect();
@@ -500,22 +661,25 @@ pub(crate) async fn assign_moves(
     if !create.is_empty() {
         let vals_list: Vec<RawVals> = create
             .into_iter()
-            .map(|((move_id, location, lot, package, owner), quantity)| {
-                let mut vals = RawVals::new()
-                    .set_cell("move_id", Cell::Id(move_id))
-                    .set_cell("location_id", Cell::Id(location))
-                    .set_cell("quantity", Cell::Decimal(quantity));
-                if let Some(lot) = lot {
-                    vals = vals.set_cell("lot_id", Cell::Id(lot));
-                }
-                if let Some(package) = package {
-                    vals = vals.set_cell("package_id", Cell::Id(package));
-                }
-                if let Some(owner) = owner {
-                    vals = vals.set_cell("owner_id", Cell::Id(owner));
-                }
-                vals
-            })
+            .map(
+                |((move_id, location, lot, package, owner, unit), quantity)| {
+                    let mut vals = RawVals::new()
+                        .set_cell("move_id", Cell::Id(move_id))
+                        .set_cell("location_id", Cell::Id(location))
+                        .set_cell("uom_id", Cell::Id(unit))
+                        .set_cell("quantity", Cell::Decimal(quantity));
+                    if let Some(lot) = lot {
+                        vals = vals.set_cell("lot_id", Cell::Id(lot));
+                    }
+                    if let Some(package) = package {
+                        vals = vals.set_cell("package_id", Cell::Id(package));
+                    }
+                    if let Some(owner) = owner {
+                        vals = vals.set_cell("owner_id", Cell::Id(owner));
+                    }
+                    vals
+                },
+            )
             .collect();
         // the caller's `default_*` context belongs to the caller's own records, not to these lines
         let model = without_defaults(env).records("stock.move.line")?;
@@ -532,6 +696,52 @@ pub(crate) async fn assign_moves(
     sync_moves(tx, &reserving).await?;
     recompute_states(tx, &touched).await?;
     notify(records, tx, &touched, &roots).await
+}
+
+/// Reserve `moves` unless this transaction already locked a later stock balance. Balances lock in
+/// ascending order, and one save can change several products in any order: such moves keep their
+/// demand unreserved until the next Check Availability, and the save goes through.
+///
+/// # Errors
+///
+/// Every other error of [`assign_moves`].
+pub(crate) async fn assign_in_order(
+    records: &Records,
+    tx: &mut Transaction,
+    moves: &[i64],
+) -> Result<()> {
+    let reserved = tx
+        .savepoint(async |tx| assign_moves(records, tx, moves).await)
+        .await;
+    match reserved {
+        Err(error) if crate::quant_engine::is_lock_order_error(&error) => Ok(()),
+        other => other,
+    }
+}
+
+/// The bin the putaway rules give `quantity` more of the move's product, if any do.
+async fn suggested_bin(
+    tx: &mut Transaction,
+    c: &Candidate,
+    quantity: Decimal,
+) -> Result<Option<i64>> {
+    if crate::putaway::suggesting(tx, &[c.destination])
+        .await?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let mut planned = crate::putaway::Planned::new();
+    crate::putaway::suggest(
+        tx,
+        c.company,
+        c.product,
+        c.destination,
+        quantity,
+        None,
+        &mut planned,
+    )
+    .await
 }
 
 async fn notify(

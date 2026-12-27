@@ -97,6 +97,8 @@ async fn transition(tx: &mut Transaction, run: &Records, target: &str) -> Result
     let mut vals = RawVals::new().set_cell("state", Cell::Str(target.into()));
     if target == "approved" {
         vals = vals.set_cell("approved_by", Cell::Id(run.env().uid()));
+    } else if target == "computed" {
+        vals = vals.set_cell("compute_failed_at", Cell::Null);
     }
     tx.extension::<Workflow>().0 = true;
     let result = run
@@ -128,6 +130,50 @@ fn managed(env: &Env, vals: &RawVals, creating: bool) -> Result<()> {
 }
 #[methods(Employee, addon = "hr_payroll")]
 impl Employee {
+    /// The linked user reads the employee's approved payslips, so linking another user to an
+    /// employee with payslips takes a role that may see pay. HR may always remove the link.
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<Employee>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        let env = this.env();
+        if let Some(user) = vals.get("user_id")
+            && *user != Cell::Null
+            && !env.su()
+            && !tx
+                .has_groups(
+                    env,
+                    "hr_payroll.group_payroll_user,hr.group_hr_compensation",
+                )
+                .await?
+        {
+            this.as_records().check_access(tx, Operation::Write).await?;
+            let system = env.sudo(true);
+            let mut relinked = Vec::new();
+            for employee in system.records("hr.employee")?.browse(this.ids())?.iter() {
+                if employee.cell(tx, "user_id").await? != *user {
+                    relinked.push(employee.int()?);
+                }
+            }
+            let paid = system
+                .records("hr.payslip")?
+                .search_count(
+                    tx,
+                    &Domain::condition("employee_id", Operator::In, relinked)?,
+                    Some(1),
+                )
+                .await?;
+            if paid > 0 {
+                return Err(Error::access(
+                    "This employee has payslips, and the linked user can read them. Ask a Payroll Officer or a member of the Compensation group to change the Related User.",
+                ));
+            }
+        }
+        sup.call(tx, this.as_records(), (vals,)).await
+    }
     #[method]
     #[rpc(effect=read)]
     async fn action_open_payslips(
@@ -159,6 +205,76 @@ impl Employee {
             ])
             .into(),
         ))
+    }
+}
+
+#[methods(Contract, addon = "hr_payroll")]
+impl Contract {
+    /// A new contract keeps the salary structure of the employee's latest one. An HR officer does
+    /// not see that field, so nobody would notice that payroll leaves the new contract out.
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<Contract>,
+        tx: &mut Transaction,
+        vals: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        let unset: Vec<bool> = vals
+            .iter()
+            .map(|row| !row.contains("payroll_structure_id"))
+            .collect();
+        let created: Records = sup.call(tx, this.as_records(), (vals,)).await?;
+        if !unset.contains(&true) {
+            return Ok(created);
+        }
+        let system = this.env().sudo(true);
+        let fields = ["id", "employee_id", "company_id", "payroll_structure_id"];
+        let rows = created
+            .with_env(system.clone())
+            .read_with(tx, &fields, Load::Raw)
+            .await?;
+        let missing: Vec<&Row> = rows
+            .iter()
+            .zip(unset)
+            .filter(|(row, unset)| *unset && optional_id(row, "payroll_structure_id").is_none())
+            .map(|(row, _)| row)
+            .collect();
+        let employees = missing
+            .iter()
+            .filter_map(|row| optional_id(row, "employee_id"))
+            .collect::<BTreeSet<_>>();
+        let earlier = system
+            .records("hr.employee.version")?
+            .search(
+                tx,
+                &Domain::from_json(&json!([
+                    ["employee_id", "in", employees],
+                    ["payroll_structure_id", "!=", false]
+                ]))?,
+            )
+            .await?
+            .read_with(tx, &fields, Load::Raw)
+            .await?;
+        for row in missing {
+            // the latest contract comes first
+            let latest = earlier.iter().find(|known| {
+                known.get("employee_id") == row.get("employee_id")
+                    && known.get("company_id") == row.get("company_id")
+            });
+            if let Some(structure) =
+                latest.and_then(|known| optional_id(known, "payroll_structure_id"))
+            {
+                system
+                    .records("hr.employee.version")?
+                    .browse([id(row, "id")?])?
+                    .write(
+                        tx,
+                        RawVals::new().set_cell("payroll_structure_id", Cell::Id(structure)),
+                    )
+                    .await?;
+            }
+        }
+        Ok(created)
     }
 }
 
@@ -207,8 +323,115 @@ impl EmployeePay {
                 "leave_hours".into(),
                 Value::str(self.ctx.leave_hours.to_string()),
             ),
+            (
+                "unpaid_leave_hours".into(),
+                Value::str(self.ctx.unpaid_leave_hours.to_string()),
+            ),
+            (
+                "scheduled_hours".into(),
+                Value::str(self.ctx.scheduled_hours.to_string()),
+            ),
         ])))
     }
+}
+/// The names of the employees in `domain` for a message, the first ten.
+async fn employee_names(tx: &mut Transaction, env: &Env, domain: Json) -> Result<Option<String>> {
+    let names = rows(tx, env, "hr.employee", domain, &["name"])
+        .await?
+        .iter()
+        .map(|row| text(row, "name").map(str::to_owned))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((!names.is_empty()).then(|| listed(&names)))
+}
+fn listed(names: &[String]) -> String {
+    let mut text = names[..names.len().min(10)].join(", ");
+    if names.len() > 10 {
+        text.push_str(&format!(" and {} more", names.len() - 10));
+    }
+    text
+}
+fn narrow(domain: &mut Json, condition: Json) -> Result<()> {
+    domain
+        .as_array_mut()
+        .ok_or_else(|| Error::invariant("Invalid payroll filter."))?
+        .push(condition);
+    Ok(())
+}
+/// A contract without a salary structure is outside payroll. When it follows or overlaps a contract
+/// of the same employee with a structure, the field was forgotten and part of the pay would be
+/// missing. Somebody who left payroll earlier is not named.
+async fn refuse_contracts_without_structure(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    first: Date,
+    last: Date,
+    chosen: &[i64],
+) -> Result<()> {
+    let mut domain = json!([
+        ["company_id", "=", company],
+        ["state", "in", ["running", "expired"]],
+        ["date_start", "<=", last.to_string()],
+        ["payroll_structure_id", "=", false],
+        "|",
+        ["date_end", "=", false],
+        ["date_end", ">=", first.to_string()]
+    ]);
+    if !chosen.is_empty() {
+        narrow(&mut domain, json!(["employee_id", "in", chosen]))?;
+    }
+    let mut unpaid = BTreeMap::<i64, Date>::new();
+    for row in rows(
+        tx,
+        env,
+        "hr.employee.version",
+        domain,
+        &["employee_id", "date_start"],
+    )
+    .await?
+    {
+        let start = date(&row, "date_start")?;
+        unpaid
+            .entry(id(&row, "employee_id")?)
+            .and_modify(|earliest| *earliest = start.min(*earliest))
+            .or_insert(start);
+    }
+    if unpaid.is_empty() {
+        return Ok(());
+    }
+    let mut forgotten = BTreeSet::new();
+    for row in rows(
+        tx,
+        env,
+        "hr.employee.version",
+        json!([
+            ["company_id", "=", company],
+            ["state", "in", ["running", "expired"]],
+            ["date_start", "<=", last.to_string()],
+            ["payroll_structure_id", "!=", false],
+            ["employee_id", "in", unpaid.keys().collect::<Vec<_>>()]
+        ]),
+        &["employee_id", "date_end"],
+    )
+    .await?
+    {
+        let employee = id(&row, "employee_id")?;
+        let left_earlier = matches!(
+            (row.get("date_end"), unpaid.get(&employee)),
+            (Some(Value::Date(end)), Some(start))
+                if *end < first && end.days() + 1 < start.days()
+        );
+        if !left_earlier {
+            forgotten.insert(employee);
+        }
+    }
+    let forgotten = json!([["id", "in", forgotten], ["active", "in", [true, false]]]);
+    if let Some(names) = employee_names(tx, env, forgotten).await? {
+        return Err(Error::validation(format!(
+            "These employees have a contract in this period without a salary structure: {names}. Set the Salary structure on that contract, or choose a Structure on the batch to pay only that structure."
+        )));
+    }
+    Ok(())
 }
 async fn load_contracts(
     tx: &mut Transaction,
@@ -227,13 +450,40 @@ async fn load_contracts(
         ["date_end", "=", false],
         ["date_end", ">=", first.to_string()]
     ]);
-    if let Some(scope) = optional_id(header, "structure_id") {
-        domain
-            .as_array_mut()
-            .ok_or_else(|| Error::invariant("Invalid payroll filter."))?
-            .push(json!(["payroll_structure_id", "=", scope]));
+    let scope = optional_id(header, "structure_id");
+    if let Some(scope) = scope {
+        narrow(&mut domain, json!(["payroll_structure_id", "=", scope]))?;
+    }
+    let chosen = run.related(tx, "employee_ids").await?.ids();
+    if !chosen.is_empty() {
+        narrow(&mut domain, json!(["employee_id", "in", chosen]))?;
+    }
+    let inputs = rows(
+        tx,
+        run.env(),
+        "hr.payslip.input",
+        json!([["run_id", "=", run.int()?]]),
+        &["employee_id", "contract_id", "code", "amount"],
+    )
+    .await?;
+    let adjustment = text(header, "kind")? == "adjustment";
+    if adjustment {
+        if inputs.is_empty() {
+            return Err(Error::validation(
+                "Add a payroll input for each employee to correct. An adjustment batch pays only the employees with an input in it.",
+            ));
+        }
+        let corrected = inputs
+            .iter()
+            .map(|row| id(row, "employee_id"))
+            .collect::<Result<BTreeSet<_>>>()?;
+        narrow(&mut domain, json!(["employee_id", "in", corrected]))?;
+    }
+    if scope.is_none() && !adjustment {
+        refuse_contracts_without_structure(tx, run.env(), company, first, last, &chosen).await?;
     }
     let mut pay = Vec::new();
+    let mut open_ended = BTreeSet::new();
     for row in rows(
         tx,
         run.env(),
@@ -253,7 +503,10 @@ async fn load_contracts(
         let start = date(&row, "date_start")?.max(first);
         let end = match row.get("date_end") {
             Some(Value::Date(d)) => (*d).min(last),
-            Some(Value::False) => last,
+            Some(Value::False) => {
+                open_ended.insert(id(&row, "employee_id")?);
+                last
+            }
             _ => return Err(Error::validation("Invalid contract end date.")),
         };
         let monthly = number(&row, "wage")?;
@@ -275,10 +528,34 @@ async fn load_contracts(
             lines: Vec::new(),
         });
     }
+    // An adjustment leaves out everybody without an input anyway.
+    if !chosen.is_empty() && !adjustment {
+        let paid = pay.iter().map(|p| p.employee).collect::<BTreeSet<_>>();
+        let missing: Vec<_> = chosen.iter().filter(|id| !paid.contains(*id)).collect();
+        let missing = json!([["id", "in", missing], ["active", "in", [true, false]]]);
+        if let Some(names) = employee_names(tx, run.env(), missing).await? {
+            return Err(Error::validation(format!(
+                "These employees have no contract for this batch: {names}. Check the dates and the Salary structure in Contract History, or remove them from Only these employees."
+            )));
+        }
+    }
     if pay.is_empty() {
         return Err(Error::validation(
             "Assign a salary structure to an eligible employment contract for this period.",
         ));
+    }
+    let left = json!([
+        ["id", "in", open_ended],
+        "|",
+        ["departure_date", "<", last.to_string()],
+        "&",
+        ["departure_date", "=", false],
+        ["active", "=", false]
+    ]);
+    if let Some(names) = employee_names(tx, run.env(), left).await? {
+        return Err(Error::validation(format!(
+            "These employees are archived or have left, but their contract has no end date: {names}. Enter the End Date in Contract History, or clear the departure date and restore the employee if they still work here."
+        )));
     }
     pay.sort_by_key(|p| (p.employee, p.start, p.contract));
     for pair in pay.windows(2) {
@@ -312,6 +589,7 @@ async fn load_contracts(
             .contract_values
             .insert(text(&row, "code")?.to_owned(), number(&row, "amount")?);
     }
+    let mut forgotten = BTreeMap::new();
     for row in tx
         .query(
             include_str!("work_hours.sql"),
@@ -321,20 +599,37 @@ async fn load_contracts(
     {
         let err = |e| Error::db(format!("Payroll time entries: {e}"));
         let contract: i64 = row.try_get(0).map_err(err)?;
-        if row.try_get::<_, bool>(4).map_err(err)? {
-            return Err(Error::validation(
-                "Close the open attendance before computing payroll.",
-            ));
-        }
-        let ctx = &mut pay[*by_contract
+        let index = *by_contract
             .get(&contract)
-            .ok_or_else(|| Error::invariant("Unexpected attendance contract."))?]
-        .ctx;
+            .ok_or_else(|| Error::invariant("Unexpected attendance contract."))?;
+        if let Some(since) = row.try_get::<_, Option<String>>(4).map_err(err)? {
+            forgotten.insert(pay[index].employee, since);
+        }
+        let ctx = &mut pay[index].ctx;
         ctx.worked_hours = row.try_get(1).map_err(err)?;
         ctx.worked_days = Decimal::from(row.try_get::<_, i64>(2).map_err(err)?);
         ctx.leave_hours = row.try_get(3).map_err(err)?;
         ctx.scheduled_hours = row.try_get(5).map_err(err)?;
         ctx.scheduled_days = Decimal::from(row.try_get::<_, i64>(6).map_err(err)?);
+        ctx.unpaid_leave_hours = row.try_get(7).map_err(err)?;
+    }
+    if !forgotten.is_empty() {
+        let who = json!([
+            ["id", "in", forgotten.keys().collect::<Vec<_>>()],
+            ["active", "in", [true, false]]
+        ]);
+        let names = rows(tx, run.env(), "hr.employee", who, &["id", "name"])
+            .await?
+            .iter()
+            .map(|row| {
+                let since = forgotten.get(&id(row, "id")?).map_or("", String::as_str);
+                Ok(format!("{} ({since})", text(row, "name")?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Err(Error::validation(format!(
+            "The check-out is missing on the attendance of these employees: {}. Correct it in Attendance Records before computing payroll.",
+            listed(&names)
+        )));
     }
     let mut by_employee = BTreeMap::<i64, Vec<usize>>::new();
     for (index, employee) in pay.iter().enumerate() {
@@ -343,15 +638,7 @@ async fn load_contracts(
             .or_default()
             .push(index);
     }
-    for row in rows(
-        tx,
-        run.env(),
-        "hr.payslip.input",
-        json!([["run_id", "=", run.int()?]]),
-        &["employee_id", "contract_id", "code", "amount"],
-    )
-    .await?
-    {
+    for row in inputs {
         let employee = id(&row, "employee_id")?;
         let employee_contracts = by_employee.get(&employee).ok_or_else(|| {
             Error::validation("A payroll input has no eligible contract in this batch.")
@@ -385,6 +672,9 @@ async fn load_contracts(
                 "A payroll input code was supplied twice for this contract.",
             ));
         }
+    }
+    if adjustment {
+        pay.retain(|contract| !contract.ctx.inputs.is_empty());
     }
     Ok(pay)
 }
@@ -447,22 +737,36 @@ fn localized_amount(value: &Value) -> Result<(Decimal, Option<Json>)> {
     ))
 }
 
+/// The step that a payslip line is rounded to. Banks pay whole rupiah only, while the rupiah
+/// currency record keeps two decimals; a line outside net pay can hold hours or a ratio.
+pub(crate) async fn pay_rounding(
+    tx: &mut Transaction,
+    currency: &Records,
+    affects_net: bool,
+) -> Result<Decimal> {
+    let Cell::Decimal(rounding) = currency.cell(tx, "rounding").await? else {
+        return Err(Error::validation(
+            "Set currency rounding on this payroll company.",
+        ));
+    };
+    if affects_net && currency.cell(tx, "name").await? == Cell::Str("IDR".into()) {
+        return Ok(rounding.max(Decimal::ONE));
+    }
+    Ok(rounding)
+}
 async fn calculate(
     tx: &mut Transaction,
     run: &Records,
     header: &Row,
     pay: &mut [EmployeePay],
 ) -> Result<()> {
+    // The contract pay belongs to the regular batch. The other batches pay their inputs and what
+    // a formula or a localized rule decides for the kind of batch.
+    let regular = text(header, "kind")? == "regular";
     let company = id(header, "company_id")?;
     let structures = pay.iter().map(|p| p.structure).collect::<BTreeSet<_>>();
     let company_record = run.env().records("res.company")?.browse([company])?;
     let currency = company_record.related(tx, "currency_id").await?;
-    let Cell::Decimal(rounding) = currency.cell(tx, "rounding").await? else {
-        return Err(Error::validation(
-            "Set currency rounding on this payroll company.",
-        ));
-    };
-    let increment = Increment::new(rounding)?;
     let at = date(header, "date_to")?.to_string();
     let mut rules = rows(
         tx,
@@ -620,6 +924,8 @@ async fn calculate(
                 parameter_audit.insert(key, audit);
             }
             let affects = matches!(rule.get("affects_net"), Some(Value::Bool(true)));
+            let rounding = pay_rounding(tx, &currency, affects).await?;
+            let increment = Increment::new(rounding)?;
             let category = optional_id(rule, "category_id")
                 .map(|id| {
                     categories
@@ -634,7 +940,7 @@ async fn calculate(
                     None
                 }
             };
-            let required = matches!(rule.get("required_input"), Some(Value::Bool(true)));
+            let required = regular && matches!(rule.get("required_input"), Some(Value::Bool(true)));
             let source = match rule.get("formula") {
                 Some(Value::Str(s)) => s.as_ref(),
                 _ => "",
@@ -668,13 +974,14 @@ async fn calculate(
             let rule_code: Arc<str> = code.into();
             let sequence = i32::try_from(id(rule, "sequence")?)
                 .map_err(|_| Error::invariant("Invalid salary rule order."))?;
-            let fixed = number(rule, "amount")?;
+            let configured = number(rule, "amount")?;
+            let fixed = if regular { configured } else { Decimal::ZERO };
             let rate = number(rule, "rate")?;
             let mut definition = json!({
                 "base_code":base_code,"rate":rate.to_string(),"requires":optional_text(rule,"requires_codes"),"parameters":parameter_audit,
                 "category":category, "effective_from":effective("effective_from"),
                 "effective_to":effective("effective_to"), "kind":kind, "formula":source,
-                "fixed":fixed.to_string(), "required_input":required,
+                "fixed":configured.to_string(), "required_input":required,
                 "unrounded":fixed.to_string(), "rounding":rounding.to_string()
             });
             let fixed_snapshot =
@@ -691,8 +998,13 @@ async fn calculate(
                 Vec::new()
             };
             for (index, person) in members.iter_mut().enumerate() {
+                let contract_wage = if regular {
+                    person.ctx.wage
+                } else {
+                    Decimal::ZERO
+                };
                 let raw = match kind {
-                    "wage" => person.ctx.wage,
+                    "wage" => contract_wage,
                     "fixed" => fixed,
                     "input" => match person.ctx.inputs.get(code) {
                         Some(amount) => *amount,
@@ -706,7 +1018,7 @@ async fn calculate(
                     "luau" => formula_amounts[index],
                     "percentage" => {
                         let base = if base_code.is_empty() {
-                            person.ctx.wage
+                            contract_wage
                         } else {
                             *person.ctx.results.get(base_code).ok_or_else(|| {
                                 Error::validation(format!(
@@ -820,7 +1132,7 @@ async fn persist(
             .get(&p.employee)
             .ok_or_else(|| Error::validation("An employee in the payroll is inaccessible."))?;
         let label = format!("{} · {name}", text(header, "name")?);
-        let snapshot = json!({"contract_values":p.ctx.contract_values.iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>(),"monthly_wage":p.monthly.to_string(),"period_wage":p.ctx.wage.to_string(),"scheduled_hours":p.ctx.scheduled_hours.to_string(),"scheduled_days":p.ctx.scheduled_days.to_string(),"worked_hours":p.ctx.worked_hours.to_string(),"worked_days":p.ctx.worked_days.to_string(),"leave_hours":p.ctx.leave_hours.to_string(),"inputs":p.ctx.inputs.iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>()});
+        let snapshot = json!({"contract_values":p.ctx.contract_values.iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>(),"monthly_wage":p.monthly.to_string(),"period_wage":p.ctx.wage.to_string(),"scheduled_hours":p.ctx.scheduled_hours.to_string(),"scheduled_days":p.ctx.scheduled_days.to_string(),"worked_hours":p.ctx.worked_hours.to_string(),"worked_days":p.ctx.worked_days.to_string(),"leave_hours":p.ctx.leave_hours.to_string(),"unpaid_leave_hours":p.ctx.unpaid_leave_hours.to_string(),"inputs":p.ctx.inputs.iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>()});
         slip_rows.push(
             RawVals::new()
                 .set_cell("name", Cell::Str(label.into()))
@@ -968,6 +1280,7 @@ impl Run {
                 "date_from",
                 "date_to",
                 "structure_id",
+                "employee_ids",
                 "kind",
                 "input_ids",
             ]

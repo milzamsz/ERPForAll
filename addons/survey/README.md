@@ -28,7 +28,8 @@ Respondents need a browser with JavaScript enabled. They can answer without an E
    access mode. For individual invitations, issue a separate link for each person.
 4. Open **Surveys → Invitations** and choose **Revoke link** to disable a link. Before the
    first response, revoke all outstanding links to edit the questionnaire. Once a response
-   exists, archive the survey to stop collection and create a new survey for revisions.
+   exists, archive the survey to stop collection and duplicate it for revisions. The copy has the
+   questions, options and correct answers, without the links and responses.
 
 Anyone with a valid link can submit a response. Managers can trace an emailed invitation to its
 recipient from the response. The respondent could be someone else if the recipient forwarded

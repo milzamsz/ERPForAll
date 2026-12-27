@@ -34,6 +34,7 @@ pub(super) fn system(pool: Pool) -> ModuleSystem {
         &erp_addon_stock_account::ADDON,
         &erp_addon_purchase::ADDON,
         &erp_addon_purchase_stock::ADDON,
+        &erp_addon_quality_control::ADDON,
         &erp_addon_membership::ADDON,
         &erp_addon_promotion::ADDON,
         &erp_addon_point_of_sale::ADDON,
@@ -146,7 +147,7 @@ fn installation_failure(error: impl std::error::Error) -> String {
     message
 }
 pub async fn demo() -> (TestDb, Orm) {
-    let db = TemplateDb::builder("erp-suite-pos:retail-demo:v7")
+    let db = TemplateDb::builder("erp-suite-pos:retail-demo:v8")
         .pool_size(8) // Parallel cashier, stock, policy resolver and durable worker transactions.
         .clone_or_init(|pool| async move {
             let system = system(pool);
@@ -179,6 +180,7 @@ pub async fn demo() -> (TestDb, Orm) {
                 &system.system_env(Context::new()),
                 &[
                     ModuleName::new("pos_restaurant").unwrap(),
+                    ModuleName::new("quality_control").unwrap(),
                     ModuleName::new("report_designer").unwrap(),
                     ModuleName::new("view_editor").unwrap(),
                 ],
@@ -249,6 +251,34 @@ pub async fn xid(db: &TestDb, module: &str, name: &str) -> i64 {
     reason = "each integration test compiles the shared fixture separately"
 )]
 pub async fn shift(orm: &Orm, config: i64) -> i64 {
+    let shift = schedule(orm, config, 0).await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let row = tx
+        .env()
+        .records("pos.session")
+        .unwrap()
+        .browse([shift])
+        .unwrap();
+    // The demo shift before it left cash in the drawer.
+    row.call::<_, ()>(
+        &mut tx,
+        "open_v1",
+        (
+            "0".to_owned(),
+            "Test starts with an empty drawer".to_owned(),
+        ),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    shift
+}
+
+#[allow(
+    dead_code,
+    reason = "each integration test compiles the shared fixture separately"
+)]
+pub async fn schedule(orm: &Orm, config: i64, float: i64) -> i64 {
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
     let register = tx
         .env()
@@ -295,6 +325,7 @@ pub async fn shift(orm: &Orm, config: i64) -> i64 {
                     .set_cell("config_id", Cell::Id(config))
                     .set_cell("cashier_id", Cell::Id(cashier))
                     .set_cell("employee_id", Cell::Id(employee))
+                    .set_cell("opening_cash", Cell::Decimal(float.into()))
                     .set_cell(
                         "starts_at",
                         Cell::DateTime(DateTime::from_micros(now - 3_600_000_000)),
@@ -307,7 +338,33 @@ pub async fn shift(orm: &Orm, config: i64) -> i64 {
         )
         .await
         .unwrap();
-    let (): () = shift.call(&mut tx, "action_open", ()).await.unwrap();
     tx.commit().await.unwrap();
     shift.int().unwrap()
+}
+
+/// Gives a user one retail role and nothing else.
+#[allow(
+    dead_code,
+    reason = "each integration test compiles the shared fixture separately"
+)]
+pub async fn role(db: &TestDb, orm: &Orm, user: i64, group: &str) {
+    let group = xid(db, "point_of_sale", group).await;
+    let mut tx = membership_setup(orm).await.unwrap();
+    tx.env()
+        .records("res.users")
+        .unwrap()
+        .browse([user])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_commands(
+                "group_ids",
+                [erp_orm::Command::set([
+                    erp_fields::RecId::from_real(group).unwrap()
+                ])],
+            ),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }

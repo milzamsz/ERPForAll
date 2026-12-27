@@ -89,15 +89,6 @@ impl SaleQuotationSend {
                     )));
                 }
             };
-            let total = match order.cell(tx, "amount_total").await? {
-                Cell::Decimal(d) => d.to_string(),
-                Cell::Null => "0.00".to_owned(),
-                other => {
-                    return Err(Error::programming(format!(
-                        "sale.order.amount_total returned {other:?}"
-                    )));
-                }
-            };
             let partner_id = match order.cell(tx, "partner_id").await? {
                 Cell::Id(pid) => Some(pid),
                 Cell::Null => None,
@@ -137,6 +128,9 @@ impl SaleQuotationSend {
             }
             if names.iter().any(|n| n == "subject" || n == "body") {
                 let lang = external_compose::partner_language(tx, partner_id).await?;
+                let total =
+                    external_compose::money_text(tx, &order, "amount_total", lang.as_deref())
+                        .await?;
                 let (subject, mut body) = external_compose::document_text(
                     tx,
                     "quotation",

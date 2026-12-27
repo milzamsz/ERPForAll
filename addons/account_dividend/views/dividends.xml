@@ -39,7 +39,8 @@
     <field name="arch" type="xml">
       <form string="Shareholder Register">
         <header>
-          <button name="action_confirm" type="object" string="Confirm Register" class="btn-primary" groups="account.group_account_manager" invisible="state != 'draft'" confirm="Confirm the ownership split? Future changes require a new dated register."/>
+          <button name="action_confirm" type="object" string="Confirm Register" class="btn-primary" groups="account.group_account_manager" invisible="state != 'draft'" confirm="Confirm the ownership split? Record later ownership changes in a new register with a later date."/>
+          <button name="action_return" type="object" string="Return to Draft" groups="account.group_account_manager" invisible="state != 'active'" confirm="Return this register to draft to correct a mistake? Dividends cannot use it until you confirm it again."/>
           <field name="state" widget="statusbar" statusbar_visible="draft,active"/>
         </header>
         <sheet>
@@ -81,7 +82,8 @@
           <button name="action_approve" type="object" string="Approve" class="btn-primary" groups="account.group_account_manager" invisible="state != 'review'"/>
           <button name="action_post" type="object" string="Post Journal" class="btn-primary" groups="account.group_account_manager" invisible="state != 'approved'" confirm="Post the approved dividend to the issuing company's ledger?"/>
           <button name="action_approval_history" type="object" string="Approval history" invisible="not approval_visible"/>
-          <button name="action_return" type="object" string="Return to Draft" invisible="state != 'review' and state != 'approved'" confirm="Clear this calculation and its approval?"/>
+          <button name="action_return" type="object" string="Return to Draft" invisible="state != 'review'" confirm="Clear this calculation and its approval?"/>
+          <button name="action_return" type="object" string="Return to Draft" groups="account.group_account_manager" invisible="state != 'approved'" confirm="Clear this calculation and its approval?"/>
           <button name="action_reverse" type="object" string="Reverse Journal" groups="account.group_account_manager" invisible="state != 'posted'" confirm="Post a reversing entry for this dividend?"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,review,approved,posted,reversed"/>
         </header>

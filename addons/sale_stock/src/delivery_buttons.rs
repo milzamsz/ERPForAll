@@ -3,13 +3,17 @@
 //! Order" on the transfer. Both show only documents the caller may read; backorders of the
 //! linked transfer count with it.
 
+use std::collections::BTreeSet;
+
 use erp_addon_sale::{SaleOrder, counts, flat, readable_links, window};
 use erp_addon_stock::StockPicking;
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
 
+use super::delivered::{order_lines, undelivered};
+
 /// Order id, transfer id: the linked transfer and its backorders.
-const ORDER_PICKINGS: &str = "SELECT l.order_id::int8, l.picking_id::int8 FROM sale_stock_delivery_link l \
+pub(super) const ORDER_PICKINGS: &str = "SELECT l.order_id::int8, l.picking_id::int8 FROM sale_stock_delivery_link l \
     WHERE l.order_id = ANY($1) \
     UNION \
     SELECT l.order_id::int8, m.picking_id::int8 FROM stock_move m \
@@ -43,6 +47,13 @@ pub struct SalesOrderDeliveries {
         string = "Delivery Count"
     )]
     pub delivery_count: i32,
+    /// Goods of the confirmed order are neither delivered nor on an open transfer.
+    #[field(
+        boolean,
+        compute = "_compute_delivery_missing",
+        string = "Goods Without Delivery"
+    )]
+    pub delivery_missing: bool,
 }
 
 #[methods(SaleOrder, addon = "sale_stock")]
@@ -61,6 +72,49 @@ impl SalesOrderDeliveries {
             out.set(index, SalesOrderDeliveries::DELIVERY_COUNT, count)?;
         }
         Ok(())
+    }
+
+    #[compute(depends = ["state", "company_id", "warehouse_id", "order_line.product_id", "order_line.product_uom_qty", "order_line.qty_delivered"])]
+    async fn _compute_delivery_missing(
+        this: &RecordSet<SaleOrder>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, SaleOrder>,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let lines = order_lines(tx, &records.origin().ids()).await?;
+        let missing: BTreeSet<i64> = undelivered(tx, &lines).await?.into_values().collect();
+        for (index, id) in records.rec_ids().iter().enumerate() {
+            let found = id
+                .as_real()
+                .or(id.origin())
+                .is_some_and(|id| missing.contains(&id.get()));
+            out.set(index, SalesOrderDeliveries::DELIVERY_MISSING, found)?;
+        }
+        Ok(())
+    }
+
+    /// Create the delivery of ordered goods that are neither delivered nor on an open transfer,
+    /// for example after the warehouse cancelled a transfer or closed the remainder.
+    #[method]
+    #[rpc(effect = write)]
+    async fn action_create_delivery(
+        this: &RecordSet<SaleOrder>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let orders = this.as_records();
+        orders.check_access(tx, Operation::Write).await?;
+        tx.flush().await?;
+        let lines = order_lines(tx, &orders.ids()).await?;
+        let missing = undelivered(tx, &lines).await?;
+        if missing.is_empty() {
+            return Err(Error::user(
+                "All goods of this order are delivered or on an open transfer. Raise a quantity or add a line to send more.",
+            ));
+        }
+        let chosen = missing.keys().copied().collect();
+        let orders = orders.browse(missing.into_values().collect::<BTreeSet<_>>())?;
+        tx.savepoint(async |tx| crate::delivery::deliver(tx, &orders, Some(&chosen)).await)
+            .await
     }
 
     /// Open the order's transfers in the transfer list and form.

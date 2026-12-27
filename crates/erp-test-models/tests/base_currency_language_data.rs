@@ -72,24 +72,25 @@ async fn installed_rate_types_have_their_date_rules() {
     let (h, mut tx) = load_base_data().await;
     let rows = tx
         .query(
-            "SELECT code, date_rule, later_fallback FROM res_currency_rate_type ORDER BY sequence",
+            "SELECT code, date_rule, later_fallback, validity_days \
+             FROM res_currency_rate_type ORDER BY sequence",
             &[],
         )
         .await
         .unwrap();
-    let got: Vec<(String, String, bool)> = rows
+    let got: Vec<(String, String, bool, Option<i32>)> = rows
         .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .collect();
     let want = [
-        ("spot", "on_or_before", true),
-        ("monthly_average", "on_or_before", false),
-        ("closing", "on_or_before", false),
-        ("historical", "on_or_before", false),
-        ("budget", "on_or_before", false),
-        ("tax", "on_or_before", false),
+        ("spot", "strictly_before", true, None),
+        ("monthly_average", "on_or_before", false, None),
+        ("closing", "on_or_before", false, None),
+        ("historical", "strictly_before", false, None),
+        ("budget", "strictly_before", false, None),
+        ("tax", "on_or_before", false, Some(7)),
     ]
-    .map(|(c, r, f)| (c.to_owned(), r.to_owned(), f));
+    .map(|(c, r, f, days)| (c.to_owned(), r.to_owned(), f, days));
     assert_eq!(got, want);
     let rates = tx
         .query("SELECT count(*) FROM res_currency_rate", &[])

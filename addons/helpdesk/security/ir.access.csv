@@ -1,5 +1,6 @@
 id,name,model_id/id,group_id/id,operation,domain
-ticket_agent,Tickets for agents,helpdesk.model_helpdesk_ticket,helpdesk.group_helpdesk_agent,cru,
+ticket_agent,Tickets for agents,helpdesk.model_helpdesk_ticket,helpdesk.group_helpdesk_agent,cru,"['|','|',('team_id.members_only','=',False),('team_id.member_ids','in',[user.id]),('user_id','=',user.id)]"
+ticket_manager,Tickets of every team,helpdesk.model_helpdesk_ticket,helpdesk.group_helpdesk_manager,cru,
 team_agent,Support teams,helpdesk.model_helpdesk_team,helpdesk.group_helpdesk_agent,r,
 team_manager,Manage support teams,helpdesk.model_helpdesk_team,helpdesk.group_helpdesk_manager,crud,
 stage_agent,Ticket stages,helpdesk.model_helpdesk_stage,helpdesk.group_helpdesk_agent,r,
@@ -8,5 +9,6 @@ tag_agent,Ticket routing tags,helpdesk.model_helpdesk_tag,helpdesk.group_helpdes
 tag_manager,Manage routing tags,helpdesk.model_helpdesk_tag,helpdesk.group_helpdesk_manager,crud,
 holiday_agent,Service holidays,helpdesk.model_helpdesk_holiday,helpdesk.group_helpdesk_agent,r,
 holiday_manager,Manage service holidays,helpdesk.model_helpdesk_holiday,helpdesk.group_helpdesk_manager,crud,
-cycle_agent,Completed service cycles,helpdesk.model_helpdesk_sla_cycle,helpdesk.group_helpdesk_agent,r,
-staff_change_agent,Choose support agent,model_helpdesk_staff_change,helpdesk.group_helpdesk_agent,crud,"[('create_uid','=',user.id)]"
+cycle_agent,Completed service cycles,helpdesk.model_helpdesk_sla_cycle,helpdesk.group_helpdesk_agent,r,"[('ticket_id','access','read')]"
+staff_change_agent,Choose support agent,model_helpdesk_staff_change,helpdesk.group_helpdesk_agent,crud,"[('create_uid','=',user.id),('team_id','access','read'),'|',('ticket_id','=',False),('ticket_id','access','write'),'|',('tag_id','=',False),('tag_id','access','write')]"
+handover_agent,Move a ticket to another team,model_helpdesk_handover,helpdesk.group_helpdesk_agent,crud,"[('create_uid','=',user.id),('ticket_id','access','write'),('team_id','access','read')]"

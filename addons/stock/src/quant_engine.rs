@@ -88,7 +88,7 @@ const PRECISION_USAGE: &str = "Product Unit";
 const MEASURE_PRECISION: u32 = 28;
 /// Location usages whose balances live in the ledger only (1; the reservation-bypass
 /// usages).
-const BYPASS_USAGES: [&str; 4] = ["supplier", "customer", "inventory", "production"];
+pub(crate) const BYPASS_USAGES: [&str; 4] = ["supplier", "customer", "inventory", "production"];
 
 /// The key of one balance: company, product, exact location and the optional lot, package and owner.
 ///
@@ -565,6 +565,14 @@ impl fmt::Display for QuantError {
 
 impl std::error::Error for QuantError {}
 
+/// A later engine call would take a key below the transaction's highest held key.
+pub(crate) fn is_lock_order_error(error: &Error) -> bool {
+    matches!(
+        std::error::Error::source(error).and_then(|cause| cause.downcast_ref()),
+        Some(QuantError::LockOrder { .. })
+    )
+}
+
 impl From<QuantError> for Error {
     fn from(error: QuantError) -> Self {
         let message = error.to_string();
@@ -792,7 +800,8 @@ SELECT i.ord, i.company_id, i.product_id, i.location_id, i.lot_id, i.owner_id, \
        lot.product_id, lot.name, (lot.company_id IS NULL OR lot.company_id = i.company_id), \
        o.id IS NOT NULL, (o.company_id IS NULL OR o.company_id = i.company_id), pk.id IS NOT NULL, \
        g.calls, (SELECT count(*) FROM lk) + (SELECT count(*) FROM pl), \
-       COALESCE(pol.forbid_negative, FALSE) \
+       COALESCE(pol.forbid_negative, FALSE), \
+       (pk.company_id IS NULL OR pk.company_id = i.company_id) \
   FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::int8[], $5::int8[], $6::int8[]) \
        WITH ORDINALITY AS i(company_id, product_id, location_id, lot_id, owner_id, package_id, ord) \
   CROSS JOIN g \
@@ -809,6 +818,8 @@ SELECT i.ord, i.company_id, i.product_id, i.location_id, i.lot_id, i.owner_id, \
 const VK_CALLS: usize = 18;
 /// [`VALIDATE_KEYS`] column of the forbid-negative flag (19 only forces both lock CTEs to run).
 const VK_FORBID: usize = 20;
+/// [`VALIDATE_KEYS`] column that says whether the package may hold stock of the key's company.
+const VK_PACKAGE_COMPANY: usize = 21;
 
 /// Step (a).3: lock every key of the batch in its canonical order, inserting a zero row
 /// for a missing key, and return the locked values (`inserted` rows are the zero rows). Under
@@ -1402,14 +1413,25 @@ async fn validate_keys(
                 .into());
             }
         }
-        if let Some(package) = key.package_id
-            && !row.try_get::<_, bool>(17).map_err(decode)?
-        {
-            return Err(QuantError::Missing {
-                what: "package",
-                id: package,
+        if let Some(package) = key.package_id {
+            if !row.try_get::<_, bool>(17).map_err(decode)? {
+                return Err(QuantError::Missing {
+                    what: "package",
+                    id: package,
+                }
+                .into());
             }
-            .into());
+            if row
+                .try_get::<_, Option<bool>>(VK_PACKAGE_COMPANY)
+                .map_err(decode)?
+                != Some(true)
+            {
+                return Err(QuantError::OtherCompany {
+                    what: "package",
+                    id: package,
+                }
+                .into());
+            }
         }
         if !BYPASS_USAGES.contains(&usage.as_str()) {
             stored.insert(*key);

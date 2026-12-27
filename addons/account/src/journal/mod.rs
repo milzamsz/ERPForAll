@@ -216,13 +216,15 @@ pub struct AccountJournal {
     pub sequence_padding: i32,
     /// The ledger the journal posts to; empty is the statutory ledger. A ledger in use cannot be
     /// deleted: ledgers have no company, so a deletion would move journals of companies the user
-    /// cannot see to the statutory ledger (bug fix BUG-129).
+    /// cannot see to the statutory ledger (bug fix BUG-129). It is fixed by the first posted
+    /// entry of the journal.
     #[field(
         many2one,
         comodel = "account.journal.group",
         ondelete = "restrict",
         index = "btree_not_null",
-        string = "Ledger"
+        string = "Ledger",
+        help = "Leave empty for statutory reporting. A parallel ledger excludes this journal from statutory reports. A posted journal cannot change ledgers."
     )]
     pub journal_group_id: Option<RecId>,
     /// Dashboard colour index.
@@ -242,6 +244,55 @@ fn text_of(value: &Option<Arc<str>>) -> &str {
 
 fn id_of(value: Option<RecId>) -> Option<i64> {
     value.and_then(|id| id.as_real()).map(|real| real.get())
+}
+
+/// The reports read the ledger of an entry from its journal, so moving a journal with posted
+/// entries would change the figures of every period, closed ones too.
+async fn check_ledger(tx: &mut Transaction, journals: &Records, ledger: &Cell) -> Result<()> {
+    journals.check_access(tx, Operation::Write).await?;
+    let wanted = match ledger {
+        Cell::Id(id) => Some(*id),
+        Cell::Int(id) => Some(i64::from(*id)),
+        _ => None,
+    };
+    let current = journals.cells(tx, "journal_group_id").await?;
+    let moved: Vec<i64> = journals
+        .ids()
+        .into_iter()
+        .zip(&current)
+        .filter(|(_, now)| match now {
+            Cell::Id(id) => Some(*id) != wanted,
+            _ => wanted.is_some(),
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    tx.flush().await?;
+    let posted = tx
+        .query(
+            "SELECT j.id::int8 FROM account_journal j WHERE j.id = ANY($1::int8[]) AND EXISTS ( \
+                 SELECT 1 FROM account_move m WHERE m.journal_id = j.id AND m.state = 'posted') \
+             ORDER BY j.id LIMIT 1",
+            &[&moved],
+        )
+        .await?;
+    let Some(row) = posted.first() else {
+        return Ok(());
+    };
+    let id: i64 = row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+    let journal = journals.browse([id])?.cell(tx, "name").await?;
+    let name = match &journal {
+        Cell::Str(name) => name.as_ref(),
+        _ => "",
+    };
+    Err(Error::validation(format!(
+        "The journal {name} has posted entries, so it stays in its ledger: moving it would change \
+         the reports of every period, closed ones too. Create a separate journal for the other \
+         ledger and post there."
+    ))
+    .with_fields(["journal_group_id"]))
 }
 
 #[methods(AccountJournal, addon = "account")]
@@ -398,6 +449,7 @@ impl AccountJournal {
     /// journals; then the journal and its default account must agree on the
     /// foreign currency. A journal that becomes a bank, cash or credit card
     /// journal gets the manual payment methods a new one gets, unless it has methods already.
+    /// A journal with posted entries keeps its ledger (see [`check_ledger`]).
     #[method(override)]
     async fn write(
         this: &RecordSet<AccountJournal>,
@@ -408,6 +460,9 @@ impl AccountJournal {
         let currency = vals.contains("currency_id");
         let account = vals.contains("default_account_id");
         let kind = vals.contains("type");
+        if let Some(ledger) = vals.get("journal_group_id") {
+            check_ledger(tx, this.as_records(), ledger).await?;
+        }
         sup.call(tx, this.as_records(), (vals,)).await?;
         if kind {
             tx.flush().await?;
@@ -962,12 +1017,14 @@ async fn auto_create_liquidity_account(
             )));
         }
     };
+    let env = env.with_company(company_id)?;
+    let root = crate::ledger::code::active_root_company(tx, &env).await?;
     let like_pattern = format!("{prefix}%");
     let existing_rows = tx
         .query(
             "SELECT code::text FROM account_account_code \
              WHERE company_id = $1 AND code LIKE $2",
-            &[&company_id, &like_pattern],
+            &[&root, &like_pattern],
         )
         .await?;
     let existing_codes: BTreeSet<String> = existing_rows
@@ -996,7 +1053,6 @@ async fn auto_create_liquidity_account(
     vals.insert("name".into(), Cell::Str(label.into()));
     vals.insert("account_type".into(), Cell::Str(acc_type.into()));
     let created = env
-        .with_company(company_id)?
         .records("account.account")?
         .create(tx, vec![vals])
         .await?;

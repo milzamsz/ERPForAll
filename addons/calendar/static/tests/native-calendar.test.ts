@@ -20,9 +20,12 @@ const guest: Meeting = {
 function setup(options: {
   people?: Person[];
   availability?: { start: string; end: string }[];
+  tz?: string;
+  meetings?: Meeting[];
+  holidayZone?: string;
 } = {}) {
   const data: Agenda = {
-    meetings: [guest, { ...guest, id: null, name: "Busy", rsvp: null }],
+    meetings: options.meetings ?? [guest, { ...guest, id: null, name: "Busy", rsvp: null }],
     absences: [
       {
         name: "Public holiday",
@@ -32,6 +35,7 @@ function setup(options: {
         user_id: null,
         employee_id: null,
         all_day: true,
+        ...(options.holidayZone ? { zone: options.holidayZone } : {}),
       },
     ],
     truncated: false,
@@ -61,7 +65,7 @@ function setup(options: {
   const env = {
     rpc: { call: rpc },
     context: { allowed_company_ids: [5] },
-    editorLocale: { tz: "Asia/Jakarta", lang: "en_US" },
+    editorLocale: { tz: options.tz ?? "Asia/Jakarta", lang: "en_US" },
     userId: 4,
     messages: { dialogs },
     run: (f: () => Promise<void>) => void f(),
@@ -111,6 +115,42 @@ it("binds the ERP calendar range, filters its masked rows, and preserves exclusi
   const byOwner = await ui.read({ ...period, domain: [["owner_id", "ilike", "inda"]] });
   expect(byOwner.records.map(row => row["name"])).toEqual(["Board meeting", "Busy"]);
   expect((await ui.read({ ...period, domain: [["owner_id", "=", 2]] })).records).toEqual(byOwner.records);
+  ui.dispose();
+});
+it.each([
+  ["Asia/Makassar", "Asia/Jakarta", "2026-12-27 17:00:00", "2026-12-28 17:00:00", "2026-12-27 16:00:00", "2026-12-28 15:59:59"],
+  ["Asia/Jakarta", "Asia/Makassar", "2026-12-27 16:00:00", "2026-12-28 16:00:00", "2026-12-27 17:00:00", "2026-12-28 16:59:59"],
+])("shows a viewer in %s an all-day meeting of %s on its own date only", async (tz, zone, start, end, first, last) => {
+  const { ui } = setup({ tz, meetings: [{ ...guest, all_day: true, zone, start, end }], holidayZone: "Asia/Jakarta" });
+  const { records } = await ui.read(period);
+  expect(records[0]).toMatchObject({ start_at: first, end_at: last });
+  // The holiday of 5 January in Jakarta covers the viewer's own 5 January.
+  expect(records[1]).toMatchObject(tz === "Asia/Makassar"
+    ? { start_at: "2027-01-04 16:00:00", end_at: "2027-01-05 15:59:59" }
+    : { start_at: "2027-01-04 17:00:00", end_at: "2027-01-05 16:59:59" });
+  ui.dispose();
+});
+it("shows an all-day meeting on a day that starts at one o'clock", async () => {
+  // Clocks in Santiago go from midnight to 01:00 on 6 September 2026.
+  const { ui } = setup({ tz: "America/Santiago", meetings: [{ ...guest, all_day: true, start: "2026-09-05 17:00:00", end: "2026-09-06 17:00:00" }] });
+  const { records } = await ui.read(period);
+  expect(records[0]).toMatchObject({ start_at: "2026-09-06 04:00:00", end_at: "2026-09-07 02:59:59" });
+  ui.dispose();
+});
+it("answers a whole series and lets an administrator cancel for an organizer who left", async () => {
+  const { ui, rpc, reload } = setup();
+  await ui.open({ meeting: { ...guest, frequency: "weekly" } });
+  buttonIn(document, "Decline this and following meetings").click();
+  await vi.waitFor(() => expect(reload).toHaveBeenCalled());
+  expect(rpc).toHaveBeenCalledWith(
+    "calendar.event",
+    "respond",
+    expect.objectContaining({ event_id: 17, response: "declined", following: true }),
+    expect.objectContaining({ write: true }),
+  );
+  await ui.open({ meeting: { ...guest, rsvp: null, can_cancel: true, revision: 3, frequency: "weekly" } });
+  expect(buttonIn(document, "Cancel this and following meetings")).toBeTruthy();
+  expect(buttonIn(document, "Edit this meeting")).toBeUndefined();
   ui.dispose();
 });
 it("opens the meeting dialog from New event and lets an invitee RSVP through their detail", async () => {

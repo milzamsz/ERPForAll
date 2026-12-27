@@ -8,7 +8,7 @@ kind: "task"
 module: "promotion"
 version: "next"
 lang: "id"
-source_hash: "752af2e364bc1891e1b410606dbd8016ac3b62264f0aad9797c1660587df91cd"
+source_hash: "063e81515b0fd3374d1e56eea4be21cb2f1d6f2a102a5f4197563cc567c11d07"
 models: []
 rpc: []
 spec_ids: []
@@ -53,10 +53,10 @@ Buka **Point of Sale → More → Promotions** dengan peran **Promotion Manager*
 
 Operasional keanggotaan dapat dibuka melalui aplikasi **Membership** maupun melalui **Point of Sale → More → Membership**:
 
-1. **Member Cards** (**Membership → Member Cards**): Terbitkan dan cari kartu anggota lengkap dengan **Card Number**, **Contact**, **Contact Phone**, **Membership Type**, **Program**, saldo **Point Balance**, dan status **Active**.
+1. Di **Membership → Member Cards**, terbitkan dan cari kartu dengan **Card Number**, **Contact**, **Contact Phone**, **Membership Type**, **Program**, **Point Balance** dan status **Active**. Jika kartu hilang, **Member Services Desk** mengganti nomor lama dengan nomor baru. Poin, riwayat dan voucher tetap tersimpan. Nomor lama berhenti berlaku. **Contact** dan **Program** hanya dapat diubah sebelum ada transaksi. Struk tetap dapat diretur setelah kartu atau program diarsipkan dan poinnya dikurangi dari kartu.
 2. **Point Ledger** (**Membership → Member Ledger** atau **Point of Sale → Membership → Point Ledger**): Audit setiap perolehan poin, penyesuaian, kedaluwarsa, dan penukaran pada akun anggota.
-3. **Redeem Points & Reward Catalog**: Staf layanan pelanggan membuka **Membership → Redeem Points** untuk menukarkan poin terkumpul dengan hadiah atau diskon yang diatur pada **Membership → Reward Catalog** (dan **Point of Sale → Configuration → Membership Rewards**).
-4. **Vouchers** (**Membership → Vouchers**): Pantau kupon hadiah atau kupon penukaran, masa berlaku, dan status pemakaiannya. Kasir dapat memindai atau memasukkan **Card** maupun **Voucher** langsung pada layar pembayaran Terminal POS.
+3. Tim layanan pelanggan membuka **Membership → Redeem Points** untuk menukar poin dengan barang atau diskon di **Membership → Reward Catalog** (juga tersedia di **Point of Sale → Configuration → Membership Rewards**). Buka transaksi di **Membership → Redemptions** untuk menyiapkan pengiriman hadiah atau membuatnya kembali jika gudang membatalkannya. **Cancel redemption** mengembalikan poin dan jumlah hadiah sekali saja. Pembatalan berlaku sebelum poin kedaluwarsa pada akhir tahun, selama voucher belum digunakan dan hadiah tidak memiliki pengiriman terbuka atau selesai. Kupon undian tidak dapat dibatalkan.
+4. Di **Membership → Vouchers**, pantau voucher, masa berlaku dan status penukarannya. Kasir dapat memindai atau memasukkan **Card** atau **Voucher** pada layar pembayaran POS. Dengan peran layanan anggota, kasir juga bisa menukar poin langsung di sana. Tautkan kartu anggota, isi jumlah poin di **Redeem Points** lalu klik **Redeem Voucher**. Terminal menampilkan kode, nilai dan batas penggunaan voucher yang siap dicetak untuk pelanggan.
 
 ![Daftar Member Cards menampilkan nomor kartu, kontak terkait, tipe keanggotaan, program loyalitas, saldo poin terkini, serta status keaktifan.](../../../assets/user-manual/pos/pos-membership-cards.webp)
 
@@ -67,7 +67,7 @@ Manajer Keanggotaan mengatur tata kelola loyalitas melalui **Membership → Conf
 
 * **Programs** dan **Member Types**: Menentukan program loyalitas, aturan perolehan poin, tingkatan anggota, dan jenis keanggotaan.
 * **Program Accounting**: Memetakan akun liabilitas poin, akun kliring kupon, dan beban penukaran hadiah agar aktivitas loyalitas selalu cocok dengan pembukuan Akuntansi.
-* **Network Settlements** (**Membership → Settlements** atau **Point of Sale → Membership → Network Settlements**): Ketika poin atau kupon diperoleh di satu gerai/entitas lalu ditukarkan di gerai lain, jalankan pemeriksaan penyelesaian terhadap operator program untuk membereskan saldo antar-gerai secara akurat.
+* **Network Settlements** (**Membership → Settlements** atau **Point of Sale → Membership → Network Settlements**): Ketika poin atau kupon diperoleh di satu gerai/entitas lalu ditukarkan di gerai lain, jalankan pemeriksaan penyelesaian terhadap operator program untuk membereskan saldo antar-gerai secara akurat. Setiap struk anggota menambahkan transaksi penyelesaian. Di **Membership → Post Settlements**, posting semua transaksi terbuka satu perusahaan hingga tanggal tertentu, masing-masing 200 transaksi per proses. Anda perlu hak akses **Membership Manager** dan manajer akuntansi.
 
 <a id="troubleshooting"></a>
 ## Mengatasi Kendala Promosi dan Keanggotaan

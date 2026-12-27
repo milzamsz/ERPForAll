@@ -48,7 +48,6 @@ impl WebApp {
             || !token
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || parts.uri.query().is_some()
         {
             return Err(missing());
         }
@@ -68,7 +67,8 @@ impl WebApp {
             return Err(missing());
         }
         let api = self.mailing_portal.as_ref().ok_or_else(missing)?;
-        let mut reply = if event == MailingEvent::Unsubscribe && parts.method == Method::GET {
+        let confirmation = event == MailingEvent::Unsubscribe && parts.method == Method::GET;
+        let mut reply = if confirmation {
             // A link preview or email security fetch cannot perform a withdrawal.
             ([(header::CONTENT_TYPE,"text/html; charset=utf-8")], "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Unsubscribe</title><main><h1>Unsubscribe</h1><form method=post><button>Unsubscribe from this mailing list</button></form></main></html>").into_response()
         } else {
@@ -132,10 +132,13 @@ impl WebApp {
         reply
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        reply.headers_mut().insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
+        // The confirmation page hosts a form, so it keeps `same-origin`: see `PageClass`.
+        if !confirmation {
+            reply.headers_mut().insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+        }
         reply.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(

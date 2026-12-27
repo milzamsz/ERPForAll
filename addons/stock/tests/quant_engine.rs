@@ -961,6 +961,7 @@ async fn quant_model_refuses_generic_writes() {
         ("quantity", Cell::Decimal(Decimal::ONE)),
         ("reserved_quantity", Cell::Decimal(Decimal::ZERO)),
         ("inventory_quantity_auto_apply", Cell::Decimal(Decimal::ONE)),
+        ("inventory_quantity_base", Cell::Decimal(Decimal::ONE)),
         ("location_id", Cell::Id(f.x)),
         ("lot_id", Cell::Id(f.lot_a)),
     ] {

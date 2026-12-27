@@ -72,12 +72,12 @@
           <group>
             <group string="Member">
               <field name="name" />
-              <field name="partner_id" />
+              <field name="partner_id" readonly="entry_ids" />
               <field name="phone" />
               <field name="type_id" />
             </group>
             <group string="Program">
-              <field name="program_id" />
+              <field name="program_id" readonly="entry_ids" />
               <field name="balance" />
               <field name="active" />
             </group>
@@ -259,6 +259,7 @@
         <field name="company_id" />
         <field name="points" />
         <field name="balance_after" />
+        <field name="cancelled" />
       </list>
     </field>
   </record>
@@ -268,7 +269,8 @@
     <field name="arch" type="xml">
       <form string="Member Ledger" create="0" edit="0" delete="0">
         <header>
-          <button name="action_prepare_gift_delivery" type="object" string="Prepare gift delivery" invisible="not gift_product_id or picking_id" groups="stock.group_stock_user" />
+          <button name="action_prepare_gift_delivery" type="object" string="Prepare gift delivery" invisible="not gift_product_id or cancelled or (picking_id and gift_delivery_state != 'cancel')" groups="stock.group_stock_user" />
+          <button name="action_cancel_redemption" type="object" string="Cancel redemption" invisible="kind not in ('reward', 'point_voucher') or cancelled or (reward_id and not gift_product_id) or (picking_id and gift_delivery_state != 'cancel')" confirm="Return the points of this redemption to the member card? A voucher that was issued for it loses its value." groups="membership.group_member_service" />
         </header>
         <sheet>
           <group>
@@ -280,6 +282,7 @@
               <field name="program_id" />
               <field name="company_id" />
               <field name="source_id" />
+              <field name="cancelled" invisible="not cancelled" />
             </group>
             <group string="Amounts">
               <field name="currency_id" />
@@ -291,6 +294,7 @@
               <field name="gift_product_id" invisible="1"/>
               <field name="quantity" />
               <field name="picking_id" />
+              <field name="gift_delivery_state" invisible="not picking_id" />
             </group>
           </group>
           <notebook>
@@ -514,6 +518,32 @@
     <field name="view_id" ref="redeem_form" />
     <field name="target">new</field>
   </record>
+  <record id="settlement_post_form" model="ir.ui.view">
+    <field name="name">membership.settlement.post.form</field>
+    <field name="model">membership.settlement.post</field>
+    <field name="arch" type="xml">
+      <form string="Post Settlements">
+        <sheet>
+          <group>
+            <field name="company_id" />
+            <field name="program_id" />
+            <field name="date_to" />
+          </group>
+        </sheet>
+        <footer>
+          <button name="action_post_pending" type="object" string="Post settlements" class="btn-primary" />
+          <button string="Close" special="cancel" />
+        </footer>
+      </form>
+    </field>
+  </record>
+  <record id="action_post_settlements" model="ir.actions.act_window">
+    <field name="name">Post Settlements</field>
+    <field name="res_model">membership.settlement.post</field>
+    <field name="view_mode">form</field>
+    <field name="view_id" ref="settlement_post_form" />
+    <field name="target">new</field>
+  </record>
   <menuitem id="menu_membership" name="Membership" web_icon="base,static/description/icons/membership.svg" sequence="72" groups="membership.group_member_operator">
     <menuitem id="menu_cards" name="Member Cards" action="action_cards" sequence="5" />
     <menuitem id="menu_redeem" name="Redeem Points" groups="membership.group_member_service" action="action_redeem" sequence="15" />
@@ -522,6 +552,7 @@
     <menuitem id="menu_redemptions" name="Redemptions" action="action_redemptions" sequence="45" />
     <menuitem id="menu_ledger" name="Member Ledger" action="action_ledger" sequence="55" />
     <menuitem id="menu_settlements" name="Settlements" action="action_settlements" sequence="65" groups="membership.group_member_manager" />
+    <menuitem id="menu_post_settlements" name="Post Settlements" action="action_post_settlements" sequence="70" groups="account.group_account_manager" />
     <menuitem id="menu_config" name="Configuration" groups="membership.group_member_manager" sequence="80">
       <menuitem id="menu_programs" name="Programs" action="action_programs" />
       <menuitem id="menu_types" name="Member Types" action="action_types" />
@@ -537,6 +568,7 @@
   <record id="menu_redemptions" model="ir.ui.menu"><field name="web_icon">lucide:gift</field></record>
   <record id="menu_ledger" model="ir.ui.menu"><field name="web_icon">lucide:book-open</field></record>
   <record id="menu_settlements" model="ir.ui.menu"><field name="web_icon">lucide:landmark</field></record>
+  <record id="menu_post_settlements" model="ir.ui.menu"><field name="web_icon">lucide:landmark</field></record>
   <record id="menu_config" model="ir.ui.menu"><field name="web_icon">lucide:settings</field></record>
   <record id="menu_programs" model="ir.ui.menu"><field name="web_icon">lucide:sliders-horizontal</field></record>
   <record id="menu_types" model="ir.ui.menu"><field name="web_icon">lucide:tags</field></record>

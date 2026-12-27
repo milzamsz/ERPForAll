@@ -42,8 +42,8 @@ periods of its companies. No default rows ship: periods are created when somethi
 
 The company has `fiscalyear_lock_date`, `tax_lock_date`, `sale_lock_date`, `purchase_lock_date`,
 `hard_lock_date`, `stock_lock_date`, and the internal counter `fiscal_period_serial`. The three specialized
-soft dates default to unset. Hard and stock dates move through their owning lock operations, never a
-generic company write.
+soft dates default to unset. The stock date moves through its owning lock operation, never a generic
+company write; the hard date moves through its operation or the [lock policy](#lock-policy-foundation).
 
 <a id="ensure"></a>
 ## Creating periods: `ensure_periods`
@@ -77,8 +77,10 @@ Company settings, block "Fiscal periods" of the Accounting settings page, read f
 | `account.fiscal_period_horizon_months` | 12 | 1 to 120 |
 
 Periods are one month long (ADR 0048 D3 R2). A fiscal year ending on the 15th has periods from the 16th to the 15th;
-a February end of 28 or 29 means the month end. Changing the fiscal year end after periods exist makes the next
-`ensure_periods` that would overlap them fail loudly.
+a February end of 28 or 29 means the month end. Changing the fiscal year end after periods exist gives them the fiscal
+years, numbers and names of the new calendar, in the root company and every branch; their ids, dates and statuses stay.
+The change is refused when an existing period would start or end on another day, so a company with calendar months can
+change to 31 March but not to the 15th, nor to 30 June, whose periods end on the 30th of each month.
 
 The day and the month are checked together on every settings write (the setting group `account.fiscal_year_end`):
 setting February while the day stays 31 is refused, naming both keys. A branch shows the block too but its values are
@@ -131,9 +133,9 @@ other instead of deadlocking. That second step needs a `READ COMMITTED` transact
 (`BeginOptions::isolation(Isolation::ReadCommitted)`); in a `REPEATABLE READ` one it is refused with `Programming`.
 
 - `sync_lock_dates(tx, company_id)`: after a setter wrote a company lock date, closes and reopens periods to match,
-  and reopens the stock status when the stock lock date was lowered. Refused, before writing, when the fiscal-year
-  lock would reopen a hard-locked or a stock-locked period, or when a hard or stock lock date was moved past the
-  periods its operation locked.
+  and reopens the stock status when the stock lock date was lowered. A closed period that the hard lock date covers
+  stays closed. Refused, before writing, when the fiscal-year lock would reopen a hard-locked or a stock-locked
+  period, or when the stock lock date was moved past the periods its operation locked.
 - `PeriodSet::of(tx, period_id)`: the period and the matching periods of its company's branches.
 - `hard_lock_begin` / `hard_lock_complete` / `hard_lock_reset` and `stock_lock_begin` / `stock_lock_complete` /
   `stock_lock_reset`: T1 (returns a `LockRun` with the generations), the T2 write when the counts are zero (writes
@@ -167,12 +169,7 @@ and its tree, not the months between two dates. Two units that create the same n
 waits for the first one's commit and then fails with a serialization failure. Inside a retried unit of work (`Orm::run`,
 as the RPC layer runs every call) the retry finds the period and posts; a caller that runs the unit itself without a
 retry sees that failure and posts again. A date beyond the horizon setting, a lock date and a closed or locked period
-still refuse. `action_post` moves an entry dated on or before a fiscal-year, sales, purchase or tax lock date to the
-first open month. It refuses an entry dated on or before the hard lock date, and the whole batch with it: the user
-chooses a later date. Nobody chooses the date of a generated entry: a deferral, recurring or depreciation schedule
-sets it, or a source document does (payroll, expense, bank transaction, point of sale, membership settlement). A hard
-lock date or a hard-locked period moves such an entry like the other lock dates. An addon posts it through
-`_post_generated` instead of `_post_required`.
+still refuse.
 Other writers that ask `period_admission` directly still get `NoPeriod` for a missing period.
 
 Call once per batch in the same transaction that writes the records. State is private to the call;
@@ -183,8 +180,8 @@ are not implemented.
 
 `change_lock_dates(tx, company, &LockPatch::new().set(LockField::Sale, Some(date)))` changes soft
 dates. An omitted field is unchanged; `None` clears it. Accounting-manager rights and company scope
-are required. Generic company writes use the same policy and support one company per lock-date
-patch. Company creation accepts only unset dates. Future dates are refused using the caller
+are required. Generic company writes, the company accounting form's included, use the same policy and support one
+company per lock-date patch. Company creation accepts only unset dates. Future dates are refused using the caller
 environment's current-date helper, on every path that changes them (ADR 0206).
 
 A fiscal-year change calls `sync_lock_dates` and therefore respects hard/stock reopening refusals.
@@ -192,11 +189,13 @@ Sale, purchase and tax changes do not close fiscal periods. Company dates, perio
 change record in the audit trail commit together; audit failure rolls everything back. A no-op records no change event.
 The operation uses a savepoint, so a caught refusal does not leave partial dates or audit events.
 
-`LockField::Hard` only moves later and is refused while a draft entry is dated on or before it. The date binds
-postings but does not harden the fiscal periods it covers. That operation is explicitly unavailable to users until the
+`LockField::Hard` only moves later and is refused while a draft entry or an unreconciled bank transaction of the
+company or a branch is dated on or before it. The other dates accept both: the computed company fields `lock_draft_count` and
+`lock_bank_line_count` count them for the saved `fiscalyear_lock_date`, and the company accounting form opens the lists.
+The hard date binds postings but does not harden the fiscal periods it covers. That operation is explicitly unavailable to users until the
 maintenance drain, ledger/bank checks, activation audit and applicable valuation-close checks are proven: the status
-primitives above are low-level building blocks, not a safe user-facing coordinator. Unreconciled-line checks,
-exceptions and the lock-date wizard remain incomplete. Existing repeatable-read
+primitives above are low-level building blocks, not a safe user-facing coordinator. Exceptions and the lock-date wizard
+remain incomplete. Existing repeatable-read
 writers retain their snapshots; this foundation adds no soft-lock drain.
 
 The multi-company foundation verifies the native policy across root, branch, grandchild and

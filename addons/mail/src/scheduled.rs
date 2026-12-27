@@ -888,8 +888,8 @@ impl MailScheduledMessage {
     /// `Validation` for attachments or Cc recipients (they name what they wait for), a model that
     /// is not a mail thread, a past date, an unknown partner, over-long text, bad ids, and a record
     /// that already holds [`MAX_SCHEDULED_PER_THREAD`] scheduled messages; `Access` for a caller
-    /// who is not an internal user or may not write the record; `Invariant` when the caller has no
-    /// partner; `Concurrency` (40001, retried by the unit of work) when another transaction took
+    /// who is not an internal user or may not write the record; `UserError` when the caller has no
+    /// contact; `Concurrency` (40001, retried by the unit of work) when another transaction took
     /// the same place on the record.
     #[method]
     async fn schedule(
@@ -906,13 +906,9 @@ impl MailScheduledMessage {
         let seen = context(tx, env.uid(), &request.model, request.res_id, &partners).await?;
         check_not_past(request.scheduled_date, seen.now_micros)?;
         check_partners_exist(&partners, &seen.known_partners)?;
-        let author = seen.partner.ok_or_else(|| {
-            Error::invariant(format!(
-                "User {} has no partner (no res.users row, or its partner_id is empty): a \
-                 scheduled message needs an author partner.",
-                env.uid()
-            ))
-        })?;
+        let author = seen
+            .partner
+            .ok_or_else(|| crate::post::missing_author(env.uid()))?;
         let Some(slot) = seen.free_slot else {
             return Err(Error::validation(format!(
                 "At most {MAX_SCHEDULED_PER_THREAD} messages can be scheduled on one record, and \

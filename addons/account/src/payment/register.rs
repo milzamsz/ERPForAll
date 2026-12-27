@@ -8,13 +8,16 @@
 //! payment model with the caller's rights, posts them and matches each with its documents in the
 //! reconciliation unit, so the documents show Paid or Partially Paid at once. Grouped (the default),
 //! one payment per commercial partner carries the netted amount; not grouped, every document gets
-//! its own payment for its full amount due. Only a registration of one payment takes an entered
-//! amount (below the due it leaves the rest open). A dialog is its creator's, registers once (its
-//! row is deleted with the payments) and pays only what it showed as due.
+//! its own payment for its full amount due. Money that is sent goes to the recipient bank account of
+//! its documents, so a grouped registration of documents with different accounts makes one payment per
+//! account. Only a registration of one payment takes an entered amount (below the due it leaves the
+//! rest open) or another bank account. A dialog is its creator's, registers once (its row is deleted
+//! with the payments) and pays only what it showed as due.
 //!
-//! First cut: documents in the company currency on one receivable or payable account per payment.
-//! Refused by name: other currencies, write-offs of a difference, installments, early-payment
-//! discounts and blocked documents.
+//! First cut: documents of one currency on one receivable or payable account per payment. What a
+//! foreign amount is worth at the payment differs from the document: the matching posts that
+//! difference. A payment that closes its document writes off the rest. Refused by name: documents in
+//! different currencies, early-payment discounts and blocked documents.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +28,9 @@ use erp_sdk::{Command, Operation, ValueMap};
 use crate::moves::AccountMove;
 use crate::reconcile::reconcile_lines;
 
+use super::service::method_line;
 use crate::invoice::INVOICE_TYPES;
+use crate::invoice::bank::{Side, side};
 
 /// The temporary input of one registration; rows expire after an hour. A row is its creator's
 /// only (the access row's creator predicate) and of its documents' company.
@@ -65,7 +70,7 @@ pub struct AccountPaymentRegister {
         string = "Company"
     )]
     pub company_id: Option<RecId>,
-    /// The company currency, in which this release pays.
+    /// The currency of the documents, in which the dialog pays them.
     #[field(
         many2one,
         comodel = "res.currency",
@@ -150,11 +155,22 @@ pub struct AccountPaymentRegister {
         string = "Payment Method"
     )]
     pub payment_method_line_id: Option<RecId>,
+    /// Where the only payment sends its money: the account of the documents unless changed. Several
+    /// payments go to the accounts of their own documents.
+    #[field(
+        many2one,
+        comodel = "res.partner.bank",
+        compute = "_compute_from_documents",
+        store,
+        readonly = false,
+        string = "Recipient Bank"
+    )]
+    pub partner_bank_id: Option<RecId>,
     /// The payment date.
     #[field(date, required = true, string = "Payment Date")]
     pub payment_date: Option<Date>,
-    /// One payment for all documents of a partner (on), or one per document for its full amount
-    /// due (off).
+    /// One payment for all documents of a partner that are paid to one bank account (on), or one
+    /// per document for its full amount due (off).
     #[field(boolean, default = true, string = "Group Payments")]
     pub group_payment: bool,
     /// The registration makes one payment: only then can its amount and memo be changed.
@@ -189,6 +205,9 @@ pub struct AccountPaymentRegister {
         string = "Post Difference In"
     )]
     pub writeoff_account_id: Option<RecId>,
+    /// Optional dimensions of the amount written off, separate from the receivable or payable.
+    #[field(json, copy = false, string = "Analytic Distribution")]
+    pub analytic_distribution: Option<erp_sdk::serde_json::Value>,
     /// Label of the write-off journal item.
     #[field(char, default = "Write-Off", string = "Label")]
     pub writeoff_label: Option<Arc<str>>,
@@ -206,6 +225,8 @@ struct Document {
     partner: Option<i64>,
     residual: Decimal,
     account: Option<i64>,
+    /// The active bank account the partner is to be paid on; none on a document that is paid to us.
+    bank: Option<i64>,
 }
 
 impl Document {
@@ -240,6 +261,12 @@ fn db(error: impl std::fmt::Display) -> Error {
 /// onchange the dialog's documents are in-memory records: callers pass their origin.
 async fn documents(tx: &mut Transaction, moves: &Records) -> Result<Vec<Document>> {
     moves.check_access(tx, Operation::Read).await?;
+    // A recipient may have been archived in this transaction before opening the dialog.
+    let banks = moves.env().records("res.partner.bank")?;
+    let active = banks.spec().field_id("active").ok_or_else(|| {
+        Error::programming("Payment registration requires res.partner.bank.active.")
+    })?;
+    tx.flush_fields(banks.model_id(), &[active]).await?;
     let ids = moves.ids();
     let rows = tx
         .query(
@@ -249,9 +276,10 @@ async fn documents(tx: &mut Transaction, moves: &Records) -> Result<Vec<Document
              COALESCE(m.amount_residual, 0), \
              (SELECT CASE WHEN count(DISTINCT l.account_id) = 1 THEN min(l.account_id) END::int8 \
               FROM account_move_line l WHERE l.move_id = m.id AND l.display_type = 'payment_term' \
-              AND l.full_reconcile_id IS NULL) \
+              AND l.full_reconcile_id IS NULL), b.id::int8 \
              FROM account_move m JOIN res_company co ON co.id = m.company_id \
              LEFT JOIN res_partner p ON p.id = m.partner_id \
+             LEFT JOIN res_partner_bank b ON b.id = m.partner_bank_id AND b.active \
              WHERE m.id = ANY($1::int8[]) ORDER BY m.id",
             &[&ids],
         )
@@ -270,10 +298,13 @@ async fn documents(tx: &mut Transaction, moves: &Records) -> Result<Vec<Document
     }
     rows.iter()
         .map(|row| {
+            let kind: String = row.try_get(2).map_err(db)?;
+            let bank: Option<i64> = row.try_get(11).map_err(db)?;
             Ok(Document {
                 id: row.try_get(0).map_err(db)?,
                 name: row.try_get(1).map_err(db)?,
-                kind: row.try_get(2).map_err(db)?,
+                bank: bank.filter(|_| side(&kind) == Some(Side::Outbound)),
+                kind,
                 state: row.try_get(3).map_err(db)?,
                 payment_state: row.try_get(4).map_err(db)?,
                 company: row.try_get(5).map_err(db)?,
@@ -286,7 +317,8 @@ async fn documents(tx: &mut Transaction, moves: &Records) -> Result<Vec<Document
         .collect()
 }
 
-/// One payment a registration creates.
+/// One payment a registration creates; an amount of zero settles the documents with each other
+/// and creates none.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Planned {
     pub partner: Option<i64>,
@@ -294,6 +326,7 @@ pub(crate) struct Planned {
     pub customer: bool,
     pub inbound: bool,
     pub amount: Decimal,
+    pub bank: Option<i64>,
     pub memo: String,
     pub documents: Vec<i64>,
 }
@@ -371,9 +404,19 @@ fn memo(docs: &[&Document]) -> String {
     names.join(", ")
 }
 
-/// The documents of each payment: grouped, one group per commercial partner and account; not
-/// grouped, one per document.
-fn groups(docs: &[Document], group: bool) -> BTreeMap<(Option<i64>, i64), Vec<&Document>> {
+/// The documents of one payment, their receivable or payable account and the bank account their
+/// money is sent to.
+struct Group<'a> {
+    account: i64,
+    bank: Option<i64>,
+    docs: Vec<&'a Document>,
+}
+
+/// The documents of each payment: grouped, one group per commercial partner, account and, when the
+/// money is sent, recipient bank account; not grouped, one per document. Credit notes lower the
+/// highest payment of their partner, and documents without a bank account go to the only one the
+/// others name.
+fn groups(docs: &[Document], group: bool) -> Vec<Group<'_>> {
     let mut groups: BTreeMap<(Option<i64>, i64), Vec<&Document>> = BTreeMap::new();
     for doc in docs {
         let account = doc.account.unwrap_or_default();
@@ -384,11 +427,44 @@ fn groups(docs: &[Document], group: bool) -> BTreeMap<(Option<i64>, i64), Vec<&D
         };
         groups.entry(key).or_default().push(doc);
     }
-    groups
+    let mut out = Vec::with_capacity(groups.len());
+    for ((_, account), docs) in groups {
+        let net: Decimal = docs.iter().map(|d| d.signed()).sum();
+        let received = docs[0].customer() == (net > Decimal::ZERO);
+        let banks: BTreeSet<i64> = docs.iter().filter_map(|d| d.bank).collect();
+        if received || net.is_zero() || banks.len() < 2 {
+            let bank = banks.first().copied().filter(|_| !received);
+            out.push(Group {
+                account,
+                bank,
+                docs,
+            });
+            continue;
+        }
+        let mut split: BTreeMap<Option<i64>, Vec<&Document>> = BTreeMap::new();
+        let (sent, credits): (Vec<&Document>, Vec<&Document>) = docs
+            .into_iter()
+            .partition(|d| side(&d.kind) == Some(Side::Outbound));
+        for doc in sent {
+            split.entry(doc.bank).or_default().push(doc);
+        }
+        if let Some(highest) = split
+            .values_mut()
+            .max_by_key(|docs| docs.iter().map(|d| d.residual).sum::<Decimal>())
+        {
+            highest.extend(credits);
+        }
+        out.extend(split.into_iter().map(|(bank, docs)| Group {
+            account,
+            bank,
+            docs,
+        }));
+    }
+    out
 }
 
-/// The payments of a registration: grouped, one per commercial
-/// partner and account carrying the netted amount; not grouped, one per document for its own
+/// The payments of a registration: grouped, one per commercial partner, account and recipient bank
+/// account carrying the netted amount; not grouped, one per document for its own
 /// amount due. When there is one payment it carries `amount`, and `memo_given` replaces the
 /// document numbers. `due` is what the dialog showed as due: when the documents now leave
 /// another amount due, or several payments would be made from a changed amount, it is refused.
@@ -417,25 +493,34 @@ fn plan(
              register the payments one at a time.",
             groups.len(),
             if group {
-                "one per partner and account"
+                "one per partner, account and recipient bank account"
             } else {
                 "one per document"
             }
         )));
     }
     let mut out = Vec::with_capacity(groups.len());
-    for ((_, account), members) in groups {
+    for Group {
+        account,
+        bank,
+        docs: members,
+    } in groups
+    {
         let customer = members[0].customer();
         let net: Decimal = members.iter().map(|d| d.signed()).sum();
-        if net.is_zero() {
+        let pay = if single { amount } else { net.abs() };
+        if net.is_zero() && !pay.is_zero() {
             return Err(Error::user(format!(
-                "The amounts due of {} offset each other, so no payment is made.",
+                "The amounts due of {} offset each other. Set the amount to zero to settle them \
+                 without a payment.",
                 memo(&members)
             )));
         }
-        let pay = if single { amount } else { net.abs() };
-        if pay <= Decimal::ZERO {
-            return Err(Error::user("The amount to pay must be more than zero."));
+        if pay <= Decimal::ZERO && !net.is_zero() {
+            return Err(Error::user(
+                "The amount to pay must be more than zero. To close a rest that nobody pays, \
+                 confirm a credit note for it instead.",
+            ));
         }
         let memo = match memo_given.map(str::trim) {
             Some(given) if single && !given.is_empty() => given.to_owned(),
@@ -448,6 +533,7 @@ fn plan(
             // a customer pays what is due to us; we pay a vendor what we owe; credit notes turn it
             inbound: customer == (net > Decimal::ZERO),
             amount: pay,
+            bank,
             memo,
             documents: members.iter().map(|d| d.id).collect(),
         });
@@ -557,13 +643,14 @@ impl AccountPaymentRegister {
         Ok(())
     }
 
-    /// Partner, direction, amount due, amount and memo from the documents. Lenient: what
-    /// cannot be paid together is refused by name at confirmation, not while the dialog is filled.
+    /// Partner, direction, amount due, amount, memo and recipient bank account from the documents.
+    /// Lenient: what cannot be paid together is refused by name at confirmation, not while the dialog
+    /// is filled.
     ///
-    /// The first computation keeps an amount and a memo the row already holds: the client creates
+    /// The first computation keeps what the user entered and the row already holds: the client creates
     /// the dialog with what the user entered, and the documents are linked (and this computed)
     /// after the INSERT, outside the protection of the given values (`relcrud.rs`, x2many writes
-    /// of a create). An amount due already computed means the documents changed: both reset.
+    /// of a create). An amount due already computed means the documents changed: all of it resets.
     #[compute(depends = ["invoice_ids"])]
     async fn _compute_from_documents(
         this: &RecordSet<AccountPaymentRegister>,
@@ -575,6 +662,9 @@ impl AccountPaymentRegister {
         let held_amount = this.mapped(tx, AccountPaymentRegister::AMOUNT).await?;
         let held_memo = this
             .mapped(tx, AccountPaymentRegister::COMMUNICATION)
+            .await?;
+        let held_bank = this
+            .mapped(tx, AccountPaymentRegister::PARTNER_BANK_ID)
             .await?;
         let moves = this.env().records("account.move")?;
         for (i, list) in lists.into_iter().enumerate() {
@@ -616,6 +706,12 @@ impl AccountPaymentRegister {
                 _ => net.abs(),
             };
             out.set(i, AccountPaymentRegister::AMOUNT, amount)?;
+            let bank = match groups(&docs, true).as_slice() {
+                _ if first && held_bank[i].is_some() => held_bank[i],
+                [only] => only.bank.and_then(RecId::from_real),
+                _ => None,
+            };
+            out.set(i, AccountPaymentRegister::PARTNER_BANK_ID, bank)?;
             let all: Vec<&Document> = docs.iter().collect();
             let communication = match &held_memo[i] {
                 Some(held) if first && !held.trim().is_empty() => Arc::clone(held),
@@ -678,12 +774,28 @@ impl AccountPaymentRegister {
     ) -> Result<()> {
         let companies = this.mapped(tx, AccountPaymentRegister::COMPANY_ID).await?;
         let held = this.mapped(tx, AccountPaymentRegister::JOURNAL_ID).await?;
+        let journals = this.env().records("account.journal")?;
         for (i, company) in companies.into_iter().enumerate() {
-            let found = match (held[i], company) {
-                (Some(journal), _) => Some(journal),
-                (None, Some(company)) => first_journal(tx, this.env(), company.get()).await?,
-                (None, None) => None,
-            };
+            let mut found = held[i];
+            if found.is_none()
+                && let Some(company) = company
+            {
+                for kind in ["bank", "cash"] {
+                    let hits = journals
+                        .search(
+                            tx,
+                            &Domain::and([
+                                Domain::condition("company_id", Operator::Eq, company.get())?,
+                                Domain::condition("type", Operator::Eq, kind)?,
+                            ]),
+                        )
+                        .await?;
+                    if let Some(first) = hits.ids().first() {
+                        found = RecId::from_real(*first);
+                        break;
+                    }
+                }
+            }
             out.set(i, AccountPaymentRegister::JOURNAL_ID, found)?;
         }
         Ok(())
@@ -705,14 +817,17 @@ impl AccountPaymentRegister {
             .mapped(tx, AccountPaymentRegister::PAYMENT_METHOD_LINE_ID)
             .await?;
         for (i, (journal, kind)) in journals.into_iter().zip(kinds).enumerate() {
-            let found = match journal {
-                Some(journal) => {
-                    let direction = kind.as_deref().unwrap_or("inbound");
-                    method_line(tx, this.env(), journal.get(), direction, held[i]).await?
-                }
-                None => None,
-            };
-            out.set(i, AccountPaymentRegister::PAYMENT_METHOD_LINE_ID, found)?;
+            let mut found = None;
+            if let Some(journal) = journal {
+                let direction = kind.as_deref().unwrap_or("inbound");
+                let held = held[i].map(RecId::get);
+                found = method_line(tx, this.env(), journal.get(), direction, held).await?;
+            }
+            out.set(
+                i,
+                AccountPaymentRegister::PAYMENT_METHOD_LINE_ID,
+                found.and_then(RecId::from_real),
+            )?;
         }
         Ok(())
     }
@@ -742,7 +857,8 @@ impl AccountPaymentRegister {
         Ok(values)
     }
 
-    /// Resolve a missing required date before the document relations are inserted.
+    /// Resolve a missing required date before the document relations are inserted, and write
+    /// what the user [`emptied`] again after them.
     #[method(override)]
     async fn create(
         this: &RecordSet<AccountPaymentRegister>,
@@ -778,7 +894,14 @@ impl AccountPaymentRegister {
                 .ok_or_else(|| Error::validation("Choose a payment date."))?;
             vals.insert("payment_date".into(), date.clone());
         }
-        sup.call(tx, this.as_records(), (vals_list,)).await
+        let emptied: Vec<RawVals> = vals_list.iter().map(emptied).collect();
+        let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        for (id, vals) in created.ids().into_iter().zip(emptied) {
+            if !vals.is_empty() {
+                created.browse([id])?.write(tx, vals).await?;
+            }
+        }
+        Ok(created)
     }
 
     /// Creates and posts the payments, matches each with its documents, and closes the dialog.
@@ -838,13 +961,14 @@ impl AccountPaymentRegister {
             .get(tx, AccountPaymentRegister::PAYMENT_DATE)
             .await?
             .ok_or_else(|| Error::validation("Set the payment date."))?;
-        let journal = wizard
-            .get(tx, AccountPaymentRegister::JOURNAL_ID)
-            .await?
-            .ok_or_else(|| Error::validation("Choose the bank or cash journal of the payment."))?;
+        let journal = wizard.get(tx, AccountPaymentRegister::JOURNAL_ID).await?;
         let line = wizard
             .get(tx, AccountPaymentRegister::PAYMENT_METHOD_LINE_ID)
             .await?;
+        let bank = wizard
+            .get(tx, AccountPaymentRegister::PARTNER_BANK_ID)
+            .await?
+            .map(RecId::get);
         let diff_handling = wizard
             .get(tx, AccountPaymentRegister::PAYMENT_DIFFERENCE_HANDLING)
             .await?
@@ -858,11 +982,25 @@ impl AccountPaymentRegister {
             .await?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| Arc::from("Write-Off"));
-        let planned = plan(&docs, group, amount, due, memo_given.as_deref())?;
+        let (planned, offset): (Vec<Planned>, Vec<Planned>) =
+            plan(&docs, group, amount, due, memo_given.as_deref())?
+                .into_iter()
+                .partition(|p| !p.amount.is_zero());
         let env = wizard.env().clone();
         let company = docs.first().map(|d| d.company).unwrap_or_default();
         let doc_currency = docs.first().map(|d| d.currency).unwrap_or_default();
-        fits_company(tx, &env, journal.get(), company).await?;
+        let journal = match journal {
+            Some(journal) => {
+                fits_company(tx, &env, journal.get(), company).await?;
+                Cell::Id(journal.get())
+            }
+            None if planned.is_empty() => Cell::Null,
+            None => {
+                return Err(Error::validation(
+                    "Choose the bank or cash journal of the payment.",
+                ));
+            }
+        };
         let line = match line {
             Some(line) => Some(chosen_line(tx, &env, line.get()).await?),
             None => None,
@@ -878,11 +1016,17 @@ impl AccountPaymentRegister {
         let payments_model = env.with_company(company)?.records("account.payment")?;
         let mut vals_list = Vec::with_capacity(planned.len());
         for p in &planned {
+            // the dialog shows the bank account of its only payment, and the user may change it
+            let bank = if planned.len() == 1 && offset.is_empty() && !p.inbound {
+                bank
+            } else {
+                p.bank
+            };
             let mut vals = RawVals::new()
                 .set_cell("date", Cell::Date(date))
                 .set_cell("company_id", Cell::Id(company))
                 .set_cell("currency_id", Cell::Id(doc_currency))
-                .set_cell("journal_id", Cell::Id(journal.get()))
+                .set_cell("journal_id", journal.clone())
                 .set_cell("amount", Cell::Decimal(p.amount))
                 .set_cell(
                     "payment_type",
@@ -893,6 +1037,7 @@ impl AccountPaymentRegister {
                     Cell::Str(if p.customer { "customer" } else { "supplier" }.into()),
                 )
                 .set_cell("destination_account_id", Cell::Id(p.account))
+                .set_cell("partner_bank_id", bank.map_or(Cell::Null, Cell::Id))
                 .set_cell("memo", Cell::Str(p.memo.as_str().into()));
             if let Some(partner) = p.partner {
                 vals = vals.set_cell("partner_id", Cell::Id(partner));
@@ -924,22 +1069,6 @@ impl AccountPaymentRegister {
             let wo_env = env.with_company(company)?;
             let (counterpart_cur, writeoff_cur) = compute_writeoff_balance(payment_diff, p.inbound);
             let gen_journal = find_misc_journal(tx, company).await?;
-            let comp_currency = company_currency_id(tx, company).await?;
-            let (counterpart_bal, writeoff_bal) = if doc_currency == comp_currency {
-                (counterpart_cur, writeoff_cur)
-            } else {
-                let converted = convert_to_company_currency(
-                    tx,
-                    &wo_env,
-                    doc_currency,
-                    comp_currency,
-                    company,
-                    date,
-                    counterpart_cur,
-                )
-                .await?;
-                (converted, -converted)
-            };
             let mut mvals = RawVals::new();
             mvals.insert("move_type".into(), Cell::Str("entry".into()));
             mvals.insert("journal_id".into(), Cell::Id(gen_journal));
@@ -958,7 +1087,6 @@ impl AccountPaymentRegister {
             l1.insert("account_id".into(), Cell::Id(p.account));
             l1.insert("name".into(), Cell::Str(Arc::clone(&writeoff_label)));
             l1.insert("currency_id".into(), Cell::Id(doc_currency));
-            l1.insert("balance".into(), Cell::Decimal(counterpart_bal));
             l1.insert("amount_currency".into(), Cell::Decimal(counterpart_cur));
             if let Some(partner) = p.partner {
                 l1.insert("partner_id".into(), Cell::Id(partner));
@@ -966,9 +1094,15 @@ impl AccountPaymentRegister {
             let mut l2 = RawVals::new();
             l2.insert("move_id".into(), Cell::Id(wo_move_id));
             l2.insert("account_id".into(), Cell::Id(wo_account));
+            let distribution = wizard
+                .as_records()
+                .cell(tx, "analytic_distribution")
+                .await?;
+            if !distribution.is_null() {
+                l2.insert("analytic_distribution".into(), distribution);
+            }
             l2.insert("name".into(), Cell::Str(Arc::clone(&writeoff_label)));
             l2.insert("currency_id".into(), Cell::Id(doc_currency));
-            l2.insert("balance".into(), Cell::Decimal(writeoff_bal));
             l2.insert("amount_currency".into(), Cell::Decimal(writeoff_cur));
             if let Some(partner) = p.partner {
                 l2.insert("partner_id".into(), Cell::Id(partner));
@@ -978,9 +1112,17 @@ impl AccountPaymentRegister {
             writeoff_counterpart_line = created_lines.ids().first().copied();
             crate::moves::post_moves(tx, &wo_env.records("account.move")?.browse([wo_move_id])?)
                 .await?;
+            tx.execute(
+                "UPDATE account_payment SET writeoff_move_id = $2 WHERE id = ANY($1::int8[])",
+                &[&payments.ids(), &wo_move_id],
+            )
+            .await?;
+            tx.invalidate_model("account.payment", Some(&["writeoff_move_id"]))
+                .await?;
         }
         let lines = env.records("account.move.line")?;
-        for (payment, p) in payments.ids().into_iter().zip(&planned) {
+        let made = payments.ids().into_iter().map(Some).zip(&planned);
+        for (payment, p) in made.chain(std::iter::repeat(None).zip(&offset)) {
             let rows = tx
                 .query(
                     "SELECT l.id::int8 FROM account_move_line l \
@@ -992,7 +1134,7 @@ impl AccountPaymentRegister {
                      WHERE l.move_id = ANY($3::int8[]) AND l.account_id = $2 \
                      AND l.display_type = 'payment_term' AND l.full_reconcile_id IS NULL \
                      AND (COALESCE(o.amount_residual, l.balance) <> 0 \
-                       OR COALESCE(o.amount_residual_currency, l.amount_currency) <> 0) \
+                          OR COALESCE(o.amount_residual_currency, l.amount_currency) <> 0) \
                      ORDER BY 1",
                     &[&payment, &p.account, &p.documents],
                 )
@@ -1017,20 +1159,24 @@ impl AccountPaymentRegister {
             })
             .collect();
         wizard.as_records().unlink(tx).await?;
-        let message = if names.len() == 1 {
-            format!("Payment {} is registered.", names[0])
-        } else {
-            format!(
+        let mut message: Vec<String> = offset
+            .iter()
+            .map(|p| format!("{} settle each other without a payment.", p.memo))
+            .collect();
+        match names.as_slice() {
+            [] => {}
+            [name] => message.push(format!("Payment {name} is registered.")),
+            _ => message.push(format!(
                 "{} payments are registered: {}.",
                 names.len(),
                 names.join(", ")
-            )
-        };
+            )),
+        }
         Ok(action(json!({
             "type": "ir.actions.client",
             "tag": "display_notification",
             "params": {
-                "message": message,
+                "message": message.join(" "),
                 "type": "success",
                 "next": {"type": "ir.actions.act_window_close"},
             },
@@ -1038,52 +1184,23 @@ impl AccountPaymentRegister {
     }
 }
 
-/// The first bank journal of `company`, else its first cash journal.
-pub(crate) async fn first_journal(
-    tx: &mut Transaction,
-    env: &Env,
-    company: i64,
-) -> Result<Option<RecId>> {
-    let journals = env.records("account.journal")?;
-    for kind in ["bank", "cash"] {
-        let hits = journals
-            .search(
-                tx,
-                &Domain::and([
-                    Domain::condition("company_id", Operator::Eq, company)?,
-                    Domain::condition("type", Operator::Eq, kind)?,
-                ]),
-            )
-            .await?;
-        if let Some(first) = hits.ids().first() {
-            return Ok(RecId::from_real(*first));
-        }
+/// What `vals` gives as empty on purpose. Linking the documents computes these fields, and the
+/// compute cannot tell a typed zero or a cleared bank account from no value: Pay would register the
+/// whole amount due, or send it to the account the user took out.
+fn emptied(vals: &RawVals) -> RawVals {
+    let mut kept = RawVals::new();
+    let zero = match vals.get("amount") {
+        Some(Cell::Decimal(amount)) => amount.is_zero(),
+        Some(Cell::Int(amount)) => *amount == 0,
+        _ => false,
+    };
+    if zero {
+        kept.insert("amount".into(), Cell::Decimal(Decimal::ZERO));
     }
-    Ok(None)
-}
-
-/// `held` while it is a method line of `journal` in `direction`, else the first such line.
-pub(crate) async fn method_line(
-    tx: &mut Transaction,
-    env: &Env,
-    journal: i64,
-    direction: &str,
-    held: Option<RecId>,
-) -> Result<Option<RecId>> {
-    let hits = env
-        .records("account.payment.method.line")?
-        .search(
-            tx,
-            &Domain::and([
-                Domain::condition("journal_id", Operator::Eq, journal)?,
-                Domain::condition("payment_type", Operator::Eq, direction)?,
-            ]),
-        )
-        .await?;
-    let ids = hits.ids();
-    Ok(held
-        .filter(|line| ids.contains(&line.get()))
-        .or_else(|| ids.first().and_then(|id| RecId::from_real(*id))))
+    if let Some(Cell::Null | Cell::Bool(false)) = vals.get("partner_bank_id") {
+        kept.insert("partner_bank_id".into(), Cell::Null);
+    }
+    kept
 }
 
 /// The display name of `id` of `model` as the caller reads it.
@@ -1204,69 +1321,28 @@ pub(crate) fn compute_writeoff_balance(difference: Decimal, inbound: bool) -> (D
     (counterpart, -counterpart)
 }
 
+/// The first miscellaneous journal of `company`, else of its nearest parent that has one, as a
+/// payment may use a parent's bank journal too ([`fits_company`]).
 async fn find_misc_journal(tx: &mut Transaction, company: i64) -> Result<i64> {
     let rows = tx
         .query(
-            "SELECT id::int8 FROM account_journal \
-             WHERE company_id = $1 AND type = 'general' AND active = true \
-             ORDER BY sequence, id LIMIT 1",
+            "SELECT j.id::int8 FROM account_journal j JOIN res_company jc ON jc.id = j.company_id \
+             CROSS JOIN res_company c WHERE c.id = $1 AND j.type = 'general' AND j.active \
+             AND c.parent_path LIKE jc.parent_path || '%' \
+             ORDER BY length(jc.parent_path) DESC, j.sequence, j.id LIMIT 1",
             &[&company],
         )
         .await?;
     rows.first()
         .ok_or_else(|| {
             Error::user(
-                "No active Miscellaneous (general) journal is configured for this company to post the payment write-off entry.",
+                "The rest is written off in a miscellaneous journal, and neither the company nor its \
+                 parent companies have an active one. Create one in Accounting, Configuration, \
+                 Journals, then pay again.",
             )
         })?
         .try_get(0)
         .map_err(db)
-}
-
-async fn company_currency_id(tx: &mut Transaction, company: i64) -> Result<i64> {
-    let rows = tx
-        .query(
-            "SELECT currency_id::int8 FROM res_company WHERE id = $1",
-            &[&company],
-        )
-        .await?;
-    rows.first()
-        .ok_or_else(|| Error::missing("Company currency not found."))?
-        .try_get(0)
-        .map_err(db)
-}
-
-async fn convert_to_company_currency(
-    tx: &mut Transaction,
-    env: &Env,
-    from_currency: i64,
-    to_currency: i64,
-    company: i64,
-    date: Date,
-    amount: Decimal,
-) -> Result<Decimal> {
-    let from_rec = RecId::from_real(from_currency)
-        .ok_or_else(|| Error::invariant("Invalid source currency id."))?;
-    let to_rec = RecId::from_real(to_currency)
-        .ok_or_else(|| Error::invariant("Invalid target currency id."))?;
-    let co_rec =
-        RecId::from_real(company).ok_or_else(|| Error::invariant("Invalid company id."))?;
-    let currencies = [from_rec, to_rec];
-    let rounding = erp_addon_base::money::RoundingTable::load(env, tx, &currencies).await?;
-    let book = erp_addon_base::money::RateBook::load(
-        env,
-        tx,
-        co_rec,
-        date,
-        erp_sdk::money::RateDateRule::OnOrBefore,
-        &currencies,
-    )
-    .await?;
-    let exact = book.snapshot(from_rec, to_rec)?.convert_exact(amount)?;
-    Ok(exact.quantize(
-        rounding.get(to_rec)?.increment(),
-        erp_addon_base::money::CURRENCY_ROUNDING_MODE,
-    )?)
 }
 
 #[cfg(test)]

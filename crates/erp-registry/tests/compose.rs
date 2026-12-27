@@ -2391,3 +2391,37 @@ fn related_fields_inherit_secret() {
     assert!(secret("x.holder", "hop"));
     assert!(!secret("x.owner", "c") && !secret("x.holder", "hop_plain"));
 }
+
+/// Grouped lists add up a number unless the field asks for the average.
+#[test]
+fn aggregator_is_sum_or_avg_on_a_number() {
+    let registry = build(
+        &[&OTHER],
+        vec![ModelDecl::new("other", "x.scored").fields(
+            const {
+                &[
+                    FieldDecl::integer("points"),
+                    FieldDecl::float("score").aggregator("avg"),
+                ]
+            },
+        )],
+    )
+    .unwrap();
+    let scored = registry.model("x.scored").unwrap();
+    assert_eq!(scored.field("points").unwrap().aggregator, "sum");
+    assert_eq!(scored.field("score").unwrap().aggregator, "avg");
+    for fields in [
+        const { &[FieldDecl::char("score").aggregator("avg")] },
+        const { &[FieldDecl::float("score").aggregator("median")] },
+    ] {
+        let error = build(
+            &[&OTHER],
+            vec![ModelDecl::new("other", "x.scored").fields(fields)],
+        )
+        .unwrap_err();
+        assert!(
+            error.message().contains("aggregator is \"sum\" or \"avg\""),
+            "{error}"
+        );
+    }
+}

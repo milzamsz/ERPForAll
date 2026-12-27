@@ -15,6 +15,15 @@
     <field name="view_id" ref="sale_settings_form"/>
   </record>
 
+  <record id="company_form_invoicing_policy" model="ir.ui.view">
+    <field name="name">res.company.form.invoicing.policy</field>
+    <field name="model">res.company</field>
+    <field name="inherit_id" ref="base.settings_companies_form"/>
+    <field name="arch" type="xml"><xpath expr="//field[@name='currency_id']" position="after">
+      <field name="sale_invoice_policy" string="Default Invoicing Policy"/>
+    </xpath></field>
+  </record>
+
   <record id="settings_company_teams" model="ir.actions.act_window">
     <field name="name">Sales teams</field>
     <field name="res_model">crm.team</field>

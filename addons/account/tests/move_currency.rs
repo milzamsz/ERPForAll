@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Foreign-currency journal items in draft: the missing amount of a line in another
-//! currency than the company's is converted through the latest `spot` rate on or before the entry date
+//! currency than the company's is converted through the `spot` rate strictly before the entry date
 //! and rounded on the target currency (/D3). Posting comes with.
 //!
 //! Expected amounts come from `erp_addon_base::money::convert` (the base one-call conversion), not
@@ -603,7 +603,8 @@ async fn a_currency_without_rates_is_refused_by_name() {
     let model = moves(&tx, b.company).with_context([SKIP]);
     let message = format!(
         "No exchange rate is defined for currency XAU for company {} on 2026-06-15. Add a rate \
-         for this currency first.",
+         for this currency first, under Accounting > Configuration > Exchange Rates or Settings > \
+         Reference Data > Currencies.",
         b.company
     );
     let error = try_create(
@@ -649,6 +650,105 @@ async fn a_currency_without_rates_is_refused_by_name() {
     assert_eq!(error.kind(), ErrorKind::UserError);
     assert_eq!(error.message(), message);
     assert_eq!(decimal(&line, &mut tx, "amount_currency").await, num("7"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The total of an entry is in the entry's currency, also when its items are not.
+#[tokio::test]
+async fn an_entry_total_never_adds_amounts_of_different_currencies() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx).await;
+    let on = day(2026, 6, 15);
+    let model = moves(&tx, b.company);
+    let foreign = |vals: RawVals| vals.set_cell("currency_id", Cell::Id(b.eur));
+    let debit = |currency: i64, own: &'static str| {
+        let amounts = [("balance", "1600"), ("amount_currency", own)];
+        line(b.bank, currency, &amounts)
+    };
+    let credit = |currency: i64, own: &'static str| {
+        let amounts = [("balance", "-1600"), ("amount_currency", own)];
+        line(b.income, currency, &amounts)
+    };
+    let spot = converted(&mut tx, &b, num("1600"), b.usd, b.eur, on).await;
+    let cases = [
+        // an entry in company currency with a foreign debit
+        (
+            entry(&b, on, vec![debit(b.eur, "100"), credit(b.usd, "-1600")]),
+            num("1600"),
+        ),
+        // an entry in a foreign currency: the side that is in that currency counts
+        (
+            foreign(entry(
+                &b,
+                on,
+                vec![debit(b.eur, "100"), credit(b.usd, "-1600")],
+            )),
+            num("100"),
+        ),
+        (
+            foreign(entry(
+                &b,
+                on,
+                vec![debit(b.usd, "1600"), credit(b.eur, "-90")],
+            )),
+            num("90"),
+        ),
+        // no side is, so the debit is converted at the entry date
+        (
+            foreign(entry(
+                &b,
+                on,
+                vec![debit(b.usd, "1600"), credit(b.usd, "-1600")],
+            )),
+            spot,
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (vals, total) in &cases {
+        let created = try_create(&model, &mut tx, vals.clone()).await.unwrap();
+        assert_eq!(decimal(&created, &mut tx, "amount_total").await, *total);
+        ids.extend(created.ids());
+    }
+    // the same statement for several entries at once, and for another currency of one entry
+    let vals = cases.iter().map(|(vals, _)| vals.clone()).collect();
+    let batch = model.create(&mut tx, vals).await.unwrap();
+    for (id, (_, total)) in batch.ids().into_iter().zip(&cases) {
+        let entry = batch.browse([id]).unwrap();
+        assert_eq!(decimal(&entry, &mut tx, "amount_total").await, *total);
+    }
+    let first = model.browse([ids[0]]).unwrap();
+    for (currency, total) in [(b.eur, "100"), (b.usd, "1600")] {
+        let vals = RawVals::new().set_cell("currency_id", Cell::Id(currency));
+        try_write(&first, &mut tx, vals).await.unwrap();
+        assert_eq!(decimal(&first, &mut tx, "amount_total").await, num(total));
+    }
+
+    // totals of an earlier version are corrected; the one that needs a rate is left alone
+    tx.execute(
+        "UPDATE account_move SET amount_total = 7 WHERE id = ANY($1)",
+        &[&ids],
+    )
+    .await
+    .unwrap();
+    erp_addon_account::moves::restate_entry_totals(
+        &mut tx,
+        &erp_sdk::migrations::SemverVersion::new(1, 50, 0),
+    )
+    .await
+    .unwrap();
+    let totals: Vec<Decimal> = tx
+        .query(
+            "SELECT amount_total FROM account_move WHERE id = ANY($1) ORDER BY id",
+            &[&ids],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(totals, [num("1600"), num("100"), num("90"), num("7")]);
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
@@ -814,7 +914,7 @@ async fn line_commands_convert_at_the_entry_date() {
         .unwrap();
     let june = lines_of(&june, &mut tx).await;
     assert_eq!(decimal(&june[0], &mut tx, "balance").await, num("400"));
-    // the rate dated on the entry day applies that day
+    // the rate dated on the entry day itself is not used yet (strictly before)
     let first_of_july = model
         .create(
             &mut tx,
@@ -823,7 +923,7 @@ async fn line_commands_convert_at_the_entry_date() {
                 day(2026, 7, 1),
                 vec![
                     line(b.bank, b.eur, &[("amount_currency", "1200")]),
-                    line(b.income, b.usd, &[("credit", "600")]),
+                    line(b.income, b.usd, &[("credit", "400")]),
                 ],
             )],
         )
@@ -832,7 +932,7 @@ async fn line_commands_convert_at_the_entry_date() {
     let first_of_july = lines_of(&first_of_july, &mut tx).await;
     assert_eq!(
         decimal(&first_of_july[0], &mut tx, "balance").await,
-        num("600")
+        num("400")
     );
     let august = model
         .create(
@@ -855,6 +955,92 @@ async fn line_commands_convert_at_the_entry_date() {
         decimal(&august[1], &mut tx, "amount_currency").await,
         num("-1200")
     );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The stored amounts are never converted, so the first journal item fixes the currency of its
+/// company and of the companies above it.
+#[tokio::test]
+async fn the_first_journal_item_fixes_the_company_currency() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx).await;
+    let companies = tx.env().records("res.company").unwrap();
+    let branch = companies
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Branch"))
+                    .set_cell("parent_id", Cell::Id(b.company)),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let company = companies.browse([b.company]).unwrap();
+    let to = |currency: i64| RawVals::new().set_cell("currency_id", Cell::Id(currency));
+    async fn currencies(tx: &mut Transaction) -> Vec<(String, i64)> {
+        tx.flush().await.unwrap();
+        tx.query(
+            "SELECT name, currency_id::int8 FROM res_company \
+             WHERE name IN ('Foreign', 'Branch') ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+    }
+
+    // without entries the choice is still open, and the branch follows
+    try_write(&company, &mut tx, to(b.eur)).await.unwrap();
+    assert_eq!(
+        currencies(&mut tx).await,
+        [("Foreign".to_owned(), b.eur), ("Branch".to_owned(), b.eur)]
+    );
+    try_write(&company, &mut tx, to(b.usd)).await.unwrap();
+
+    // a draft of the branch is enough for its root
+    let draft = moves(&tx, branch)
+        .create(
+            &mut tx,
+            vec![entry(
+                &b,
+                day(2026, 6, 15),
+                vec![
+                    line(b.bank, b.usd, &[("debit", "1000")]),
+                    line(b.income, b.usd, &[("credit", "1000")]),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    let error = try_write(&company, &mut tx, to(b.eur)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Validation, "{error}");
+    assert!(
+        error
+            .message()
+            .contains("Foreign already has journal entries, drafts included"),
+        "{error}"
+    );
+    assert_eq!(
+        currencies(&mut tx).await,
+        [("Foreign".to_owned(), b.usd), ("Branch".to_owned(), b.usd)]
+    );
+    // a form that sends the same currency again changes nothing
+    try_write(
+        &company,
+        &mut tx,
+        to(b.usd).set_cell("name", text("Foreign")),
+    )
+    .await
+    .unwrap();
+    // without the draft the company is free again
+    draft.unlink(&mut tx).await.unwrap();
+    try_write(&company, &mut tx, to(b.eur)).await.unwrap();
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

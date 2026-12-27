@@ -63,7 +63,7 @@ fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool) -> ModuleSystem {
 
 /// A clone of the installed `hr` template and an Orm that enforces access rows and memberships.
 async fn cloned_installed() -> (TestDb, Orm) {
-    installed("erp-suite-hr:hr:v7", "hr").await
+    installed("erp-suite-hr:hr:v8", "hr").await
 }
 
 async fn installed(key: &str, target: &'static str) -> (TestDb, Orm) {
@@ -438,8 +438,17 @@ fn department_chart_and_counts_cover_the_subtree() {
     });
 }
 
-/// The wizard archives the employee and stores the departure date as the contract end; restoring
-/// reactivates the employee and clears the departure. A wizard without a date is refused.
+/// The end date and the status of a contract.
+async fn terms(tx: &mut Transaction, contract: i64) -> (Cell, Cell) {
+    (
+        cell(tx, "hr.employee.version", contract, "date_end").await,
+        cell(tx, "hr.employee.version", contract, "state").await,
+    )
+}
+
+/// The wizard archives the employee and ends the contracts on the departure date; restoring
+/// reactivates the employee, clears the departure and opens the contracts again. A wizard without
+/// a date is refused.
 #[test]
 fn departure_registers_and_cancels() {
     run(|| async {
@@ -455,6 +464,25 @@ fn departure_registers_and_cancels() {
             employee("Leaving", company, None).set_cell("contract_date_start", Cell::Date(start)),
         )
         .await;
+
+        let mut contracts = Vec::new();
+        for (name, from, to) in [
+            ("Past", start, Some(date(2025, 12, 31))),
+            ("Current", date(2026, 1, 1), None),
+            ("Renewal", date(2026, 8, 1), Some(date(2027, 7, 31))),
+        ] {
+            let mut vals = named(name)
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("date_start", Cell::Date(from));
+            if let Some(day) = to {
+                vals = vals.set_cell("date_end", Cell::Date(day));
+            }
+            contracts.push(create(&mut tx, "hr.employee.version", vals).await);
+        }
+        let [past, current, renewal] = contracts[..] else {
+            panic!("three contracts");
+        };
+        let ended_before = terms(&mut tx, past).await;
 
         let wizard = |date: Option<Date>| {
             let vals = RawVals::new()
@@ -494,10 +522,14 @@ fn departure_registers_and_cancels() {
             cell(&mut tx, "hr.employee", person, "active").await,
             Cell::Bool(false)
         );
-        for field in ["departure_date", "contract_date_end"] {
+        for (field, value) in [
+            ("departure_date", Cell::Date(leaving)),
+            // Contract History holds the end date
+            ("contract_date_end", Cell::Null),
+        ] {
             assert_eq!(
                 cell(&mut tx, "hr.employee", person, field).await,
-                Cell::Date(leaving),
+                value,
                 "{field}"
             );
         }
@@ -505,6 +537,51 @@ fn departure_registers_and_cancels() {
             cell(&mut tx, "hr.employee", person, "departure_reason_id").await,
             Cell::Id(reason)
         );
+        assert_eq!(terms(&mut tx, past).await, ended_before);
+        assert_eq!(
+            terms(&mut tx, current).await,
+            (Cell::Date(leaving), Cell::Str("running".into()))
+        );
+        assert_eq!(
+            terms(&mut tx, renewal).await,
+            (Cell::Date(date(2027, 7, 31)), Cell::Str("cancelled".into()))
+        );
+
+        // the same dialog again changes nothing; one with another date replaces the first
+        for (day, dialog) in [
+            (leaving, wiz),
+            (
+                date(2026, 7, 15),
+                create(
+                    &mut tx,
+                    "hr.departure.wizard",
+                    wizard(Some(date(2026, 7, 15))),
+                )
+                .await,
+            ),
+        ] {
+            let answer = call(
+                &mut tx,
+                "hr.departure.wizard",
+                dialog,
+                "action_register_departure",
+            )
+            .await
+            .unwrap();
+            let Value::Str(message) = key(key(&answer, "params"), "message") else {
+                panic!("not a message");
+            };
+            for text in [
+                format!("Current ends on {day}"),
+                "Renewal is cancelled".into(),
+            ] {
+                assert!(message.contains(&text), "{message}");
+            }
+            assert_eq!(
+                terms(&mut tx, current).await,
+                (Cell::Date(day), Cell::Str("running".into()))
+            );
+        }
 
         call(&mut tx, "hr.employee", person, "action_cancel_departure")
             .await
@@ -513,12 +590,170 @@ fn departure_registers_and_cancels() {
             cell(&mut tx, "hr.employee", person, "active").await,
             Cell::Bool(true)
         );
-        for field in ["departure_date", "departure_reason_id"] {
+        assert_eq!(terms(&mut tx, past).await, ended_before);
+        assert_eq!(
+            terms(&mut tx, current).await,
+            (Cell::Null, Cell::Str("running".into()))
+        );
+        assert_eq!(
+            terms(&mut tx, renewal).await,
+            (Cell::Date(date(2027, 7, 31)), Cell::Str("running".into()))
+        );
+        for field in ["departure_date", "departure_reason_id", "contract_date_end"] {
             assert_eq!(
                 cell(&mut tx, "hr.employee", person, field).await,
                 Cell::Null,
                 "{field}"
             );
+        }
+
+        // without the option the contracts stay as they are
+        let dialog = create(
+            &mut tx,
+            "hr.departure.wizard",
+            wizard(Some(leaving)).set_cell("update_contract_end", Cell::Bool(false)),
+        )
+        .await;
+        call(
+            &mut tx,
+            "hr.departure.wizard",
+            dialog,
+            "action_register_departure",
+        )
+        .await
+        .unwrap();
+        for (contract, end) in [
+            (current, Cell::Null),
+            (renewal, Cell::Date(date(2027, 7, 31))),
+        ] {
+            assert_eq!(
+                terms(&mut tx, contract).await,
+                (end, Cell::Str("running".into()))
+            );
+        }
+
+        // Somebody who works until the last day is archived later with the option off: the
+        // contracts stay closed. A withdrawn resignation opens them again, with the button or by
+        // clearing the date.
+        call(&mut tx, "hr.employee", person, "action_cancel_departure")
+            .await
+            .unwrap();
+        for by_button in [true, false] {
+            for options in [
+                [("update_contract_end", true), ("archive_employee", false)],
+                [("update_contract_end", false), ("archive_employee", false)],
+            ] {
+                let dialog = create(
+                    &mut tx,
+                    "hr.departure.wizard",
+                    options
+                        .into_iter()
+                        .fold(wizard(Some(leaving)), |vals, (field, on)| {
+                            vals.set_cell(field, Cell::Bool(on))
+                        }),
+                )
+                .await;
+                call(
+                    &mut tx,
+                    "hr.departure.wizard",
+                    dialog,
+                    "action_register_departure",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    terms(&mut tx, current).await,
+                    (Cell::Date(leaving), Cell::Str("running".into()))
+                );
+                assert_eq!(
+                    terms(&mut tx, renewal).await,
+                    (Cell::Date(date(2027, 7, 31)), Cell::Str("cancelled".into()))
+                );
+            }
+            if by_button {
+                call(&mut tx, "hr.employee", person, "action_cancel_departure")
+                    .await
+                    .unwrap();
+            } else {
+                records(&tx, "hr.employee", person)
+                    .write(
+                        &mut tx,
+                        RawVals::new().set_cell("departure_date", Cell::Null),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                terms(&mut tx, current).await,
+                (Cell::Null, Cell::Str("running".into()))
+            );
+            assert_eq!(
+                terms(&mut tx, renewal).await,
+                (Cell::Date(date(2027, 7, 31)), Cell::Str("running".into()))
+            );
+        }
+        tx.rollback().await.unwrap();
+    });
+}
+
+/// Without Contract History the departure ends the contract on the employee. Restoring or clearing
+/// the date empties that end again; an end that the departure did not write stays.
+#[test]
+fn a_withdrawn_departure_empties_the_contract_end_it_wrote() {
+    run(|| async {
+        let (db, orm) = cloned_installed().await;
+        let company = xid(&db, "base", "main_company").await;
+        let reason = xid(&db, "hr", "hr_departure_reason_resigned").await;
+        let leaving = date(2026, 6, 30);
+        let agreed = date(2026, 12, 31);
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        for (update, end) in [(true, None), (false, Some(agreed))] {
+            for by_button in [true, false] {
+                let mut vals = employee("Stays", company, None);
+                if let Some(day) = end {
+                    vals = vals.set_cell("contract_date_end", Cell::Date(day));
+                }
+                let person = create(&mut tx, "hr.employee", vals).await;
+                let dialog = create(
+                    &mut tx,
+                    "hr.departure.wizard",
+                    RawVals::new()
+                        .set_cell("employee_id", Cell::Id(person))
+                        .set_cell("departure_reason_id", Cell::Id(reason))
+                        .set_cell("departure_date", Cell::Date(leaving))
+                        .set_cell("update_contract_end", Cell::Bool(update)),
+                )
+                .await;
+                call(
+                    &mut tx,
+                    "hr.departure.wizard",
+                    dialog,
+                    "action_register_departure",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    cell(&mut tx, "hr.employee", person, "contract_date_end").await,
+                    Cell::Date(end.unwrap_or(leaving))
+                );
+                if by_button {
+                    call(&mut tx, "hr.employee", person, "action_cancel_departure")
+                        .await
+                        .unwrap();
+                } else {
+                    records(&tx, "hr.employee", person)
+                        .write(
+                            &mut tx,
+                            RawVals::new().set_cell("departure_date", Cell::Null),
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    cell(&mut tx, "hr.employee", person, "contract_date_end").await,
+                    end.map_or(Cell::Null, Cell::Date)
+                );
+            }
         }
         tx.rollback().await.unwrap();
     });
@@ -711,6 +946,136 @@ fn contract_history_company_follows_the_employee() {
     });
 }
 
+/// The agreed terms are on the employee until there is a contract. After that the employee shows
+/// the contract in force, and other dates or another wage, which payroll would not pay, are
+/// refused.
+#[test]
+fn the_contract_in_force_holds_the_terms() {
+    run(|| async {
+        let (db, orm) = cloned_installed().await;
+        let company = xid(&db, "base", "main_company").await;
+        let admin_group = xid(&db, "base", "group_system").await;
+        let hr_group = xid(&db, "hr", "group_hr_user").await;
+        let pay_group = xid(&db, "hr", "group_hr_compensation").await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let user = |login: &str, groups: &[i64]| {
+            let groups = groups
+                .iter()
+                .map(|id| RecId::from_real(*id).unwrap())
+                .collect();
+            named(login)
+                .set_cell("login", Cell::Str(login.into()))
+                .set_cell("company_id", Cell::Id(company))
+                .set_commands(
+                    "company_ids",
+                    [Command::Set(vec![RecId::from_real(company).unwrap()])],
+                )
+                .set_commands("group_ids", [Command::Set(groups)])
+        };
+        let users = tx
+            .env()
+            .records("res.users")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    user("terms-admin", &[admin_group]),
+                    user("terms-officer", &[hr_group, pay_group]),
+                ],
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = orm
+            .begin(erp_sdk::UserId::new(users.ids()[1]).unwrap())
+            .await
+            .unwrap();
+        let today = tx.env().context_today().unwrap();
+        let day = |offset: i32| Date::from_days(today.days() + offset);
+        let million = |amount: i64| Cell::Decimal((amount * 1_000_000).into());
+        let person = create(
+            &mut tx,
+            "hr.employee",
+            employee("Raised", company, None)
+                .set_cell("contract_date_start", Cell::Date(day(-400)))
+                .set_cell("wage", million(7)),
+        )
+        .await;
+        let shown = async |tx: &mut Transaction| {
+            let contract = cell(tx, "hr.employee", person, "current_version_id").await;
+            let wage = match contract {
+                Cell::Id(id) => cell(tx, "hr.employee.version", id, "wage").await,
+                _ => cell(tx, "hr.employee", person, "wage").await,
+            };
+            let Cell::Str(period) = cell(tx, "hr.employee", person, "contract_period_label").await
+            else {
+                panic!("no contract period");
+            };
+            (wage, period.to_string())
+        };
+        let agreed = format!("Since {}", day(-400));
+        assert_eq!(shown(&mut tx).await, (million(7), agreed.clone()));
+
+        let mut contracts = Vec::new();
+        for (name, from, to, wage, now) in [
+            ("First", -300, Some(-1), 8, 8),
+            ("Raise", 0, None, 9, 9),
+            ("Next year", 90, None, 10, 9),
+        ] {
+            let mut vals = named(name)
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("date_start", Cell::Date(day(from)))
+                .set_cell("wage", million(wage));
+            if let Some(to) = to {
+                vals = vals.set_cell("date_end", Cell::Date(day(to)));
+            }
+            contracts.push(create(&mut tx, "hr.employee.version", vals).await);
+            assert_eq!(shown(&mut tx).await.0, million(now), "{name}");
+        }
+        assert_eq!(shown(&mut tx).await.1, format!("Since {today}"));
+        for (field, value) in [
+            ("wage", million(12)),
+            ("contract_date_start", Cell::Date(day(-10))),
+            ("contract_date_end", Cell::Date(day(10))),
+        ] {
+            let error = records(&tx, "hr.employee", person)
+                .write(&mut tx, RawVals::new().set_cell(field, value))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Validation, "{field}: {error}");
+            assert!(error.to_string().contains("Contract History"), "{error}");
+        }
+
+        // without the contract in force the next one counts, then the last one, then the terms
+        // on the employee again
+        for (cancelled, expected) in [
+            (contracts[1], (million(10), format!("Since {}", day(90)))),
+            (
+                contracts[2],
+                (million(8), format!("{} – {}", day(-300), day(-1))),
+            ),
+            (contracts[0], (million(7), agreed)),
+        ] {
+            records(&tx, "hr.employee.version", cancelled)
+                .write(
+                    &mut tx,
+                    RawVals::new().set_cell("state", Cell::Str("cancelled".into())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(shown(&mut tx).await, expected);
+        }
+        records(&tx, "hr.employee", person)
+            .write(&mut tx, RawVals::new().set_cell("wage", million(12)))
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+    });
+}
+
 /// An internal user without the officer group reads an employee's name but not the note, the
 /// contract dates or a certificate; an officer's new employee takes the officer's time zone, and
 /// without one the company's.
@@ -754,7 +1119,8 @@ fn officer_fields_and_default_time_zone() {
                 &mut tx,
                 vec![
                     user("hr-admin", admin_group),
-                    user("hr-reader", user_group),
+                    user("hr-reader", user_group)
+                        .set_cell("email", Cell::Str("reader@example.com".into())),
                     user("hr-officer", officer_group)
                         .set_cell("tz", Cell::Str("Asia/Makassar".into())),
                     user("hr-officer-no-tz", officer_group),
@@ -809,6 +1175,7 @@ fn officer_fields_and_default_time_zone() {
             "contract_date_start",
             "contract_date_end",
             "contract_period_label",
+            "current_version_id",
             "employee_type_id",
         ] {
             let error = rec.read(&mut tx, &[field]).await.unwrap_err();
@@ -836,6 +1203,36 @@ fn officer_fields_and_default_time_zone() {
                 zone,
                 "user {uid}"
             );
+            // the officer links a colleague's account by name, in the form and on saving, without
+            // reading the account: its email address is not copied to the employee
+            let changed = tx
+                .env()
+                .records("hr.employee")
+                .unwrap()
+                .web_call(
+                    &mut tx,
+                    "onchange",
+                    &erp_orm::ir_default::json_to_value(&serde_json::json!({
+                        "values": {"name": "Hired", "company_id": company, "user_id": reader},
+                        "field_names": ["user_id"],
+                        "fields_spec": {"user_id": {}, "work_email": {}},
+                    })),
+                )
+                .await
+                .unwrap();
+            let changed = erp_fields::convert::value_to_json(&changed).unwrap();
+            assert_eq!(changed["value"].get("work_email"), None, "{changed}");
+            records(&tx, "hr.employee", hired)
+                .write(
+                    &mut tx,
+                    RawVals::new().set_cell("user_id", Cell::Id(reader)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                cell(&mut tx, "hr.employee", hired, "user_id").await,
+                Cell::Id(reader)
+            );
             tx.rollback().await.unwrap();
         }
     });
@@ -843,13 +1240,20 @@ fn officer_fields_and_default_time_zone() {
 
 #[path = "hr_actions/attendance.rs"]
 mod attendance;
+#[path = "hr_actions/departure.rs"]
+mod departure;
 #[path = "hr_actions/employee_reviewers.rs"]
 mod employee_reviewers;
+#[path = "hr_actions/employee_thread.rs"]
+mod employee_thread;
 #[path = "hr_actions/shift.rs"]
 mod shift;
 
 #[path = "hr_actions/leave.rs"]
 mod leave;
+
+#[path = "hr_actions/leave_entitlement.rs"]
+mod leave_entitlement;
 
 #[path = "hr_actions/leave_history.rs"]
 mod leave_history;

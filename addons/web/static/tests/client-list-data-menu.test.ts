@@ -43,7 +43,7 @@ const fields = [
 
 function menu(rpc: RpcClient, extra: Partial<ListDataMenuOptions> = {}): { node: HTMLElement; dispose(): void; options: ListDataMenuOptions } {
   const options: ListDataMenuOptions = {
-    rpc, model: "test.note", context: { lang: "en_US" }, csrf: "test-token", dialogs, canImport: true, wrapRows: { active: false, change: vi.fn() },
+    rpc, model: "test.note", context: { lang: "en_US" }, csrf: "test-token", dialogs, canImport: true, decimalPoint: ".", wrapRows: { active: false, change: vi.fn() },
     visibleFields: () => [], selectedIds: () => [5], filteredIds: vi.fn(async () => [5, 6]),
     imported: vi.fn(async () => {}), notice: vi.fn(), report: vi.fn(), ...extra,
   };
@@ -184,13 +184,13 @@ function chooseFile(dialog: HTMLDialogElement, name: string): File {
 async function startImport(upload = ({ action }: FileCall): unknown => {
   if (action === "preview") return preview;
   return action === "test" ? testSuccess : importSuccess;
-}) {
+}, extra: Partial<ListDataMenuOptions> = {}) {
   const { rpc, fileCalls } = fakeRpc(({ method }) => {
     if (method === "erp_impex_rights") return { export: false, import: true };
     if (method === "erp_impex_fields") return fields;
     return [{ format: "xlsx", label: "Excel (.xlsx)" }, { format: "csv", label: "CSV (.csv)" }];
   }, upload);
-  const { node, options } = menu(rpc, { visibleFields: () => ["name", "unknown", "name"] });
+  const { node, options } = menu(rpc, { visibleFields: () => ["name", "unknown", "name"], ...extra });
   const dialog = await openEntry(node, "import");
   await vi.waitFor(() => expect(dialog.querySelector<HTMLFieldSetElement>("fieldset")!.disabled).toBe(false));
   return { dialog, fileCalls, options };
@@ -238,7 +238,7 @@ test("Import previews, tests without a write, then imports the new mapping and r
   await vi.waitFor(() => expect(options.imported).toHaveBeenCalledWith(1));
   expect(fileCalls.map(call => call.action)).toEqual(["preview", "test", "test", "import"]);
   expect(fileCalls[3]).toMatchObject({
-    file, document: { model: "test.note", format: "csv", fields: ["name", "partner_id/id", null], separator: "," },
+    file, document: { model: "test.note", format: "csv", fields: ["name", "partner_id/id", null], separator: ",", decimal: "." },
   });
   expect(options.notice).toHaveBeenCalledWith("1 record imported.");
   expect(dialog.open).toBe(false);
@@ -258,12 +258,36 @@ test("Import uses the chosen Excel worksheet and discards the prior test on work
   testButton(dialog).click();
   await vi.waitFor(() => expect(importButton(dialog).disabled).toBe(false));
   expect(fileCalls[1]).toMatchObject({ action: "test", document: { format: "xlsx", sheet: "Data" } });
-  const worksheet = [...dialog.querySelectorAll<HTMLSelectElement>(".impex-file-settings select")][1]!;
+  const worksheet = [...dialog.querySelectorAll<HTMLSelectElement>(".impex-file-settings select")][2]!;
   change(worksheet, "Archive");
   expect(importButton(dialog).disabled).toBe(true);
   await vi.waitFor(() => expect(testButton(dialog).disabled).toBe(false));
   expect(dialog.querySelector(".import-dialog-status")?.textContent).toBe("");
   expect(fileCalls[2]).toMatchObject({ action: "preview", document: { format: "xlsx", sheet: "Archive" } });
+});
+
+test("A CSV file starts with the decimal separator of the user's language and sends the chosen one", async () => {
+  const { dialog, fileCalls } = await startImport(({ action }) => action === "preview" ? preview : testSuccess, { decimalPoint: "," });
+  const [, decimal] = [...dialog.querySelectorAll<HTMLSelectElement>(".impex-file-settings select")];
+  const file = chooseFile(dialog, "prices.csv");
+  await vi.waitFor(() => expect(testButton(dialog).disabled).toBe(false));
+  expect([...decimal!.options].map(option => option.text)).toEqual(["Comma (1.234,56)", "Point (1,234.56)"]);
+  expect(decimal!.closest("label")!.hidden).toBe(false);
+  const passed = (): Promise<void> => vi.waitFor(() => expect(dialog.querySelector(".import-dialog-status")?.textContent).toContain("Test passed"));
+  testButton(dialog).click();
+  await passed();
+  change(decimal!, ".");
+  expect(dialog.querySelector(".import-dialog-status")?.textContent).toBe("");
+  testButton(dialog).click();
+  await passed();
+  expect(fileCalls.map(call => call.document["decimal"])).toEqual([undefined, ",", "."]);
+  expect(fileCalls[1]!.file).toBe(file);
+  chooseFile(dialog, "prices.xlsx");
+  await vi.waitFor(() => expect(testButton(dialog).disabled).toBe(false));
+  expect(decimal!.closest("label")!.hidden).toBe(true);
+  testButton(dialog).click();
+  await passed();
+  expect(fileCalls[4]!.document).not.toHaveProperty("decimal");
 });
 
 test("A refused test renders the row and field message", async () => {
@@ -334,7 +358,7 @@ test("An unusable first worksheet keeps the other worksheets available for previ
   chooseFile(dialog, "notes.xlsx");
   await vi.waitFor(() => expect(dialog.querySelector('.impex-import-feedback [role="alert"]')?.textContent).toContain("The Notes sheet contains no column names."));
   expect(dialog.querySelector('.impex-batch [role="alert"]')?.textContent).toBe("");
-  const worksheet = [...dialog.querySelectorAll<HTMLSelectElement>(".impex-file-settings select")][1]!;
+  const worksheet = [...dialog.querySelectorAll<HTMLSelectElement>(".impex-file-settings select")][2]!;
   expect(worksheet.value).toBe("Notes");
   expect(testButton(dialog).disabled).toBe(true);
   change(worksheet, "Data");

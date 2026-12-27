@@ -55,6 +55,31 @@ impl CountScope {
         )
     }
 
+    /// What is on hand in exactly this balance.
+    pub async fn on_hand(
+        self,
+        tx: &mut Transaction,
+        company: i64,
+        location: i64,
+        product: i64,
+        lot_name: Option<&str>,
+    ) -> Result<Decimal> {
+        let row = tx
+            .query(
+                "SELECT COALESCE(SUM(q.quantity),0)
+                   FROM stock_quant q LEFT JOIN stock_lot lot ON lot.id=q.lot_id
+                  WHERE q.company_id=$1 AND q.location_id=$2 AND q.product_id=$3
+                    AND lot.name IS NOT DISTINCT FROM $4
+                    AND q.package_id IS NOT DISTINCT FROM $5 AND q.owner_id IS NOT DISTINCT FROM $6",
+                &[&company, &location, &product, &lot_name, &self.package, &self.owner],
+            )
+            .await?;
+        row.first()
+            .ok_or_else(|| Error::invariant("Missing counted balance."))?
+            .try_get(0)
+            .map_err(db_err)
+    }
+
     pub fn add_to(self, vals: &mut RawVals) {
         if let Some(id) = self.package {
             vals.insert("package_id".into(), Cell::Id(id));

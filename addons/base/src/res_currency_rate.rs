@@ -35,8 +35,8 @@ pub struct ResCurrencyRate {
     /// (`numeric`, no digits cap: `digits = 0`).
     #[field(float, digits = 0, required = true)]
     pub rate: Decimal,
-    /// The same rate the other way round: units of the company's reference currency for one unit of
-    /// this currency, as official rates are published.
+    /// The same rate the other way round: units of the company's reference currency for one unit
+    /// of this currency, as official rates are published.
     #[field(
         float,
         digits = 0,
@@ -45,13 +45,6 @@ pub struct ResCurrencyRate {
         string = "Company Currency per Unit"
     )]
     pub inverse_rate: Decimal,
-    /// The last day the rate is valid; empty for the validity of its type.
-    #[field(
-        date,
-        string = "Valid Until",
-        help = "Only when the rate is valid for another time than its type says, such as an extended weekly rate."
-    )]
-    pub valid_until: Option<Date>,
     /// The currency the rate belongs to.
     #[field(
         many2one,
@@ -76,44 +69,42 @@ pub struct ResCurrencyRate {
     pub rate_type_id: Option<RecId>,
 }
 
-/// The digits of a rate. The web client refuses a record with a number of more digits, because
-/// JavaScript would change it.
+/// The web client refuses a record with a number that JavaScript cannot hold, which is one with more
+/// significant digits than this.
 const RATE_DIGITS: u32 = 15;
 
-/// `rate` with one digit less than it can be stored with, so the noise of an inverse is gone.
-///
-/// # Errors
-///
-/// `Validation` when the rate is out of range.
-pub fn clean_rate(rate: Decimal) -> Result<Decimal> {
-    rate.round_sf(RATE_DIGITS - 1)
-        .map(|rate| rate.normalize())
-        .ok_or_else(|| Error::validation("The currency rate is out of range."))
+/// `reference / rate`: what one unit costs. One digit less than a rate can have removes the noise of a
+/// rate without a finite inverse, so an entered value comes back the same.
+pub(crate) fn unit_price(rate: Decimal, reference: Decimal) -> Option<Decimal> {
+    quotient(reference, rate, RATE_DIGITS - 1)
 }
 
-/// One over `rate`, with the digits a rate can have.
-fn exact_inverse(rate: Decimal) -> Result<Decimal> {
-    if rate <= Decimal::ZERO {
+fn quotient(a: Decimal, b: Decimal, digits: u32) -> Option<Decimal> {
+    a.checked_div(b)
+        .and_then(|value| value.round_sf(digits))
+        .map(|value| value.normalize())
+}
+
+/// One over `rate` for display; zero for a rate that is not entered yet.
+fn shown_inverse(rate: Decimal) -> Decimal {
+    unit_price(rate, Decimal::ONE).unwrap_or_default()
+}
+
+/// The rate to store for an entered inverse.
+fn rate_from_inverse(inverse: Decimal) -> Result<Decimal> {
+    if inverse <= Decimal::ZERO {
         return Err(Error::validation(
             "The currency rate must be strictly positive.",
         ));
     }
-    Decimal::ONE
-        .checked_div(rate)
-        .and_then(|inverse| inverse.round_sf(RATE_DIGITS))
-        .map(|inverse| inverse.normalize())
-        .ok_or_else(|| Error::validation("The currency rate is out of range."))
-}
-
-/// One over `rate` for display, without the noise of a rate that has no finite inverse.
-fn shown_inverse(rate: Decimal) -> Decimal {
-    if rate <= Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-    Decimal::ONE
-        .checked_div(rate)
-        .and_then(|inverse| clean_rate(inverse).ok())
-        .unwrap_or_default()
+    quotient(Decimal::ONE, inverse, RATE_DIGITS)
+        .filter(|rate| shown_inverse(*rate) == inverse)
+        .ok_or_else(|| {
+            Error::validation(format!(
+                "The rate {inverse} has too many digits. Enter at most {} digits.",
+                RATE_DIGITS - 1
+            ))
+        })
 }
 
 #[methods(ResCurrencyRate, addon = "base")]
@@ -127,16 +118,19 @@ impl ResCurrencyRate {
         Ok(())
     }
 
+    /// `rate` is what is stored: an inverse that only repeats it changes nothing.
     #[method]
     async fn _inverse_inverse_rate(
         this: &RecordSet<ResCurrencyRate>,
         tx: &mut Transaction,
     ) -> Result<()> {
         for record in this.iter() {
-            let inverse = record.get(tx, ResCurrencyRate::INVERSE_RATE).await?;
-            record
-                .set(tx, ResCurrencyRate::RATE, exact_inverse(inverse)?)
-                .await?;
+            let entered = record.get(tx, ResCurrencyRate::INVERSE_RATE).await?;
+            if shown_inverse(record.get(tx, ResCurrencyRate::RATE).await?) != entered {
+                record
+                    .set(tx, ResCurrencyRate::RATE, rate_from_inverse(entered)?)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -146,15 +140,15 @@ impl ResCurrencyRate {
         this: &RecordSet<ResCurrencyRate>,
         tx: &mut Transaction,
     ) -> Result<OnchangeResult> {
-        let inverse = this.get(tx, ResCurrencyRate::INVERSE_RATE).await?;
-        if inverse > Decimal::ZERO {
-            this.set(tx, ResCurrencyRate::RATE, exact_inverse(inverse)?)
+        let entered = this.get(tx, ResCurrencyRate::INVERSE_RATE).await?;
+        if entered > Decimal::ZERO {
+            this.set(tx, ResCurrencyRate::RATE, rate_from_inverse(entered)?)
                 .await?;
         }
         Ok(OnchangeResult::none())
     }
 
-    /// `rate` is required, so a rate given the other way round is turned before the record exists.
+    /// `rate` is required, so a rate entered the other way round is turned before the insert.
     #[method(override)]
     async fn create(
         this: &RecordSet<ResCurrencyRate>,
@@ -163,35 +157,14 @@ impl ResCurrencyRate {
         sup: Super,
     ) -> Result<Records> {
         for vals in &mut vals_list {
-            if let Some(inverse) = vals.remove("inverse_rate")
-                && !vals.contains("rate")
+            if !vals.contains("rate")
+                && let Some(Cell::Decimal(entered)) = vals.get("inverse_rate")
             {
-                let inverse = match inverse {
-                    Cell::Decimal(value) => value,
-                    Cell::Int(value) => Decimal::from(value),
-                    _ => Decimal::ZERO,
-                };
-                vals.insert("rate".into(), Cell::Decimal(exact_inverse(inverse)?));
+                let rate = rate_from_inverse(*entered)?;
+                vals.insert("rate".into(), Cell::Decimal(rate));
             }
         }
         sup.call(tx, this.as_records(), (vals_list,)).await
-    }
-
-    #[constrains("valid_until", "name")]
-    async fn _check_validity(
-        this: &RecordSet<ResCurrencyRate>,
-        tx: &mut Transaction,
-    ) -> Result<()> {
-        for record in this.iter() {
-            let first = record.get(tx, ResCurrencyRate::NAME).await?;
-            let last = record.get(tx, ResCurrencyRate::VALID_UNTIL).await?;
-            if last.is_some() && last < first {
-                return Err(Error::validation(
-                    "A currency rate cannot end before its first day.",
-                ));
-            }
-        }
-        Ok(())
     }
 
     #[constrains("company_id")]
@@ -276,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_entered_as_company_currency_per_unit_comes_back_and_can_be_shown() {
+    fn an_entered_inverse_comes_back_and_the_client_can_hold_both_numbers() {
         for text in [
             "16100",
             "16314.27",
@@ -287,7 +260,7 @@ mod tests {
             "0.0000619",
         ] {
             let entered: Decimal = text.parse().unwrap();
-            let rate = exact_inverse(entered).unwrap();
+            let rate = rate_from_inverse(entered).unwrap();
             assert!(survives(rate), "{text}: {rate}");
             assert_eq!(shown_inverse(rate), entered);
         }
@@ -295,5 +268,6 @@ mod tests {
             let shown = shown_inverse(text.parse().unwrap());
             assert!(survives(shown), "{text}: {shown}");
         }
+        assert_eq!(shown_inverse(Decimal::ZERO), Decimal::ZERO);
     }
 }

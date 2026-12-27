@@ -222,28 +222,102 @@ async fn a_lost_reply_after_delete_many_is_finished_by_the_next_sweep() {
     assert_eq!(blobs(&f).await, 0);
 }
 
-/// brings the bytes again)
-#[tokio::test]
-async fn a_swept_row_is_revived_only_with_proven_or_resupplied_bytes() {
+async fn read(f: &Fixture, id: i64) -> Vec<u8> {
+    let mut tx = f.h.begin().await.unwrap();
+    let handle = attachments::open(&mut tx, id).await.unwrap();
+    handle.read_to_vec(100).await.unwrap()
+}
+
+/// A file is removed and swept, and attached again before the store carries out the delete request
+/// of that sweep: the client repeats a request for up to three minutes, and one that was sent can
+/// arrive after its sender is gone (`late-delete` in formal/attachment-cleanup).
+async fn a_late_delete_spares_the_file_attached_again(sweep_is_lost: bool) {
     let f = fixture(external_limits()).await;
     admit_cleanup(f.h.orm()).await;
-    let id = external(&f, "s.txt", b"swept then written").await;
-    unlink(&f, id).await;
+    let first = external(&f, "first.txt", b"attached twice").await;
+    unlink(&f, first).await;
     phase_a(&f).await;
     let ids = mark(&f).await;
-    assert_eq!(ids.len(), 1);
-    f.store.faults().inject(Op::DeleteMany, When::After, 0, 1);
-    let _ = remove(&f, &ids).await.unwrap_err();
-    assert!(f.store.content_keys().is_empty());
-    // the same bytes uploaded again: the staged object is promoted, so the row is revived
-    let again = external(&f, "s2.txt", b"swept then written").await;
-    assert_eq!(f.store.content_keys().len(), 1);
+    if sweep_is_lost {
+        f.store.faults().inject(Op::DeleteMany, When::Before, 0, 1);
+        remove(&f, &ids).await.unwrap_err();
+    } else {
+        assert_eq!(remove(&f, &ids).await.unwrap().keys, 1);
+    }
+    let second = external(&f, "second.txt", b"attached twice").await;
+    f.store.repeat_deletes();
+    assert_eq!(read(&f, second).await, b"attached twice");
+    // what the lost sweep left is still collected, and nothing else is
+    let ids = mark(&f).await;
+    assert_eq!(ids.len(), usize::from(sweep_is_lost));
+    remove(&f, &ids).await.unwrap();
+    assert_eq!((blobs(&f).await, f.store.content_keys().len()), (1, 1));
+    assert_eq!(read(&f, second).await, b"attached twice");
+}
+
+#[tokio::test]
+async fn the_file_is_kept_when_the_request_was_sent_twice() {
+    a_late_delete_spares_the_file_attached_again(false).await;
+}
+
+#[tokio::test]
+async fn the_file_is_kept_when_the_session_of_the_sweep_is_lost() {
+    a_late_delete_spares_the_file_attached_again(true).await;
+}
+
+/// A long transaction still sees the row as it was before the sweep: in use, or only marked. The
+/// lock of the link step must not take that for the row of today: the transaction starts again.
+async fn a_transaction_older_than_the_sweep_starts_again(sees_it_in_use: bool) {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let first = external(&f, "first.txt", b"seen by a long import").await;
     let mut tx = f.h.begin().await.unwrap();
-    let handle = attachments::open(&mut tx, again).await.unwrap();
-    assert_eq!(
-        handle.read_to_vec(100).await.unwrap(),
-        b"swept then written"
-    );
+    let env = tx.env();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let up = stage(&f, &env, "second.txt", b"seen by a long import").await;
+    if !sees_it_in_use {
+        unlink(&f, first).await;
+        phase_a(&f).await;
+    }
+    let mut long = f.h.begin().await.unwrap();
+    let state = "SELECT state::int8 FROM ir_blob";
+    assert_eq!(count(&mut long, state).await, i64::from(!sees_it_in_use));
+    if sees_it_in_use {
+        unlink(&f, first).await;
+        phase_a(&f).await;
+    }
+    let ids = mark(&f).await;
+    f.store.faults().inject(Op::DeleteMany, When::After, 0, 1);
+    remove(&f, &ids).await.unwrap_err();
+    assert!(f.store.content_keys().is_empty());
+    let attach = |up| {
+        vec![NewAttachment::new(
+            "second.txt",
+            AttachmentContent::Upload(up),
+        )]
+    };
+    let error = attachments::create(&mut long, attach(up.id.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Concurrency, "{error:?}");
+    long.rollback().await.unwrap();
+    drop(long);
+    let mut tx = f.h.begin().await.unwrap();
+    let second = attachments::create(&mut tx, attach(up.id)).await.unwrap()[0].get();
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_eq!(read(&f, second).await, b"seen by a long import");
+}
+
+#[tokio::test]
+async fn a_transaction_that_sees_a_swept_file_in_use_starts_again() {
+    a_transaction_older_than_the_sweep_starts_again(true).await;
+}
+
+#[tokio::test]
+async fn a_transaction_that_sees_a_swept_file_only_marked_starts_again() {
+    a_transaction_older_than_the_sweep_starts_again(false).await;
 }
 
 /// checklist entry when it writes the file (`_mark_for_gc`,,230-243`) and
@@ -300,6 +374,154 @@ async fn a_key_promoted_by_a_rolled_back_link_is_adopted_and_swept() {
     assert!(f.store.staging_keys().is_empty());
 }
 
+/// A link promoted an upload and rolled back, and then the same file was attached through another
+/// upload. What the first one left is collected, whether it was used again (its content was there
+/// already) or expired; the file in use stays.
+async fn the_copy_of_a_rolled_back_link_is_collected(used_again: bool) {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let mut tx = f.h.begin().await.unwrap();
+    let env = tx.env();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let up = stage(&f, &env, "first.txt", b"attached after a rollback").await;
+    let attach = || {
+        let content = AttachmentContent::Upload(up.id.clone());
+        vec![NewAttachment::new("first.txt", content)]
+    };
+    let mut tx = f.h.begin().await.unwrap();
+    attachments::create(&mut tx, attach()).await.unwrap();
+    tx.rollback().await.unwrap();
+    drop(tx);
+    let kept = external(&f, "second.txt", b"attached after a rollback").await;
+    let mut tx = f.h.begin().await.unwrap();
+    if used_again {
+        attachments::create(&mut tx, attach()).await.unwrap();
+    } else {
+        let sql =
+            "UPDATE ir_blob_upload SET expires_at = now() - interval '1 minute' WHERE state = 1";
+        assert_eq!(tx.execute(sql, &[]).await.unwrap(), 1);
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_eq!((blobs(&f).await, f.store.content_keys().len()), (1, 2));
+    let mut tx = rc(&f).await;
+    let env = tx.env();
+    let report = clean_staging(&mut tx, &env, 100).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let used = u64::from(used_again);
+    assert_eq!((report.consumed, report.expired), (1 + used, 1 - used));
+    assert_eq!(report.adopted, 1);
+    let ids = mark(&f).await;
+    assert_eq!(remove(&f, &ids).await.unwrap().keys, 1);
+    assert_eq!((blobs(&f).await, f.store.content_keys().len()), (1, 1));
+    assert_eq!(read(&f, kept).await, b"attached after a rollback");
+}
+
+#[tokio::test]
+async fn the_copy_of_a_rolled_back_link_is_collected_when_its_upload_is_used_again() {
+    the_copy_of_a_rolled_back_link_is_collected(true).await;
+}
+
+#[tokio::test]
+async fn the_copy_of_a_rolled_back_link_is_collected_when_its_upload_expires() {
+    the_copy_of_a_rolled_back_link_is_collected(false).await;
+}
+
+/// A transaction that streamed a file into the store stays open until its upload expires: the
+/// cleaner's INSERT waits for that transaction, so the bytes stay (`CleanAdopts` in
+/// formal/attachment-cleanup).
+#[tokio::test]
+async fn the_cleaner_waits_for_the_open_transaction_that_streamed_an_expired_upload() {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let mut open = f.h.begin().await.unwrap();
+    let mut body = &b"streamed for a day"[..];
+    let id = attachments::Uploader::new(f.h.orm())
+        .create(
+            &mut open,
+            NewAttachment::new("report.txt", AttachmentContent::Empty),
+            &mut body,
+            None,
+        )
+        .await
+        .unwrap()
+        .get();
+    let mut tx = f.h.begin().await.unwrap();
+    let sql = "UPDATE ir_blob_upload SET expires_at = now() - interval '1 minute'";
+    assert_eq!(tx.execute(sql, &[]).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut clean = rc(&f).await;
+    let env = clean.env();
+    let (report, ()) = tokio::join!(
+        async {
+            let report = clean_staging(&mut clean, &env, 100).await.unwrap();
+            clean.commit().await.unwrap();
+            report
+        },
+        async {
+            // Time for the cleaner to get as far as it can; a slow one makes the test weaker, never red.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            open.commit().await.unwrap();
+        }
+    );
+    assert_eq!((report.expired, report.adopted), (1, 0));
+    assert!(mark(&f).await.is_empty());
+    assert_eq!(read(&f, id).await, b"streamed for a day");
+}
+
+/// An unused upload of a file expires while an open transaction attaches the same file through
+/// another upload: the cleaner takes only the address of the expired one, so the bytes stay.
+#[tokio::test]
+async fn the_cleaner_keeps_a_file_that_an_open_transaction_attaches() {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let mut tx = f.h.begin().await.unwrap();
+    let env = tx.env();
+    tx.commit().await.unwrap();
+    drop(tx);
+    stage(&f, &env, "unused.txt", b"uploaded twice").await;
+    let mut tx = f.h.begin().await.unwrap();
+    tx.execute(
+        "UPDATE ir_blob_upload SET expires_at = now() - interval '1 minute'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let up = stage(&f, &env, "used.txt", b"uploaded twice").await;
+    let mut open = f.h.begin().await.unwrap();
+    let id = attachments::create(
+        &mut open,
+        vec![NewAttachment::new(
+            "used.txt",
+            AttachmentContent::Upload(up.id),
+        )],
+    )
+    .await
+    .unwrap()[0]
+        .get();
+    let mut clean = rc(&f).await;
+    let env = clean.env();
+    tokio::join!(
+        async {
+            clean_staging(&mut clean, &env, 100).await.unwrap();
+            clean.commit().await.unwrap();
+        },
+        async {
+            // Time for the cleaner to get as far as it can; a slow one makes the test weaker, never red.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            open.commit().await.unwrap();
+        }
+    );
+    let ids = mark(&f).await;
+    remove(&f, &ids).await.unwrap();
+    assert_eq!(read(&f, id).await, b"uploaded twice");
+}
+
 /// Consumed uploads leave with their staging objects.
 #[tokio::test]
 async fn the_cleaner_removes_consumed_uploads_and_their_staged_objects() {
@@ -315,7 +537,7 @@ async fn the_cleaner_removes_consumed_uploads_and_their_staged_objects() {
     let report = clean_staging(&mut tx, &env, 100).await.unwrap();
     tx.commit().await.unwrap();
     drop(tx);
-    assert_eq!(report.consumed, 2);
+    assert_eq!((report.consumed, report.adopted), (2, 0));
     assert!(f.store.staging_keys().is_empty());
     let mut tx = f.h.begin().await.unwrap();
     assert_eq!(
@@ -356,6 +578,47 @@ async fn reconcile_queues_unreferenced_blobs_that_the_triggers_missed() {
     let ids = mark(&f).await;
     remove(&f, &ids).await.unwrap();
     assert!(f.store.content_keys().is_empty());
+}
+
+/// Only a raw write can name a row that a sweep started on. Reconcile restores it for that
+/// attachment; the row that the same file got in the meantime stays the one that new links use.
+#[tokio::test]
+async fn reconcile_restores_a_swept_row_beside_the_one_that_replaced_it() {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let first = external(&f, "first.txt", b"named by a raw write").await;
+    unlink(&f, first).await;
+    phase_a(&f).await;
+    let ids = mark(&f).await;
+    f.store.faults().inject(Op::DeleteMany, When::Before, 0, 1);
+    remove(&f, &ids).await.unwrap_err();
+    let second = external(&f, "second.txt", b"named by a raw write").await;
+    let raw = external(&f, "raw.txt", b"something else").await;
+    let mut tx = f.h.begin().await.unwrap();
+    let sql = "UPDATE ir_attachment SET blob_id = $1 WHERE id = $2";
+    assert_eq!(tx.execute(sql, &[&ids[0], &raw]).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = rc(&f).await;
+    let env = tx.env();
+    let report = reconcile_chunk(&mut tx, &env, 0, 100).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_eq!(report.revived, 1);
+    assert_eq!(read(&f, raw).await, b"named by a raw write");
+    let third = external(&f, "third.txt", b"named by a raw write").await;
+    let mut tx = f.h.begin().await.unwrap();
+    let (blob, ..) = row(&mut tx, second).await;
+    assert_eq!(row(&mut tx, third).await.0, blob);
+    tx.rollback().await.unwrap();
+    drop(tx);
+    // both are collected on their own once nothing names them
+    unlink(&f, raw).await;
+    phase_a(&f).await;
+    let ids = mark(&f).await;
+    remove(&f, &ids).await.unwrap();
+    assert_eq!((blobs(&f).await, f.store.content_keys().len()), (1, 1));
+    assert_eq!(read(&f, third).await, b"named by a raw write");
 }
 
 /// The kinds run through the job runner: collection, cleanup and reconcile as leased jobs.
@@ -411,7 +674,7 @@ async fn reconcile_reports_a_busy_node_as_busy_not_as_missing_content() {
     let id = external(&f, "busy.txt", b"referenced but marked deleting").await;
     let mut tx = f.h.begin().await.unwrap();
     tx.execute(
-        "UPDATE ir_blob SET state = 1, deleting_since = now(), sweep_attempted_at = now() \
+        "UPDATE ir_blob SET state = 1, deleting_since = now(), sweep_started_at = now() \
          WHERE id = (SELECT blob_id FROM ir_attachment WHERE id = $1)",
         &[&id],
     )
@@ -799,7 +1062,7 @@ async fn the_collection_job_retries_when_admission_is_lost_between_mark_and_remo
         "CREATE FUNCTION test_lose_admission() RETURNS trigger LANGUAGE plpgsql AS $fn$ \
          BEGIN UPDATE ir_blob_owner_state SET last_success_at = clock_timestamp() - interval '1 hour'; \
          RETURN NULL; END $fn$; \
-         CREATE TRIGGER test_lose_admission AFTER UPDATE OF sweep_attempted_at ON ir_blob \
+         CREATE TRIGGER test_lose_admission AFTER UPDATE OF sweep_started_at ON ir_blob \
          FOR EACH ROW EXECUTE FUNCTION test_lose_admission();",
     )
     .await;
@@ -823,7 +1086,7 @@ async fn the_collection_job_retries_when_admission_is_lost_between_mark_and_remo
     assert_eq!(
         scalar(
             &f.h,
-            "SELECT count(*) FROM ir_blob WHERE sweep_attempted_at IS NOT NULL"
+            "SELECT count(*) FROM ir_blob WHERE sweep_started_at IS NOT NULL"
         )
         .await,
         1

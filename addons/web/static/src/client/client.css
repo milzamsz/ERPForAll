@@ -1676,6 +1676,9 @@ mark.highlight { color: var(--highlight-text); }
   .client-notification-content { padding-block: 12px; }
 }
 dialog .client-notifications { position: fixed; inset-block-end: max(16px, env(safe-area-inset-bottom)); inset-inline-end: 16px; inset-block-start: auto; inset-inline-start: auto; width: auto; margin: 0; max-width: calc(100vw - 32px); max-height: min(45dvh, calc(100dvh - 32px)); }
+/* Above the footer, without taking room: on its buttons a notice hides the one just pressed, and stays while the pointer is on it. */
+.message-dialog > .client-notifications, .wizard-dialog > .client-notifications { position: relative; inset: auto 16px 12px auto; order: 1; flex: none; block-size: 0; align-content: end; overflow: visible; }
+.message-dialog > .message-dialog-footer, .wizard-dialog > .wizard-footer { order: 2; }
 .message-modal-open { overflow: hidden; }
 /* One dialog anatomy: header (title + close), body, footer with the actions right-aligned and the primary last.
    Widths: sm 420 (confirm), md 560 (form, choice), lg 760. */
@@ -2518,6 +2521,9 @@ button:has(> .button-hotkey-hint) { position: relative; }
 .erp-mail-tracking-field { font-weight: 600; }
 .erp-mail-tracking-old { text-decoration: line-through; }
 .erp-mail-tracking-arrow { display: inline-flex; align-items: center; vertical-align: middle; margin: 0 4px; color: var(--muted); }
+.erp-mail-delivery { list-style: none; margin: 4px 0 0; padding: 0; font-size: 0.85em; color: var(--muted); overflow-wrap: anywhere; }
+.erp-mail-message.is-own .erp-mail-delivery { color: var(--selected-text); }
+.erp-mail-delivery [data-state="failed"], .erp-mail-delivery [data-state="uncertain"] { color: var(--danger); }
 .erp-mail-body-failed, .erp-mail-message-error, .erp-mail-composer-error, .erp-mail-pending-error { color: var(--danger); }
 .erp-mail-message-error { margin-top: 4px; }
 
@@ -4734,6 +4740,8 @@ button.statusbar-step.is-passed:hover, button.statusbar-step:not(.is-current):ho
   .list-table th.column-choices-anchor, .x2many-table th.column-choices-anchor {
     --chooser-size: var(--column-touch-size);
   }
+  /* The touch controls give the header row its height; the default theme's text padding would come on top of it. */
+  :root:not([data-office-theme]) .list-table:has(> thead > tr > .column-choices-anchor) > thead > tr > th { padding-block: 2px; }
   .column-choices label { min-height: 44px; }
 }
 
@@ -7150,10 +7158,10 @@ select.styled-select::picker-icon { display: none; }
 
 .mcp-connections { display: grid; gap: 8px; min-width: 0; }
 .mcp-connections [hidden] { display: none; }
-.mcp-panel, .mcp-editor, .mcp-editor label, .mcp-receipt label { display: grid; gap: 6px; }
+.mcp-panel, .mcp-editor label, .mcp-receipt label { display: grid; gap: 6px; }
 .mcp-panel { gap: 12px; }
 .mcp-connections button { justify-self: start; }
-.mcp-editor { max-width: 34rem; }
+.mcp-editor { display: flex; flex-direction: column; gap: 6px; max-width: 34rem; }
 .mcp-editor label, .mcp-receipt label { color: var(--label); }
 .mcp-editor small, .mcp-list span, .mcp-list small { color: var(--muted); }
 .mcp-editor input, .mcp-editor select, .mcp-receipt input { width: 100%; min-width: 0; }
@@ -7166,7 +7174,16 @@ select.styled-select::picker-icon { display: none; }
 .mcp-list li > div { flex: 1; display: grid; min-width: 12rem; overflow-wrap: anywhere; }
 .mcp-receipt { padding: 12px; border: 1px solid var(--selected-line); border-radius: var(--radius-panel); background: var(--selected); }
 .mcp-receipt button { margin: 6px 4px 0 0; }
-.mcp-status { margin: 0; }
+.mcp-status, .mcp-editor p { margin: 0; }
+.mcp-editor details > :not(summary) { margin: 8px 0 0; }
+.mcp-editor .mcp-step { margin-top: 8px; font-weight: 600; }
+.mcp-starts small { flex-basis: 100%; }
+.mcp-starts button { padding-inline: 9px; font-size: .86rem; }
+.mcp-editor .field-error { font-size: inherit; }
+/* A form taller than the window keeps its message in view while the field that caused it has the focus. */
+.mcp-problem:not(:empty) { position: sticky; bottom: 0; padding-block: 6px; background: var(--surface); box-shadow: 0 1.5rem var(--surface); }
+.mcp-editor :is(input, select, button) { scroll-margin-block: 3rem; }
+.mcp-editor [aria-invalid="true"] { border-color: var(--danger); }
 
 /* Managed identity and password dialogs */
 .wizard-dialog.password-dialog { width: min(28rem, calc(100vw - 1.5rem)); color: var(--text); }
@@ -7184,6 +7201,9 @@ select.styled-select::picker-icon { display: none; }
 .managed-password-reveal[aria-pressed=true] .password-eye::before { content: ""; position: absolute; width: 20px; height: 2px; background: currentColor; }
 .password-dialog .password-reset-rows { display: grid; gap: .85rem; min-width: 0; }
 .password-dialog .password-reset-rows > p { margin: 0; color: var(--muted); }
+.password-dialog .password-reset-tools { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+.password-dialog .password-reset-tools > :first-child { grid-column: 1 / -1; }
+.password-dialog .password-reset-target input[type=text] { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .password-dialog .password-reset-target { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
 .password-dialog .password-reset-target legend { font-weight: 600; padding: 0; margin-bottom: .65rem; overflow-wrap: anywhere; }
 .password-dialog > .content-sheet { padding-bottom: 1.25rem; }
@@ -7691,6 +7711,9 @@ select.styled-select::picker-icon { display: none; }
   :root:not([data-office-theme]) .list-table tbody td {
     padding-block: 8px;
   }
+  /* The toggle fills a group row and makes it as tall as a record row: 28px row action and 8px above and below. */
+  :root:not([data-office-theme]) .list-table tbody tr.list-group-row > td { padding-block: 0; }
+  :root:not([data-office-theme]) .list-group-toggle { min-height: max(44px, var(--list-row-height)); }
 
   /* Status badges, facet chips & relation tags optical refinement */
   :root:not([data-office-theme]) .status-badge {
@@ -7936,7 +7959,7 @@ select.styled-select::picker-icon { display: none; }
   :root:not([data-office-theme]) .home-menu-overlay {
     padding: 20px 16px calc(28px + env(safe-area-inset-bottom, 0px));
   }
-  :root:not([data-office-theme]) .client-notifications {
+  :root:not([data-office-theme]) :not(dialog) > .client-notifications {
     inset-inline: 12px;
     bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     max-width: none;
@@ -9287,6 +9310,7 @@ select.styled-select::picker-icon { display: none; }
   }
   :root:not([data-office-theme]) .home-menu-search {
     flex: 1 1 auto;
+    min-width: 0; /* an input keeps some 20 characters of width otherwise, which pushes the buttons out of the drawer on a phone */
     width: auto;
     max-width: none;
     height: 36px;

@@ -8,7 +8,7 @@ kind: "task"
 module: "account_reporting"
 version: "next"
 lang: "id"
-source_hash: "5e8ee84e091bbf6f811f28924cae831587c6bbfdfd0efa6ae1d4c59dcfd1cc36"
+source_hash: "842251cb51e819f282b10d0b40cd60e47a5009f244fd832ee26003eb8f28acd2"
 models: []
 rpc: []
 spec_ids: []
@@ -24,7 +24,7 @@ Laporan keuangan dinamis menyajikan pernyataan multi-tingkat yang interaktif dan
 
 * **Hak Akses**: Membuka laporan keuangan minimal membutuhkan izin `Accounting Read-Only`. Laporan otomatis mengikuti hak akses perusahaan dan akun Anda.
 * **Hanya Entri Terposting**: Laporan standar hanya menjumlahkan jurnal berstatus **Posted** dalam mata uang perusahaan. Entri draf belum memengaruhi saldo sebelum diposting.
-* **Konsistensi Mata Uang Multi-Perusahaan**: Bila menggabungkan beberapa perusahaan dalam satu laporan dinamis, pilih entitas dengan mata uang fungsional yang sama (atau gunakan [Konsolidasi Multi-Perusahaan](accounting-consolidation.md) untuk grup lintas mata uang).
+* Setiap laporan akuntansi mencakup satu perusahaan. Gunakan [konsolidasi beberapa perusahaan](accounting-consolidation.md) untuk laporan grup.
 
 <a id="navigate-and-scope"></a>
 ## Daftar Laporan dan Filter Cakupan
@@ -33,22 +33,23 @@ Buka **Accounting → More → Reporting** untuk mengakses seluruh laporan keuan
 
 | Laporan | Kegunaan |
 | --- | --- |
-| **Balance Sheet (Neraca)** | Posisi kumulatif Aset, Liabilitas, dan Ekuitas per tanggal tertentu |
+| **Balance Sheet (Neraca)** | Posisi aset, liabilitas, dan ekuitas pada tanggal acuan. **Current Year Earnings** dihitung sejak hari pertama tahun buku perusahaan. **Previous Years Unallocated Earnings** menampilkan hasil tahun sebelumnya yang masih tercatat pada akun pendapatan dan beban. |
 | **Profit and Loss (Laba Rugi)** | Pendapatan, HPP, Beban Operasional, dan Laba Bersih selama periode tertentu |
 | **General Ledger (Buku Besar)** | Riwayat debit, kredit, dan saldo berjalan untuk setiap akun |
 | **Trial Balance (Neraca Saldo)** | Saldo awal, mutasi debit/kredit periode, dan saldo akhir seluruh akun |
 | **Cash Flow Statement (Arus Kas)** | Arus kas operasi, investasi, dan pendanaan yang cocok dengan saldo Kas & Bank |
 | **Partner Ledger (Buku Pembantu Mitra)** | Rincian piutang dan utang dikelompokkan per pelanggan dan pemasok |
 | **Aged Receivable / Aged Payable** | Saldo piutang dan utang terbuka dikelompokkan berdasarkan umur jatuh tempo |
-| **Tax Report (Laporan Pajak)** | Dasar pengenaan pajak dan nominal pajak per kode pajak untuk pelaporan |
+| **Tax Report (Laporan Pajak)** | Buka **Sales Tax Base** atau **Purchase Tax Base** untuk melihat dasar pengenaan tiap pajak, termasuk tarif nol. Baris yang dikenai dua pajak muncul di keduanya dan hanya dihitung sekali dalam total dasar pengenaan. **Net Tax by Group** memisahkan PPN dari pajak lain. |
 | **Executive Summary** | Ringkasan KPI keuangan utama (kas, profitabilitas, rasio neraca) |
 | **Invoice Analysis / Posted Journal Activity** | Analisis pivot, grafik, dan daftar faktur serta aktivitas jurnal |
 
 Gunakan bilah filter di bagian atas laporan untuk menyaring tampilan:
 
-* **Companies**: Pilih satu atau beberapa perusahaan berwenang (**Cash Flow Statement** dijalankan satu perusahaan pada satu waktu).
-* **Period**: Pilih preset (*This month*, *Last month*, *This quarter*, *This year*, *Today*) atau tentukan rentang tanggal **Custom**.
+* Pilih perusahaan yang dilaporkan di **Companies**.
+* **Period**: Pilih preset (*This month*, *Last month*, *This quarter*, *This year*, *Today*) atau tentukan rentang tanggal **Custom**. Pada laporan keuangan dan buku besar, **This fiscal year** dan **Last fiscal year** mengikuti tanggal tutup tahun fiskal perusahaan induk dari perusahaan yang dipilih. Preset bulan dan triwulan mengikuti kalender.
 * **Compare**: Tambahkan kolom perbandingan periode sebelumnya atau periode sama tahun lalu untuk melihat varians berdampingan.
+* Jika tersedia buku besar paralel, General Ledger, Trial Balance, Balance Sheet dan Profit and Loss menggunakan **Statutory** saat dibuka. Pilih **Statutory +** nama buku besar untuk menyertakan buku tersebut dalam total, rincian jurnal dan ekspor. Kosongkan **Ledger** pada jurnal untuk pencatatan resmi. Buku besar jurnal tidak dapat diganti setelah posting.
 * **Options**: Aktifkan **Unfold all lines** untuk membuka seluruh level akun, **Hide lines at zero** untuk menyembunyikan akun bersaldo nol, atau **Use fiscal-year opening** pada General Ledger.
 
 ![Neraca yang dibuka penuh dengan Unfold all lines serta kolom perbandingan periode sebelumnya.](../../../assets/user-manual/accounting/balance-sheet.webp)
@@ -60,7 +61,7 @@ Gunakan bilah filter di bagian atas laporan untuk menyaring tampilan:
 
 1. **Buka / Lipat Bagian**: Klik ikon panah di samping nama bagian atau akun (atau tekan tombol panah **Kanan** / **Kiri**) untuk membuka sub-baris.
 2. **Muat Baris Tambahan**: Pada akun dengan banyak mutasi, klik **Show more** untuk memuat halaman berikutnya; baris yang dimuat tetap terbawa saat ekspor atau kembali lewat breadcrumb.
-3. **Drill-Down ke Transaksi**: Klik angka mana pun—atau buka menu aksi baris lalu pilih **Records behind**—untuk melompat langsung ke baris jurnal sumber yang membentuk angka tersebut.
+3. Klik nominal yang memiliki tautan atau pilih **Records behind** untuk meninjau baris jurnal sumber. Tanda positif atau negatif pada pendapatan dan ekuitas dapat berlawanan dengan tanda saldo yang diposting. Untuk total atau rasio dari beberapa baris, buka masing-masing nominal pembentuknya.
 4. **Kembali Tanpa Kehilangan Filter**: Klik breadcrumb di pojok kiri atas untuk kembali ke laporan dengan filter, kolom perbandingan, dan baris terbuka tetap utuh.
 
 ![Membuka akun di General Ledger menampilkan setiap baris jurnal terposting dengan akses drill-down satu klik.](../../../assets/user-manual/accounting/general-ledger.webp)
@@ -84,6 +85,7 @@ Gunakan bilah filter di bagian atas laporan untuk menyaring tampilan:
 1. Atur periode, kolom perbandingan, dan baris yang ingin dibuka, lalu klik **Refresh** bila baru saja ada jurnal yang diposting.
 2. Klik **PDF** untuk mengunduh laporan siap cetak, **Print** untuk membuka PDF di tab baru, atau **XLSX** untuk mengunduh lembar kerja spreadsheet bagi kertas kerja audit.
 3. Berkas ekspor mencerminkan tampilan aktif di layar, termasuk bagian yang dibuka dan baris tambahan dari **Show more**.
+4. Saat baris **Show more** terlihat, klik **XLSX, all rows** untuk mengunduh semua baris akun yang diperluas, misalnya seluruh General Ledger setelah **Unfold all**. Jika jumlah baris melebihi batas ekspor (bawaan 50.000), pilih periode lebih singkat atau tutup rincian beberapa akun.
 
 <a id="failure-and-recovery"></a>
 ## Mengatasi Kendala Laporan

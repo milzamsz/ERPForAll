@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! An operator can publish reviewed mail only to a ticket of the receiving mailbox's team.
+//! An operator can publish reviewed mail only to a ticket in the receiving mailbox's company.
 use super::*;
 use erp_sdk::serde_json::json;
 
@@ -27,6 +27,15 @@ pub struct Review {
     pub ticket_id: Option<RecId>,
     #[field(text, required = true, string = "Verified customer message")]
     pub body: Option<Arc<str>>,
+    /// The team and subject of the message, for a ticket made from this dialog.
+    #[field(
+        many2one,
+        comodel = "helpdesk.team",
+        related = "incoming_id.mailbox_id.team_id"
+    )]
+    pub team_id: Option<RecId>,
+    #[field(char, related = "incoming_id.name")]
+    pub subject: Option<Arc<str>>,
 }
 
 #[methods(Incoming, addon = "helpdesk")]
@@ -73,8 +82,9 @@ impl Review {
             .await?;
         let rows = tx
             .query(
-                "SELECT i.disposition::text,b.team_id::bigint FROM helpdesk_incoming i
-            JOIN helpdesk_mailbox b ON b.id=i.mailbox_id WHERE i.id=$1 FOR UPDATE OF i,b",
+                "SELECT i.disposition::text,t.company_id::bigint,i.sender::text,i.files FROM helpdesk_incoming i
+            JOIN helpdesk_mailbox b ON b.id=i.mailbox_id JOIN helpdesk_team t ON t.id=b.team_id
+            WHERE i.id=$1 FOR UPDATE OF i,b",
                 &[&receipt.int()?],
             )
             .await?;
@@ -89,21 +99,44 @@ impl Review {
             .check_access(tx, Operation::Write)
             .await?;
         ticket.lock_for_update(tx, true).await?;
-        if ticket.cell(tx, "team_id").await? != Cell::Id(row.try_get(1).map_err(|_| bad())?) {
+        if ticket.cell(tx, "company_id").await? != Cell::Id(row.try_get(1).map_err(|_| bad())?) {
             return Err(Error::validation(
-                "Choose a ticket in the receiving mailbox's team.",
+                "Choose a ticket in the mailbox's company.",
             ));
         }
         let Cell::Str(body) = w.cell(tx, "body").await? else {
             return Err(Error::validation("Enter the verified customer message."));
         };
-        if ticket.cell(tx, "state").await? == Cell::Str("resolved".into()) {
+        let state = ticket.cell(tx, "state").await?;
+        if state == Cell::Str("resolved".into()) {
             ticket.call::<_, ()>(tx, "action_reopen", ()).await?;
         }
-        crate::portal::append_public(tx, &ticket, "customer", &body, None).await?;
-        crate::workflow::public_reply(tx, &ticket, false).await?;
+        // A ticket made for this message shows its agent who wrote, as an imported one does.
+        let sender: Option<String> = row.try_get(2).map_err(|_| bad())?;
+        let anonymous = ticket.cell(tx, "partner_id").await? == Cell::Null
+            && ticket.cell(tx, "email_from").await? == Cell::Null;
+        let opening = anonymous && state == Cell::Str("new".into()) && tx.query(
+            "SELECT FROM helpdesk_update WHERE ticket_id=$1 AND kind IN ('customer','agent','promise') LIMIT 1",
+            &[&ticket.int()?],
+        ).await?.is_empty();
+        if let Some(sender) = sender
+            && anonymous
+        {
+            let vals = RawVals::new().set_cell("email_from", Cell::Str(sender.into()));
+            crate::workflow::managed_write(tx, &ticket, vals).await?;
+        }
+        let update = crate::portal::append_public(tx, &ticket, "customer", &body, None).await?;
+        let files: Option<Json> = row.try_get(3).map_err(|_| bad())?;
+        for file in files.iter().filter_map(Json::as_array).flatten() {
+            let text = |key: &str| file[key].as_str().ok_or_else(bad);
+            let content = text("content")?.to_owned();
+            crate::portal::attach_public(tx, &ticket, update, text("filename")?, content).await?;
+        }
+        if !opening {
+            crate::workflow::public_reply(tx, &ticket, false).await?;
+        }
         tx.execute(
-            "UPDATE helpdesk_incoming SET disposition='reviewed',ticket_id=$1 WHERE id=$2",
+            "UPDATE helpdesk_incoming SET disposition='reviewed',ticket_id=$1,files=NULL WHERE id=$2",
             &[&ticket.int()?, &receipt.int()?],
         )
         .await?;

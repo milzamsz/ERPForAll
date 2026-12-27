@@ -2131,6 +2131,83 @@ async fn json2_web_name_search() {
 }
 
 #[tokio::test]
+async fn form_revision_compares_readable_values_including_nested_lines() {
+    let h = harness_with(
+        &[&erp_test_models::test_web::ADDON],
+        RpcConfig::default(),
+        false,
+    )
+    .await;
+    let read = "/json/2/test_web.course/web_read";
+    let save = "/json/2/test_web.course/web_save";
+    let spec = json!({"name":{}, "lesson_ids":{"fields":{"name":{}}}});
+    let created = ok(&call(
+        &h,
+        save,
+        &json!({
+            "ids":[], "vals":{"name":"Course", "lesson_ids":[[0,0,{"name":"Opening"}]]},
+            "specification":spec, "with_revision":true
+        })
+        .to_string(),
+        alice(),
+    )
+    .await);
+    let id = created[0]["id"].as_i64().unwrap();
+    let token = created[0]["__revision"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    let read_body = json!({"ids":[id],"specification":spec,"with_revision":true}).to_string();
+    assert_eq!(ok(&call(&h, read, &read_body, alice()).await), created);
+    let payload = |revision: &str, title: &str| {
+        json!({"ids":[id],"vals":{"name":title},"specification":spec,
+               "expected_revision":revision,"with_revision":true})
+        .to_string()
+    };
+    let first = ok(&call(&h, save, &payload(token, "Updated"), alice()).await);
+    let new_token = first[0]["__revision"].as_str().unwrap();
+    assert_ne!(token, new_token);
+    assert_eq!(first[0]["name"], "Updated");
+    let stale = |reply: &erp_rpc::RpcResponse| {
+        assert_error(
+            reply,
+            409,
+            "erp.exceptions.LockError",
+            "The form changed since it was loaded. Reload it before saving.",
+        )
+    };
+    stale(&call(&h, save, &payload(token, "Old tab"), alice()).await);
+    // Only a displayed child has changed. Its parent's write timestamp is unchanged.
+    sql_batch(
+        &h,
+        &format!("UPDATE test_web_lesson SET name='Closing' WHERE course_id={id}"),
+    )
+    .await;
+    stale(&call(&h, save, &payload(new_token, "Stale lines"), alice()).await);
+    let current = ok(&call(&h, read, &read_body, alice()).await);
+    assert_eq!(current[0]["name"], "Updated");
+    assert_eq!(current[0]["lesson_ids"][0]["name"], "Closing");
+    let fresh = current[0]["__revision"].as_str().unwrap();
+    let denied = call(&h, save, &payload(token, "Denied"), user(BOB)).await;
+    assert_error(
+        &denied,
+        403,
+        "erp.exceptions.AccessError",
+        "Your access rights do not let you write 'Course' (test_web.course) records.",
+    );
+    let result = ok(&call(&h, save, &payload(fresh, "Reviewed"), alice()).await);
+    assert_eq!(result[0]["name"], "Reviewed");
+    let plain = ok(&call(
+        &h,
+        read,
+        &json!({"ids":[id],"specification":spec}).to_string(),
+        alice(),
+    )
+    .await);
+    assert!(plain[0].get("__revision").is_none());
+    assert_eq!(plain[0]["name"], "Reviewed");
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn conditional_numeric_edits_refuse_a_stale_grid_cell() {
     let h = harness_with(
         &[&erp_test_models::test_web::ADDON],

@@ -4,7 +4,6 @@
 use crate::order::strip_default_context;
 use crate::request::{form_action, lock_in_states};
 use crate::request_exposure::{self, Demand};
-use erp_addon_account::budget::avc::Resolve;
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
@@ -101,8 +100,7 @@ pub(super) async fn open(tx: &mut Transaction, request: &Records) -> Result<Valu
     let company = request.related(tx, "company_id").await?.int()?;
     let env = strip_default_context(request.env()).with_company(company)?;
     let ids = request_exposure::lines_for_requests(tx, &[id]).await?;
-    let sources =
-        request_exposure::load_demand(tx, &env, &ids, &[], &[], Resolve::Recorded).await?;
+    let sources = request_exposure::load_demand(tx, &env, &ids, &[], &[]).await?;
     let fallback = request.cell(tx, "vendor_id").await?;
     let lines = env.records("purchase.request.line")?.browse(ids)?;
     let vendors: BTreeMap<_, _> = lines
@@ -255,7 +253,7 @@ impl RequestRfq {
                 // An existing quote for this vendor must still fit as a whole.
                 // Draft alternatives with other suppliers remain independent.
                 let quoted = existing.then_some(order);
-                let sources = request_exposure::load_demand(tx, &env, &ids, quoted.as_slice(), &[], Resolve::Recorded).await?;
+                let sources = request_exposure::load_demand(tx, &env, &ids, quoted.as_slice(), &[]).await?;
                 for source in sources {
                     let (unit, available, price) = source.quote_terms(tx, &env, &precision).await?;
                     let (chosen_unit, qty) = selections[&source.reservation.source_id];
@@ -291,6 +289,8 @@ async fn quotation(
         ["state", "in", ["draft", "sent"]],
         ["company_id", "=", company],
         ["currency_id", "=", currency],
+        ["requisition_id", "=", false],
+        ["rfq_group_key", "=", false],
         ["partner_id", "=", vendor]
     ]))?;
     let order = orders
@@ -344,12 +344,14 @@ async fn append_line(
     quantity: Decimal,
     price: Decimal,
 ) -> Result<()> {
+    // with the last price 0 the approved price stays when the order takes another quantity
     let mut vals = RawVals::new()
         .set_cell("order_id", Cell::Id(order))
         .set_cell("product_id", Cell::Id(source.product))
         .set_cell("uom_id", Cell::Id(unit))
         .set_cell("product_qty", Cell::Decimal(quantity))
-        .set_cell("price_unit", Cell::Decimal(price));
+        .set_cell("price_unit", Cell::Decimal(price))
+        .set_cell("technical_price_unit", Cell::Decimal(Decimal::ZERO));
     let reservation = &source.reservation;
     if let Some(cc) = reservation.analytic_account_id {
         vals.insert("analytic_account_id".into(), Cell::Id(cc));
@@ -367,10 +369,18 @@ async fn append_line(
         .records("purchase.order.line")?
         .create(tx, vec![vals])
         .await?;
+    link_source(tx, &line, reservation.source_id).await
+}
+
+/// Only a conversion or a copy of its items may assign the source request.
+pub(super) async fn link_source(
+    tx: &mut Transaction,
+    line: &Records,
+    request_line: i64,
+) -> Result<()> {
     line.write_base(
         tx,
-        RawVals::new().set_cell("request_line_id", Cell::Id(reservation.source_id)),
+        RawVals::new().set_cell("request_line_id", Cell::Id(request_line)),
     )
-    .await?;
-    Ok(())
+    .await
 }

@@ -30,6 +30,30 @@ pub struct StaffChange {
     pub remove: bool,
 }
 
+/// Moves a ticket to another team. A form reads its ticket again after saving, which is refused
+/// when only the new team's members may read it, so this dialog then ends on the ticket list.
+#[model(name = "helpdesk.handover", description = "Move Ticket to Another Team", kind = "transient",
+    company_access = parent(edge = "ticket_id"), transient_max_age_seconds = 3600)]
+pub struct Handover {
+    #[field(
+        many2one,
+        comodel = "helpdesk.ticket",
+        required = true,
+        ondelete = "cascade"
+    )]
+    pub ticket_id: Option<RecId>,
+    #[field(many2one, comodel = "res.company", related = "ticket_id.company_id")]
+    pub company_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "helpdesk.team",
+        string = "New team",
+        required = true,
+        ondelete = "cascade"
+    )]
+    pub team_id: Option<RecId>,
+}
+
 async fn choices(tx: &mut Transaction, target: &Records, team: &Records) -> Result<Vec<i64>> {
     if target.model_name() == "helpdesk.team" {
         company_agents(tx, team, None).await
@@ -124,6 +148,40 @@ impl Ticket {
     #[rpc(effect=write)]
     async fn action_staff(this: &RecordSet<Ticket>, tx: &mut Transaction) -> Result<Value> {
         picker(tx, this.as_records(), "user_id").await
+    }
+
+    #[method]
+    #[rpc(effect=read)]
+    async fn action_move(this: &RecordSet<Ticket>, tx: &mut Transaction) -> Result<Value> {
+        let ticket = this.ensure_one()?.as_records();
+        ticket.check_access(tx, Operation::Write).await?;
+        Ok(Value::Json(Arc::new(
+            json!({"type":"ir.actions.act_window","name":"Move to another team",
+            "res_model":"helpdesk.handover","views":[[false,"form"]],"target":"new",
+            "context":{"default_ticket_id":ticket.int()?}}),
+        )))
+    }
+}
+#[methods(Handover, addon = "helpdesk")]
+impl Handover {
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_apply(this: &RecordSet<Handover>, tx: &mut Transaction) -> Result<Value> {
+        let handover = this.ensure_one()?.as_records();
+        handover.check_access(tx, Operation::Write).await?;
+        let ticket = handover.related(tx, "ticket_id").await?;
+        let team = handover.cell(tx, "team_id").await?;
+        ticket
+            .write(tx, RawVals::new().set_cell("team_id", team))
+            .await?;
+        Ok(Value::Json(Arc::new(
+            if ticket.has_access(tx, Operation::Read).await? {
+                json!({"type":"ir.actions.act_window_close"})
+            } else {
+                json!({"type":"ir.actions.act_window","name":"Support tickets",
+                "res_model":"helpdesk.ticket","views":[[false,"list"],[false,"form"]],"target":"current"})
+            },
+        )))
     }
 }
 #[methods(StaffChange, addon = "helpdesk")]

@@ -241,13 +241,25 @@ pub struct DeliveryCarrier {
     #[field(many2one, comodel = "res.company", string = "Company")]
     pub company_id: Option<RecId>,
     /// Flat price when `delivery_type == "fixed"`.
-    #[field(float, digits = "Product Price", default = 0, string = "Fixed Price")]
+    #[field(
+        float,
+        digits = "Product Price",
+        default = 0,
+        string = "Fixed Price",
+        help = "In the company's currency. Orders in another currency are converted."
+    )]
     pub fixed_price: Decimal,
     /// Offer free shipping when the order total reaches `amount`.
     #[field(boolean, default = false, string = "Free if order amount is above")]
     pub free_over: bool,
     /// Minimum order total for free shipping.
-    #[field(float, digits = "Product Price", default = 0, string = "Amount")]
+    #[field(
+        float,
+        digits = "Product Price",
+        default = 0,
+        string = "Amount",
+        help = "The untaxed value of the goods, in the company's currency. Orders in another currency are converted."
+    )]
     pub amount: Decimal,
     /// Percentage markup applied to the calculated rate.
     #[field(float, digits = 0, default = 0, string = "Margin on Rate (%)")]
@@ -257,7 +269,8 @@ pub struct DeliveryCarrier {
         float,
         digits = "Product Price",
         default = 0,
-        string = "Additional Margin"
+        string = "Additional Margin",
+        help = "In the company's currency. Orders in another currency are converted."
     )]
     pub fixed_margin: Decimal,
     /// Ordered pricing rules when `delivery_type == "base_on_rule"`.
@@ -336,7 +349,8 @@ pub struct DeliveryPriceRule {
         digits = 0,
         default = 0,
         required = true,
-        string = "Maximum Value"
+        string = "Maximum Value",
+        help = "A condition on Price compares the untaxed value of the goods in the company's currency."
     )]
     pub max_value: Decimal,
     /// Fixed base charge when matched.
@@ -345,7 +359,8 @@ pub struct DeliveryPriceRule {
         digits = "Product Price",
         default = 0,
         required = true,
-        string = "Sale Base Price"
+        string = "Sale Base Price",
+        help = "In the company's currency. Orders in another currency are converted."
     )]
     pub list_base_price: Decimal,
     /// Variable unit charge multiplied by `variable_factor`.
@@ -354,7 +369,8 @@ pub struct DeliveryPriceRule {
         digits = "Product Price",
         default = 0,
         required = true,
-        string = "Sale Price per Unit"
+        string = "Sale Price per Unit",
+        help = "In the company's currency. Orders in another currency are converted."
     )]
     pub list_price: Decimal,
     /// Metric multiplied by `list_price`.

@@ -1,7 +1,8 @@
 id,name,model_id/id,group_id/id,operation,domain
 week_own,Employee weeks,model_hr_timesheet_week,base.group_user,r,"[('employee_id.user_id','=',user.id)]"
 week_team,Direct reports weeks,model_hr_timesheet_week,base.group_user,r,"[('employee_id.timesheet_reviewer_id','=',False),('employee_id.parent_id.user_id','=',user.id)]"
-week_assigned,Submitted timesheet reviews,model_hr_timesheet_week,base.group_user,r,"[('employee_id.timesheet_reviewer_id','=',user.id),('state','=','submitted')]"
+week_assigned,Submitted timesheet reviews,model_hr_timesheet_week,base.group_user,r,"[('employee_id.timesheet_reviewer_id','=',user.id),'|','|','|',('state','in',['submitted','approved']),('employee_id.active','=',False),('employee_id.user_id','=',False),('employee_id.user_id.active','=',False)]"
+week_hr,Employee weeks for HR administrators,model_hr_timesheet_week,hr.group_hr_manager,r,
 week_cost,Analyst weeks,model_hr_timesheet_week,hr_timesheet.group_cost,r,
 entry_own,Employee time,model_hr_timesheet_entry,base.group_user,r,"[('employee_id.user_id','=',user.id)]"
 entry_team,Entries in visible weeks,model_hr_timesheet_entry,base.group_user,r,"[('week_id','access','read')]"

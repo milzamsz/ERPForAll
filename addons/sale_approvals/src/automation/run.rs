@@ -145,7 +145,7 @@ fn queue(mut ctx: RunnerCtx<'_>) -> BoxFuture<'_, Result<Option<ActionResult>>> 
             .query(
                 "INSERT INTO sale_quotation_automation_run
                 (revision_id,company_id,action_number,started_by,outcome,create_date)
-             SELECT id,company_id,$2,$3,'Queued',clock_timestamp()
+             SELECT id,company_id,$2,$3,'Queued',clock_timestamp() AT TIME ZONE 'UTC'
              FROM sale_quotation_automation WHERE id=$1 RETURNING id",
                 &[&revision, &action, &env.uid()],
             )
@@ -241,7 +241,7 @@ async fn apply(tx: &mut Transaction, id: i64, selected: Vec<i64>) -> Result<()> 
     if !ids.is_empty() {
         tx.execute("INSERT INTO sale_quotation_automation_run
             (revision_id,company_id,action_number,started_by,outcome,correlation,quotation,create_date)
-            SELECT revision_id,company_id,action_number,started_by,'Activity scheduled',correlation,unnest($2::bigint[]),clock_timestamp()
+            SELECT revision_id,company_id,action_number,started_by,'Activity scheduled',correlation,unnest($2::bigint[]),clock_timestamp() AT TIME ZONE 'UTC'
             FROM sale_quotation_automation_run WHERE id=$1",&[&id,&ids]).await?;
     }
     Ok(())
@@ -330,7 +330,7 @@ impl FollowupUser {
                 &ApprovalCall::model_level("mail.activity", "create")?,
             )
             .await?;
-            let today = env.context_today()?;
+            let today = erp_addon_base::company_calendar::business_date(tx, company).await?;
             let activities = ids
                 .iter()
                 .map(|id| {

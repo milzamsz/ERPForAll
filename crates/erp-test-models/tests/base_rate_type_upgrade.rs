@@ -398,3 +398,73 @@ async fn existing_rates_become_spot_before_the_key_switches() {
     drop(tx);
     h.cleanup().await.unwrap();
 }
+
+/// Base 1.37: the `tax` type of an existing database gets the week that a new one has, once.
+#[tokio::test]
+async fn tax_rates_of_an_existing_database_expire_after_a_week() {
+    let h = Harness::builder([
+        &base_users::ADDON,
+        &erp_addon_base::ADDON,
+        &erp_data::model_data::ADDON,
+    ])
+    .with_decls([erp_data::ir_model_data_decl()])
+    .build()
+    .await
+    .unwrap();
+    rate_type_fixture::seed_rate_types(&h).await;
+    let mut tx = h.begin().await.unwrap();
+    tx.batch("ALTER TABLE res_currency_rate_type DROP COLUMN validity_days")
+        .await
+        .unwrap();
+    tx.init_models(&[]).await.unwrap();
+    let steps: Vec<_> = MIGRATIONS
+        .iter()
+        .filter(|m| m.addon() == "base" && m.version() == "1.37")
+        .collect();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].stage(), MigrationStage::Post);
+    let (old, new) = (SemverVersion::new(1, 36, 1), SemverVersion::new(1, 37, 0));
+    assert!(erp_modules::migrations::should_run_migration(
+        &new, &old, &new
+    ));
+    assert!(!erp_modules::migrations::should_run_migration(
+        &new, &new, &new
+    ));
+
+    // the administrator chose another validity for `closing` and, after the upgrade, for `tax`
+    tx.execute(
+        "UPDATE res_currency_rate_type SET validity_days = 31 WHERE code = 'closing'",
+        &[],
+    )
+    .await
+    .unwrap();
+    for (tax, expected) in [(None, 7), (Some(30), 30)] {
+        if let Some(days) = tax {
+            tx.execute(
+                "UPDATE res_currency_rate_type SET validity_days = $1 WHERE code = 'tax'",
+                &[&days],
+            )
+            .await
+            .unwrap();
+        }
+        (steps[0].run())(&mut tx, &old).await.unwrap();
+        let days: Vec<(String, i32)> = tx
+            .query(
+                "SELECT code, validity_days FROM res_currency_rate_type \
+                 WHERE validity_days IS NOT NULL ORDER BY code",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            days,
+            [("closing".to_owned(), 31), ("tax".to_owned(), expected)]
+        );
+    }
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}

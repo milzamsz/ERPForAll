@@ -58,12 +58,15 @@ pub(super) fn verify_original_keys<'a>(
         let siblings = original
             .entry((rep, line.allocation()?))
             .or_insert_with(BTreeMap::new);
-        if siblings.insert(account, line.amount_currency).is_some() {
+        if siblings
+            .insert(account, (line.amount_currency, line.asset))
+            .is_some()
+        {
             return Err(differs());
         }
     }
     let mut generated = BTreeMap::new();
-    for ((rep, account, allocation), group) in std::mem::take(computed) {
+    for ((rep, account, allocation, _, _), group) in std::mem::take(computed) {
         if !group.0.is_zero() {
             generated
                 .entry((rep, allocation))
@@ -83,10 +86,11 @@ pub(super) fn verify_original_keys<'a>(
             .flatten();
         for (current, group) in groups {
             let account = single.unwrap_or(current);
-            if archived.remove(&account) != Some(direction_sign(&invoice.move_type) * group.0) {
+            let (amount, asset) = archived.remove(&account).ok_or_else(differs)?;
+            if amount != direction_sign(&invoice.move_type) * group.0 {
                 return Err(differs());
             }
-            computed.insert((rep, account, allocation.clone()), group);
+            computed.insert((rep, account, allocation.clone(), asset, None), group);
         }
     }
     if !original.is_empty() {

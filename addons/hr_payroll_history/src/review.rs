@@ -250,6 +250,54 @@ impl Review {
 
 #[methods(Slip, addon = "hr_payroll_history")]
 impl Slip {
+    /// A finalized slip changes the prior tax basis of its employee, so batches that were
+    /// computed without it have to be computed again before they are approved.
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<Slip>,
+        tx: &mut Transaction,
+        rows: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        let created: Records = sup.call(tx, this.as_records(), (rows,)).await?;
+        let mut groups = BTreeMap::<(i64, i32), BTreeSet<i64>>::new();
+        for slip in created
+            .read_with(
+                tx,
+                &["company_id", "employee_id", "date_to", "state"],
+                Load::Raw,
+            )
+            .await?
+        {
+            let (Some(Value::Str(state)), Some(Value::Date(day)), Some(Value::Int(employee))) = (
+                slip.get("state"),
+                slip.get("date_to"),
+                slip.get("employee_id"),
+            ) else {
+                continue;
+            };
+            if matches!(state.as_ref(), "paid" | "done") {
+                groups
+                    .entry((number(&slip, "company_id")?, day.ymd().0))
+                    .or_default()
+                    .insert(*employee);
+            }
+        }
+        for ((company, year), employees) in groups {
+            let employees = employees.into_iter().collect::<Vec<_>>();
+            let _: Vec<i32> = this
+                .env()
+                .records("hr.payroll.employee.year")?
+                .call(
+                    tx,
+                    "_advance_tax_basis_revision",
+                    (company, year, employees),
+                )
+                .await?;
+        }
+        Ok(created)
+    }
+
     #[method]
     #[rpc(effect=read)]
     async fn action_review_tax_basis(

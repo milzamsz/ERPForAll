@@ -238,7 +238,7 @@ pub(crate) struct OpenLayer {
     name = "stock.cost.pool", table = "stock_cost_pool", description = "Current Inventory Cost Pool", rec_name = "product_id", inherit = [EngineRow],
     company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
     log_access = false,
-    constraints = [("_balance", "CHECK (quantity>=0 AND value>=0 AND (quantity>0 OR value=0))", "Invalid financial stock balance.")],
+    constraints = [("_balance", "CHECK (quantity>=0 AND (method='periodic_average' OR (value>=0 AND (quantity>0 OR value=0))))", "Invalid financial stock balance.")],
     unique_indexes = [("_identity", "(company_id, book_id, product_id, cost_site_id) NULLS NOT DISTINCT", "This valuation unit already exists.")],
 )]
 pub(crate) struct CostPool {

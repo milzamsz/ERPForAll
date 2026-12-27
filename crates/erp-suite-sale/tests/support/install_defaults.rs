@@ -211,9 +211,11 @@ pub const SALE: &[(&str, &[&str])] = &[
          WHERE m.model IN ('sale.order', 'sale.order.line') AND NOT coalesce(a.generated, false)) access_rows \
          ORDER BY r COLLATE \"C\"",
         &[
+            "sale.order.line/account.group_account_user/r",
             "sale.order.line/sales_team.group_sale_manager/crud",
             "sale.order.line/sales_team.group_sale_salesman/crud",
             "sale.order.line/sales_team.group_sale_salesman_all_leads/crud",
+            "sale.order/account.group_account_user/r",
             "sale.order/sales_team.group_sale_manager/crud",
             "sale.order/sales_team.group_sale_salesman/cru",
             "sale.order/sales_team.group_sale_salesman_all_leads/cru",

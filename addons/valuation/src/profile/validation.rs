@@ -2,9 +2,10 @@
 //! Publication is serialized with both competing configuration edits and postings in the book.
 use super::history;
 use super::models::{PostingClass, PostingVersion};
+use super::on_hand;
 use super::resolve::db;
 use erp_sdk::{Operation, ValueMap, prelude::*};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn is_book(records: &Records) -> Result<bool> {
     match records.model_name() {
@@ -93,6 +94,9 @@ impl PostingVersion {
         tx.savepoint(async move |tx| {
             let created: Records = sup.call(tx, records, (vals,)).await?;
             verify(&created, tx, &BTreeMap::new()).await?;
+            if !is_book(&created)? {
+                on_hand::check_rules(tx, created.ids(), &BTreeSet::new()).await?;
+            }
             history::record(
                 tx,
                 &created,
@@ -149,8 +153,17 @@ impl PostingVersion {
             } else {
                 None
             };
+            let switched = !book && (vals.contains("published") || vals.contains("effective_to"));
+            let displaced = if switched {
+                on_hand::displaced(tx, None, Some(records.ids())).await?
+            } else {
+                BTreeSet::new()
+            };
             sup.call(tx, records, (vals,)).await?;
             verify(records, tx, &old_ends).await?;
+            if switched {
+                on_hand::check_rules(tx, records.ids(), &displaced).await?;
+            }
             history::record(tx,records,name,before,change,false).await
         })
         .await

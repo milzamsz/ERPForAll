@@ -6,15 +6,17 @@
 use erp_sdk::prelude::*;
 
 use super::{db, refresh_budget_lines};
-mod accounts;
 mod allocation;
 mod preview;
 mod procurement;
-pub use accounts::{PurchaseItem, Resolve, purchase_accounts};
+pub use crate::product_accounts::expected_bill_accounts;
 use allocation::Basis;
 use erp_addon_analytic::dimensions::{Share, parse_distribution};
 use erp_sdk::serde_json::{Value as Json, json};
-pub use procurement::{ReservationRequest, sync_pre_po_reservations, sync_procurement_exposure};
+pub use procurement::{
+    ReservationRequest, record_procurement_exposure, sync_pre_po_reservations,
+    sync_procurement_exposure,
+};
 
 /// Group allowed to bypass Hard-Stop AVC budget refusals for authorized overrides.
 pub const BUDGET_OVERRIDE_GROUP: &str = "account.group_budget_override";
@@ -100,10 +102,14 @@ pub struct CommitmentRequest {
     pub source_id: i64,
     pub source_ref: String,
     pub company_id: i64,
+    /// Without one, the account that a vendor bill proposes for `product_id`.
     pub account_id: Option<i64>,
+    pub product_id: Option<i64>,
     pub analytic_account_id: Option<i64>,
     pub analytic_distribution: Option<erp_sdk::serde_json::Value>,
     pub asset_id: Option<i64>,
+    /// The purchase request line whose reservation this commitment replaces.
+    pub request_line_id: Option<i64>,
     pub date: Date,
     pub amount: Decimal,
 }
@@ -224,7 +230,8 @@ pub struct AccountBudgetCommitment {
         string = "Liquidated (Billed)"
     )]
     pub liquidated_amount: Decimal,
-    /// Open remaining commitment (`ordered_amount - liquidated_amount`).
+    /// Open remaining commitment: `ordered_amount - liquidated_amount`, or nothing once the whole
+    /// ordered quantity is billed.
     #[field(monetary, currency_field = "currency_id", string = "Open Commitment")]
     pub open_amount: Decimal,
     /// Lifecycle status.
@@ -331,7 +338,7 @@ async fn matching_budget_lines(
     account_id: Option<i64>,
     shares: &[Share],
     asset_id: Option<i64>,
-    carried_from: &[i64],
+    held: &[i64],
 ) -> Result<Vec<MatchedBudgetLine>> {
     // An uncoded source still matches GL-only and asset-only budgets.
     let slices = if shares.is_empty() {
@@ -342,14 +349,7 @@ async fn matching_budget_lines(
     let rows = tx
         .query(
             include_str!("avc/matching.sql"),
-            &[
-                &company_id,
-                &date,
-                &account_id,
-                &slices,
-                &asset_id,
-                &carried_from,
-            ],
+            &[&company_id, &date, &account_id, &slices, &asset_id, &held],
         )
         .await?;
     rows.iter()
@@ -435,7 +435,7 @@ async fn reconcile_linked_bills(
         return Ok(released);
     }
     let rows=tx.query(
-        "SELECT c.id::int8,c.source_id::int8,c.budget_line_id::int8,c.ordered_amount,c.open_amount,c.allocation_basis,cur.rounding,CASE WHEN c.allocation_basis IS NULL THEN c.ordered_amount ELSE c.source_ordered_amount END,c.source_open_amount
+        "SELECT c.id::int8,c.source_id::int8,c.budget_line_id::int8,c.ordered_amount,c.open_amount,c.allocation_basis,cur.rounding,CASE WHEN c.allocation_basis IS NULL THEN c.ordered_amount ELSE c.source_ordered_amount END,c.source_open_amount,c.liquidated_amount
          FROM account_budget_commitment c JOIN res_currency cur ON cur.id=c.currency_id WHERE c.source_model='purchase.order.line'
          AND c.state IN ('open','partially_billed','closed') AND c.source_id IN (
            SELECT purchase_line_id FROM purchase_direct_bill_line WHERE bill_id=ANY($1::int8[]))
@@ -443,6 +443,7 @@ async fn reconcile_linked_bills(
     let mut changed_source = false;
     let mut previous = None;
     let mut net = Decimal::ZERO;
+    let mut complete = false;
     for row in rows {
         let id: i64 = row.try_get(0).map_err(db)?;
         let po: i64 = row.try_get(1).map_err(db)?;
@@ -455,21 +456,27 @@ async fn reconcile_linked_bills(
         }
         let prior: Decimal = row.try_get(4).map_err(db)?;
         if previous != Some(po) {
-            net = procurement::posted_purchase_amount(tx, po, posting_moves).await?;
+            (net, complete) = procurement::posted_purchase(tx, po, posting_moves).await?;
             previous = Some(po);
         }
         let (billed, open, state) = procurement::commitment_balance(
             ordered,
             Basis::read(row.try_get::<_, Option<Json>>(5).map_err(db)?.as_ref())?
                 .amount(net, row.try_get(6).map_err(db)?)?,
+            complete,
         );
         let source_ordered: Decimal = row.try_get(7).map_err(db)?;
-        let (_, source_open, _) = procurement::commitment_balance(source_ordered, net);
+        let (_, source_open, _) = procurement::commitment_balance(source_ordered, net, complete);
         let previous_source: Option<Decimal> = row.try_get(8).map_err(db)?;
+        let previous_billed: Option<Decimal> = row.try_get(9).map_err(db)?;
         if prior != open {
             *released.entry(budget).or_default() += prior - open;
         }
-        if apply && (prior != open || previous_source != Some(source_open)) {
+        if apply
+            && (prior != open
+                || previous_source != Some(source_open)
+                || previous_billed != Some(billed))
+        {
             changed_source = true;
             tx.execute(
                 "UPDATE account_budget_commitment SET liquidated_amount=$2,open_amount=$3,state=$4,source_open_amount=$5,source_ordered_amount=$6,

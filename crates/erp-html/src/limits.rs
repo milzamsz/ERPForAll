@@ -134,7 +134,7 @@ fn checked(limit: LimitKind, value: u64, ceiling: u64) -> Result<NonZeroU64, Lim
 // amendment) applied to the real-sink envelope log named below, `min(ceiling, floor((W - C) / K_input))`
 // with `sink_reserved` 0: `scripts/check-html-limits.py` (CI step `html-limits-log`) recomputes it from
 // the log's rows and fails when this file differs. Do not edit the numbers by hand.
-// ENVELOPE-LOG: crates/erp-html/limits/05a6b8925591648f73976066a93f50421a5cca40.log
+// ENVELOPE-LOG: crates/erp-html/limits/5397dde6c17312ee45b8dbb33867fa43a7e81ceb.log
 const RECOMMENDED_WORKING_BYTES: u64 = 128_000_000;
 const RECOMMENDED_INPUT_BYTES: u64 = 1_788_829;
 
@@ -182,8 +182,8 @@ impl Limits {
     /// The input cap is `floor((W - C) / K_input)` where `W` is the working limit (128,000,000, the
     /// ceiling), `C` the heap peak of the empty input and `K_input` the largest heap peak per input
     /// byte over the corpus entries the real sanitiser parsed, measured with the real sink
-    /// (`sink_reserved` = 0) by `scripts/html-budget-envelope.sh --sink erp-html`; the log is named
-    /// in `limits.rs` and `scripts/check-html-limits.py` recomputes the cap from it on every CI run.
+    /// (`sink_reserved` = 0). The log named in `limits.rs` includes the reproduction command.
+    /// `scripts/check-html-limits.py` recomputes the cap from its raw measurements.
     /// Depth, nodes, output bytes and work units stay at their ceilings (the work limit is not
     /// re-derived here: latency and work cost are not measured).
     ///

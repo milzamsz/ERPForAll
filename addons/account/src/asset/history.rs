@@ -343,7 +343,7 @@ async fn adopt(
     let aid = asset.int()?;
     let header=tx.query("SELECT a.state,a.asset_type,a.original_value,a.salvage_value,a.history_board,
                 a.acquisition_date,a.currency_id::bigint,a.account_depreciation_id IS NOT NULL AND a.account_depreciation_expense_id IS NOT NULL
-                AND a.account_depreciation_id<>a.account_depreciation_expense_id AS has_accounts, COALESCE(a.opening_depreciation,0)
+                AND a.account_depreciation_id<>a.account_depreciation_expense_id AND a.method <> 'none' AND a.first_depreciation_date IS NULL AS has_accounts, COALESCE(a.opening_depreciation,0)
                 FROM account_asset a JOIN ir_model_data x ON x.model='account.asset' AND x.res_id=a.id
                 WHERE a.id=$1 AND x.module=split_part($2,'.',1) AND x.name=substr($2,strpos($2,'.')+1) FOR UPDATE OF a FOR SHARE OF x",
                 &[&aid,&asset_ref]).await?;
@@ -448,9 +448,6 @@ async fn adopt(
     env.records("account.move")?
         .browse(mids.iter().copied())?
         .check_access(tx, Operation::Write)
-        .await?;
-    env.records("account.asset.depreciation.line")?
-        .check_access(tx, Operation::Create)
         .await?;
     if tx
         .query(
@@ -604,8 +601,8 @@ impl AccountAssetDepreciationLine {
 }
 
 async fn protect_lines(tx: &mut Transaction, lines: &Records) -> Result<()> {
-    if !tx.query("SELECT 1 FROM account_asset_depreciation_line WHERE id=ANY($1) AND history_ref IS NOT NULL LIMIT 1",&[&lines.ids()]).await?.is_empty() {
-        return Err(Error::user("Issued depreciation installments cannot be edited or deleted."));
+    if !tx.query("SELECT 1 FROM account_asset_depreciation_line WHERE id=ANY($1) AND (history_ref IS NOT NULL OR state='posted') LIMIT 1",&[&lines.ids()]).await?.is_empty() {
+        return Err(Error::user("Posted or issued depreciation installments cannot be edited or deleted."));
     }
     Ok(())
 }

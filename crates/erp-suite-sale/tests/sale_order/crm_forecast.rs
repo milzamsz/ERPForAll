@@ -265,6 +265,260 @@ fn monthly_forecast_separates_close_dates_quota_and_frozen_fx() {
 }
 
 #[test]
+fn a_sales_manager_corrects_who_gets_the_credit_in_the_month_of_the_win() {
+    run(async {
+        let (db, installed) = crm_lifecycle::install_crm().await;
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let world = world(&mut setup).await;
+        admin(&mut setup).await;
+        let manager = user(&mut setup, "credit.manager", "group_sale_manager").await;
+        let first = user(&mut setup, "credit.first", "group_sale_salesman").await;
+        let second = user(&mut setup, "credit.second", "group_sale_salesman").await;
+        let north = team(&mut setup, "Credit north", first).await;
+        let south = team(&mut setup, "Credit south", second).await;
+        let env = setup.env().with_company(world.company).unwrap();
+        // The new team works in its own pipeline; the closed deal keeps the one it was won in.
+        let pipeline = env
+            .records("crm.pipeline")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![RawVals::new().set_cell("name", Cell::Str("South only".into()))],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        env.records("crm.stage")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Visit".into()))
+                        .set_cell("pipeline_id", Cell::Id(pipeline)),
+                ],
+            )
+            .await
+            .unwrap();
+        env.records("crm.team")
+            .unwrap()
+            .browse([south])
+            .unwrap()
+            .write(
+                &mut setup,
+                RawVals::new().set_cell("crm_pipeline_id", Cell::Id(pipeline)),
+            )
+            .await
+            .unwrap();
+        let (year, month, _) = env.context_today().unwrap().ymd();
+        let this_month = Date::from_ymd(year, month, 1).unwrap();
+        let decided = Date::from_days(this_month.days() - 5);
+        let (year, month, _) = decided.ymd();
+        let last_month = Date::from_ymd(year, month, 1).unwrap();
+        let quotas = env
+            .records("crm.quota")
+            .unwrap()
+            .create(
+                &mut setup,
+                [(first, north), (second, south)]
+                    .map(|(seller, team)| {
+                        RawVals::new()
+                            .set_cell("user_id", Cell::Id(seller))
+                            .set_cell("team_id", Cell::Id(team))
+                            .set_cell("company_id", Cell::Id(world.company))
+                            .set_cell("month", Cell::Date(last_month))
+                            .set_cell("amount", Cell::Decimal(500.into()))
+                    })
+                    .to_vec(),
+            )
+            .await
+            .unwrap()
+            .ids();
+        let lead = env
+            .records("crm.lead")
+            .unwrap()
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("kind", Cell::Str("opportunity".into()))
+                        .set_cell("name", Cell::Str("Credited deal".into()))
+                        .set_cell("user_id", Cell::Id(first))
+                        .set_cell("team_id", Cell::Id(north))
+                        .set_cell("partner_id", Cell::Id(world.customer))
+                        .set_cell("deal_amount", Cell::Decimal(500.into())),
+                ],
+            )
+            .await
+            .unwrap();
+        let _: () = lead
+            .call(&mut setup, "action_win", ("Signed".to_string(),))
+            .await
+            .unwrap();
+        let lead = lead.int().unwrap();
+        setup.flush().await.unwrap();
+        setup
+            .execute(
+                "UPDATE crm_lead SET closed_date = $1 WHERE id = $2",
+                &[&decided, &lead],
+            )
+            .await
+            .unwrap();
+        let member = membership(&mut setup, second).await;
+        setup.commit().await.unwrap();
+        drop(setup);
+
+        let policy = policy_orm(&db, &installed).await;
+        let context = Context::new().with_company_id(world.company);
+        let correction = RawVals::new()
+            .set_cell("team_id", Cell::Id(south))
+            .set_cell("salesperson_member_id", Cell::Id(member))
+            .set_cell("user_id", Cell::Id(second));
+        let mut tx = policy
+            .begin_with(erp_orm::UserId::new(first).unwrap(), context.clone())
+            .await
+            .unwrap();
+        let own = tx
+            .env()
+            .records("crm.lead")
+            .unwrap()
+            .browse([lead])
+            .unwrap();
+        refused(
+            write(&mut tx, &own, correction.clone()).await,
+            ErrorKind::UserError,
+            "Reopen the opportunity",
+        );
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        let mut tx = policy
+            .begin_with(erp_orm::UserId::new(manager).unwrap(), context)
+            .await
+            .unwrap();
+        let deal = tx
+            .env()
+            .records("crm.lead")
+            .unwrap()
+            .browse([lead])
+            .unwrap();
+        let quotas = tx
+            .env()
+            .records("crm.quota")
+            .unwrap()
+            .browse(quotas)
+            .unwrap();
+        let money = |amount: i64| Cell::Decimal(Decimal::from(amount));
+        assert_eq!(
+            quotas.cells(&mut tx, "achieved_amount").await.unwrap(),
+            [money(500), money(0)]
+        );
+        refused(
+            write(
+                &mut tx,
+                &deal,
+                correction
+                    .clone()
+                    .set_cell("deal_amount", Cell::Decimal(900.into())),
+            )
+            .await,
+            ErrorKind::UserError,
+            "Reopen the opportunity",
+        );
+        // Choosing the other team on the form must not propose its pipeline for a closed deal.
+        let map = |entries: Vec<(&str, Value)>| {
+            Value::Map(std::sync::Arc::new(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect::<erp_sdk::ValueMap>(),
+            ))
+        };
+        let changed = deal
+            .web_call(
+                &mut tx,
+                "onchange",
+                &map(vec![
+                    ("values", map(vec![("team_id", Value::Int(south))])),
+                    ("field_names", Value::list([Value::str("team_id")])),
+                    (
+                        "fields_spec",
+                        map(vec![
+                            ("team_id", map(Vec::new())),
+                            ("pipeline_id", map(Vec::new())),
+                            ("stage_id", map(Vec::new())),
+                        ]),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap();
+        let proposed = changed.dict().unwrap().get("value").unwrap();
+        assert!(proposed.dict().unwrap().get("pipeline_id").is_err());
+
+        let mut kept = Vec::new();
+        for field in ["closed_date", "won_amount", "won_rate", "pipeline_id"] {
+            kept.push((field, deal.cell(&mut tx, field).await.unwrap()));
+        }
+        assert_eq!(kept[0].1, Cell::Date(decided));
+        assert_eq!(kept[1].1, money(500));
+        write(&mut tx, &deal, correction.clone()).await.unwrap();
+        write(&mut tx, &deal, correction).await.unwrap();
+        for (field, expected) in kept {
+            assert_eq!(deal.cell(&mut tx, field).await.unwrap(), expected);
+        }
+        assert_eq!(text(&mut tx, &deal, "state").await, "won");
+        for field in ["user_id", "won_user_id"] {
+            assert_eq!(many2one(&mut tx, &deal, field).await, Some(second));
+        }
+        for field in ["team_id", "won_team_id"] {
+            assert_eq!(many2one(&mut tx, &deal, field).await, Some(south));
+        }
+        assert_eq!(
+            quotas.cells(&mut tx, "achieved_amount").await.unwrap(),
+            [money(0), money(500)]
+        );
+
+        // The form empties the membership with the team; the credited salesperson stays.
+        write(
+            &mut tx,
+            &deal,
+            RawVals::new()
+                .set_cell("team_id", Cell::Id(north))
+                .set_cell("salesperson_member_id", Cell::Null),
+        )
+        .await
+        .unwrap();
+        assert_eq!(many2one(&mut tx, &deal, "won_team_id").await, Some(north));
+        assert_eq!(many2one(&mut tx, &deal, "won_user_id").await, Some(second));
+        refused(
+            write(
+                &mut tx,
+                &deal,
+                RawVals::new().set_cell("user_id", Cell::Null),
+            )
+            .await,
+            ErrorKind::Validation,
+            "Choose the salesperson",
+        );
+        tx.commit().await.unwrap();
+    });
+}
+
+async fn membership(tx: &mut Transaction, seller: i64) -> i64 {
+    tx.query(
+        "SELECT id::int8 FROM crm_team_member WHERE user_id = $1::int8 AND active",
+        &[&seller],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+#[test]
 fn upgrading_crm_twice_keeps_bookings_and_checks_existing_custom_expressions() {
     run(async {
         let (_db, system, _) = cloned_sale_system().await;

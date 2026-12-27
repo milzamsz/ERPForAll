@@ -7,6 +7,8 @@
 )]
 #[path = "work_to_invoice/history_delivery.rs"]
 mod history_delivery;
+#[path = "work_to_invoice/hours.rs"]
+mod hours;
 mod support;
 use erp_fields::{Cell, Decimal, ErrorKind, RecId, Value};
 use erp_orm::{Command, Context, RawVals, Records, SUPERUSER_ID, Transaction};
@@ -140,6 +142,32 @@ async fn user(tx: &mut Transaction, company: i64, name: &str, roles: &[i64]) -> 
     .await
     .int()
     .unwrap()
+}
+/// Send weekly timesheets of the company to My approvals.
+async fn share_reviews(tx: &mut Transaction, company: i64) {
+    use erp_addon_base::ir_config_setting::{read_values, write_values};
+    use erp_sdk::views::wire::{SettingsScope, WireId};
+    let env = tx.env().with_company(company).unwrap();
+    let scope = || SettingsScope::Company {
+        company_id: WireId::try_from(u64::try_from(company).unwrap()).unwrap(),
+    };
+    let key = "approvals.timesheets";
+    let current = read_values(&env, tx, scope(), vec![key.into()])
+        .await
+        .unwrap();
+    let revision = erp_sdk::serde_json::json!(current)["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    write_values(
+        &env,
+        tx,
+        scope(),
+        revision,
+        vec![(key.into(), Value::Bool(true))],
+    )
+    .await
+    .unwrap();
 }
 async fn assigned_timesheet_review(
     orm: &erp_orm::Orm,
@@ -343,31 +371,7 @@ fn ticket_hours_are_reviewed_privately_valued_and_invoiced_once() {
             .unwrap();
         let c = xid(&mut tx, "base", "main_company").await;
         support::ensure_admin(&mut tx, c).await;
-        {
-            use erp_addon_base::ir_config_setting::{read_values, write_values};
-            use erp_sdk::views::wire::{SettingsScope, WireId};
-            let env = tx.env().with_company(c).unwrap();
-            let scope = || SettingsScope::Company {
-                company_id: WireId::try_from(u64::try_from(c).unwrap()).unwrap(),
-            };
-            let key = "approvals.timesheets";
-            let current = read_values(&env, &mut tx, scope(), vec![key.into()])
-                .await
-                .unwrap();
-            let revision = erp_sdk::serde_json::json!(current)["revision"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            write_values(
-                &env,
-                &mut tx,
-                scope(),
-                revision,
-                vec![(key.into(), erp_fields::Value::Bool(true))],
-            )
-            .await
-            .unwrap();
-        }
+        share_reviews(&mut tx, c).await;
         // Releasing the cost allocation uses the accounting controlling feature.
         let internal = xid(&mut tx, "base", "group_user").await;
         let controlling = xid(&mut tx, "account", "group_cost_center_controlling").await;

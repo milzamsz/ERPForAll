@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const META_LIMIT: usize = 4 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(45);
 
@@ -30,6 +30,7 @@ struct Request {
 enum Command {
     Validate {
         fields: Vec<Placement>,
+        marks: Vec<Mark>,
     },
     Seal {
         company: i64,
@@ -50,6 +51,13 @@ enum Reply {
 #[serde(rename_all = "snake_case")]
 enum Refusal {
     Pdf,
+    Encrypted,
+    Form,
+    Active,
+    Annotation,
+    Layers,
+    Archive,
+    Fit { page: u32 },
     Mark,
     Credential,
     Signature,
@@ -60,6 +68,13 @@ impl Refusal {
     fn from_error(error: WorkerError) -> Self {
         match error {
             WorkerError::Pdf => Self::Pdf,
+            WorkerError::Encrypted => Self::Encrypted,
+            WorkerError::Form => Self::Form,
+            WorkerError::Active => Self::Active,
+            WorkerError::Annotation => Self::Annotation,
+            WorkerError::Layers => Self::Layers,
+            WorkerError::Archive => Self::Archive,
+            WorkerError::Fit { page } => Self::Fit { page },
             WorkerError::Mark => Self::Mark,
             WorkerError::Credential => Self::Credential,
             WorkerError::Signature => Self::Signature,
@@ -70,6 +85,13 @@ impl Refusal {
     fn error(self) -> WorkerError {
         match self {
             Self::Pdf => WorkerError::Pdf,
+            Self::Encrypted => WorkerError::Encrypted,
+            Self::Form => WorkerError::Form,
+            Self::Active => WorkerError::Active,
+            Self::Annotation => WorkerError::Annotation,
+            Self::Layers => WorkerError::Layers,
+            Self::Archive => WorkerError::Archive,
+            Self::Fit { page } => WorkerError::Fit { page },
             Self::Mark => WorkerError::Mark,
             Self::Credential => WorkerError::Credential,
             Self::Signature => WorkerError::Signature,
@@ -123,8 +145,15 @@ impl Client {
             ))
     }
 
-    pub async fn validate(&self, pdf: Vec<u8>, fields: Vec<Placement>) -> Result<()> {
-        let (reply, bytes) = self.call(pdf, Command::Validate { fields }).await?;
+    /// Stamp `marks` and the widest content of `fields` without sealing, so that a request is
+    /// refused before anybody signs what [`Client::seal`] would refuse.
+    pub async fn validate(
+        &self,
+        pdf: Vec<u8>,
+        fields: Vec<Placement>,
+        marks: Vec<Mark>,
+    ) -> Result<()> {
+        let (reply, bytes) = self.call(pdf, Command::Validate { fields, marks }).await?;
         match reply {
             Reply::Validated if bytes.is_empty() => Ok(()),
             Reply::Refused { code } if bytes.is_empty() => Err(code.error()),
@@ -253,8 +282,10 @@ fn run(config_path: &Path, mut input: impl Read, mut output: impl Write) -> Resu
 
 fn perform(config_path: &Path, pdf: Vec<u8>, command: Command) -> Result<Option<SealedPdf>> {
     match command {
-        Command::Validate { fields } if fields.len() <= MAX_MARKS => {
-            stamp::validate(&pdf, &fields)?;
+        Command::Validate { fields, marks }
+            if fields.len() <= MAX_MARKS && marks.len() <= MAX_MARKS =>
+        {
+            stamp::validate(pdf, fields, marks)?;
             Ok(None)
         }
         Command::Seal {

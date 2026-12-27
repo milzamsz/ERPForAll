@@ -71,6 +71,7 @@
         <field name="vendor_id"/>
         <field name="lead_days"/>
         <field name="lot_multiple"/>
+        <field name="safety_stock"/>
       </list>
     </field>
   </record>
@@ -86,6 +87,7 @@
         <field name="vendor_id"/>
         <field name="lead_days"/>
         <field name="lot_multiple"/>
+        <field name="safety_stock"/>
         </group></sheet>
       </form>
     </field>

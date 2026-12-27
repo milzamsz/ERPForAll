@@ -38,6 +38,7 @@ pub(super) async fn enqueue(
         || options.fields.is_some()
         || options.sheet.is_some()
         || options.separator.is_some()
+        || options.decimal.is_some()
         || env.context().contains(STEP_KEY)
         || env.context().contains("_import_limit")
     {
@@ -176,17 +177,39 @@ impl JobHandler for Import {
     }
 }
 
+const REJECTED: &str =
+    "Check required values, types and references. Test the corrected file before retrying.";
+/// Profiles saved before the option existed; a profile cannot be changed.
+const REJECTED_WITHOUT_DECIMAL: &str = "Check required values, types and references. This mapping has no decimal separator: if the file writes numbers such as 1.500, save a new mapping that has one. Test the corrected file before retrying.";
+
 /// Only the loader's physical row and a mapped technical field can enter the receipt.
 /// Free-form messages and even their optional details can contain customer data.
-fn diagnosis(reply: &Json, fields: &[Option<String>]) -> Json {
-    let message = reply["messages"]
-        .as_array()
-        .and_then(|messages| messages.iter().find(|m| m["type"] == "error"));
+fn diagnosis(message: Option<&Json>, fields: &[Option<String>], text: &str) -> Json {
     let row = message.and_then(|m| m["file_rows"]["from"].as_u64());
-    let field = message
-        .and_then(|m| m["field"].as_str())
-        .filter(|f| fields.iter().flatten().any(|v| v == f));
-    json!({"error":"Check required values, types and references. Test the corrected file before retrying.","row":row,"field":field})
+    // a column `partner_id/id` is reported by its field `partner_id`
+    let field = message.and_then(|m| m["field"].as_str()).filter(|f| {
+        let mut mapped = fields.iter().flatten();
+        mapped.any(|v| v.split('/').next() == Some(*f))
+    });
+    json!({"error":text,"row":row,"field":field})
+}
+
+fn messages<'a>(reply: &'a Json, kind: &'a str) -> impl Iterator<Item = &'a Json> {
+    let all = reply["messages"].as_array().into_iter().flatten();
+    all.filter(move |m| m["type"] == kind)
+}
+
+/// The only warning of an import that succeeds: a name that several records have.
+fn repeated_names(reply: &Json, fields: &[Option<String>]) -> Option<Json> {
+    let rows: HashSet<_> = messages(reply, "warning")
+        .map(|m| m["file_rows"]["from"].as_u64())
+        .collect();
+    let text = match rows.len() {
+        0 => return None,
+        1 => "1 record refers to a name that several records have. The first match was used. Check it.".to_owned(),
+        n => format!("{n} records refer to a name that several records have. The first match was used. Check them."),
+    };
+    Some(diagnosis(messages(reply, "warning").next(), fields, &text))
 }
 
 async fn process(tx: &mut Transaction, id: i64, job: i64) -> Result<()> {
@@ -216,28 +239,40 @@ async fn process(tx: &mut Transaction, id: i64, job: i64) -> Result<()> {
     let options: ExchangeUpload = serde_json::from_value(json!({
         "model":model, "format":format, "fields":settings["fields"],
         "separator":if format=="csv" { &settings["separator"] } else { &Json::Null },
+        "decimal":if format=="csv" { &settings["decimal"] } else { &Json::Null },
         "sheet":if format=="xlsx" { &settings["sheet"] } else { &Json::Null }
     }))
     .map_err(|_| Error::invariant("Invalid saved import mapping."))?;
+    let rejected = if format == "csv" && options.decimal.is_none() {
+        REJECTED_WITHOUT_DECIMAL
+    } else {
+        REJECTED
+    };
     let fields = options
         .fields
         .clone()
         .ok_or_else(|| Error::invariant("Missing saved import mapping."))?;
     let mut failure = None;
+    let mut notice = None;
     let result = tx
         .savepoint(async |tx| {
             authorize(tx, &env, model).await?;
             let data = Bytes::from(row.get::<_, Vec<u8>>(2));
             let reply = upload(tx, ImportMode::Import, options, data, Some(&header)).await?;
             let Some(ids) = reply["ids"].as_array() else {
-                failure = Some(diagnosis(&reply, &fields));
+                failure = Some(diagnosis(
+                    messages(&reply, "error").next(),
+                    &fields,
+                    rejected,
+                ));
                 return Err(Error::validation("Import rejected."));
             };
+            notice = repeated_names(&reply, &fields);
             i32::try_from(ids.len()).map_err(|_| Error::invariant("Import count overflow."))
         })
         .await;
     let (state, count, detail) = match result {
-        Ok(count) => ("successful", count, json!({})),
+        Ok(count) => ("successful", count, notice.unwrap_or_else(|| json!({}))),
         Err(error) => {
             let hint = match error.kind() {
                 ErrorKind::Access | ErrorKind::AccessDenied => {

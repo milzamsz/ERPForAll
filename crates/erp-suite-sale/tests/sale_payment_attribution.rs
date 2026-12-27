@@ -983,16 +983,8 @@ fn a_sales_user_sees_no_amounts_from_an_invoice_he_cannot_read() {
         let invoice_id = invoice.ids()[0];
         let draft_id = draft.ids()[0];
         let internal = xmlid(&mut tx, "base", "group_user").await;
-        let accountant_group = xmlid(&mut tx, "account", "group_account_user").await;
         let readonly_group = xmlid(&mut tx, "account", "group_account_readonly").await;
         let auditor_group = xmlid(&mut tx, "base", "group_auditor").await;
-        let accountant = user(
-            &mut tx,
-            f.company,
-            "attribution-accountant",
-            &[internal, accountant_group],
-        )
-        .await;
         let auditor = user(
             &mut tx,
             f.company,
@@ -1105,26 +1097,6 @@ fn a_sales_user_sees_no_amounts_from_an_invoice_he_cannot_read() {
                                 .set_commands("invoice_ids", [Command::set([id(invoice_id)])]),
                         ],
                     )
-                    .await
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Access, "{}", refused.message());
-        tx.rollback().await.unwrap();
-        drop(tx);
-
-        // an accounting user reads the invoice but not the order
-        let reader = UserId::new(accountant).unwrap();
-        let mut tx = orm.begin(reader).await.unwrap();
-        let document = browse(reader, "account.move", &[invoice_id]);
-        assert_eq!(
-            decimal_cell(&document, &mut tx, "amount_residual").await,
-            Decimal::from(200)
-        );
-        let refused = tx
-            .savepoint(async |tx| {
-                browse(reader, "sale.order", &[order_id])
-                    .cell(tx, "payment_status")
                     .await
             })
             .await

@@ -48,6 +48,19 @@ fn safe(sentence: &str, order_count: bool) -> bool {
 
 /// Empty when the provider supplied no safe standalone interpretation.
 pub(super) fn interpretation(raw: &str, id: bool, order_count: bool) -> String {
+    let text = observations(raw, order_count);
+    if text.is_empty() {
+        return text;
+    }
+    let heading = if id {
+        "Analisis AI"
+    } else {
+        "AI interpretation"
+    };
+    format!("\n\n**{heading}**\n\n{text}")
+}
+
+pub(in crate::assistant_turn) fn observations(raw: &str, order_count: bool) -> String {
     let mut kept = Vec::new();
     let mut paragraph = String::new();
     let mut fenced = false;
@@ -95,13 +108,5 @@ pub(super) fn interpretation(raw: &str, id: bool, order_count: bool) -> String {
             paragraph.push(' ');
         }
     }
-    if kept.is_empty() {
-        return String::new();
-    }
-    let heading = if id {
-        "Analisis AI"
-    } else {
-        "AI interpretation"
-    };
-    format!("\n\n**{heading}**\n\n{}", kept.join(" "))
+    kept.join(" ")
 }

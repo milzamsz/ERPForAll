@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::engine::{FormulaContext, formula};
 use crate::models::Rule;
+use crate::workflow::pay_rounding;
 use erp_sdk::{
     Operation, ValueMap,
     money::{Increment, RoundingMode},
@@ -55,6 +56,7 @@ fn sample(source: &str) -> Result<FormulaContext> {
             "scheduled_hours" => data.scheduled_hours = sample_decimal(v, key)?,
             "worked_days" => data.worked_days = sample_decimal(v, key)?,
             "leave_hours" => data.leave_hours = sample_decimal(v, key)?,
+            "unpaid_leave_hours" => data.unpaid_leave_hours = sample_decimal(v, key)?,
             "inputs" | "results" | "categories" | "parameters" | "contract_values" => {
                 let map = v
                     .as_object()
@@ -160,11 +162,8 @@ impl Preview {
             return Err(Error::validation("Provide a salary formula and a sample."));
         };
         let currency = rule.related(tx, "currency_id").await?;
-        let Cell::Decimal(rounding) = currency.cell(tx, "rounding").await? else {
-            return Err(Error::validation(
-                "Configure the company currency rounding.",
-            ));
-        };
+        let affects = rule.cell(tx, "affects_net").await? == Cell::Bool(true);
+        let rounding = pay_rounding(tx, &currency, affects).await?;
         let raw = formula(&source, &sample(&input)?)?;
         let result = Increment::new(rounding)?.quantize(raw, RoundingMode::HalfAwayFromZero)?;
         Ok(Value::Map(

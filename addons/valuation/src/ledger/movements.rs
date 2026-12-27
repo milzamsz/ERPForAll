@@ -300,11 +300,15 @@ async fn process_book(
     crate::adjustment::check_open_period(tx, m.company, p.book_id, m.product, u.site, m.date)
         .await?;
     let (cur, inc) = currency(tx, m.company).await?;
-    let balance = u.balance(tx, m.date, &p.method).await?;
+    let balance = u.balance(tx, Some(m.date), &p.method).await?;
     let mut po_line = None;
     let mut foreign = None;
     let mut std = None;
-    if matches!(m.flow, Flow::Receipt | Flow::Gain | Flow::ProductionIn)
+    let returned = matches!(m.flow, Flow::CustomerReturn | Flow::VendorReturn);
+    // Goods that moved before the book started have no entry to undo. They come back, or leave, at
+    // the present cost like any other movement of the opening stock.
+    let unrecorded = returned && returns::before_book(tx, m, p.book_id).await?;
+    if (unrecorded || matches!(m.flow, Flow::Receipt | Flow::Gain | Flow::ProductionIn))
         && method == costing::Method::Standard
     {
         std = crate::adjustment::standard_at(tx, m.company, p.book_id, m.product, u.site, m.date)
@@ -314,7 +318,7 @@ async fn process_book(
         "Inventory · {event} · stock move #{} · line #{}",
         m.movement, m.line
     );
-    if matches!(m.flow, Flow::CustomerReturn | Flow::VendorReturn) {
+    if returned && !unrecorded {
         return returns::post(env, tx, m, &p, u, balance, method, cur, inc, &label).await;
     }
     if m.flow == Flow::Transfer {
@@ -334,6 +338,7 @@ async fn process_book(
             Flow::ProductionIn => p
                 .wip_id
                 .ok_or_else(|| Error::validation("Configure the work in progress account."))?,
+            Flow::CustomerReturn => p.cogs_id,
             _ => p.adjustment_id,
         };
         let actual = if m.flow == Flow::Receipt {
@@ -363,14 +368,17 @@ async fn process_book(
                 ))?).ok_or_else(arithmetic)?,
             }
         } else {
-            // A count gain uses the current unit cost, or a configured initial cost.
+            // A count gain and a return of goods sold before the book started use the current unit
+            // cost, or a configured initial cost.
             let unit = if let Some(price) = std {
                 price
             } else if balance.qty > Decimal::ZERO {
                 balance
-                    .value
+                    .cost()
                     .checked_div(balance.qty)
                     .ok_or_else(arithmetic)?
+            } else if m.flow == Flow::Gain {
+                empty_pool_gain_cost(env, tx, u, m.date).await?
             } else {
                 item_cost(env, tx, m.company, m.product).await?
             };
@@ -411,6 +419,9 @@ async fn process_book(
                 Error::invariant("A deferred delivery requires its interim account.")
             })?,
             Flow::Delivery => p.cogs_id,
+            Flow::VendorReturn => returns::billed_account(env, tx, m)
+                .await?
+                .unwrap_or(p.grni_id),
             Flow::ProductionOut => p
                 .wip_id
                 .ok_or_else(|| Error::validation("Configure the work in progress account."))?,
@@ -479,6 +490,39 @@ async fn process_book(
     Ok(())
 }
 
+/// The last issue is the most recent carrying cost of an empty pool. A later
+/// catalog edit must not change the value of units rediscovered in this warehouse.
+async fn empty_pool_gain_cost(
+    env: &Env,
+    tx: &mut Transaction,
+    unit: Unit,
+    date: Date,
+) -> Result<Decimal> {
+    let history = tx.query(
+        "SELECT value, quantity FROM stock_cost_distribution
+         WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4
+           AND quantity<0 AND value<0 AND move_line_id IS NOT NULL AND recognition_date<=$5
+         ORDER BY recognition_date DESC, id DESC LIMIT 1",
+        &[&unit.company, &unit.book, &unit.product, &unit.site, &date],
+    ).await?;
+    if let Some(row) = history.first() {
+        let value: Decimal = row.try_get(0).map_err(decode)?;
+        let quantity: Decimal = row.try_get(1).map_err(decode)?;
+        return value.checked_div(quantity).ok_or_else(arithmetic);
+    }
+    let cost = item_cost(env, tx, unit.company, unit.product).await?;
+    if cost.is_zero() {
+        let product = env.records("product.product")?.browse([unit.product])?;
+        let Cell::Str(name) = product.cell(tx, "display_name").await? else {
+            return Err(Error::missing("A counted product has no display name."));
+        };
+        return Err(Error::validation(format!(
+            "Set a positive unit cost for {name} before applying the inventory gain. No previous issue cost is available."
+        )));
+    }
+    Ok(cost)
+}
+
 pub(super) async fn item_cost(
     env: &Env,
     tx: &mut Transaction,
@@ -531,7 +575,7 @@ async fn deplete(
             left = left.checked_sub(q).ok_or_else(arithmetic)?;
         }
     }
-    costing::issue(method, m.qty, b.qty, b.value, &layers, &selections, inc)
+    costing::issue(method, m.qty, b.qty, b.cost(), &layers, &selections, inc)
 }
 
 async fn purchase_amount(
@@ -551,7 +595,9 @@ async fn purchase_amount(
             "A perpetual supplier receipt needs a priced purchase order. Install the Purchase Stock bridge.",
         ));
     }
-    let rows=tx.query("SELECT l.id,l.price_subtotal,l.product_uom_qty,o.currency_rate,o.currency_id=c.currency_id,o.currency_id,cur.rounding
+    // Use the purchase tax calculation, including its currency rounding. Older
+    // orders have no opted-in tax and keep their original receipt basis.
+    let rows=tx.query("SELECT l.id,l.price_subtotal+COALESCE(l.price_inventory_tax,0),l.product_uom_qty,o.currency_rate,o.currency_id=c.currency_id,o.currency_id,cur.rounding
         FROM stock_move m JOIN purchase_stock_receipt_move_link k ON k.move_id=COALESCE(m.backorder_root_move_id,m.id) AND k.company_id=m.company_id
         JOIN purchase_order_line l ON l.id=k.purchase_line_id AND l.company_id=k.company_id AND l.product_id=m.product_id
         JOIN purchase_order o ON o.id=l.order_id AND o.company_id=l.company_id JOIN res_company c ON c.id=o.company_id JOIN res_currency cur ON cur.id=o.currency_id WHERE m.id=$1 AND m.company_id=$2 AND o.state IN ('purchase','done')",&[&m.movement,&m.company]).await?;
@@ -575,20 +621,18 @@ async fn purchase_amount(
     }
     let document_currency: i64 = r.try_get(5).map_err(decode)?;
     let rounding: Decimal = r.try_get(6).map_err(decode)?;
-    let prior=tx.query("SELECT coalesce(sum(quantity),0),coalesce(sum(source_value),0),MIN(grni_account_id),MAX(grni_account_id),coalesce(sum(transaction_amount),0),bool_and(transaction_currency_id=$4 AND exchange_rate=$5 AND transaction_rounding=$6) FROM stock_cost_distribution WHERE company_id=$1 AND purchase_line_id=$2 AND book_id=$3 AND event IN ('receipt','vendor_return')",&[&m.company,&po,&p.book_id,&document_currency,&rate,&rounding]).await?;
+    let prior=tx.query("SELECT coalesce(sum(quantity),0),MIN(grni_account_id),MAX(grni_account_id),bool_and(transaction_currency_id=$4 AND exchange_rate=$5 AND transaction_rounding=$6) FROM stock_cost_distribution WHERE company_id=$1 AND purchase_line_id=$2 AND book_id=$3 AND event IN ('receipt','vendor_return')",&[&m.company,&po,&p.book_id,&document_currency,&rate,&rounding]).await?;
     let r = prior
         .first()
         .ok_or_else(|| Error::invariant("Missing receipt aggregate."))?;
     let received: Decimal = r.try_get(0).map_err(decode)?;
-    let paid: Decimal = r.try_get(1).map_err(decode)?;
-    let prior_document: Decimal = r.try_get(4).map_err(decode)?;
-    if r.try_get::<_, Option<bool>>(5).map_err(decode)? == Some(false) {
+    if r.try_get::<_, Option<bool>>(3).map_err(decode)? == Some(false) {
         return Err(Error::validation(
             "Split the purchase line before changing the frozen receipt currency, rate or monetary precision.",
         ));
     }
-    let minimum: Option<i64> = r.try_get(2).map_err(decode)?;
-    let maximum: Option<i64> = r.try_get(3).map_err(decode)?;
+    let minimum: Option<i64> = r.try_get(1).map_err(decode)?;
+    let maximum: Option<i64> = r.try_get(2).map_err(decode)?;
     if minimum != maximum {
         return Err(Error::validation(
             "Split purchase receipts that use different GRNI accounts.",
@@ -604,16 +648,8 @@ async fn purchase_amount(
             historical_grni=Some(account);
         }
     }
-    let cumulative = received.checked_add(m.qty).ok_or_else(arithmetic)?;
-    let actual = receipt_share(subtotal, rate, cumulative, qty, paid, inc)?;
-    let amount = receipt_share(
-        subtotal,
-        Decimal::ONE,
-        cumulative,
-        qty,
-        prior_document,
-        rounding,
-    )?;
+    let actual = receipt_share(subtotal, rate, received, m.qty, qty, inc)?;
+    let amount = receipt_share(subtotal, Decimal::ONE, received, m.qty, qty, rounding)?;
     Ok((
         po,
         actual,
@@ -627,26 +663,27 @@ async fn purchase_amount(
     ))
 }
 
-/// Allocate the rounded cumulative amount to avoid overaccrual when the unit price is
-/// less than the currency increment. Net returns release their originally accrued share.
+/// Value the arriving units at the present unit price, whatever the earlier receipts of the line cost.
+/// The difference of two rounded cumulative amounts avoids overaccrual when the unit price is less
+/// than the currency increment.
 fn receipt_share(
     net: Decimal,
     rate: Decimal,
-    cumulative: Decimal,
+    received: Decimal,
+    arriving: Decimal,
     ordered: Decimal,
-    prior: Decimal,
     inc: Decimal,
 ) -> Result<Decimal> {
-    let target = ExactRatio::quotient(net, rate)?
-        .checked_mul(&ExactRatio::quotient(cumulative, ordered)?)?
-        .quantize(&Increment::new(inc)?, RoundingMode::HalfAwayFromZero)?;
-    let delta = target.checked_sub(prior).ok_or_else(arithmetic)?;
-    if delta < Decimal::ZERO {
-        return Err(Error::validation(
-            "The new price would reduce prior purchase accruals. Post an approved cost correction or split the purchase line.",
-        ));
-    }
-    Ok(delta)
+    let total = ExactRatio::quotient(net, rate)?;
+    let increment = Increment::new(inc)?;
+    let through = |quantity: Decimal| -> Result<Decimal> {
+        Ok(total
+            .checked_mul(&ExactRatio::quotient(quantity, ordered)?)?
+            .quantize(&increment, RoundingMode::HalfAwayFromZero)?)
+    };
+    through(received.checked_add(arriving).ok_or_else(arithmetic)?)?
+        .checked_sub(through(received)?)
+        .ok_or_else(arithmetic)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -687,7 +724,7 @@ async fn transfer(
     }
     crate::adjustment::check_open_period(tx, to.company, to.book, to.product, to.site, m.date)
         .await?;
-    let target = to.balance(tx, m.date, &dest.method).await?;
+    let target = to.balance(tx, Some(m.date), &dest.method).await?;
     let result = deplete(tx, m, method, from, prior, inc).await?;
     let v = result.value;
     let dest_value = if method == costing::Method::Standard {
@@ -788,19 +825,16 @@ mod tests {
     use super::*;
     #[test]
     fn partial_receipts_at_subcent_fx_absorb_only_their_cumulative_share() -> Result<()> {
-        let mut paid = Decimal::ZERO;
         let mut amounts = Vec::new();
-        for q in 1..=4 {
-            let portion = receipt_share(
+        for received in 0..4 {
+            amounts.push(receipt_share(
                 Decimal::from(4),
                 Decimal::from(2),
-                Decimal::from(q),
-                Decimal::from(4),
-                paid,
+                Decimal::from(received),
                 Decimal::ONE,
-            )?;
-            paid += portion;
-            amounts.push(portion);
+                Decimal::from(4),
+                Decimal::ONE,
+            )?);
         }
         assert_eq!(
             amounts,

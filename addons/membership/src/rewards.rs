@@ -7,6 +7,14 @@ use crate::{
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
 
+async fn check_service(tx: &mut Transaction, env: &Env) -> Result<()> {
+    if !env.su() && !tx.has_group(env, "membership.group_member_service").await? {
+        return Err(Error::access(
+            "A member services operator must authorize exchanging points.",
+        ));
+    }
+    Ok(())
+}
 async fn redeem(
     tx: &mut Transaction,
     owner: &Records,
@@ -14,15 +22,7 @@ async fn redeem(
     reward_id: Option<i64>,
     quantity: i32,
 ) -> Result<i64> {
-    if !owner.env().su()
-        && !tx
-            .has_group(owner.env(), "membership.group_member_service")
-            .await?
-    {
-        return Err(Error::access(
-            "A member services operator must authorize exchanging points.",
-        ));
-    }
+    check_service(tx, owner.env()).await?;
     if quantity <= 0 || (reward_id.is_some() && quantity > 1000) {
         return Err(Error::validation(
             "Enter positive points or between 1 and 1,000 gift or coupon units.",
@@ -40,6 +40,11 @@ async fn redeem(
             || integer(tx, &old, "quantity").await? != quantity
         {
             return Err(mismatch());
+        }
+        if old.cell(tx, "cancelled").await? == Cell::Bool(true) {
+            return Err(Error::validation(
+                "This redemption was cancelled. Redeem the points again.",
+            ));
         }
         return old.int();
     }
@@ -192,6 +197,15 @@ impl Redeem {
         }))))
     }
 }
+/// The delivery of a gift. A cancelled one handed nothing over, so it does not count.
+async fn delivery(tx: &mut Transaction, entry: &Records) -> Result<Option<Records>> {
+    let entry = entry.with_env(elevated(entry.env()));
+    let pick = entry.related(tx, "picking_id").await?;
+    if pick.is_empty() || pick.cell(tx, "state").await? == Cell::Str("cancel".into()) {
+        return Ok(None);
+    }
+    Ok(Some(pick))
+}
 #[methods(Entry, addon = "membership")]
 impl Entry {
     /// Prepare one outgoing stock transfer. Warehouse personnel confirm the physical handover there.
@@ -211,7 +225,12 @@ impl Entry {
         if entry.cell(tx, "company_id").await? != Cell::Id(co) {
             return Err(Error::access("Prepare the gift at its redeeming company."));
         }
-        if !entry.cell(tx, "picking_id").await?.is_null() {
+        if entry.cell(tx, "cancelled").await? == Cell::Bool(true) {
+            return Err(Error::validation(
+                "This redemption was cancelled. Redeem the gift again.",
+            ));
+        }
+        if delivery(tx, entry).await?.is_some() {
             return Ok(());
         }
         let reward = entry.related(tx, "reward_id").await?;
@@ -290,6 +309,92 @@ impl Entry {
                 tx,
                 RawVals::new().set_cell("picking_id", Cell::Id(pick.int()?)),
             )
+            .await
+    }
+
+    /// Return the points and the reward units of a redemption that the member has not used.
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_cancel_redemption(this: &RecordSet<Entry>, tx: &mut Transaction) -> Result<()> {
+        let entry = this.as_records();
+        entry.ensure_one()?;
+        entry.check_access(tx, Operation::Read).await?;
+        check_service(tx, this.env()).await?;
+        if entry.cell(tx, "company_id").await? != Cell::Id(company(this.env())?) {
+            return Err(Error::access(
+                "Cancel the redemption at the company that recorded it.",
+            ));
+        }
+        entry.lock_for_update(tx, true).await?;
+        let entry = entry.with_env(elevated(this.env()));
+        if entry.cell(tx, "cancelled").await? == Cell::Bool(true) {
+            return Ok(());
+        }
+        let kind = match entry.cell(tx, "kind").await? {
+            Cell::Str(kind) if matches!(kind.as_ref(), "reward" | "point_voucher") => kind,
+            _ => {
+                return Err(Error::validation(
+                    "Only a redemption of points can be cancelled.",
+                ));
+            }
+        };
+        if !entry.related(tx, "coupon_ids").await?.is_empty() {
+            return Err(Error::validation(
+                "The member already holds the lottery coupons of this redemption, so it cannot be cancelled.",
+            ));
+        }
+        if let Some(pick) = delivery(tx, &entry).await? {
+            let Cell::Str(name) = pick.cell(tx, "name").await? else {
+                return Err(Error::invariant("The gift delivery has no number."));
+            };
+            return Err(Error::validation(format!(
+                "Cancel the gift delivery {name} first. A redemption stays once its gift was delivered."
+            )));
+        }
+        let card = entry.related(tx, "card_id").await?;
+        let (card, program) = return_scope(tx, &card).await?;
+        cycle(tx, &card, &program).await?;
+        let Cell::Date(date) = entry.cell(tx, "date").await? else {
+            return Err(Error::invariant("The redemption is missing its date."));
+        };
+        if date.ymd().0 < integer(tx, &card, "cycle_year").await?
+            && program.cell(tx, "annual_reset").await? == Cell::Bool(true)
+        {
+            return Err(Error::validation(
+                "The points of this redemption have expired with their year, so it can no longer be cancelled.",
+            ));
+        }
+        let quantity = integer(tx, &entry, "quantity").await?;
+        let reward = entry.related(tx, "reward_id").await?;
+        if !reward.is_empty() {
+            reward.lock_for_update(tx, true).await?;
+            let left = integer(tx, &reward, "consumed").await? - quantity;
+            reward
+                .write(tx, RawVals::new().set_cell("consumed", Cell::Int(left)))
+                .await?;
+        }
+        let voucher = entry.related(tx, "voucher_id").await?;
+        if !voucher.is_empty() {
+            vouchers::withdraw(tx, &voucher, &program).await?;
+        }
+        let points = num(tx, &entry, "points").await?;
+        let mut vals = delta(tx, &card, -points)
+            .await?
+            .set_cell("source_id", Cell::Id(entry.int()?))
+            .set_cell("quantity", Cell::Int(quantity))
+            .set_cell(
+                "settlement_value",
+                Cell::Decimal(-num(tx, &entry, "settlement_value").await?),
+            );
+        for field in ["amount", "reward_id", "voucher_id"] {
+            vals = vals.set_cell(field, entry.cell(tx, field).await?);
+        }
+        let Cell::Str(reference) = entry.cell(tx, "name").await? else {
+            return Err(Error::invariant("The redemption is missing its reference."));
+        };
+        record(tx, &program, &format!("{kind}_cancel"), &reference, vals).await?;
+        entry
+            .write(tx, RawVals::new().set_cell("cancelled", Cell::Bool(true)))
             .await
     }
 }

@@ -1627,6 +1627,7 @@ impl Merged {
             server_set,
             company_dependent,
             company_default_for,
+            aggregator,
             change_default,
             user_writeable,
             tracking,
@@ -3154,6 +3155,18 @@ fn resolve_field(model: &str, id: FieldId, merged: Merged, keyed: bool) -> Resul
             ty.type_name()
         )));
     }
+    let numeric = matches!(
+        ty,
+        FieldType::Integer | FieldType::Float { .. } | FieldType::Monetary { .. }
+    );
+    if let Some(aggregator) = p.aggregator
+        && !(numeric && matches!(aggregator, "sum" | "avg"))
+    {
+        return Err(Error::programming(format!(
+            "field '{model}.{name}': aggregator is \"sum\" or \"avg\" on an integer, float or \
+             monetary field"
+        )));
+    }
     let quoted_name = crate::ident::quote_arc(name);
     Ok(FieldSpec {
         id,
@@ -3207,6 +3220,7 @@ fn resolve_field(model: &str, id: FieldId, merged: Merged, keyed: bool) -> Resul
         collation,
         collation_declared: p.collation.is_some(),
         html_policy,
+        aggregator: p.aggregator.unwrap_or("sum"),
         change_default: p.change_default.unwrap_or(false),
         user_writeable: p.user_writeable.unwrap_or(false),
         secret: p.secret.unwrap_or(false),

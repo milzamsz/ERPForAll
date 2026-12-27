@@ -160,7 +160,22 @@ async fn upload(
     expected_header: Option<&[String]>,
 ) -> Result<Json> {
     let kind = ImportFileType::parse(&options.format)?;
-    let env = tx.env().with_context([("import_file", Value::Bool(true))]);
+    let decimal = match (kind, options.decimal) {
+        // a workbook stores its numbers; only the text of a CSV file has a notation
+        (ImportFileType::Xlsx, None) => Value::False,
+        (ImportFileType::Csv, None) => Value::str("unknown"),
+        (ImportFileType::Csv, Some(',')) => Value::str(","),
+        (ImportFileType::Csv, Some('.')) => Value::str("."),
+        _ => {
+            return Err(Error::validation(
+                "The decimal separator of a CSV file is a comma or a point.",
+            ));
+        }
+    };
+    let env = tx.env().with_context([
+        ("import_file", Value::Bool(true)),
+        ("import_decimal", decimal),
+    ]);
     if env.context().get("_import_limit").is_some() {
         return Err(Error::validation(
             "A browser import must process the whole file.",

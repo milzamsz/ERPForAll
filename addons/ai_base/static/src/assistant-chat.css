@@ -336,3 +336,20 @@
   .ai-chat-dock > header .ai-signal { display: none; }
   .ai-chat-dock > header h2 { font-size: 14px; line-height: 1.2; }
 }
+
+.ai-dashboard-assistant { display: grid; gap: 12px; overflow-wrap: anywhere; }
+.ai-dashboard-assistant > * { min-width: 0; margin: 0; }
+.ai-dashboard-assistant textarea { resize: vertical; }
+.ai-dashboard-assistant small { color: var(--muted); }
+.ai-dashboard-assistant details { margin-block: 8px; overflow-x: auto; border-top: 1px solid var(--line); }
+.ai-dashboard-assistant summary { padding-block: 8px; cursor: pointer; font-weight: 600; }
+.ai-dashboard-assistant table { width: 100%; font-variant-numeric: tabular-nums; border-collapse: collapse; }
+.ai-dashboard-assistant :is(td, th) { padding: 6px 9px; border-bottom: 1px solid var(--line); text-align: end; white-space: nowrap; }
+.ai-dashboard-assistant :is(td, th):first-child { text-align: start; }
+.ai-dashboard-assistant ol { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); grid-auto-rows: minmax(16px, auto); gap: 6px; padding: 0; }
+.ai-dashboard-assistant li { display: flex; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.ai-dashboard-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.ai-dashboard-actions [hidden], .ai-dashboard-assistant :is(p, div):empty { display: none; }
+@media (max-width: 560px) {
+  .ai-dashboard-assistant ol { display: flex; flex-direction: column; }
+}

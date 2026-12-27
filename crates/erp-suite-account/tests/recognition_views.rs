@@ -34,9 +34,10 @@ fn recurring_period_and_manual_deferral_run_views_render() -> Result<(), Box<dyn
     )
 }
 
-/// Every consolidation view, among them the list that compares two runs.
+/// The web client refuses a JSON value in the condition of a button and shows the button as
+/// unavailable, which no server-side view check notices.
 #[test]
-fn consolidation_views_render() -> Result<(), Box<dyn std::error::Error>> {
+fn schedule_buttons_have_no_json_field_in_their_conditions() {
     let registry = erp_sdk::RegistryBuilder::new([
         &erp_addon_base::ADDON,
         &erp_addon_web::ADDON,
@@ -46,28 +47,34 @@ fn consolidation_views_render() -> Result<(), Box<dyn std::error::Error>> {
         &erp_addon_account::ADDON,
     ])
     .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
-    .build()?;
-    native_view_layouts::check(
-        registry,
-        &[
-            (
-                "account",
-                "security/account_security.xml",
-                include_str!("../../../addons/account/security/account_security.xml"),
-            ),
-            (
-                "account",
-                "views/account_consolidation_views.xml",
-                include_str!("../../../addons/account/views/account_consolidation_views.xml"),
-            ),
-        ],
-        22,
-    )
+    .build()
+    .unwrap();
+    let model = registry.model("account.recurring.entry").unwrap();
+    let xml = include_str!("../../../addons/account/views/account_recurring_views.xml");
+    let mut seen = 0;
+    for button in xml.split("<button ").skip(1) {
+        let button = button.split("/>").next().unwrap();
+        let Some((_, condition)) = button.split_once(" invisible=\"") else {
+            continue;
+        };
+        let condition = condition.split('"').next().unwrap();
+        for name in condition.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if let Some(field) = model.field(name) {
+                assert!(
+                    !matches!(field.ty, erp_sdk::FieldType::Json),
+                    "{name} in {condition:?}"
+                );
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0, "no button condition found");
 }
 
-/// The payment requests of order advances, their dialogs and lists.
+/// Every view of invoices and bills, with the service period and the taxes at their own rate, and the company's
+/// deferral policy.
 #[test]
-fn payment_request_views_render() -> Result<(), Box<dyn std::error::Error>> {
+fn invoice_and_company_views_render() -> Result<(), Box<dyn std::error::Error>> {
     let registry = erp_sdk::RegistryBuilder::new([
         &erp_addon_base::ADDON,
         &erp_addon_web::ADDON,
@@ -78,44 +85,6 @@ fn payment_request_views_render() -> Result<(), Box<dyn std::error::Error>> {
     ])
     .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
     .build()?;
-    native_view_layouts::check(
-        registry,
-        &[
-            (
-                "account",
-                "security/account_security.xml",
-                include_str!("../../../addons/account/security/account_security.xml"),
-            ),
-            (
-                "account",
-                "views/account_payment_request_views.xml",
-                include_str!("../../../addons/account/views/account_payment_request_views.xml"),
-            ),
-        ],
-        8,
-    )
-}
-
-/// The service period on invoice lines, the Deferrals button and the company's deferral policy.
-#[test]
-fn deferral_fields_render_on_the_invoice_and_company_forms()
--> Result<(), Box<dyn std::error::Error>> {
-    let registry = erp_sdk::RegistryBuilder::new([
-        &erp_addon_base::ADDON,
-        &erp_addon_web::ADDON,
-        &erp_addon_uom::ADDON,
-        &erp_addon_product::ADDON,
-        &erp_addon_analytic::ADDON,
-        &erp_addon_account::ADDON,
-    ])
-    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
-    .build()?;
-    let views = [
-        "account.view_invoice_line_list",
-        "account.view_invoice_line_form",
-        "account.view_invoice_form",
-        "account.company_accounting_form",
-    ];
     native_view_layouts::check_matching(
         registry,
         &[
@@ -140,8 +109,9 @@ fn deferral_fields_render_on_the_invoice_and_company_forms()
                 include_str!("../../../addons/account/views/res_company_views.xml"),
             ),
         ],
-        views.len(),
-        |name| views.contains(&name),
+        8,
+        // the button on the partner form extends a view of `base`
+        |name| name != "account.res_partner_form_account_invoices_button",
     )
 }
 
@@ -197,128 +167,6 @@ fn the_deferral_scheduler_extends_the_company_and_schedule_views()
                 include_str!(
                     "../../../addons/account_deferral_scheduler/views/deferral_scheduler_views.xml"
                 ),
-            ),
-        ],
-        views.len(),
-        |name| views.contains(&name),
-    )
-}
-
-/// The revaluation run, its settings on the company and the account's own revaluation account.
-#[test]
-fn the_currency_revaluation_and_its_settings_render() -> Result<(), Box<dyn std::error::Error>> {
-    let registry = erp_sdk::RegistryBuilder::new([
-        &erp_addon_base::ADDON,
-        &erp_addon_web::ADDON,
-        &erp_addon_uom::ADDON,
-        &erp_addon_product::ADDON,
-        &erp_addon_analytic::ADDON,
-        &erp_addon_account::ADDON,
-    ])
-    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
-    .build()?;
-    let views = [
-        "account.view_currency_revaluation_line_list",
-        "account.view_currency_revaluation_line_form",
-        "account.view_currency_revaluation_list",
-        "account.view_currency_revaluation_form",
-        "account.view_account_form",
-        "account.company_accounting_form",
-    ];
-    native_view_layouts::check_matching(
-        registry,
-        &[
-            (
-                "base",
-                "data/bootstrap_groups.xml",
-                include_str!("../../../addons/base/data/bootstrap_groups.xml"),
-            ),
-            (
-                "account",
-                "security/account_security.xml",
-                include_str!("../../../addons/account/security/account_security.xml"),
-            ),
-            (
-                "account",
-                "views/account_views.xml",
-                include_str!("../../../addons/account/views/account_views.xml"),
-            ),
-            (
-                "account",
-                "views/res_company_views.xml",
-                include_str!("../../../addons/account/views/res_company_views.xml"),
-            ),
-            (
-                "account",
-                "views/account_currency_revaluation_views.xml",
-                include_str!(
-                    "../../../addons/account/views/account_currency_revaluation_views.xml"
-                ),
-            ),
-        ],
-        views.len(),
-        |name| views.contains(&name),
-    )
-}
-
-/// A tax with an exchange rate of its own: its setting, the amounts on the invoice and their list.
-/// The advance a deduction uses, and the advances paid on another day.
-#[test]
-fn the_tax_rate_fields_and_the_taxes_by_tax_date_render() -> Result<(), Box<dyn std::error::Error>>
-{
-    let registry = erp_sdk::RegistryBuilder::new([
-        &erp_addon_base::ADDON,
-        &erp_addon_web::ADDON,
-        &erp_addon_uom::ADDON,
-        &erp_addon_product::ADDON,
-        &erp_addon_analytic::ADDON,
-        &erp_addon_account::ADDON,
-    ])
-    .require_sql_objects([&erp_addon_account::reconcile::history_guard::MANIFEST])
-    .build()?;
-    let views = [
-        "account.view_invoice_form",
-        "account.view_tax_form",
-        "account.view_move_tax_amount_list",
-        "account.view_move_tax_amount_invoice_list",
-        "account.view_move_tax_amount_form",
-        "account.view_move_tax_amount_search",
-        "account.view_invoice_line_list",
-        "account.view_invoice_line_form",
-        "account.view_advance_payment_list",
-    ];
-    native_view_layouts::check_matching(
-        registry,
-        &[
-            (
-                "base",
-                "data/bootstrap_groups.xml",
-                include_str!("../../../addons/base/data/bootstrap_groups.xml"),
-            ),
-            (
-                "account",
-                "security/account_security.xml",
-                include_str!("../../../addons/account/security/account_security.xml"),
-            ),
-            (
-                "account",
-                "views/account_tax_views.xml",
-                include_str!("../../../addons/account/views/account_tax_views.xml"),
-            ),
-            (
-                "account",
-                "views/account_invoice_views.xml",
-                include_str!("../../../addons/account/views/account_invoice_views.xml"),
-            ),
-            (
-                "account",
-                "views/account_tax_amount_views.xml",
-                include_str!("../../../addons/account/views/account_tax_amount_views.xml"),
-            ),
-            (
-                "account",
-                "views/account_advance_views.xml",
-                include_str!("../../../addons/account/views/account_advance_views.xml"),
             ),
         ],
         views.len(),

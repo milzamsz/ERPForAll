@@ -5,11 +5,12 @@
     <field name="name">helpdesk.ticket.search</field><field name="model">helpdesk.ticket</field>
     <field name="arch" type="xml">
       <search string="Tickets">
-        <field name="name"/><field name="reference"/><field name="partner_id"/><field name="team_id"/><field name="tag_ids"/>
+        <field name="name"/><field name="reference"/><field name="partner_id"/><field name="email_from"/><field name="team_id"/><field name="tag_ids"/>
         <filter name="open" string="Open" domain="[('state','!=','resolved')]"/>
         <separator/>
         <filter name="mine" string="My tickets" domain="[('user_id','=',uid),('state','!=','resolved')]"/>
         <filter name="unassigned" string="Unassigned" domain="[('user_id','=',False),('state','!=','resolved')]"/>
+        <filter name="customer_replied" string="Customer replied" domain="[('customer_replied','=',True),('state','!=','resolved')]"/>
         <filter name="waiting" string="Waiting for customer" domain="[('state','=','waiting')]"/>
         <filter name="risk" string="SLA at risk" domain="[('state','!=','resolved'),('risk_at','!=',False),('risk_at','&lt;=','now')]"/>
         <filter name="missed_update" string="Update overdue" domain="[('next_update_at','!=',False),('next_update_at','&lt;','now')]"/>
@@ -34,13 +35,14 @@
           <count name="open" string="Open" filter="open" color="info"/>
           <count name="mine" string="My tickets" filter="mine"/>
           <count name="unassigned" string="Unassigned" filter="unassigned" color="warning"/>
+          <count name="customer_replied" string="Customer replied" filter="customer_replied" color="warning"/>
           <count name="waiting" string="Waiting for customer" filter="waiting"/>
           <count name="risk" string="SLA at risk" filter="risk" color="danger"/>
           <count name="missed_update" string="Update overdue" filter="missed_update" color="danger"/>
         </dashboard>
         <field name="priority" widget="priority"/><field name="reference"/><field name="name"/>
         <field name="partner_id"/><field name="team_id"/><field name="user_id"/><field name="stage_id"/>
-        <field name="next_update_at"/>
+        <field name="customer_replied"/><field name="next_update_at"/>
       </list>
     </field>
   </record>
@@ -74,18 +76,27 @@
         <header>
           <button name="action_take" type="object" string="Take ticket" invisible="user_id or state == 'resolved'"/>
           <button name="action_staff" type="object" string="Assign agent" invisible="not active"/>
+          <button name="action_move" type="object" string="Move to another team" invisible="not active"/>
+          <button name="action_update_organization" type="object" string="Update organization" groups="helpdesk.group_helpdesk_manager" invisible="not partner_id"
+                  confirm="Take the organization from the reporter's contact? Its customer supervisors can then read this ticket, and those of the present organization no longer can."/>
           <button name="action_public_conversation" type="object" string="Reply to customer"/>
           <button name="action_resolve" type="object" string="Resolve" invisible="state == 'resolved'"/>
           <button name="action_reopen" type="object" string="Reopen" invisible="not active or state != 'resolved'"/>
         </header>
         <sheet>
           <field name="company_id" invisible="1" readonly="1"/>
+          <field name="id" invisible="1"/>
           <field name="active" invisible="1"/>
           <widget name="web_ribbon" title="Archived" bg_color="bg-danger" invisible="active"/>
-          <field name="organization_id" invisible="1" readonly="1"/>
+          <field name="team_employee_enabled" invisible="1"/>
           <div class="oe_title"><field name="reference" readonly="1"/><h1><field name="name" placeholder="Ticket subject"/></h1></div>
           <group>
-            <group><field name="partner_id"/><field name="team_id"/><field name="user_id" readonly="1"/><field name="assignment_reason" readonly="1"/></group>
+            <group><field name="partner_id"/>
+              <field name="email_from" readonly="1" invisible="partner_id or not email_from"/>
+              <field name="organization_id" readonly="1" invisible="not organization_id"/>
+              <field name="shared_partner_ids" widget="many2many_tags" options="{'no_create': True}"
+                     domain="[('partner_share','=',False)]" invisible="not team_employee_enabled"/>
+              <field name="team_id" readonly="id"/><field name="user_id" readonly="1"/><field name="assignment_reason" readonly="1"/></group>
             <group><field name="stage_id"/><field name="state" readonly="1"/><field name="priority" widget="priority"/><field name="tag_ids" widget="many2many_tags" domain="[('team_id','=',team_id)]"/></group>
           </group>
           <notebook>

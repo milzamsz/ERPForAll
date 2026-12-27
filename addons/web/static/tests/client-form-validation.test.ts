@@ -12,18 +12,18 @@ import { registerFieldWidget } from "../src/client/registry.js";
 afterEach(() => { document.body.replaceChildren(); vi.restoreAllMocks(); });
 
 const wire = (label: string, required: boolean) => ({ type: "char", label, required, readonly: false, relation: null, relation_field: null, selection: null });
-const node = (name: string, label: string) => ({ kind: "field", force_save: false, field: { model: "test.note", name }, widget: "char", options: {}, modifiers: { readonly: null, required: null, invisible: null }, label });
-/** Title on the sheet, a second required field on the second notebook page. */
-function formWithTabs() {
+const node = (name: string, label: string, required: unknown = null) => ({ kind: "field", force_save: false, field: { model: "test.note", name }, widget: "char", options: {}, modifiers: { readonly: null, required, invisible: null }, label });
+/** Title on the sheet, a second required field on the second notebook page; `when` names the field it is required by. */
+function formWithTabs(when?: string) {
   const rpc = new RpcClient(async () => new Response("{}"), () => {});
   const description = describeViews({ wire_major: 1, registry_version: "r1", description_version: "d1", model: "test.note",
-    fields: { "test.note": { name: wire("Name", true), ref: wire("Reference", true), memo: wire("Memo", false) } }, notices: [],
+    fields: { "test.note": { name: wire("Name", true), ref: wire("Reference", when === undefined), memo: wire("Memo", false) } }, notices: [],
     views: [{ identity: { kind: "stored", id: 1 }, type: "form", schema_major: 1, renderer: "web.form", root: 0, nodes: [
       { kind: "form", record_mode: "record", children: [1] }, { kind: "sheet", children: [2, 3] },
       { kind: "group", label: "", columns: 2, colspan: 2, children: [4] }, { kind: "notebook", children: [5, 6] },
       node("name", "Name"),
       { kind: "page", name: "one", label: "General", children: [7] }, { kind: "page", name: "two", label: "Extra", children: [8] },
-      node("memo", "Memo"), node("ref", "Reference")] }] }, "test.note", "r1");
+      node("memo", "Memo"), node("ref", "Reference", when ? { schema: 1, nodes: [{ kind: "name", name: when }] } : null)] }] }, "test.note", "r1");
   const state = new RecordState(rpc, "test.note", description.views.get("form")!.fields, {});
   state.values = { name: "", ref: "", memo: "" };
   const form = document.createElement("form"); document.body.append(form);
@@ -61,6 +61,18 @@ test("the first invalid field in document order gets focus, and its notebook tab
   expect(selectedTab(form)).toBe("Extra");
   expect(document.activeElement).toBe(form.querySelector("input[name=ref]"));
   expect(notify).toHaveBeenCalledExactlyOnceWith("1 field needs a value");
+  surface.dispose();
+});
+
+test("an empty field that is not required any more does not stop the save", () => {
+  const { form, surface, state } = formWithTabs("memo");
+  const show = (memo: string): HTMLInputElement => { state.values = { name: "Done", ref: "", memo }; surface.render(); return form.querySelector<HTMLInputElement>("input[name=ref]")!; };
+  expect(show("Ask for it").required).toBe(true);
+  expect(surface.valid()).toBe(false);
+  const ref = show("");
+  expect(ref.required).toBe(false);
+  expect(ref.closest(".field-shell")?.classList.contains("field-invalid")).toBe(false);
+  expect(surface.valid()).toBe(true);
   surface.dispose();
 });
 

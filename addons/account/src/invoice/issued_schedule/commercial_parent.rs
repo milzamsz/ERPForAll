@@ -8,7 +8,7 @@ pub(super) async fn verify(
     doc: &Records,
     mid: i64,
     company: i64,
-    address: i64,
+    [address, firm]: [i64; 2],
     party: &IssuedParty,
     draft: bool,
 ) -> Result<(i64, Json)> {
@@ -74,11 +74,15 @@ pub(super) async fn verify(
     for row in all {
         let id = row.get::<_, i64>(0);
         let party = row.get::<_, Option<i64>>(3);
+        if row.get::<_, String>(1) == "tax_exchange" {
+            return Err(Error::validation(crate::invoice::issued_tax::OWN_TAX_RATE));
+        }
         if !matches!(
             row.get::<_, String>(1).as_str(),
             "product" | "tax" | "payment_term"
         ) || row.get::<_, Option<i64>>(2) != Some(company)
-            || !(party == Some(parent) || (draft && party == Some(address)))
+            || !(party == Some(parent)
+                || (draft && (party == Some(address) || party == Some(firm))))
         {
             return Err(Error::validation(
                 "Every original financial item must belong to this document's legal company and billing contact or its identified parent.",
@@ -111,7 +115,7 @@ pub(super) async fn verify(
     lines.check_access(tx, Operation::Write).await?;
     if !changed.is_empty() {
         let n = tx.execute("UPDATE account_move_line SET partner_id=$1,write_uid=$2,write_date=now() AT TIME ZONE 'UTC'
-                            WHERE id=ANY($3::int8[]) AND move_id=$4 AND partner_id=$5", &[&parent,&doc.env().uid(),&changed,&mid,&address]).await?;
+                            WHERE id=ANY($3::int8[]) AND move_id=$4 AND partner_id=ANY($5)", &[&parent,&doc.env().uid(),&changed,&mid,&vec![address, firm]]).await?;
         if n != changed.len() as u64 {
             return Err(Error::validation(
                 "An original financial item changed during commercial-parent adoption.",

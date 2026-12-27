@@ -41,7 +41,7 @@ impl ProductCost {
         let ids = this.as_records().ids();
         let rows = tx
             .query(
-                "SELECT p.product_id, SUM(p.value), SUM(p.quantity)
+                "SELECT p.product_id, SUM(GREATEST(p.value,0)), SUM(p.quantity)
              FROM stock_cost_pool p
              JOIN stock_posting_book b ON b.id=p.book_id AND b.company_id=p.company_id
              JOIN res_company c ON c.id=b.company_id

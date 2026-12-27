@@ -1,5 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { applyOnchangeUpdate, RecordState } from "../src/client/record.js";
 import { RpcClient } from "../src/client/transport.js";
 import type { Field } from "../src/client/metadata.js";
@@ -239,6 +239,105 @@ test("a later onchange removes and updates unsaved lines by their client keys, a
   expect((state.values["line_ids"] as Record<string, unknown>[]).map(line => [line["repartition_type"], line["sequence"]])).toEqual([["tax", 5], ["tax", 6]]);
   await state.save();
   expect(calls[3]?.args["vals"]).toEqual({ line_ids: [[0, 0, { repartition_type: "tax", sequence: 5 }], [0, 0, { repartition_type: "tax", sequence: 6 }]], note: "rewrite the lines" });
+});
+
+/** Record 3 with three stored lines; each onchange waits until the test answers it, oldest first. */
+async function heldRecord() {
+  const line = (id: number, repartition_type: string) => ({ id, repartition_type, sequence: 1 });
+  const stored = { id: 3, name: "Loaded", note: "Loaded", line_ids: [line(1, "base"), line(2, "tax"), line(3, "fee")] };
+  const sent: { method: string; args: Record<string, unknown> }[] = [];
+  const held: ((value: Record<string, unknown>) => void)[] = [];
+  const rpc = new RpcClient(async (path, init) => {
+    const method = String(path).split("/").at(-1)!, args = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (method !== "web_read") sent.push({ method, args });
+    return method === "onchange" ? new Promise<Response>(resolve => { held.push(value => resolve(Response.json({ value }))); }) : Response.json([stored]);
+  }, () => {});
+  const state = new RecordState(rpc, "test.parent", [...fields, note, repartitionLines()], {});
+  await state.load(3);
+  const answer = async (value: Record<string, unknown> = {}): Promise<void> => {
+    await vi.waitFor(() => expect(held).not.toHaveLength(0));
+    held.shift()!(value);
+  };
+  return { state, sent, answer, methods: () => sent.map(({ method }) => method) };
+}
+
+test("a change made while an onchange is on its way is kept and computed after it", async () => {
+  const { state, sent, answer, methods } = await heldRecord();
+  state.change("name", "Typed");
+  const first = state.onchange("name");
+  state.change("note", "Meanwhile");
+  const second = state.onchange("note");
+  expect(methods()).toEqual(["onchange"]);
+  await answer({ name: "Normalized", note: "Computed" });
+  await first;
+  expect(state.values).toMatchObject({ name: "Normalized", note: "Meanwhile" });
+  await answer();
+  await second;
+  expect(sent[1]!.args).toMatchObject({ field_names: ["note"], values: { name: "Normalized", note: "Meanwhile" } });
+  expect(state.busy).toBe(false);
+});
+
+test("a value changed and changed back while an onchange is on its way stays as the user left it", async () => {
+  const { state, answer } = await heldRecord();
+  state.change("name", "Typed");
+  const computing = state.onchange("name");
+  state.change("note", "Meanwhile");
+  state.change("note", "Loaded");
+  await answer({ note: "Computed" });
+  await computing;
+  expect(state.values).toMatchObject({ name: "Typed", note: "Loaded" });
+  expect(state.isChanged("note")).toBe(false);
+});
+
+test("an onchange answer joins the lines edited, added and removed while it was on its way", async () => {
+  const { state, answer } = await heldRecord();
+  state.change("note", "x");
+  const computing = state.onchange("note");
+  const [base, tax] = state.values["line_ids"] as Record<string, unknown>[];
+  state.change("line_ids", [base, { ...tax, repartition_type: "mine", __changed: ["repartition_type"] }, { __key: "line_mine", repartition_type: "new" }]);
+  await answer({ line_ids: [[1, 1, { sequence: 5 }], [1, 2, { repartition_type: "server", sequence: 6 }], [1, 3, { sequence: 7 }], [0, 0, { repartition_type: "added", sequence: 8 }]] });
+  await computing;
+  expect(state.values["line_ids"]).toEqual([
+    { id: 1, repartition_type: "base", sequence: 5 },
+    { id: 2, repartition_type: "mine", sequence: 6, __changed: ["repartition_type"] },
+    { __key: "line_mine", repartition_type: "new" },
+    { __key: expect.any(String), repartition_type: "added", sequence: 8 }
+  ]);
+});
+
+test("save waits for every onchange in the queue, and refuses changes only while it writes", async () => {
+  const { state, answer, methods } = await heldRecord();
+  state.change("name", "Typed");
+  const changes = [state.onchange("name")];
+  state.change("note", "Meanwhile");
+  changes.push(state.onchange("note"));
+  const saving = state.save();
+  await answer();
+  await changes[0];
+  await vi.waitFor(() => expect(methods()).toEqual(["onchange", "onchange"]));
+  await answer();
+  await Promise.all(changes);
+  await vi.waitFor(() => expect(methods()).toEqual(["onchange", "onchange", "web_save"]));
+  await saving;
+  const again = state.save();
+  await vi.waitFor(() => expect(methods()).toHaveLength(4));
+  expect(() => state.change("name", "Late")).toThrow("Wait for the current operation to complete.");
+  await again;
+});
+
+test("a discard drops the onchange that waits behind another", async () => {
+  const { state, answer, methods } = await heldRecord();
+  state.change("name", "Typed");
+  const first = state.onchange("name");
+  state.change("note", "Meanwhile");
+  const second = state.onchange("note");
+  const refused = Promise.all([expect(first).rejects.toThrow("superseded"), expect(second).rejects.toThrow("superseded")]);
+  state.discard();
+  await answer({ name: "Normalized" });
+  await refused;
+  expect(methods()).toEqual(["onchange"]);
+  expect(state.values).toMatchObject({ name: "Loaded", note: "Loaded" });
+  expect(state.busy).toBe(false);
 });
 
 test("an onchange command for an unsaved line it cannot name fails loudly", async () => {

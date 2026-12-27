@@ -66,7 +66,7 @@
             <field name="field">balance</field>
             <field name="date_field">date</field>
             <field name="date_scope">strict_range</field>
-            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","income"]]</field>
+            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","=","income"]]</field>
         </record>
         <record id="profit_loss_op_income_amount" model="reporting.report.expression">
             <field name="line_id" ref="profit_loss_op_income"/>
@@ -90,7 +90,7 @@
             <field name="field">balance</field>
             <field name="date_field">date</field>
             <field name="date_scope">strict_range</field>
-            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","expense_direct_cost"]]</field>
+            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","=","expense_direct_cost"]]</field>
         </record>
 
         <record id="profit_loss_other_income" model="reporting.report.line">
@@ -108,7 +108,7 @@
             <field name="field">balance</field>
             <field name="date_field">date</field>
             <field name="date_scope">strict_range</field>
-            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","income_other"]]</field>
+            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","=","income_other"]]</field>
         </record>
         <record id="profit_loss_other_income_amount" model="reporting.report.expression">
             <field name="line_id" ref="profit_loss_other_income"/>
@@ -147,7 +147,7 @@
             <field name="field">balance</field>
             <field name="date_field">date</field>
             <field name="date_scope">strict_range</field>
-            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","in",["expense","expense_other"]]]</field>
+            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","in",["expense","expense_other"]]]</field>
         </record>
 
         <record id="profit_loss_depreciation" model="reporting.report.line">
@@ -165,7 +165,7 @@
             <field name="field">balance</field>
             <field name="date_field">date</field>
             <field name="date_scope">strict_range</field>
-            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","expense_depreciation"]]</field>
+            <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","=","expense_depreciation"]]</field>
         </record>
 
         <!-- NET PROFIT -->

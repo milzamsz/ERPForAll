@@ -6,7 +6,9 @@ use erp_addon_approvals::{
     routing::{self, Outcome, Review},
 };
 use erp_addon_base::money::convert;
-use erp_sdk::{Operation, ValueMap, prelude::*, serde_json::json};
+use erp_sdk::{Operation, prelude::*, serde_json::json};
+
+const MANAGER_GROUP: &str = "account.group_account_manager";
 
 #[extend(AccountMove, addon = "account_approvals", inherit = [erp_addon_approvals::documents::DocumentMixin])]
 struct PostingReview {
@@ -40,10 +42,7 @@ impl PostingReview {
     ) -> Result<()> {
         let source = this.as_records();
         let company = source.related(tx, "company_id").await?.int()?;
-        let Cell::Date(date) = source.cell(tx, "date").await? else {
-            return Err(Error::validation("A draft accounting date is required."));
-        };
-        review(tx, source, company, date, Some(id)).await?;
+        review(tx, source, company, Some(id)).await?;
         Ok(())
     }
 
@@ -66,31 +65,6 @@ impl PostingReview {
         sup.call(tx, this.as_records(), ()).await
     }
 
-    /// A rule covers the entries of payments unless each way to meet it needs another document type.
-    #[method(override)]
-    async fn _payment_entries_reviewed(
-        this: &RecordSet<AccountMove>,
-        tx: &mut Transaction,
-        company: i64,
-        sup: Super,
-    ) -> Result<bool> {
-        for row in tx
-            .query(
-                "SELECT applies_when::text FROM ir_approval_policy
-                 WHERE active AND model='account.move' AND method='action_post' AND company_id=$1
-                   AND review_mode IN ('workflow','additional')",
-                &[&company],
-            )
-            .await?
-        {
-            let when: Option<String> = row.try_get(0).map_err(db)?;
-            if !excludes_entries(when.as_deref().unwrap_or_default()) {
-                return Ok(true);
-            }
-        }
-        sup.call(tx, this.as_records(), (company,)).await
-    }
-
     #[method]
     async fn _check_cancel_review(
         this: &RecordSet<AccountMove>,
@@ -99,13 +73,9 @@ impl PostingReview {
         require_closed(tx, this.as_records(), Operation::Write).await
     }
 
-    /// Dates are resolved by the posting service after invoice sync and accounting lock checks.
+    /// Called by the posting service after invoice sync and accounting lock checks.
     #[method]
-    async fn _review_posting(
-        this: &RecordSet<AccountMove>,
-        tx: &mut Transaction,
-        posting_dates: ValueMap,
-    ) -> Result<bool> {
+    async fn _review_posting(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<bool> {
         let records = this.as_records();
         let mut enabled = std::collections::BTreeMap::new();
         for (id, company) in records
@@ -125,12 +95,7 @@ impl PostingReview {
             if !active {
                 continue;
             }
-            let Some(Value::Date(date)) = posting_dates.get(&id.to_string()) else {
-                return Err(Error::invariant(
-                    "Missing final accounting date for review.",
-                ));
-            };
-            if !review(tx, &records.browse([id])?, company, *date, None).await? {
+            if !review(tx, &records.browse([id])?, company, None).await? {
                 return Ok(false);
             }
         }
@@ -143,18 +108,9 @@ impl PostingReview {
         tx: &mut Transaction,
         out: &mut Assign<'_, AccountMove>,
     ) -> Result<()> {
-        let visible = documents::visible_sources(tx, &this.as_records().origin()).await?;
-        let mut owned = std::collections::BTreeSet::<i64>::new();
-        if !visible.is_empty() {
-            let ids: Vec<_> = visible.iter().copied().collect();
-            for row in tx.query(
-                "SELECT document_id FROM ir_approval_request WHERE target_model='account.move'
-                   AND document_id=ANY($1::bigint[]) AND requester_id=$2 AND state IN ('pending','approved')",
-                &[&ids, &this.env().uid()],
-            ).await? {
-                owned.insert(row.try_get(0).map_err(db)?);
-            }
-        }
+        let entries = this.as_records().origin();
+        let visible = documents::visible_sources(tx, &entries).await?;
+        let open = routing::withdrawable(tx, &entries, MANAGER_GROUP).await?;
         for (index, id) in this.as_records().rec_ids().iter().enumerate() {
             out.set(
                 index,
@@ -164,7 +120,7 @@ impl PostingReview {
             out.set(
                 index,
                 Self::POSTING_REVIEW_WITHDRAWABLE,
-                owned.contains(&id.get()),
+                open.contains(&id.get()),
             )?;
         }
         Ok(())
@@ -185,9 +141,7 @@ impl PostingReview {
         this: &RecordSet<AccountMove>,
         tx: &mut Transaction,
     ) -> Result<()> {
-        let source = this.as_records();
-        source.check_access(tx, Operation::Write).await?;
-        routing::withdraw(tx, source).await
+        routing::withdraw(tx, this.as_records(), MANAGER_GROUP).await
     }
 
     /// Workflow decisions never run accounting as the reviewer.
@@ -205,35 +159,19 @@ impl PostingReview {
     }
 }
 
-/// Whether an approval condition cannot hold for a plain journal entry. Alternatives (`|`) are not
-/// analysed: such a rule counts as covering entries.
-fn excludes_entries(when: &str) -> bool {
-    let Ok(erp_sdk::serde_json::Value::Array(terms)) = erp_sdk::serde_json::from_str(when) else {
-        return false;
-    };
-    !terms.iter().any(|term| term == "|")
-        && terms.iter().any(|term| {
-            let part = |index: usize| term.get(index).and_then(|part| part.as_str());
-            part(0) == Some("move_type")
-                && match part(1) {
-                    Some("=") => part(2).is_some_and(|kind| kind != "entry"),
-                    Some("!=") => part(2) == Some("entry"),
-                    _ => false,
-                }
-        })
-}
-
 fn currency_id(id: i64) -> Result<RecId> {
     RecId::from_real(id).ok_or_else(|| Error::invariant("Invalid accounting approval reference."))
 }
 
 /// Hash both the source lines and their calculated journal items. Tax relations are separate
 /// rows, so include them even if switching tax codes leaves the totals unchanged.
+///
+/// Bind the review to the date on the draft. Posting moves an entry out of a locked month to a day
+/// that depends on the day it posts, and keeps its company-currency balances.
 async fn review(
     tx: &mut Transaction,
     source: &Records,
     company: i64,
-    date: Date,
     denial: Option<i64>,
 ) -> Result<bool> {
     let id = source.int()?;
@@ -252,8 +190,13 @@ async fn review(
     let journal: i64 = row.try_get(5).map_err(db)?;
     let code: &str = row.try_get(6).map_err(db)?;
     let digest: &str = row.try_get(7).map_err(db)?;
+    // the items of a journal entry hold its amount in company currency at the rates it is posted at
+    let booked: Option<Decimal> = row.try_get(8).map_err(db)?;
+    let date: Date = row.try_get(9).map_err(db)?;
     let home_amount = if currency == home {
         amount
+    } else if let Some(booked) = booked {
+        booked
     } else {
         convert(
             source.env(),
@@ -266,8 +209,31 @@ async fn review(
         )
         .await?
     };
+    let mut fingerprint = format!("{digest}/{date}/{home}/{home_amount}");
+    let purchase_match = if kind != "in_invoice" {
+        "not_applicable"
+    } else if tx.has_method(source.model_id(), "_purchase_match_for_approval")
+        && routing::uses_fact(tx, source, "action_post", company, "purchase_match_status").await?
+    {
+        // The receipt or another bill may change between submission and
+        // posting, even when the journal items themselves stay the same.
+        let status = match source
+            .call::<(), Option<bool>>(tx, "_purchase_match_for_approval", ())
+            .await?
+        {
+            Some(true) => "matched",
+            Some(false) => "review",
+            None => "unavailable",
+        };
+        fingerprint.push('/');
+        fingerprint.push_str(status);
+        status
+    } else {
+        "unavailable"
+    };
     let facts = json!({
         "move_type":kind,
+        "purchase_match_status":purchase_match,
         "amount_total":amount.to_string(),
         "company_amount":home_amount.to_string(),
         "partner_id":partner,
@@ -275,7 +241,6 @@ async fn review(
         "currency_id":currency,
         "company_currency_id":home,
     });
-    let fingerprint = format!("{digest}/{date}/{home}/{home_amount}");
     let title = format!(
         "{} #{id} · {amount} {code}",
         match kind {
@@ -320,29 +285,4 @@ async fn require_closed(
         return Err(Error::validation("Withdraw the posting review before changing company or document type, cancelling or deleting the draft."));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::excludes_entries;
-
-    #[test]
-    fn a_rule_covers_payment_entries_unless_its_type_excludes_them() {
-        for covering in [
-            "",
-            "[]",
-            r#"[["amount_total",">",100]]"#,
-            r#"[["move_type","=","entry"]]"#,
-            r#"["|",["move_type","=","in_invoice"],["amount_total",">",100]]"#,
-        ] {
-            assert!(!excludes_entries(covering), "{covering}");
-        }
-        for excluding in [
-            r#"[["move_type","=","in_invoice"]]"#,
-            r#"[["move_type","!=","entry"],["amount_total",">",100]]"#,
-            r#"["&",["amount_total",">",100],["move_type","=","in_invoice"]]"#,
-        ] {
-            assert!(excludes_entries(excluding), "{excluding}");
-        }
-    }
 }

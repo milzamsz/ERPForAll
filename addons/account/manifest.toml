@@ -3,18 +3,24 @@ summary = "Journals, ledgers, taxes, invoices and payments"
 category = "Accounting"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.55.1"
+version = "1.51.1"
 required_migrations = [
     "migrations/1.45/post-backfill_fiscal_tax_lines.sql",
     "migrations/1.17/post-procurement-ledger.sql",
     "migrations/1.20/post-backfill_partner_ranks.sql",
     "migrations/1.21/post-backfill_analytic_postings.sql",
     "migrations/1.42/post-backfill_recognition_plan.sql",
-    "migrations/1.49/pre-refuse_posted_order_advances.sql",
-    "migrations/1.49/post-flag_unposted_exchange_differences.sql",
-    "migrations/1.50/post-mark_period_end_consolidations.sql",
-    "migrations/1.51/post-hide_unconfirmed_consolidations.sql",
-    "migrations/1.54/post-note_advance_payment_dates.sql",
+    "migrations/1.51/post-drop_replaced_taxes.sql",
+    "migrations/1.51/post-settle_zero_documents.sql",
+    "migrations/1.51/post-state_tax_rounding.sql",
+    "migrations/1.51/post-align_statement_lines.sql",
+    "migrations/1.51/post-pay_bank_settled_documents.sql",
+    "migrations/1.51/post-sign_recognition_periods.sql",
+    "migrations/1.51/post-clear_copied_run_totals.sql",
+    "migrations/1.51/post-restate_entry_totals.sql",
+    "migrations/1.51/post-book_items_on_firms.sql",
+    "migrations/1.51/pre-merge_followup_reports.sql",
+    "migrations/1.51/post-keep_followup_reminders.sql",
 ]
 depends = ["base", "web", "product", "analytic"]
 application = true
@@ -29,7 +35,6 @@ data = [
     "data/account_data.xml",
     "data/default_account_roles.xml",
     "data/account_payment_data.xml",
-    "data/account_payment_request_data.xml",
     "data/fiscal_country_groups.xml",
     "data/payment_term_data.xml",
     "data/account_incoterms_data.xml",
@@ -50,11 +55,6 @@ data = [
     "views/account_payment_views.xml",
     "views/account_batch_payment_views.xml",
     "views/account_bank_statement_views.xml",
-    "views/account_exchange_difference_views.xml",
-    "views/account_tax_amount_views.xml",
-    "views/account_advance_views.xml",
-    "views/account_payment_request_views.xml",
-    "views/account_currency_revaluation_views.xml",
     "views/account_followup_views.xml",
     "views/account_analytic_views.xml",
     "views/account_budget_views.xml",

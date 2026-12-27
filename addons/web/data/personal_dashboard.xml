@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<erp>
+  <record id="personal_dashboard" model="ir.actions.client">
+    <field name="name">My Dashboard</field>
+    <field name="tag">web.personal_dashboard</field>
+  </record>
+  <menuitem id="menu_personal_dashboard" name="My Dashboard" action="personal_dashboard" groups="base.group_user" sequence="95"/>
+  <record id="menu_personal_dashboard" model="ir.ui.menu">
+    <field name="web_icon">lucide:panels-top-left</field>
+  </record>
+</erp>

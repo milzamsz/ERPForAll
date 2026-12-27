@@ -34,5 +34,11 @@ WHERE b.company_id=$1 AND (b.state='validate' OR l.id=ANY($6::int8[]))
   AND (l.account_id IS NULL OR l.account_id=$3)
   AND (l.account_group_id IS NULL OR EXISTS (SELECT 1 FROM account_budget_group_member gm
        WHERE gm.group_id=l.account_group_id AND gm.account_id=$3)) AND (l.asset_id IS NULL OR l.asset_id=$5)
+  -- A line without account, group or asset counts what its Actual counts (fact_practical.sql).
+  -- A source whose account is not known yet still reserves.
+  AND (l.account_id IS NOT NULL OR l.account_group_id IS NOT NULL OR l.asset_id IS NOT NULL
+       OR ($3::int8 IS NULL AND $5::int8 IS NULL) OR (b.budget_type='capex' AND $5::int8 IS NOT NULL)
+       OR EXISTS (SELECT 1 FROM account_account a WHERE a.id=$3
+                  AND (a.internal_group='expense' OR (b.budget_type='capex' AND a.internal_group='asset'))))
   AND cardinality(matched.slices)>0
 ORDER BY l.id FOR UPDATE OF l

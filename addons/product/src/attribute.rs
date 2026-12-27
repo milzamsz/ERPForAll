@@ -518,6 +518,7 @@ impl ProductAttributeValue {
                 .env()
                 .sudo(true)
                 .records("product.template.attribute.value")?
+                .with_context([("active_test", Value::Bool(false))])
                 .search(
                     tx,
                     &Domain::condition("product_attribute_value_id", Operator::Eq, id.get())?,

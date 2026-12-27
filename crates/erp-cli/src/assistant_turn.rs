@@ -6,6 +6,7 @@ pub(crate) mod category_revenue;
 mod company_sales_chart;
 mod configured_tools;
 mod counts;
+mod dashboard;
 pub(crate) mod erx;
 mod figures;
 mod interaction;
@@ -53,6 +54,7 @@ impl erp_rpc::RpcHost for AssistantFallbackHost {
 /// Site-bound credential registry plus a node admission semaphore. Per-session and per-user
 /// admission and spending limits are coordinated by PostgreSQL across nodes.
 pub struct TextAssistant {
+    evidence: dashboard::Evidence,
     credentials: Credentials,
     slots: tokio::sync::Semaphore,
     rpc: std::sync::RwLock<Option<Arc<RpcService>>>,
@@ -63,6 +65,7 @@ impl TextAssistant {
     pub fn new(credentials: Credentials) -> Self {
         let concurrent = credentials.max_concurrent_turns();
         Self {
+            evidence: dashboard::Evidence::default(),
             credentials,
             slots: tokio::sync::Semaphore::new(concurrent),
             rpc: std::sync::RwLock::new(None),
@@ -163,6 +166,7 @@ impl WebAssistant for TextAssistant {
             policy["workspace_action_id"] = json!(conversation::workspace_action(tx).await?);
             policy["saved_sessions"] = json!(true);
             policy["screen_actions"] = json!(true);
+            policy["dashboard"] = json!(true);
             Ok(policy)
         })
     }

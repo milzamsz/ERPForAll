@@ -42,6 +42,14 @@ export function dateAt(day: string, minutes: number, zone: string): Date {
   }
   throw new Error("This local time does not exist in the selected time zone.");
 }
+/** The first moment of `day`: a zone can skip midnight when its summer time starts. */
+export function dayStart(day: string, zone: string): Date {
+  try {
+    return dateAt(day, 0, zone);
+  } catch {
+    return dateAt(day, 60, zone);
+  }
+}
 export function shiftDay(day: string, days: number): string {
   return new Date(Date.parse(day + "T12:00:00Z") + days * 86400000).toISOString().slice(0, 10);
 }
@@ -65,6 +73,8 @@ export interface Meeting {
   zone: string;
   all_day: boolean;
   busy_users: number[];
+  /** The organizer left: a Settings administrator may cancel the meeting. */
+  can_cancel?: boolean;
   revision?: number;
   private?: boolean;
   location?: string;
@@ -86,6 +96,7 @@ export interface Block {
   employee_id: number | null;
   kind: string;
   all_day: boolean;
+  zone?: string;
 }
 export interface Agenda {
   meetings: Meeting[];

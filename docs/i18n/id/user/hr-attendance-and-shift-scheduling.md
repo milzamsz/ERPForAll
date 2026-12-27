@@ -8,7 +8,7 @@ kind: "task"
 module: "hr"
 version: "next"
 lang: "id"
-source_hash: "27e15ae4d28f1d9d883240dd61ab0f6ded791960c71cf424c97ac339404ff0d6"
+source_hash: "3a3a1d91192d75f2a8d5024502be6700db9312d57599a44f13c1532924d418c1"
 models: []
 rpc: []
 spec_ids: []
@@ -45,7 +45,8 @@ HR Officer dan HR Manager memantau kehadiran seluruh karyawan melalui **Employee
 1. **Attendance Records**: Pantau catatan masuk dan pulang seluruh staf bersama kartu indikator langsung **Currently checked in** serta penyaring periode (`Last 7 days`, dan lainnya). Catatan masuk tanpa jam pulang menandakan shift yang masih terbuka.
 2. **Mengoreksi Catatan Kehadiran**: Buka baris kehadiran lalu pilih **Correct attendance** untuk memperbaiki jam yang keliru atau melengkapi jam pulang yang terlewat.
 3. **Add Missing Attendance** (**Employees → Attendance → Add Missing Attendance**): Tambahkan satu rentang kerja utuh apabila karyawan lupa mencatat masuk sekaligus pulang.
-4. **Validasi & Jejak Audit**:
+4. **Membatalkan interval yang salah**. Jika nama karyawan atau hari kehadiran keliru, buka interval, pilih **Correct attendance**, masukkan alasan lalu klik **Void attendance**. Interval tetap tersimpan dalam riwayat tetapi tidak ikut dihitung, termasuk dalam penggajian. Untuk melihatnya di **Attendance Records**, hapus filter **Without voided records**. Mengoreksi interval yang dibatalkan membuatnya dihitung kembali.
+5. **Validasi & Jejak Audit**
    * Setiap koreksi wajib menyertakan alasan tertulis pada kolom **Reason**.
    * ERPForAll membatasi maksimal satu shift terbuka per karyawan dan menolak rentang waktu yang saling tumpang tindih (shift baru boleh dimulai tepat pada menit berakhirnya shift sebelumnya).
    * Apabila data kehadiran berubah ketika dialog koreksi sedang terbuka, sistem meminta Anda membuka ulang dialog agar perubahan lama tidak menimpa data terbaru.
@@ -74,5 +75,5 @@ Buka **Employees → Shift Schedule** (juga tersedia di **Employees → More →
 ## Mengatasi Kendala Absensi dan Penjadwalan Shift
 
 * **My Attendance Menolak Check-In**: Pastikan akun pengguna Anda sudah ditautkan ke data karyawan aktif pada perusahaan yang sedang dipilih melalui tab **Settings** di **Employees → Management**.
-* **Koreksi Ditolak Karena Tumpang Tindih**: Periksa **Attendance Records** apakah masih ada shift terbuka atau rentang waktu yang beririsan bagi karyawan tersebut; tutup atau sesuaikan catatan yang berbenturan terlebih dahulu.
+* **Koreksi Ditolak Karena Tumpang Tindih**: Periksa **Attendance Records** apakah masih ada shift terbuka atau rentang waktu yang beririsan bagi karyawan tersebut; tutup atau sesuaikan catatan yang berbenturan terlebih dahulu. Interval yang dibatalkan tetap menempati rentang waktunya. Koreksi interval itu agar tidak perlu menambah interval baru.
 * **Jam Shift Berbeda dengan Jam Lokal**: Seluruh waktu disimpan dalam UTC dan ditampilkan mengikuti zona waktu peramban atau profil pengguna (terlihat di samping judul bulan pada bilah Gantt). Periksa zona waktu akun Anda pada **User Menu → Preferences**.

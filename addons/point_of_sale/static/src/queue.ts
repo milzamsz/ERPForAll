@@ -95,6 +95,8 @@ export class PosQueueCoordinator {
     businessDate: string;
     catalogId: number | null;
     offline: boolean;
+    partnerName?: string | null;
+    memberMaskedCard?: string | null;
   }): Promise<QueuedTransaction> {
     if (input.offline && !this.opts.storage.durable) {
       throw new Error("Local storage is unavailable. Cannot accept offline cash payment without durable persistence.");
@@ -116,6 +118,8 @@ export class PosQueueCoordinator {
       expectedTotal: input.expectedTotal,
       cashReceived: input.cashReceived,
       payloadJson: input.payloadJson,
+      ...(input.partnerName ? { partnerName: input.partnerName } : {}),
+      ...(input.memberMaskedCard ? { memberMaskedCard: input.memberMaskedCard } : {}),
       status: "queued",
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
@@ -214,6 +218,7 @@ export class PosQueueCoordinator {
           state: receipt.state,
           total: receipt.total,
           change: receipt.change,
+          ...(receipt.cash_rounding !== undefined ? { cash_rounding: receipt.cash_rounding } : {}),
         }, startedMs);
         return;
       }
@@ -272,6 +277,7 @@ export class PosQueueCoordinator {
         state: receipt.state,
         total: receipt.total,
         change: receipt.change,
+        ...(receipt.cash_rounding !== undefined ? { cash_rounding: receipt.cash_rounding } : {}),
       };
     } catch {
       // Empty or failed read never proves the submit failed; caller falls back to idempotent replay.

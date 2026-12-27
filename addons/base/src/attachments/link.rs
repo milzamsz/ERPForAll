@@ -8,19 +8,20 @@
 //!    this transaction's snapshot and cannot be seen; its subject and actor are checked from
 //!    what staging returned, and the stager leaves the row to the staging cleaner;
 //! 2. the blob rows of the digests are locked `FOR KEY SHARE` (linkers of popular content never
-//!    block each other; the lock conflicts with the `FOR UPDATE` of the garbage collector);
+//!    block each other; the lock conflicts with the `FOR UPDATE` of the garbage collector). A row
+//!    that a sweep started on counts as absent: a delete request for its object may still be on
+//!    its way, so content that is attached again gets a new row and an object of its own;
 //! 3. absent digests are inserted `ON CONFLICT DO NOTHING`;
 //! 4. new rows get their bytes before the commit (inline: a row; external: the staged object
 //!    is promoted, create-only); `deleting` rows are revived only after their bytes are proved
-//!    present (promoted from this batch's staged bytes, a `head`, or a full hash when a sweep
-//!    ever started on them);
+//!    present (promoted from this batch's staged bytes, or a `head`);
 //! 5. the caller writes the `ir_attachment` rows with the returned `blob_id`s.
 //!
 //! Invariant I1: the bytes of a `live` row exist.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use erp_sdk::blob::{BlobError, ContentKey, StagedBlob, StagingKey};
+use erp_sdk::blob::{BlobError, StagedBlob, StagingKey};
 use erp_sdk::prelude::*;
 use erp_sdk::{Env, Transaction};
 
@@ -91,8 +92,8 @@ pub(crate) struct BlobRow {
     pub(crate) id: i64,
     pub(crate) sha256: [u8; 32],
     pub(crate) deleting: bool,
-    pub(crate) swept: bool,
     pub(crate) store_id: Option<i16>,
+    pub(crate) object_id: Option<String>,
     pub(crate) size: i64,
     pub(crate) mimetype: Option<String>,
 }
@@ -114,15 +115,14 @@ fn blob_row(row: &erp_sdk::Row) -> Result<BlobRow> {
         id: col!(row, 0),
         sha256: sha256_of(sha)?,
         deleting: state == 1,
-        swept: col!(row, 3),
-        store_id: col!(row, 4),
+        store_id: col!(row, 3),
+        object_id: col!(row, 4),
         size: col!(row, 5),
         mimetype: col!(row, 6),
     })
 }
 
-const BLOB_COLUMNS: &str =
-    "id, sha256, state, (sweep_attempted_at IS NOT NULL), store_id, size, detected_mimetype";
+const BLOB_COLUMNS: &str = "id, sha256, state, store_id, object_id::text, size, detected_mimetype";
 
 /// Link `sources` (at most [`MAX_BATCH`]) and return what each linked to, in order.
 ///
@@ -310,7 +310,7 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
             .query(
                 &format!(
                     "SELECT {BLOB_COLUMNS} FROM ir_blob WHERE sha256 = ANY($1::bytea[]) \
-                     ORDER BY sha256 FOR KEY SHARE"
+                     AND sweep_started_at IS NULL ORDER BY sha256 FOR KEY SHARE"
                 ),
                 &[&digests_param],
             )
@@ -326,7 +326,7 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
             .query(
                 &format!(
                     "SELECT {BLOB_COLUMNS} FROM ir_blob WHERE id = ANY($1::int8[]) \
-                     ORDER BY id FOR KEY SHARE"
+                     AND (state = 0 OR sweep_started_at IS NULL) ORDER BY id FOR KEY SHARE"
                 ),
                 &[&ids],
             )
@@ -377,6 +377,7 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
         let digests_param: Vec<Vec<u8>> = missing.iter().map(|d| d.to_vec()).collect();
         let mut sizes = Vec::with_capacity(missing.len());
         let mut stores: Vec<Option<i16>> = Vec::with_capacity(missing.len());
+        let mut objects: Vec<Option<&str>> = Vec::with_capacity(missing.len());
         let mut mimes: Vec<Option<String>> = Vec::with_capacity(missing.len());
         for digest in &missing {
             let need = needs
@@ -384,17 +385,19 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
                 .ok_or_else(|| Error::internal("a digest lost its need"))?;
             sizes.push(need.size);
             stores.push(need.store_id);
+            objects.push(need.staged.as_ref().map(|(upload, _)| upload.as_str()));
             mimes.push(need.mimetype.clone());
         }
         let rows = tx
             .query(
                 &format!(
-                    "INSERT INTO ir_blob (sha256, size, store_id, detected_mimetype) \
-                     SELECT * FROM unnest($1::bytea[], $2::int8[], $3::int2[], $4::text[]) \
-                     ORDER BY 1 ON CONFLICT (sha256) DO NOTHING \
+                    "INSERT INTO ir_blob (sha256, size, store_id, object_id, detected_mimetype) \
+                     SELECT * FROM unnest($1::bytea[], $2::int8[], $3::int2[], \
+                                          $4::text[]::uuid[], $5::text[]) \
+                     ORDER BY 1 ON CONFLICT (sha256) WHERE sweep_started_at IS NULL DO NOTHING \
                      RETURNING {BLOB_COLUMNS}"
                 ),
-                &[&digests_param, &sizes, &stores, &mimes],
+                &[&digests_param, &sizes, &stores, &objects, &mimes],
             )
             .await?;
         for row in &rows {
@@ -413,7 +416,7 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
                 .query(
                     &format!(
                         "SELECT {BLOB_COLUMNS} FROM ir_blob WHERE sha256 = ANY($1::bytea[]) \
-                         ORDER BY sha256 FOR KEY SHARE"
+                         AND sweep_started_at IS NULL ORDER BY sha256 FOR KEY SHARE"
                     ),
                     &[&lost],
                 )
@@ -485,7 +488,7 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
             {
                 promote(tx, &rt, need, row).await?;
             }
-            (Some(_), _) => prove_present(tx, &rt, row).await?,
+            (Some(_), _) => prove_present(tx, &rt, row, false).await?,
         }
         revive.push(row.id);
     }
@@ -502,7 +505,7 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
             return Err(retryable("a blob row was removed while it was revived"));
         }
         tx.execute(
-            "UPDATE ir_blob SET state = 0, deleting_since = NULL, sweep_attempted_at = NULL \
+            "UPDATE ir_blob SET state = 0, deleting_since = NULL \
              WHERE id = ANY($1::int8[]) AND state = 1",
             &[&revive],
         )
@@ -568,8 +571,8 @@ async fn link_checked(tx: &mut Transaction, env: &Env, sources: &[Source]) -> Re
     Ok(out)
 }
 
-/// Promote the staged bytes of `need` to the content key of `row` (create-only; an existing key
-/// is accepted, the bytes under a key are identical by construction).
+/// Promote the staged bytes of `need` to the content key of `row` (create-only; an existing object
+/// is accepted, a digest is a part of its key).
 async fn promote(
     tx: &mut Transaction,
     rt: &erp_sdk::blob::AttachmentRuntime,
@@ -589,7 +592,7 @@ async fn promote(
         row.sha256,
         *sha1,
     );
-    let content = ContentKey::new(store.namespace.clone(), row.sha256);
+    let content = store.content_key(row.sha256, row.object_id.as_deref())?;
     store
         .store
         .promote(&staged, &content)
@@ -597,25 +600,26 @@ async fn promote(
         .map_err(blob_error)
 }
 
-/// Prove the bytes of a `deleting` external row are present before it is revived: a `head`
-/// when no sweep ever started on it, a full read and SHA-256 check when one did.
+/// Prove the bytes of a `deleting` external row are present before it is revived: a `head`, or
+/// with `full` a full read and SHA-256 check.
 pub(crate) async fn prove_present(
     tx: &mut Transaction,
     rt: &erp_sdk::blob::AttachmentRuntime,
     row: &BlobRow,
+    full: bool,
 ) -> Result<()> {
     let Some(store_id) = row.store_id else {
         return Ok(());
     };
     let store: StoreRef = store_by_id(tx, rt, store_id).await?;
-    let key = ContentKey::new(store.namespace.clone(), row.sha256);
+    let key = store.content_key(row.sha256, row.object_id.as_deref())?;
     let unproved = |why: &str| {
         retryable_message(format!(
             "the bytes of blob {} could not be proved present ({why})",
             row.id
         ))
     };
-    if !row.swept {
+    if !full {
         match store.store.head(&key).await {
             Ok(meta) if i64::try_from(meta.size).ok() == Some(row.size) => Ok(()),
             Ok(_) => Err(unproved("size differs")),

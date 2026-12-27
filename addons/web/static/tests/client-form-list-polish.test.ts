@@ -85,6 +85,15 @@ test("list rows are compact and breadcrumb links have no button frame", () => {
   expect(last(".many2one-buttons .relation-search-more")).toMatch(/border:\s*0/);
 });
 
+test("the default theme's cell padding adds no height to a group row or to a header with touch controls", () => {
+  const theme = ":root:not([data-office-theme])";
+  expect(last(`${theme} .list-table tbody tr.list-group-row > td`)).toMatch(/padding-block:\s*0/);
+  expect(last(`${theme} .list-group-toggle`)).toMatch(/min-height:\s*max\(44px, var\(--list-row-height\)\)/);
+  const header = lastRule(clientCss, `${theme} .list-table:has(> thead > tr > .column-choices-anchor) > thead > tr > th`, { media: "any" });
+  expect(header.media).toContain("pointer: coarse");
+  expect(header.body).toMatch(/padding-block:\s*2px/);
+});
+
 test("the default theme uses one top bar: navigation inside the header, the header button style kept off its buttons", () => {
   const [bar, phoneBar] = rulesFor(".app-bar:has(> .app-navigation)");
   expect(bar).toMatch(/min-height:\s*48px/);
@@ -184,6 +193,10 @@ test("the open home menu takes the app's menus and phone burger out of the top b
   for (const selector of ["[data-client-navigation].home-menu-open .app-sections", "[data-client-navigation].home-menu-open .burger-btn"]) {
     expect(last(selector)).toMatch(/visibility:\s*hidden/);
   }
+});
+
+test("the app drawer's search field gives way to the buttons beside it on a narrow screen", () => {
+  expect(rulesFor(":root:not([data-office-theme]) .home-menu-search").some(body => /flex:\s*1 1 auto;\s*min-width:\s*0/.test(body))).toBe(true);
 });
 
 test("a read-only value in a form is text like an editable one, and the record's name is the title", () => {

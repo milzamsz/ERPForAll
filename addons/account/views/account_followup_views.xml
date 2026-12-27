@@ -9,9 +9,6 @@
       <list>
         <field name="name"/>
         <field name="delay"/>
-        <field name="send_email"/>
-        <field name="send_sms"/>
-        <field name="auto_execute"/>
         <field name="company_id"/>
       </list>
     </field>
@@ -27,19 +24,8 @@
             <h1><field name="name" placeholder="e.g. First Reminder"/></h1>
           </div>
           <group>
-            <group>
-              <field name="delay"/>
-              <field name="company_id"/>
-              <field name="auto_execute"/>
-            </group>
-            <group>
-              <field name="send_email"/>
-              <field name="send_sms"/>
-              <field name="join_invoices"/>
-            </group>
-          </group>
-          <group string="Reminder Message">
-            <field name="note"/>
+            <field name="delay"/>
+            <field name="company_id"/>
           </group>
         </sheet>
       </form>
@@ -69,6 +55,7 @@
         <field name="name"/>
         <field name="partner_id"/>
         <field name="followup_level_id"/>
+        <field name="as_of"/>
         <field name="overdue_invoice_count"/>
         <field name="max_days_overdue"/>
         <field name="total_overdue"/>
@@ -85,14 +72,15 @@
     <field name="arch" type="xml">
       <form string="Customer Follow-up">
         <header>
-          <button name="action_compute_overdue" type="object" string="Refresh Overdue"/>
-          <button name="action_send_reminder" type="object" string="Send Reminder" class="btn-primary"/>
+          <button name="action_compute_overdue" type="object" string="Refresh Overdue" groups="account.group_account_user"/>
+          <button name="action_send_reminder" type="object" string="Log Reminder" class="btn-primary" groups="account.group_account_user"
+                  confirm="Record a reminder you gave this customer? No email or text message will be sent."/>
           <field name="status" widget="statusbar" statusbar_visible="in_need_of_action,with_overdue_invoices,no_action_needed"/>
         </header>
         <sheet>
           <div class="oe_button_box" name="button_box">
             <button name="action_view_overdue_invoices" type="object" class="oe_stat_button" icon="lucide:receipt-text">
-              <field name="overdue_invoice_count" widget="statinfo" string="Overdue Invoices"/>
+              <field name="overdue_invoice_count" widget="statinfo" string="Overdue Documents"/>
             </button>
           </div>
           <div class="oe_title">
@@ -100,8 +88,9 @@
           </div>
           <group>
             <group>
-              <field name="partner_id"/>
-              <field name="followup_level_id"/>
+              <field name="partner_id" readonly="last_reminder_date"/>
+              <field name="followup_level_id" readonly="1"/>
+              <field name="as_of" readonly="1"/>
               <field name="company_id" readonly="1"/>
               <field name="currency_id" readonly="1"/>
             </group>
@@ -115,6 +104,7 @@
           </group>
           <group string="Customer Statement Summary">
             <field name="summary" readonly="1"/>
+            <field name="reminder_log" readonly="1"/>
           </group>
         </sheet>
       </form>
@@ -129,6 +119,7 @@
         <field name="name"/>
         <field name="partner_id"/>
         <field name="followup_level_id"/>
+        <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
         <filter name="need_action" string="In Need of Action" domain="[('status', '=', 'in_need_of_action')]"/>
         <filter name="overdue" string="With Overdue Invoices" domain="[('total_overdue', '>', 0)]"/>
         <group>
@@ -174,4 +165,32 @@
             action="action_account_followup_report"
             sequence="25"/>
   <record id="menu_account_followup_report" model="ir.ui.menu"><field name="web_icon">lucide:list-todo</field></record>
+
+  <record id="view_account_followup_refresh_form" model="ir.ui.view">
+    <field name="name">account.followup.refresh.form</field>
+    <field name="model">account.followup.refresh</field>
+    <field name="arch" type="xml">
+      <form string="Refresh Follow-ups">
+        <group>
+          <field name="company_id"/>
+          <field name="schedule"/>
+        </group>
+        <footer>
+          <button name="action_refresh" type="object" string="Refresh Follow-ups" class="btn-primary"/>
+          <button special="cancel" string="Cancel" data-hotkey="x"/>
+        </footer>
+      </form>
+    </field>
+  </record>
+  <record id="action_account_followup_refresh" model="ir.actions.act_window">
+    <field name="name">Refresh Follow-ups</field>
+    <field name="res_model">account.followup.refresh</field>
+    <field name="view_mode">form</field>
+    <field name="target">new</field>
+    <field name="view_id" ref="view_account_followup_refresh_form"/>
+  </record>
+  <menuitem id="menu_account_followup_refresh" name="Refresh Follow-ups"
+            parent="menu_finance_receivables" action="action_account_followup_refresh"
+            groups="account.group_account_user" sequence="26"/>
+  <record id="menu_account_followup_refresh" model="ir.ui.menu"><field name="web_icon">lucide:refresh-cw</field></record>
 </erp>

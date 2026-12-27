@@ -325,6 +325,14 @@ pub struct StockLandedCost {
         string = "Has Cost Requests"
     )]
     pub has_cost_requests: bool,
+    /// Whether requests of a partly posted document were withdrawn and wait to be submitted again.
+    #[field(
+        boolean,
+        compute = "_compute_withdrawn_costs",
+        readonly = true,
+        copy = false
+    )]
+    pub withdrawn_costs: bool,
     /// Lifecycle status.
     #[field(
         selection,
@@ -692,7 +700,7 @@ async fn recompute_adjustments(
     tx.flush().await?;
     let header_rows = tx
         .query(
-            "SELECT state, company_id::int8, currency_id::int8 \
+            "SELECT state, company_id::int8, currency_id::int8, date \
              FROM stock_landed_cost WHERE id = $1 FOR UPDATE",
             &[&cost_id],
         )
@@ -708,6 +716,7 @@ async fn recompute_adjustments(
     }
     let company_id: i64 = header.try_get(1).map_err(db_err)?;
     let currency_id: Option<i64> = header.try_get(2).map_err(db_err)?;
+    let date: Date = header.try_get(3).map_err(db_err)?;
     let increment = currency_increment(tx, currency_id).await?;
     let scale = increment.scale();
 
@@ -742,6 +751,17 @@ async fn recompute_adjustments(
         ));
     }
 
+    // A posting book values tracked goods only, so nothing else on the transfer can carry the cost.
+    let booked = env.registry().model("stock.posting.book").is_some()
+        && !tx
+            .query(
+                "SELECT 1 FROM stock_posting_book WHERE company_id = $1 AND purpose = 'primary' \
+                   AND published AND effective_from <= $2 \
+                   AND (effective_to IS NULL OR effective_to >= $2) LIMIT 1",
+                &[&company_id, &date],
+            )
+            .await?
+            .is_empty();
     let move_rows = tx
         .query(
             "SELECT m.id::int8, m.product_id::int8, m.quantity_product_uom, COALESCE(m.price_unit, 0), \
@@ -751,14 +771,18 @@ async fn recompute_adjustments(
              JOIN product_template pt ON pt.id = pp.product_tmpl_id \
              WHERE m.picking_id = ANY($1) AND m.company_id = $2 \
                AND m.state = 'done' AND m.quantity_product_uom > 0 \
+               AND (pt.is_storable OR NOT $3) \
              ORDER BY m.id",
-            &[&picking_ids, &company_id],
+            &[&picking_ids, &company_id, &booked],
         )
         .await?;
     if move_rows.is_empty() {
-        return Err(Error::user(
-            "The selected transfers have no completed stock moves with positive quantity.",
-        ));
+        return Err(Error::user(if booked {
+            "The selected transfers have no completed moves of goods that track inventory. Select a \
+             receipt of such goods, or book this cost as an expense on the vendor bill."
+        } else {
+            "The selected transfers have no completed stock moves with positive quantity."
+        }));
     }
 
     // Fall back to the product's standard_price when a move has price_unit == 0.
@@ -1070,7 +1094,14 @@ impl StockLandedCost {
         let mut out: ValueMap = sup.call(tx, this.as_records(), (fields.clone(),)).await?;
         let active_company = this.env().company_id()?;
         if fields.iter().any(|f| f == "date") && !out.contains_key("date") {
-            out.insert("date".into(), Value::Date(this.env().context_today()?));
+            let company = match out.get("company_id") {
+                Some(Value::Int(id)) => Some(*id),
+                _ => active_company,
+            };
+            if let Some(company) = company {
+                let day = erp_addon_base::company_calendar::business_date(tx, company).await?;
+                out.insert("date".into(), Value::Date(day));
+            }
         }
         if fields.iter().any(|f| f == "company_id")
             && !out.contains_key("company_id")
@@ -1136,6 +1167,35 @@ impl StockLandedCost {
         Ok(())
     }
 
+    #[compute(depends = ["state"])]
+    async fn _compute_withdrawn_costs(
+        this: &RecordSet<StockLandedCost>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, StockLandedCost>,
+    ) -> Result<()> {
+        let registry = this.env().registry();
+        let withdrawn: Vec<i64> = if registry.model("stock.cost.adjustment").is_some() {
+            tx.query(
+                "SELECT DISTINCT landed_document_id FROM stock_cost_adjustment \
+                 WHERE landed_document_id = ANY($1) AND state = 'draft'",
+                &[&this.ids()],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0).map_err(db_err))
+            .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        for (index, key) in this.rec_ids().iter().enumerate() {
+            let open = key
+                .as_real()
+                .is_some_and(|id| withdrawn.contains(&id.get()));
+            out.set(index, StockLandedCost::WITHDRAWN_COSTS, open)?;
+        }
+        Ok(())
+    }
+
     #[method(override)]
     async fn create(
         this: &RecordSet<StockLandedCost>,
@@ -1148,7 +1208,6 @@ impl StockLandedCost {
             .await?;
         let env = this.env();
         let active_company = env.company_id()?;
-        let today = env.context_today()?;
         for vals in &mut vals_list {
             if vals.contains("state")
                 || vals.contains("account_move_id")
@@ -1160,9 +1219,6 @@ impl StockLandedCost {
                 return Err(Error::validation(
                     "Landed cost status and journal entry are managed by posting actions.",
                 ));
-            }
-            if matches!(vals.get("date"), None | Some(Cell::Null)) {
-                vals.insert("date".into(), Cell::Date(today));
             }
             if matches!(vals.get("company_id"), None | Some(Cell::Null))
                 && let Some(cid) = active_company
@@ -1180,7 +1236,13 @@ impl StockLandedCost {
             };
             let date = match vals.get("date") {
                 Some(Cell::Date(d)) => *d,
-                _ => today,
+                None | Some(Cell::Null) => {
+                    let day =
+                        erp_addon_base::company_calendar::business_date(tx, company_id).await?;
+                    vals.insert("date".into(), Cell::Date(day));
+                    day
+                }
+                _ => return Err(Error::validation("Enter a valid landed cost date.")),
             };
             let needs_name = match vals.get("name") {
                 None | Some(Cell::Null) => true,
@@ -1289,7 +1351,7 @@ impl StockLandedCost {
             tx.flush().await?;
             let header = tx
                 .query(
-                    "SELECT state, company_id::int8, currency_id::int8 \
+                    "SELECT state, company_id::int8 \
                      FROM stock_landed_cost WHERE id = $1 FOR UPDATE",
                     &[&id],
                 )
@@ -1299,11 +1361,9 @@ impl StockLandedCost {
             };
             let state: String = row.try_get(0).map_err(db_err)?;
             let company_id: i64 = row.try_get(1).map_err(db_err)?;
-            let currency_id: Option<i64> = row.try_get(2).map_err(db_err)?;
             if state != "draft" {
                 return Err(Error::user("Only draft landed costs can be validated."));
             }
-            let scale=currency_increment(tx,currency_id).await?.scale();
 
             // Always recompute adjustments against the current cost lines and transfers before posting.
             let _ = recompute_adjustments(&env, tx, id).await?;
@@ -1351,6 +1411,8 @@ impl StockLandedCost {
             }
 
             let company_env = env.with_company(company_id)?;
+            // The freight total is in currency units. A product price can have more decimals.
+            let scale = erp_addon_base::decimal_precision::precision_get(&company_env, tx, "Product Price").await?;
             for arow in adj_rows {
                 let product_id: i64 = arow.try_get(0).map_err(db_err)?;
                 let moved_qty: Decimal = arow.try_get(1).map_err(db_err)?;
@@ -1383,7 +1445,7 @@ impl StockLandedCost {
                     moved_qty
                 };
                 if denom <= Decimal::ZERO {
-                    continue;
+                    return Err(Error::user("A non-zero landed cost needs a positive product quantity."));
                 }
                 let prod_rec = company_env
                     .records("product.product")?
@@ -1398,8 +1460,17 @@ impl StockLandedCost {
                         )));
                     }
                 };
-                let unit_uplift = (add_cost / denom).round_dp(scale);
-                let new_price = (cur_price + unit_uplift).round_dp(scale);
+                let unit_uplift = add_cost.checked_div(denom)
+                    .ok_or_else(|| Error::validation("The landed cost per unit is too large."))?
+                    .round_dp(scale);
+                if unit_uplift == Decimal::ZERO {
+                    return Err(Error::user(
+                        "The landed cost per unit rounds to zero. Increase the Product Price precision before validating.",
+                    ));
+                }
+                let new_price = cur_price.checked_add(unit_uplift)
+                    .ok_or_else(|| Error::validation("The adjusted product price is too large."))?
+                    .round_dp(scale);
                 prod_rec
                     .write(
                         tx,
@@ -1435,7 +1506,8 @@ impl StockLandedCost {
         requests.check_access(tx, Operation::Read).await?;
         Ok(cost_requests_action(records.ids()[0]))
     }
-    /// Withdraw all unposted inventory cost requests so the source can be corrected.
+    /// Withdraw all unposted inventory cost requests. The source can be corrected as long as none
+    /// was posted; otherwise the withdrawn requests wait for [`Self::action_submit_costs`].
     #[method]
     #[rpc(effect=write)]
     pub async fn action_withdraw_costs(
@@ -1451,6 +1523,25 @@ impl StockLandedCost {
             records
                 .modified_external(tx, &["state", "has_cost_requests"])
                 .await
+        })
+        .await
+    }
+
+    /// Submit the withdrawn cost requests of a partly posted landed cost again.
+    #[method]
+    #[rpc(effect=write)]
+    pub async fn action_submit_costs(
+        this: &RecordSet<StockLandedCost>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let records = this.ensure_one()?.as_records().clone();
+        records.check_access(tx, Operation::Write).await?;
+        tx.savepoint(async |tx| {
+            let unit = records.env().records("stock.cost.adjustment")?;
+            let _: () = unit
+                .call(tx, "_resubmit_landed_document", (records.ids()[0],))
+                .await?;
+            records.modified_external(tx, &["state"]).await
         })
         .await
     }
@@ -1544,11 +1635,13 @@ mod tests {
                 && node.attr("invisible") == Some("not has_cost_requests")
         }));
         let sheet = form.children().find(|node| node.tag() == "sheet").unwrap();
-        assert!(sheet.children().any(|node| {
-            node.tag() == "field"
-                && node.attr("name") == Some("has_cost_requests")
-                && node.attr("invisible") == Some("1")
-        }));
+        for flag in ["has_cost_requests", "withdrawn_costs"] {
+            assert!(sheet.children().any(|node| {
+                node.tag() == "field"
+                    && node.attr("name") == Some(flag)
+                    && node.attr("invisible") == Some("1")
+            }));
+        }
     }
 
     #[test]

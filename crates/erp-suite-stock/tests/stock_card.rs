@@ -9,6 +9,8 @@
     reason = "integration assertions"
 )]
 
+#[path = "stock_card/replenish.rs"]
+mod replenish;
 #[path = "stock_card/scheduler.rs"]
 mod scheduler;
 

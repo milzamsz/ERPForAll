@@ -22,6 +22,8 @@ for (const asset of manifest.assets) {
   assets.set("/erp/assets/" + asset.path, { data, type: asset.content_type });
 }
 for (const name of ["logo.svg", "logo-dark.svg"]) assets.set("/erp/brand/" + name, { data: await readFile(path.join(root, "crates/erp-server/brand/erpforall-" + name)), type: "image/svg+xml" });
+const wallpaper = "/base/static/wallpapers/liquid-teal.webp";
+assets.set(wallpaper, { type: "image/webp", data: await readFile(path.join(root, "addons", wallpaper)) });
 const js = manifest.assets.find(asset => asset.name === "client.js"), css = manifest.assets.find(asset => asset.name === "client.css");
 const literal = value => ({ schema: 1, nodes: [{ kind: "literal", value: { kind: "bool", value } }] });
 const fields = Object.fromEntries(["name", "computed", "hidden", "optional"].map(name => [name, { type: "char", label: name, readonly: name === "computed", required: name === "optional" || name === "hidden", selection: null, relation: null, relation_field: null }]));
@@ -42,9 +44,15 @@ const server = createServer(async (req, res) => {
       res.setHeader("Content-Type", "text/html"); res.end(`<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/erp/assets/${css.path}"><title>Modifiers fixture</title><div id="erp-root"></div><script type="application/json" id="erp-bootstrap">${JSON.stringify(bootstrap)}</script><script type="module" src="/erp/assets/${js.path}"></script></html>`); return;
     }
     if (pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+    if (pathname === "/erp/service-worker.js") { res.writeHead(404); res.end(); return; }
     let input = ""; for await (const chunk of req) { input += chunk; if (input.length > 32768) throw new Error("Oversized fixture request"); }
     const body = JSON.parse(input); calls.push({ path: pathname, body }); let value;
-    if (pathname.endsWith("erp_load_web_menus")) value = { wire_major: 1, registry_version: "r1", roots: [10], nodes: [{ module: null, id: 10, parent_id: null, label: "Notes", action_id: 20, children: [], icon: null }] };
+    if (pathname.endsWith("erp_list_themes")) value = { wire_major: 1, registry_version: "r1", active_theme: "default", revision: "1", can_manage: true, themes: [{ id: "default", addon: "web", name: "Default", description: "Default", stylesheet: null, shell: "topbar", preview_colors: ["#0f766e", "#f3f6f9", "#ffffff"], state: "active", builtin: true }] };
+    else if (pathname.endsWith("mail.activity/erp_activity_groups")) value = { activity_counter: 0, groups: [] };
+    else if (pathname.endsWith("res.users/read")) value = [{ id: 2, color_scheme: "light" }];
+    else if (pathname.endsWith("res.users.settings/get_res_users_settings")) value = { homemenu_config: null };
+    else if (pathname.endsWith("/erp_print_reports") || pathname.endsWith("/erp_bound_actions") || pathname.endsWith("ir.filters/erp_get_favorites")) value = [];
+    else if (pathname.endsWith("erp_load_web_menus")) value = { wire_major: 1, registry_version: "r1", roots: [10], nodes: [{ module: null, id: 10, parent_id: null, label: "Notes", action_id: 20, children: [], icon: null }] };
     else if ((pathname.endsWith("erp_load_web_action") || pathname.endsWith("erp_load_web_action_views"))) value = { wire_major: 1, id: 20, name: "Notes", model: "test.note", target: "current", views: [{ id: 1, type: "list" }, { id: 2, type: "form" }], domain: null, context: null };
     else if (pathname.endsWith("get_views")) value = description;
     else if (pathname.endsWith("web_search_read")) value = { length: 1, records: [persisted] };

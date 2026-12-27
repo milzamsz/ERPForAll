@@ -4,10 +4,14 @@ summary = "Review financial statements, trial balance, journals and account move
 category = "Accounting"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.25.0"
+version = "1.27.0"
 required_migrations = [
     "migrations/1.18/pre-preserve_primary_report_labels.sql",
     "migrations/1.18/post-label_primary_assignment_report.sql",
+    "migrations/1.27/post-classify_analytic_postings.sql",
+    "migrations/1.27/post-enable_historical_aging.sql",
+    "migrations/1.27/post-split_fiscal_earnings.sql",
+    "migrations/1.27/post-exclude_earnings_transfers.sql",
 ]
 depends = ["base", "account", "analytic", "reporting"]
 data = [

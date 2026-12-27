@@ -54,7 +54,8 @@
         <header>
           <button name="action_start" type="object" string="Start Schedule" class="btn-primary" invisible="state != 'draft'"/>
           <button name="action_post_next_entry" type="object" string="Post Next Period" class="btn-primary" invisible="state != 'running'"/>
-          <button name="action_reset_draft" type="object" string="Reset to Draft" invisible="state != 'running'"/>
+          <button name="action_reset_draft" type="object" string="Reset to Draft" invisible="state != 'running' or posted_periods or deferral_move_id or adopted"/>
+          <button name="action_stop" type="object" string="Stop Schedule" invisible="state != 'running' or adopted or (not posted_periods and not deferral_move_id)" confirm="Stop this schedule? A recurring entry posts nothing more. A deferral recognizes its whole remaining amount in one last period dated today."/>
           <field name="state" widget="statusbar" statusbar_visible="draft,running,done,disabled"/>
         </header>
         <sheet>
@@ -66,6 +67,8 @@
               <field name="debit_account_id" readonly="state != 'draft'"/>
               <field name="credit_account_id" readonly="state != 'draft'"/>
               <field name="partner_id" readonly="state != 'draft'"/>
+              <field name="analytic_account_id" readonly="state != 'draft'" invisible="origin_line_id" feature_group="account.group_cost_center_controlling"/>
+              <field name="analytic_distribution" widget="analytic_distribution" readonly="state != 'draft'" invisible="origin_line_id" feature_group="account.group_cost_center_controlling"/>
             </group>
             <group>
               <field name="start_date" readonly="state != 'draft'"/>
@@ -81,6 +84,7 @@
               <field name="origin_move_id" readonly="1" invisible="not origin_move_id"/>
               <field name="origin_line_id" readonly="1" invisible="not origin_line_id"/>
               <field name="deferral_move_id" readonly="1" invisible="not deferral_move_id"/>
+              <field name="adopted" invisible="1"/>
               <field name="currency_id" readonly="1"/>
               <field name="company_id" readonly="1"/>
             </group>
@@ -113,6 +117,7 @@
         <filter name="filter_draft" string="Draft" domain="[('state', '=', 'draft')]"/>
         <filter name="filter_running" string="Running" domain="[('state', '=', 'running')]"/>
         <filter name="filter_done" string="Completed" domain="[('state', '=', 'done')]"/>
+        <filter name="filter_disabled" string="Disabled" domain="[('state', '=', 'disabled')]"/>
         <group>
           <filter name="groupby_kind" string="Schedule Type" context="{'group_by': 'entry_kind'}"/>
           <filter name="groupby_state" string="Status" context="{'group_by': 'state'}"/>
@@ -203,7 +208,7 @@
       <pivot string="Deferral Analysis">
         <field name="entry_kind" type="row"/>
         <field name="date" type="col" interval="month"/>
-        <field name="amount" type="measure"/>
+        <field name="net_amount" type="measure"/>
       </pivot>
     </field>
   </record>
@@ -213,7 +218,7 @@
     <field name="arch" type="xml">
       <graph string="Deferral Analysis" type="bar">
         <field name="date" interval="month"/>
-        <field name="amount" type="measure"/>
+        <field name="net_amount" type="measure"/>
       </graph>
     </field>
   </record>
@@ -226,7 +231,7 @@
         <field name="entry_id"/>
         <field name="entry_kind"/>
         <field name="date"/>
-        <field name="amount"/>
+        <field name="net_amount"/>
         <field name="state" widget="badge" options="{'tone_info': ['planned'], 'tone_success': ['posted']}"/>
         <field name="move_id"/>
         <field name="currency_id" invisible="1"/>

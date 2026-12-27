@@ -13,7 +13,7 @@ use accounting::*;
 use erp_addon_reporting::runtime;
 use erp_modules::{InitOptions, ModuleName};
 use erp_orm::UserId;
-use erp_sdk::{Context, SUPERUSER_ID};
+use erp_sdk::{Cell, Command, Context, RawVals, SUPERUSER_ID};
 use erp_testkit::TestDb;
 use serde_json::json;
 
@@ -40,9 +40,18 @@ async fn statement() {
     let orm = &installed.orm;
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
     let company = main_company(&mut tx).await;
+    fiscal_year_end(&mut tx, company, 30, 6).await.unwrap();
     tx.commit().await.unwrap();
     drop(tx);
-    periods(orm, company).await;
+    erp_addon_account::fiscal::ensure_periods(
+        orm,
+        erp_sdk::BeginOptions::new(SUPERUSER_ID),
+        company,
+        d(2024, 1, 1),
+        d(2025, 6, 30),
+    )
+    .await
+    .unwrap();
     let mut tx = erp_testkit::begin_audited_fixture(orm, SUPERUSER_ID)
         .await
         .unwrap();
@@ -92,6 +101,50 @@ async fn statement() {
     // Close the two P&L accounts to the equity account in March.
     posted_entry(&mut tx, &b, b.income, equity, None, "120", d(2024, 3, 1)).await;
     posted_entry(&mut tx, &b, equity, b.expense, None, "40", d(2024, 3, 1)).await;
+    posted_entry(&mut tx, &b, b.bank, b.income, None, "300", d(2024, 6, 30)).await;
+    posted_entry(&mut tx, &b, b.bank, b.income, None, "100", d(2024, 7, 1)).await;
+    // A partial transfer, or one passed off as a closing entry before fiscal year end,
+    // must never erase an operating result.
+    let transfer = |date, amount| {
+        RawVals::new()
+            .set_cell("date", Cell::Date(date))
+            .set_cell("is_closing_entry", Cell::Bool(true))
+            .set_commands(
+                "line_ids",
+                [(b.income, num(amount)), (equity, -num(amount))].map(|(account, value)| {
+                    Command::create(
+                        RawVals::new()
+                            .set_cell("account_id", Cell::Id(account))
+                            .set_cell("balance", Cell::Decimal(value)),
+                    )
+                }),
+            )
+    };
+    let journal = moves(&tx, company);
+    for bad in [
+        transfer(d(2025, 6, 29), "100"),
+        transfer(d(2025, 6, 30), "10"),
+    ] {
+        let err = tx
+            .savepoint(async |tx| {
+                let entry = journal.create(tx, vec![bad]).await?;
+                entry.call::<_, ()>(tx, "action_post", ()).await
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("full balance"), "{err}");
+    }
+    let closing = journal
+        .create(&mut tx, vec![transfer(d(2025, 6, 30), "100")])
+        .await
+        .unwrap();
+    closing
+        .call::<_, ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    assert!(try_call(&closing, &mut tx, "action_post").await.is_err());
+    let profit = xml_id(&mut tx, "account_reporting", "report_profit_loss").await;
+    let summary = xml_id(&mut tx, "account_reporting", "report_executive_summary").await;
     let report = xml_id(&mut tx, "account_reporting", "report_balance_sheet").await;
     let group = xml_id(&mut tx, "base", "group_system").await;
     user(&mut tx, "position.admin", company, &[group]).await;
@@ -123,7 +176,10 @@ async fn statement() {
             })
             .count();
         tx.capture_statements(false);
-        assert_eq!(reads, 1, "grouped ledger reads");
+        assert_eq!(
+            reads, 3,
+            "one grouped ledger read for each of cumulative, current and prior scopes"
+        );
         let expanded = output["lines"].as_array().unwrap();
         let root = expanded
             .iter()
@@ -142,6 +198,31 @@ async fn statement() {
             .collect();
         assert_eq!(from_all, details.iter().collect::<Vec<_>>());
 
+        let capital_row = expanded
+            .iter()
+            .find(|row| row["name"] == "Retained Earnings & Capital")
+            .unwrap();
+        assert_eq!(capital_row["cells"][0]["drillable"], true);
+        let drill = runtime::report_drill(
+            &tx.env(),
+            &mut tx,
+            &all,
+            capital_row["id"].as_str().unwrap(),
+            &json!({"cell":0}),
+        )
+        .await
+        .unwrap();
+        let items = tx
+            .env()
+            .records("account.move.line")
+            .unwrap()
+            .search(
+                &mut tx,
+                &erp_sdk::Domain::from_json(&drill["domain"]).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(items.len(), if date == "2024-02-29" { 1 } else { 3 });
         let amount = |name: &str| {
             let row = output["lines"]
                 .as_array()
@@ -154,16 +235,70 @@ async fn statement() {
         assert_eq!(amount("Assets"), num("1110"));
         assert_eq!(amount("Liabilities"), num("30"));
         assert_eq!(amount("Retained Earnings & Capital"), num(capital));
-        assert_eq!(amount("Unallocated Earnings"), num(open_result));
+        assert_eq!(amount("Current Year Earnings"), num(open_result));
+        assert_eq!(amount("Previous Years Unallocated Earnings"), num("0"));
         assert_eq!(amount("Equity"), num("1080"));
         assert_eq!(
             amount("Equity"),
-            amount("Retained Earnings & Capital") + amount("Unallocated Earnings")
+            amount("Retained Earnings & Capital")
+                + amount("Current Year Earnings")
+                + amount("Previous Years Unallocated Earnings")
         );
         assert_eq!(amount("Assets"), amount("Liabilities and Equity"));
         assert_eq!(
             amount("Liabilities and Equity"),
             amount("Liabilities") + amount("Equity")
         );
+    }
+    let options = json!({"report":report,"companies":[company],"date":{"preset":"custom","to":"2024-07-31"},
+        "comparison":{"mode":"custom","to":"2024-06-30"}});
+    let output = runtime::report_lines(&tx.env(), &mut tx, &options)
+        .await
+        .unwrap();
+    let lines = output["lines"].as_array().unwrap();
+    for (label, now, previous) in [
+        ("Current Year Earnings", "100", "300"),
+        ("Previous Years Unallocated Earnings", "300", "0"),
+        ("Assets", "1510", "1410"),
+        ("Liabilities and Equity", "1510", "1410"),
+    ] {
+        let row = lines.iter().find(|row| row["name"] == label).unwrap();
+        for (column, expected) in [now, previous].into_iter().enumerate() {
+            assert_eq!(
+                num(row["cells"][column]["value"].as_str().unwrap()),
+                num(expected),
+                "{label}"
+            );
+        }
+    }
+    for id in [profit, summary, report] {
+        let period = if id == report {
+            json!({"preset":"custom","to":"2025-06-30"})
+        } else {
+            json!({"preset":"custom","from":"2024-07-01","to":"2025-06-30"})
+        };
+        let data = runtime::report_lines(
+            &tx.env(),
+            &mut tx,
+            &json!({"report":id,"companies":[company],"date":period}),
+        )
+        .await
+        .unwrap();
+        let amount = |name: &str| {
+            let row = data["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == name)
+                .unwrap();
+            num(row["cells"][0]["value"].as_str().unwrap())
+        };
+        if id == report {
+            assert_eq!(amount("Current Year Earnings"), num("0"));
+            assert_eq!(amount("Retained Earnings & Capital"), num("1180"));
+            assert_eq!(amount("Assets"), amount("Liabilities and Equity"));
+        } else {
+            assert_eq!(amount("Net Profit"), num("100"));
+        }
     }
 }

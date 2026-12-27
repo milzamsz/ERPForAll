@@ -1,0 +1,38 @@
+sink: erp-html
+revision: 5397dde6c17312ee45b8dbb33867fa43a7e81ceb
+target: arm64-darwin
+corpus: crates/erp-ui-compiler/tests/html_adversarial/mod.rs
+corpus sha256: 6112f47bdc3fe986357228a6422657453bd48256106846b24f55b189d7614792
+reproduce: cargo test --locked --workspace --test alloc_html_sanitize_envelope -- --ignored envelope_ --nocapture
+# raw rows
+{"family":"empty","entry":"empty","input_bytes":0,"charged_peak":584,"peak_bytes":1152,"total_bytes":2400,"outcome":"parsed"}
+{"family":"attribute_floods","entry":"attr_flood_distinct_1000","input_bytes":6893,"charged_peak":261956,"peak_bytes":248124,"total_bytes":407918,"outcome":"parsed"}
+{"family":"attribute_floods","entry":"attr_flood_duplicate_1000","input_bytes":4004,"charged_peak":5465,"peak_bytes":5088,"total_bytes":8275,"outcome":"parsed"}
+{"family":"attribute_floods","entry":"attr_flood_distinct_20000","input_bytes":168893,"charged_peak":0,"peak_bytes":825168,"total_bytes":1480368,"outcome":"refused:WorkLimit"}
+{"family":"attribute_floods","entry":"attr_flood_duplicate_20000","input_bytes":80004,"charged_peak":81465,"peak_bytes":81088,"total_bytes":84275,"outcome":"parsed"}
+{"family":"attribute_floods","entry":"attr_value_unclosed_256k","input_bytes":262150,"charged_peak":524880,"peak_bytes":525232,"total_bytes":526870,"outcome":"parsed"}
+{"family":"nesting","entry":"nest_div_255","input_bytes":1275,"charged_peak":100858,"peak_bytes":92384,"total_bytes":368288,"outcome":"parsed"}
+{"family":"nesting","entry":"nest_div_256","input_bytes":1280,"charged_peak":0,"peak_bytes":56032,"total_bytes":105840,"outcome":"refused:DepthExceeded"}
+{"family":"nesting","entry":"nest_div_10000","input_bytes":50000,"charged_peak":0,"peak_bytes":104784,"total_bytes":154560,"outcome":"refused:DepthExceeded"}
+{"family":"char_ref_bombs","entry":"charref_named_50k","input_bytes":250000,"charged_peak":841024,"peak_bytes":591056,"total_bytes":1814210,"outcome":"parsed"}
+{"family":"char_ref_bombs","entry":"charref_numeric_50k","input_bytes":450000,"charged_peak":1201212,"peak_bytes":1001244,"total_bytes":2578070,"outcome":"parsed"}
+{"family":"char_ref_bombs","entry":"charref_unterminated_named_50k","input_bytes":300000,"charged_peak":1201212,"peak_bytes":1001244,"total_bytes":2428068,"outcome":"parsed"}
+{"family":"char_ref_bombs","entry":"charref_long_digits","input_bytes":100002,"charged_peak":100861,"peak_bytes":100928,"total_bytes":103798,"outcome":"parsed"}
+{"family":"unclosed","entry":"unclosed_comment_256k","input_bytes":262148,"charged_peak":525084,"peak_bytes":525456,"total_bytes":1051490,"outcome":"parsed"}
+{"family":"unclosed","entry":"unclosed_doctype_256k","input_bytes":262154,"charged_peak":524722,"peak_bytes":525232,"total_bytes":789122,"outcome":"parsed"}
+{"family":"unclosed","entry":"unclosed_script_256k","input_bytes":240008,"charged_peak":503512,"peak_bytes":503488,"total_bytes":768491,"outcome":"parsed"}
+{"family":"unclosed","entry":"unclosed_formatting_b_10k","input_bytes":30000,"charged_peak":0,"peak_bytes":84976,"total_bytes":134752,"outcome":"refused:DepthExceeded"}
+{"family":"unclosed","entry":"unclosed_tag_name_256k","input_bytes":262145,"charged_peak":524873,"peak_bytes":525232,"total_bytes":789122,"outcome":"parsed"}
+{"family":"unclosed","entry":"table_text_20k","input_bytes":360000,"charged_peak":0,"peak_bytes":418960,"total_bytes":483888,"outcome":"refused:DepthExceeded"}
+{"family":"unclosed","entry":"template_chain_5k","input_bytes":50000,"charged_peak":0,"peak_bytes":166480,"total_bytes":277752,"outcome":"refused:DepthExceeded"}
+{"family":"multibyte","entry":"multibyte_text_100k","input_bytes":900007,"charged_peak":5401212,"peak_bytes":4501244,"total_bytes":9004594,"outcome":"parsed"}
+# summary
+entries: 21
+parsed: 15
+typed refusals: 6
+C: 1152
+K: 144/73
+K_input: 91232/1275
+parsed peak_bytes <= C + K * charged_peak: HOLDS
+parsed peak_bytes <= C + K_input * input_bytes: HOLDS
+recommended input cap for 128000000 working bytes: 1788829

@@ -29,7 +29,11 @@
         <header>
           <button name="action_post" type="object" string="Confirm" data-hotkey="q" class="btn-primary" invisible="state != 'draft'"/>
           <button name="action_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state != 'draft'"/>
-          <button name="action_draft" type="object" string="Reset to Draft" invisible="state not in ('canceled', 'rejected')"/>
+          <button name="action_draft" type="object" string="Reset to Draft" invisible="state not in ('canceled', 'rejected') or move_id"/>
+          <button name="action_items_to_reconcile" type="object" string="Items to Reconcile" invisible="state not in ('paid', 'reconciled')"/>
+          <button name="action_undo" type="object" string="Undo Payment" groups="account.group_account_user"
+                  confirm="Undo this payment? Its journal entry is reversed, the invoices it paid become due again and the payment ends as Cancelled."
+                  invisible="state not in ('paid', 'reconciled')"/>
           <button name="action_validate" type="object" string="Mark as Reconciled" invisible="state != 'paid'"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,paid,reconciled"/>
         </header>
@@ -55,6 +59,8 @@
               <field name="payment_type" readonly="state != 'draft'"/>
               <field name="partner_type" readonly="state != 'draft'"/>
               <field name="partner_id" readonly="state != 'draft'"/>
+              <field name="commercial_partner_id" invisible="1"/>
+              <field name="partner_bank_id" readonly="state != 'draft'" invisible="payment_type != 'outbound'" domain="[('partner_id.commercial_partner_id', '=', commercial_partner_id)]"/>
               <field name="amount" readonly="state != 'draft'"/>
               <field name="currency_id" readonly="state != 'draft'"/>
               <field name="date" readonly="state != 'draft'"/>
@@ -68,9 +74,12 @@
                      domain="[('journal_id', '=', journal_id), ('payment_type', '=', payment_type)]"
                      context="{'hide_payment_journal_id': 1}"
                      options="{'no_open': True}"/>
-              <field name="batch_payment_id" readonly="state not in ('draft', 'paid')"/>
+              <field name="batch_payment_id" readonly="state in ('canceled', 'rejected') or (state == 'reconciled' and is_matched)"
+                     domain="[('state', '=', 'draft'), ('journal_id', '=', journal_id), ('batch_type', '=', payment_type)]"/>
               <field name="company_id" readonly="1"/>
               <field name="move_id" readonly="1" invisible="not move_id"/>
+              <field name="accounting_date" readonly="1" invisible="not move_id"/>
+              <field name="writeoff_move_id" readonly="1" invisible="not writeoff_move_id"/>
               <field name="original_payment_evidence" string="Original payment evidence" readonly="1" invisible="not original_payment_evidence"/>
               <field name="outstanding_account_id" readonly="1" invisible="not move_id"/>
               <field name="destination_account_id" readonly="state != 'draft'"/>
@@ -208,6 +217,8 @@
                    context="{'hide_payment_journal_id': 1}"
                    options="{'no_open': True}"/>
             <field name="partner_id" readonly="1"/>
+            <field name="partner_bank_id" invisible="not single_payment or payment_type != 'outbound'"
+                   domain="[('partner_id.commercial_partner_id', '=', partner_id)]"/>
             <field name="group_payment"/>
           </group>
           <group>
@@ -222,6 +233,7 @@
             <field name="payment_difference" readonly="1" invisible="not single_payment or payment_difference == 0"/>
             <field name="payment_difference_handling" invisible="not single_payment or payment_difference == 0"/>
             <field name="writeoff_account_id" invisible="not single_payment or payment_difference == 0 or payment_difference_handling != 'reconcile'"/>
+            <field name="analytic_distribution" widget="analytic_distribution" string="Dimensions" feature_group="account.group_cost_center_controlling" invisible="not single_payment or payment_difference == 0 or payment_difference_handling != 'reconcile' or not writeoff_account_id"/>
             <field name="writeoff_label" invisible="not single_payment or payment_difference == 0 or payment_difference_handling != 'reconcile'"/>
           </group>
         </group>

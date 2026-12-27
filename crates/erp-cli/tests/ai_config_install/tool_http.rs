@@ -68,6 +68,11 @@ pub(super) fn post(
     path: &str,
     body: &Value,
 ) -> http::Reply {
+    let (cookies, csrf) = browser_login(port, database, group);
+    post_in_session(port, path, body, &cookies, &csrf)
+}
+
+fn browser_login(port: u16, database: &str, group: &str) -> (String, String) {
     let login = http::request(port, "GET", "/erp/login", &[], "");
     let prefs = http::cookie(&login, "prefs");
     let csrf = http::embedded(&login, "erp-login")["csrf"]
@@ -89,9 +94,13 @@ pub(super) fn post(
     );
     assert_eq!(logged.status, 303, "{}", logged.body);
     let cookies = format!("{prefs}; {}", http::cookie(&logged, "session_id"));
+    (cookies, csrf)
+}
+
+fn post_in_session(port: u16, path: &str, body: &Value, cookies: &str, csrf: &str) -> http::Reply {
     let headers = [
-        ("cookie", cookies.as_str()),
-        ("x-csrf-token", csrf.as_str()),
+        ("cookie", cookies),
+        ("x-csrf-token", csrf),
         ("origin", &format!("http://127.0.0.1:{port}")),
         ("sec-fetch-site", "same-origin"),
         ("content-type", "application/json"),
@@ -572,6 +581,139 @@ fn count_only_rejects_extra_measures_and_identity_groups_before_dispatch() {
         assert_eq!(audit[0].get::<_, i64>(0), 1);
         tx.rollback().await.unwrap();
         drop(tx);
+        serving.abort();
+        let _cancelled = serving.await;
+        drop(retail);
+        db.cleanup().await.unwrap();
+    });
+}
+
+#[test]
+fn dashboard_reads_are_audited_and_design_cannot_run_actions() {
+    use super::history_turn::exchange;
+    big(async {
+        let db = TestDb::create().await.unwrap();
+        let retail = super::retail::install(&db).await;
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", provider.local_addr().unwrap());
+        configure(&retail, &endpoint).await;
+        let (port, _dir, serving) = serve(&db, &retail, &endpoint).await;
+        let company = retail.company;
+        let database = db.name().to_owned();
+        let first =
+            tokio::task::spawn_blocking(move || browser_login(port, &database, "sales_team"))
+                .await
+                .unwrap();
+        let submit = |task: Value, browser: &(String, String)| {
+            let (cookies, csrf) = browser.clone();
+            tokio::task::spawn_blocking(move || {
+                let question = if task["mode"] == "capture" {
+                    ""
+                } else {
+                    "Analyze the selected orders."
+                };
+                post_in_session(
+                    port,
+                    "/erp/ai/assistant/ui",
+                    &json!({"kind":"dashboard", "company_id":company, "question":question, "task":task}),
+                    &cookies,
+                    &csrf,
+                )
+            })
+        };
+        let mut query = json!({"mode":"analyze","queries":[{"model":"sale.order","aggregates":["id:count"],"groupby":[],"domain":[["state","=","sale"]]}]});
+        let mut forged = query.clone();
+        forged["queries"][0]["groups"] = json!([{"id:count":98765}]);
+        assert_eq!(submit(forged, &first).await.unwrap().status, 422);
+        let mut denied = query.clone();
+        denied["queries"][0]["model"] = json!("res.users");
+        denied["queries"][0]["domain"] = json!([["password_hash", "ilike", "test%"]]);
+        assert_eq!(submit(denied, &first).await.unwrap().status, 422);
+        let captured = submit(
+            json!({"mode":"capture","query":query["queries"][0]}),
+            &first,
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured.status, 200, "{}", captured.body);
+        let proof = serde_json::from_str::<Value>(&captured.body).unwrap()["proof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        query["queries"][0]["proof"] = json!(proof);
+        let mut changed_scope = query["queries"][0].clone();
+        changed_scope["domain"] = json!([["state", "=", "draft"]]);
+        query["queries"].as_array_mut().unwrap().push(changed_scope);
+        let (request, response) = tokio::join!(
+            exchange(
+                &provider,
+                json!({"role":"assistant","content":"Sales reached 98765. Review the selected filters."}),
+                "stop"
+            ),
+            submit(query.clone(), &first)
+        );
+        let response = response.unwrap();
+        assert_eq!(response.status, 200, "{}", response.body);
+        let result: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(result["text"], "Review the selected filters.");
+        assert_eq!(result["sources"][0]["groups"][0]["id:count"], 0);
+        let change = &result["sources"][0]["comparison"]["rows"][0]["__count"];
+        assert_eq!(change["delta"], "0");
+        assert!(change["percent"].is_null());
+        assert!(result["sources"][1].get("comparison").is_none());
+        assert!(!request.to_string().contains(&proof));
+        assert!(request["messages"].to_string().contains("previous"));
+        assert_eq!(
+            result["sources"][0]["query"]["domain"],
+            json!([["state", "=", "sale"]])
+        );
+        assert!(result.get("session_id").is_none());
+        let offered = request["tools"].as_array().unwrap();
+        assert!(offered.iter().all(|tool| matches!(
+            tool["function"]["name"].as_str(),
+            Some("find_models" | "describe_model" | "aggregate_records")
+        )));
+        assert!(request["messages"].to_string().contains("sale.order"));
+        // Reusing a handle in a different session, even under the same account, gives only
+        // the current reading. A copy of the proof cannot transfer historical access.
+        let database = db.name().to_owned();
+        let second =
+            tokio::task::spawn_blocking(move || browser_login(port, &database, "sales_team"))
+                .await
+                .unwrap();
+        let (_, repeated) = tokio::join!(
+            exchange(
+                &provider,
+                json!({"role":"assistant","content":"Review the current figures."}),
+                "stop"
+            ),
+            submit(query, &second)
+        );
+        let repeated = repeated.unwrap();
+        assert_eq!(repeated.status, 200);
+        let current: Value = serde_json::from_str(&repeated.body).unwrap();
+        assert!(current["sources"][0].get("comparison").is_none());
+        let design = json!({"mode":"design","cards":[],"filters":[],"actions":[{"title":"Orders","view_type":"list","model":"sale.order"}]});
+        let (request, response) = tokio::join!(
+            exchange(
+                &provider,
+                tool(
+                    "refused",
+                    "run_action",
+                    json!({"name":"sale.order.action_confirm","arguments_json":"{}"})
+                ),
+                "tool_calls"
+            ),
+            submit(design, &second)
+        );
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["function"]["name"] == "describe_model")
+        );
+        assert_ne!(response.unwrap().status, 200);
         serving.abort();
         let _cancelled = serving.await;
         drop(retail);

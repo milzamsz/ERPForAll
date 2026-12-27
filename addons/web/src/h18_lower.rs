@@ -3211,6 +3211,7 @@ mod tests {
             FieldDecl::selection("level", &[("low", "Low"), ("high", "High")])
                 .compute("_compute_level")
                 .store(false),
+            FieldDecl::integer("percent").aggregator("avg"),
         ]);
         let registry = RegistryBuilder::new([&erp_addon_base::ADDON, &crate::ADDON])
             .with_decls([&COMPUTED])
@@ -3235,6 +3236,10 @@ mod tests {
         assert_eq!(
             refused(r#"<graph><field name="score" type="measure"/></graph>"#),
             "Graph measure 'h18.graph_computed.score' must be a stored integer, float or monetary field that adds up."
+        );
+        assert_eq!(
+            refused(r#"<graph><field name="percent" type="measure"/></graph>"#),
+            "Graph measure 'h18.graph_computed.percent' must be a stored integer, float or monetary field that adds up."
         );
         assert_eq!(
             refused(r#"<graph><field name="level"/></graph>"#),

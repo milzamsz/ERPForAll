@@ -21,11 +21,12 @@ use erp_sdk::Domain;
 use erp_security::{resolver::Resolver, source::PolicySource};
 use erp_testkit::TestDb;
 use serde_json::{Value as Json, json};
-use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use workbook::{first_column, part, sheet_cells};
 
 #[path = "support/report_frame.rs"]
 mod report_frame;
+#[path = "support/workbook.rs"]
+mod workbook;
 
 fn system(db: &TestDb) -> ModuleSystem {
     let mut index = AddonIndex::new(true);
@@ -1001,56 +1002,6 @@ fn unfolded_groups_keep_source_totals_without_disclosing_restricted_relations() 
     });
 }
 
-/// One part of an xlsx archive as text.
-fn part(book: &[u8], name: &str) -> String {
-    let mut archive = zip::ZipArchive::new(Cursor::new(book)).unwrap();
-    let mut text = String::new();
-    archive
-        .by_name(name)
-        .unwrap_or_else(|_| panic!("the workbook has {name}"))
-        .read_to_string(&mut text)
-        .unwrap();
-    text
-}
-
-/// The cells of one sheet of an xlsx: reference to its text (shared strings resolved) or number.
-fn sheet_cells(book: &[u8], sheet: &str) -> BTreeMap<String, String> {
-    let shared: Vec<String> = part(book, "xl/sharedStrings.xml")
-        .split("<si>")
-        .skip(1)
-        .map(|si| {
-            let from = si.find("<t").unwrap();
-            let from = from + si[from..].find('>').unwrap() + 1;
-            si[from..si.find("</t>").unwrap()].replace("&amp;", "&")
-        })
-        .collect();
-    part(book, sheet)
-        .split("<c r=\"")
-        .skip(1)
-        .filter_map(|cell| {
-            let (reference, rest) = cell.split_once('"').unwrap();
-            let (attrs, rest) = rest.split_once('>')?;
-            if attrs.ends_with('/') {
-                return None;
-            }
-            let value = rest.split_once("<v>")?.1.split_once("</v>")?.0;
-            let value = if attrs.contains("t=\"s\"") {
-                shared[value.parse::<usize>().unwrap()].clone()
-            } else {
-                value.to_owned()
-            };
-            Some((reference.to_owned(), value))
-        })
-        .collect()
-}
-
-/// The first column of a sheet, from `from_row`: the line names.
-fn first_column(cells: &BTreeMap<String, String>, from_row: u32) -> Vec<String> {
-    (from_row..=200)
-        .map_while(|row| cells.get(&format!("A{row}")).cloned())
-        .collect()
-}
-
 async fn prepared(
     f: &Fixture,
     user: UserId,
@@ -1781,11 +1732,19 @@ fn saved_pages_replay_nested_children_and_export_as_the_caller() {
         let over = prepared(&f, f.clerk, f.stock, many, "xlsx")
             .await
             .unwrap_err();
-        assert_eq!(over.kind(), ErrorKind::Validation);
-        assert!(
-            over.message().contains("reporting.export_max_rows"),
-            "{over:?}"
-        );
+        // so is a file of all rows, whatever the screen has loaded
+        let mut tx = f.orm.begin(f.clerk).await.unwrap();
+        let body = json!({"report": f.stock, "options": saved, "format": "xlsx", "all_rows": true});
+        let all_over = export::prepare(&mut tx, body.to_string().as_bytes())
+            .await
+            .unwrap_err();
+        for over in [over, all_over] {
+            assert_eq!(over.kind(), ErrorKind::Validation);
+            assert!(
+                over.message().contains("reporting.export_max_rows"),
+                "{over:?}"
+            );
+        }
     });
 }
 

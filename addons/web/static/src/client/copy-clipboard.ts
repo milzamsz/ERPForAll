@@ -1,6 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { button, el } from "./dom.js";
-import { fieldShell } from "./field-shell.js";
+import { controlDraft, fieldShell } from "./field-shell.js";
 import { safeLink } from "./field-scalars.js";
 import { ClientError } from "./transport.js";
 import type { FieldControl, FieldControlOptions } from "./fields.js";
@@ -129,7 +129,7 @@ export function copyClipboardControl(options: FieldControlOptions): FieldControl
   return {
     node: shell.node,
     dispose,
-    captureDraft: () => input.value !== rawValue || !input.validity.valid ? { value: input.value, message: input.validationMessage } : undefined,
+    captureDraft: () => input.value !== rawValue || !input.validity.valid ? controlDraft(input) : undefined,
     restoreDraft: draft => {
       input.value = draft.value;
       currentValue = draft.value;

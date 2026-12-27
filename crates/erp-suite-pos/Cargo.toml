@@ -25,6 +25,7 @@ erp-addon-product = { workspace = true }
 erp-addon-promotion = { workspace = true }
 erp-addon-purchase = { workspace = true }
 erp-addon-purchase_stock = { workspace = true }
+erp-addon-quality_control = { workspace = true }
 erp-addon-stock_account = { workspace = true }
 erp-addon-stock = { workspace = true }
 erp-registry = { workspace = true }

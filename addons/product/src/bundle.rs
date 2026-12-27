@@ -112,6 +112,43 @@ pub fn allocate(total: Decimal, weights: &[Decimal], rounding: Decimal) -> Resul
     Ok(shares)
 }
 
+/// The document lines (quantity, unit price) that bill `amount` for `quantity` units when a unit
+/// price has the increment `price_step` and a line amount the increment `rounding`. One line when
+/// a price gives the amount; otherwise the last unit takes the rest on its own line.
+///
+/// # Errors
+/// Rejects invalid increments, a zero quantity and amounts outside the supported range.
+pub fn split_price(
+    amount: Decimal,
+    quantity: Decimal,
+    price_step: Decimal,
+    rounding: Decimal,
+) -> Result<Vec<(Decimal, Decimal)>> {
+    let range = || Error::validation("Bundle amounts exceed the supported range.");
+    let (step, money) = (Increment::new(price_step)?, Increment::new(rounding)?);
+    let nearest = RoundingMode::HalfAwayFromZero;
+    let units = quantity.abs();
+    let total = if quantity < Decimal::ZERO {
+        -amount
+    } else {
+        amount
+    };
+    let exact = total.checked_div(units).ok_or_else(range)?;
+    let price = step.quantize(exact, nearest)?;
+    let billed = |units: Decimal, price: Decimal| -> Result<Decimal> {
+        Ok(money.quantize(units.checked_mul(price).ok_or_else(range)?, nearest)?)
+    };
+    if units <= Decimal::ONE || billed(units, price)? == total {
+        return Ok(vec![(quantity, price)]);
+    }
+    // rounded down, so the last unit never costs less than the others
+    let price = step.quantize(exact, RoundingMode::TowardZero)?;
+    let others = units - Decimal::ONE;
+    let last = total - billed(others, price)?;
+    let sign = quantity / units;
+    Ok(vec![(others * sign, price), (sign, last)])
+}
+
 pub(crate) async fn check_archive(env: &Env, tx: &mut Transaction, variants: &[i64]) -> Result<()> {
     if variants.is_empty() {
         return Ok(());
@@ -422,6 +459,47 @@ mod tests {
             allocate(Decimal::new(-15, 2), &[d(1), d(1)], Decimal::new(5, 2))?,
             vec![Decimal::new(-10, 2), Decimal::new(-5, 2)]
         );
+        Ok(())
+    }
+    #[test]
+    fn unit_prices_add_up_to_the_allocated_amount() -> Result<()> {
+        let d = |value: &str| Decimal::from_str_exact(value).unwrap_or_default();
+        let (cent, one) = (d("0.01"), Decimal::ONE);
+        for (amount, quantity, rounding, lines) in [
+            ("60", "3", cent, vec![("3", "20")]),
+            (
+                "200000",
+                "3",
+                cent,
+                vec![("2", "66666.66"), ("1", "66666.68")],
+            ),
+            (
+                "-200000",
+                "-3",
+                cent,
+                vec![("-2", "66666.66"), ("-1", "66666.68")],
+            ),
+            // a currency without cents absorbs the rounding of the price
+            ("200000", "3", one, vec![("3", "66666.67")]),
+            ("10", "0.3", cent, vec![("0.3", "33.33")]),
+            ("100", "2.5", cent, vec![("2.5", "40")]),
+            ("100", "7.5", cent, vec![("6.5", "13.33"), ("1", "13.35")]),
+            ("1.53", "300", cent, vec![("299", "0"), ("1", "1.53")]),
+            ("0", "3", cent, vec![("3", "0")]),
+        ] {
+            let (amount, quantity) = (d(amount), d(quantity));
+            let split = split_price(amount, quantity, cent, rounding)?;
+            let expected: Vec<_> = lines.into_iter().map(|(q, p)| (d(q), d(p))).collect();
+            assert_eq!(split, expected);
+            let money = Increment::new(rounding)?;
+            let mut billed = Decimal::ZERO;
+            for (units, price) in &split {
+                billed += money.quantize(units * price, RoundingMode::HalfAwayFromZero)?;
+            }
+            assert_eq!(billed, amount);
+            assert_eq!(split.iter().map(|line| line.0).sum::<Decimal>(), quantity);
+        }
+        assert!(split_price(one, Decimal::ZERO, cent, cent).is_err());
         Ok(())
     }
     #[test]

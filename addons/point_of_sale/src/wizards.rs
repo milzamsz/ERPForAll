@@ -33,8 +33,63 @@ pub struct CloseWizard {
         required = true
     )]
     pub counted: Decimal,
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        string = "Expected cash",
+        compute = "_expected",
+        compute_sudo = false,
+        readonly = true,
+        groups = "point_of_sale.group_manager"
+    )]
+    pub expected: Decimal,
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        string = "Difference",
+        compute = "_expected",
+        compute_sudo = false,
+        readonly = true,
+        groups = "point_of_sale.group_manager"
+    )]
+    pub difference: Decimal,
     #[field(text, string = "Closing note")]
     pub note: Option<Arc<str>>,
+}
+
+#[model(name="pos.open.wizard", description="Open Register", kind="transient", company_access=parent(edge="session_id"))]
+pub struct OpenWizard {
+    #[field(
+        many2one,
+        comodel = "pos.session",
+        required = true,
+        ondelete = "cascade",
+        string = "Register session"
+    )]
+    pub session_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.currency",
+        related = "session_id.currency_id",
+        store = true
+    )]
+    pub currency_id: Option<RecId>,
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        related = "session_id.expected_opening",
+        string = "Expected in drawer"
+    )]
+    pub expected: Decimal,
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        string = "Counted cash",
+        required = true
+    )]
+    pub counted: Decimal,
+    #[field(text, string = "Reason for the difference")]
+    pub reason: Option<Arc<str>>,
 }
 
 #[model(name="pos.cash.wizard", description="Cash In / Out", kind="transient", company_access=parent(edge="session_id"))]
@@ -180,6 +235,33 @@ pub struct ReviewWizard {
     pub session_id: Option<RecId>,
 }
 
+#[model(name="pos.invoice.wizard", description="Invoice a Receipt", kind="transient", company_access=direct(field="company_id",branch="exact",empty="deny",parent="order_id"))]
+pub struct InvoiceWizard {
+    #[field(
+        many2one,
+        comodel = "pos.order",
+        required = true,
+        ondelete = "cascade",
+        string = "Receipt"
+    )]
+    pub order_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.company",
+        related = "order_id.company_id",
+        store = true
+    )]
+    pub company_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "res.partner",
+        required = true,
+        ondelete = "cascade",
+        string = "Customer"
+    )]
+    pub partner_id: Option<RecId>,
+}
+
 fn dialog(model: &str, title: &str, context: Json, record: Option<i64>) -> Value {
     let mut action = json!({
         "type": "ir.actions.act_window", "target": "new", "views": [[false, "form"]],
@@ -205,6 +287,13 @@ async fn writable(tx: &mut Transaction, wizard: &Records) -> Result<Records> {
     Ok(wizard.with_env(wizard.env().without_default_overrides()))
 }
 
+async fn note(w: &Records, tx: &mut Transaction, field: &str) -> Result<String> {
+    match w.cell(tx, field).await? {
+        Cell::Null => Ok(String::new()),
+        value => text(value),
+    }
+}
+
 async fn session_dialog(
     tx: &mut Transaction,
     shift: &Records,
@@ -227,6 +316,26 @@ async fn session_dialog(
 impl PosSession {
     #[method]
     #[rpc(effect=read)]
+    async fn action_open_wizard(
+        this: &RecordSet<PosSession>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let shift = this.as_records();
+        session_env(shift, tx, false).await?;
+        if state(shift, tx).await? != "scheduled" {
+            return Err(invalid("Open a scheduled session."));
+        }
+        let float = amount(shift.cell(tx, "opening_cash").await?)?;
+        Ok(dialog(
+            "pos.open.wizard",
+            "Open shift",
+            json!({"default_session_id": shift.int()?, "default_counted": float.to_string()}),
+            None,
+        ))
+    }
+
+    #[method]
+    #[rpc(effect=read)]
     async fn action_close_wizard(
         this: &RecordSet<PosSession>,
         tx: &mut Transaction,
@@ -244,17 +353,55 @@ impl PosSession {
     }
 }
 
+#[methods(OpenWizard, addon = "point_of_sale")]
+impl OpenWizard {
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_confirm(this: &RecordSet<OpenWizard>, tx: &mut Transaction) -> Result<Value> {
+        let w = writable(tx, this.as_records()).await?;
+        let counted = amount(w.cell(tx, "counted").await?)?;
+        let reason = note(&w, tx, "reason").await?;
+        w.related(tx, "session_id")
+            .await?
+            .call::<_, ()>(tx, "open_v1", (counted.to_string(), reason))
+            .await?;
+        w.unlink(tx).await?;
+        Ok(done("Shift opened", "The register is ready for sales."))
+    }
+}
+
 #[methods(CloseWizard, addon = "point_of_sale")]
 impl CloseWizard {
+    /// Only a manager sees these figures; the cashier counts without them.
+    #[compute(depends = ["session_id", "counted"], depends_context = ["uid", "allowed_company_ids"])]
+    async fn _expected(
+        this: &RecordSet<CloseWizard>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, CloseWizard>,
+    ) -> Result<()> {
+        let env = this.env();
+        let manager = env.su() || tx.has_group(env, "point_of_sale.group_manager").await?;
+        let counted = this.mapped(tx, CloseWizard::COUNTED).await?;
+        for (i, w) in this.as_records().iter().enumerate() {
+            let shift = w.related(tx, "session_id").await?;
+            let (mut expected, mut difference) = (Decimal::ZERO, Decimal::ZERO);
+            if manager && !shift.is_empty() {
+                session_env(&shift, tx, true).await?;
+                expected = crate::finance::expected_cash(&shift.sudo(true), tx).await?;
+                difference = counted[i] - expected;
+            }
+            out.set(i, CloseWizard::EXPECTED, expected)?;
+            out.set(i, CloseWizard::DIFFERENCE, difference)?;
+        }
+        Ok(())
+    }
+
     #[method]
     #[rpc(effect=write)]
     async fn action_confirm(this: &RecordSet<CloseWizard>, tx: &mut Transaction) -> Result<Value> {
         let w = writable(tx, this.as_records()).await?;
         let counted = amount(w.cell(tx, "counted").await?)?;
-        let note = match w.cell(tx, "note").await? {
-            Cell::Null => String::new(),
-            value => text(value)?,
-        };
+        let note = note(&w, tx, "note").await?;
         w.related(tx, "session_id")
             .await?
             .call::<_, ()>(tx, "close_v1", (counted.to_string(), note))
@@ -349,6 +496,32 @@ impl PosOrder {
     }
 
     #[method]
+    #[rpc(effect=read)]
+    async fn action_invoice_wizard(
+        this: &RecordSet<PosOrder>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let receipt = this.as_records();
+        scope(receipt, tx, false).await?;
+        if state(receipt, tx).await? != "paid" || !receipt.cell(tx, "invoice_id").await?.is_null() {
+            return Err(invalid("Choose a paid receipt without an invoice."));
+        }
+        let mut context = json!({
+            "default_order_id": receipt.int()?,
+            "default_company_id": relation(receipt.cell(tx, "company_id").await?)?,
+        });
+        if let Cell::Id(id) = receipt.cell(tx, "partner_id").await? {
+            context["default_partner_id"] = json!(id);
+        }
+        Ok(dialog(
+            "pos.invoice.wizard",
+            "Create customer invoice",
+            context,
+            None,
+        ))
+    }
+
+    #[method]
     #[rpc(effect=write)]
     async fn action_return_wizard(
         this: &RecordSet<PosOrder>,
@@ -418,6 +591,35 @@ impl PosOrder {
             "Return receipt items",
             json!({}),
             Some(wizard_id),
+        ))
+    }
+}
+
+#[methods(InvoiceWizard, addon = "point_of_sale")]
+impl InvoiceWizard {
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_confirm(
+        this: &RecordSet<InvoiceWizard>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let w = writable(tx, this.as_records()).await?;
+        let partner = relation(w.cell(tx, "partner_id").await?)?;
+        let issued: Value = w
+            .related(tx, "order_id")
+            .await?
+            .call(tx, "create_invoice_v1", (partner,))
+            .await?;
+        let Value::Json(issued) = issued else {
+            return Err(Error::invariant("Missing issued invoice."));
+        };
+        w.unlink(tx).await?;
+        Ok(done(
+            "Invoice created",
+            &format!(
+                "{} is linked to the receipt. Closing the shift settles it.",
+                issued["invoice"].as_str().unwrap_or("The invoice")
+            ),
         ))
     }
 }

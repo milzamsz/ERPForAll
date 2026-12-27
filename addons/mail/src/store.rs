@@ -118,6 +118,9 @@ fn thread_schema(f: &mut SchemaFragment) {
     // the history changes the reader may see, as the JSON text of `mail.message.tracking`
     // (`crate::tracking::visible_changes`); absent on a message without them
     f.field(MESSAGE, "tracking", FieldSpec::new(FieldKind::String));
+    // what became of the reader's own emails to outside addresses, as the JSON text of
+    // `[{recipient, state, reason}]`; absent on every other message
+    f.field(MESSAGE, "delivery", FieldSpec::new(FieldKind::String));
     f.field(FOLLOWERS, "res_model", FieldSpec::new(FieldKind::String));
     f.field(FOLLOWERS, "res_id", FieldSpec::new(FieldKind::Int));
     f.field(

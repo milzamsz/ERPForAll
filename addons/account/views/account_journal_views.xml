@@ -46,8 +46,6 @@
                 <group string="Accounting Information">
                   <field name="default_account_id"/>
                   <field name="suspense_account_id" invisible="type not in ('bank', 'cash', 'credit')"/>
-                  <field name="profit_account_id" invisible="type not in ('bank', 'cash')"/>
-                  <field name="loss_account_id" invisible="type not in ('bank', 'cash')"/>
                 </group>
                 <group string="Entry Numbers">
                   <field name="sequence_reset"/>

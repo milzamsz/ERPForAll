@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Replenishment rule configuration: the table only. Computed state (quantity to
-//! order, deadline) belongs to `stock_orderpoint_state` and the computes, the scheduler and the
-//! name from the `stock.orderpoint` sequence belong to. Observed in.
+//! Replenishment rule configuration: the table only. The quantities, the buttons and the hourly
+//! run are in [`crate::orderpoint_ops`].
 
 use erp_sdk::prelude::*;
 
@@ -43,7 +42,8 @@ use erp_sdk::prelude::*;
 pub struct StockWarehouseOrderpoint {
     #[field(char, required = true, copy = false)]
     pub name: Option<Arc<str>>,
-    /// Whether the scheduler orders by itself or only suggests.
+    /// Whether the hourly run orders by itself or the rule only suggests. A rule that buys is
+    /// ordered as a draft quotation.
     #[field(
         selection,
         selection = [("auto", "Auto"), ("manual", "Manual")],
@@ -55,7 +55,7 @@ pub struct StockWarehouseOrderpoint {
     /// Archived rules are hidden without being removed.
     #[field(boolean, default = true)]
     pub active: bool,
-    /// Hidden until the next scheduler run after this date.
+    /// The hourly run leaves the rule alone up to and including this day.
     #[field(date, string = "Snoozed")]
     pub snoozed_until: Option<Date>,
     #[field(

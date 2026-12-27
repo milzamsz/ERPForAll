@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Employee-specific reviewers for the first stage of a business document.
 
-use erp_sdk::{Context, Error, Result, SUPERUSER_ID, Transaction, UserId};
+use erp_sdk::prelude::*;
+use erp_sdk::{Context, SUPERUSER_ID, UserId};
 
 /// The submitting addon chooses its own routing field.
 #[derive(Clone, Copy, Debug)]
@@ -12,7 +13,8 @@ pub enum ReviewKind {
 }
 
 /// Resolve one reviewer after the caller has authorized the source document.
-/// Only an empty assignment falls back to the line manager in the same company.
+/// Only an empty assignment falls back to the line manager in the same company. A manager who
+/// has left, or whose account no longer works in the company, counts as no manager.
 /// A configured account that has lost access stops the action until HR corrects it.
 pub async fn reviewer_for(
     tx: &mut Transaction,
@@ -60,7 +62,10 @@ async fn resolve(
                CROSS JOIN LATERAL (VALUES ('expense', e.expense_reviewer_id),
                                           ('leave', e.leave_reviewer_id),
                                           ('timesheet', e.timesheet_reviewer_id)) r(kind, uid)
-               LEFT JOIN hr_employee m ON m.id=e.parent_id AND m.company_id=e.company_id
+               LEFT JOIN hr_employee m ON m.id=e.parent_id AND m.company_id=e.company_id AND m.active
+                    AND EXISTS (SELECT FROM res_users mu
+                                  JOIN res_company_users_rel mc ON mc.user_id=mu.id AND mc.cid=e.company_id
+                                 WHERE mu.id=m.user_id AND mu.active AND NOT mu.share)
                LEFT JOIN res_users owner ON owner.id=e.user_id
                LEFT JOIN res_users u ON u.id=r.uid
                LEFT JOIN res_company_users_rel access ON access.user_id=u.id AND access.cid=e.company_id
@@ -100,4 +105,62 @@ async fn resolve(
         }
     }
     Ok(result)
+}
+
+/// Route the pending reviews of these managers' teams again, after the managers or their users
+/// were archived, restored or moved to other companies.
+pub(super) async fn reroute_teams(
+    tx: &mut Transaction,
+    env: &Env,
+    managers: &[i64],
+    users: &[i64],
+) -> Result<()> {
+    tx.flush().await?;
+    // The update makes a submission that still sees the old account retry, as
+    // `fence_review_contacts` does from its side.
+    let rows = tx
+        .query(
+            "UPDATE hr_employee m SET write_date=m.write_date
+              WHERE (m.id=ANY($1::bigint[]) OR m.user_id=ANY($2::bigint[]))
+                AND EXISTS (SELECT FROM hr_employee e WHERE e.parent_id=m.id)
+          RETURNING m.id::bigint",
+            &[&managers, &users],
+        )
+        .await?;
+    let mut leading: Vec<i64> = Vec::with_capacity(rows.len());
+    for row in rows {
+        leading.push(
+            row.try_get(0)
+                .map_err(|err| Error::db("Invalid employee manager data.").with_source(err))?,
+        );
+    }
+    if leading.is_empty() {
+        return Ok(());
+    }
+    env.records("hr.employee")?
+        .browse(leading)?
+        .call(tx, "_refresh_document_reviewers", (true,))
+        .await
+}
+
+#[extend(ResUsers, addon = "hr")]
+struct ManagerUser {}
+#[methods(ResUsers, addon = "hr")]
+impl ManagerUser {
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<ResUsers>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        let routes_changed = vals.contains("active") || vals.commands("company_ids").is_some();
+        let users = this.as_records();
+        let _: () = sup.call(tx, users, (vals,)).await?;
+        if routes_changed {
+            let ids: Vec<i64> = users.ids().into_iter().filter(|id| *id > 0).collect();
+            reroute_teams(tx, &this.env().sudo(true), &[], &ids).await?;
+        }
+        Ok(())
+    }
 }

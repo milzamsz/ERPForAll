@@ -9,7 +9,8 @@
 //! first fitting bank account the caller can read (the bank account order, active ones only); a
 //! new holder or company on a draft brings the new default unless the current account still
 //! belongs and fits. The ownership rule is checked as a constraint, and an archived account cannot
-//! be confirmed ([`super::post::check_postable`]).
+//! be confirmed ([`super::post::check_postable`]). A payment that sends money follows the rule of the
+//! outbound side ([`validate_payment_recipient`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -540,26 +541,93 @@ async fn recipient_bank_onchange(
         return Ok(OnchangeResult::none());
     };
     let partner = id_of(&entry.cell(tx, "partner_id").await?, "partner_id")?;
-    let current = id_of(&entry.cell(tx, "partner_bank_id").await?, "partner_bank_id")?;
     let holder = bank_partner(tx, env, company, &kind, partner).await?;
+    propose(tx, entry, company, holder).await?;
+    Ok(OnchangeResult::none())
+}
+
+/// Replaces the bank account of a draft invoice or payment with the default of `holder`, unless it
+/// belongs to `holder` and fits `company`.
+pub(crate) async fn propose(
+    tx: &mut Transaction,
+    draft: &Records,
+    company: i64,
+    holder: Option<i64>,
+) -> Result<()> {
+    let env = draft.env();
+    let current = id_of(&draft.cell(tx, "partner_bank_id").await?, "partner_bank_id")?;
     if let (Some(bank), Some(holder)) = (current, holder)
         && all_fit(tx, env, &[bank], holder, company).await?
     {
-        return Ok(OnchangeResult::none());
+        return Ok(());
     }
     let target = match holder {
         Some(holder) => default_partner_bank(tx, env, company, holder).await?,
         None => None,
     };
     if target != current {
-        entry
+        draft
             .write_base(
                 tx,
                 RawVals::new().set_cell("partner_bank_id", target.map_or(Cell::Null, Cell::Id)),
             )
             .await?;
     }
-    Ok(OnchangeResult::none())
+    Ok(())
+}
+
+/// The payments whose recipient bank account `b` is not of the payment's customer or vendor.
+const STRANGERS: &str = "account_payment p \
+     JOIN res_partner_bank b ON b.id = p.partner_bank_id \
+     JOIN res_partner bp ON bp.id = b.partner_id \
+     LEFT JOIN res_partner pp ON pp.id = p.partner_id \
+     WHERE COALESCE(pp.commercial_partner_id, pp.id) \
+           IS DISTINCT FROM COALESCE(bp.commercial_partner_id, bp.id)";
+
+/// The money of a payment goes to a bank account of its customer or vendor, and a received payment
+/// has no recipient. Checked on the stored rows, whatever the caller may read.
+pub(crate) async fn validate_payment_recipient(
+    tx: &mut Transaction,
+    payments: &Records,
+) -> Result<()> {
+    let banks = payments.cells(tx, "partner_bank_id").await?;
+    if banks.iter().all(Cell::is_null) {
+        return Ok(());
+    }
+    tx.flush().await?;
+    let ids = payments.ids();
+    let received = tx
+        .query(
+            "SELECT 1 FROM account_payment WHERE id = ANY($1::int8[]) \
+             AND partner_bank_id IS NOT NULL AND payment_type = 'inbound' LIMIT 1",
+            &[&ids],
+        )
+        .await?;
+    if !received.is_empty() {
+        return Err(Error::validation(
+            "Only a payment that sends money has a recipient bank account. Empty the recipient \
+             bank account of the received payment.",
+        )
+        .with_fields(["partner_bank_id"]));
+    }
+    let strangers = tx
+        .query(
+            &format!(
+                "SELECT b.account_number::text FROM {STRANGERS} AND p.id = ANY($1::int8[]) \
+                 ORDER BY p.id LIMIT 1"
+            ),
+            &[&ids],
+        )
+        .await?;
+    let Some(row) = strangers.first() else {
+        return Ok(());
+    };
+    let number: String = row.try_get(0).map_err(decode)?;
+    Err(Error::validation(format!(
+        "Bank account {number} does not belong to the customer or vendor of the payment. Choose \
+         one of their bank accounts, or leave the recipient bank account empty."
+    ))
+    .with_fields(["partner_bank_id"]))
 }
 
 /// The accounting rules of a bank account.
@@ -568,8 +636,8 @@ pub struct AccountPartnerBank {}
 
 #[methods(ResPartnerBank, addon = "account")]
 impl AccountPartnerBank {
-    /// A bank account that invoices or bills of its owner are paid to cannot move to a partner
-    /// of another commercial entity: those documents would point to a stranger's account.
+    /// A bank account that invoices, bills or payments of its owner are paid to cannot move to a
+    /// partner of another commercial entity: they would point to a stranger's account.
     #[constrains("partner_id")]
     async fn _check_recipient_bank_owner(
         this: &RecordSet<ResPartnerBank>,
@@ -585,7 +653,9 @@ impl AccountPartnerBank {
                 &format!(
                     "SELECT account_number FROM (SELECT b.id AS bank, b.account_number, \
                      {RECIPIENT_PROBLEM} AS problem FROM {RECIPIENT_JOINS} \
-                     WHERE b.id = ANY($1::int8[])) t \
+                     WHERE b.id = ANY($1::int8[]) \
+                     UNION ALL SELECT b.id, b.account_number, 'outbound' FROM {STRANGERS} \
+                     AND b.id = ANY($1::int8[])) t \
                      WHERE problem IN ('inbound', 'outbound') ORDER BY bank LIMIT 1"
                 ),
                 &[&ids],
@@ -596,8 +666,8 @@ impl AccountPartnerBank {
         };
         let number: String = row.try_get(0).map_err(decode)?;
         Err(Error::validation(format!(
-            "Bank account {number} is the recipient bank account of invoices or bills of its \
-             current owner, so it cannot move to another partner. Archive it and create a new \
+            "Bank account {number} is the recipient bank account of invoices, bills or payments of \
+             its current owner, so it cannot move to another partner. Archive it and create a new \
              bank account for the other partner."
         ))
         .with_fields(["partner_id"]))

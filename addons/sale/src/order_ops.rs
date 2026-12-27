@@ -7,8 +7,9 @@
 
 use std::collections::BTreeSet;
 
-use erp_sdk::Operation;
+use erp_addon_mail::{Body, PostRequest, Posted};
 use erp_sdk::prelude::*;
+use erp_sdk::{Context, Operation};
 
 use crate::order::{Header, SaleOrder, headers};
 
@@ -77,6 +78,54 @@ fn state(value: &str) -> RawVals {
 
 fn lock_value(locked: bool) -> RawVals {
     RawVals::new().set_cell("locked", Cell::Bool(locked))
+}
+
+/// Set the lock of one order and return the previous value. Billing work that was agreed before
+/// (released hours, a rebilled expense) adds its line between two calls: the order stays locked
+/// for its users. The caller holds the row lock and a savepoint, as a refused step in between must
+/// also restore the lock.
+///
+/// # Errors
+///
+/// The caller may not write the order.
+pub async fn swap_lock(tx: &mut Transaction, order: &Records, locked: bool) -> Result<bool> {
+    let previous = order.ensure_one()?.cell(tx, "locked").await? == Cell::Bool(true);
+    if previous != locked {
+        order.write_base(tx, lock_value(locked)).await?;
+    }
+    Ok(previous)
+}
+
+/// Take released work (hours, a rebilled expense) off its line: nothing of it is ordered or
+/// delivered any more, and the order's history says who did it. The ordinary write refuses locked
+/// and cancelled orders, but the quantity has to leave those too, as a cancelled order that is
+/// confirmed again would bill it a second time. The caller locks the order and the line and refuses
+/// a line that is still invoiced.
+///
+/// # Errors
+///
+/// The caller may not write the order.
+pub async fn take_back(tx: &mut Transaction, line: &Records) -> Result<()> {
+    let order = line.ensure_one()?.related(tx, "order_id").await?;
+    order.check_access(tx, Operation::Write).await?;
+    line.write_base(
+        tx,
+        RawVals::new()
+            .set_cell("qty_delivered", Cell::Decimal(Decimal::ZERO))
+            .set_cell("product_uom_qty", Cell::Decimal(Decimal::ZERO)),
+    )
+    .await?;
+    crate::amounts::sync_lines(tx, line.env(), line).await?;
+    let Cell::Str(name) = line.cell(tx, "name").await? else {
+        return Err(Error::invariant(
+            "A released order line has no description.",
+        ));
+    };
+    let text = format!("Taken back and no longer billed on this order: {name}");
+    let _: Posted = order
+        .call(tx, "message_post", (PostRequest::new(Body::Text(text)),))
+        .await?;
+    Ok(())
 }
 
 /// Superuser mode passes, as the other group-gated operations do (`account` posting).
@@ -289,7 +338,17 @@ impl SaleOrder {
             if crate::settings::automatic_invoice(tx).await? {
                 for single in records.iter() {
                     if single.cell(tx, "invoice_status").await? == Cell::Str("to invoice".into()) {
-                        let _: Value = single.call(tx, "action_create_draft_invoice", ()).await?;
+                        // Confirmation and review already ran as the seller. Only the
+                        // configured draft runs for Accounting, without returning its action.
+                        let company = crate::create_invoice::admitted_company(tx, &single).await?;
+                        let env = single
+                            .env()
+                            .with_context_replaced(Context::new().with_company_id(company))
+                            .sudo(true);
+                        let _: Value = single
+                            .with_env(env)
+                            .call(tx, "action_create_draft_invoice", ())
+                            .await?;
                     }
                 }
             }
@@ -331,7 +390,14 @@ impl SaleOrder {
                 "Only a sent quotation or a cancelled order can be set back to draft: {refused}."
             )));
         }
-        records.write_base(tx, state("draft")).await
+        let cancelled = browse(records, &orders, |order| order.state == "cancel");
+        // The acceptance stays in the message history. It does not cover new terms.
+        let reset = state("draft")
+            .set_cell("invoicing_closed", Cell::Bool(false))
+            .set_cell("signed_by", Cell::Null)
+            .set_cell("signed_on", Cell::Null);
+        records.write_base(tx, reset).await?;
+        crate::loyalty::drop_cards(tx, &cancelled).await
     }
 
     /// Locks confirmed orders; Sales administrators only.
@@ -378,17 +444,21 @@ impl SaleOrder {
     }
 
     /// The first refusal of a confirmation, or `None`: in the base, an order that is neither a
-    /// draft nor a sent quotation.
+    /// draft nor a sent quotation, and a coupon that the changed order no longer earns.
     #[method]
     async fn _confirmation_error_message(
         this: &RecordSet<SaleOrder>,
         tx: &mut Transaction,
     ) -> Result<Option<String>> {
         let orders = headers(tx, this.as_records()).await?;
-        Ok(named(&orders, |order| {
+        if let Some(refused) = named(&orders, |order| {
             !matches!(order.state.as_str(), "draft" | "sent")
-        })
-        .map(|refused| format!("Only a draft or sent quotation can be confirmed: {refused}.")))
+        }) {
+            return Ok(Some(format!(
+                "Only a draft or sent quotation can be confirmed: {refused}."
+            )));
+        }
+        crate::loyalty::confirmation_refusal(tx, this.as_records()).await
     }
 
     /// The values a confirmation writes: the state and the confirmation time.
@@ -425,7 +495,8 @@ impl SaleOrder {
     }
 
     /// Posted goods documents prevent cancellation. Advances require a disposition,
-    /// otherwise its draft invoices and credit notes are cancelled and the state becomes `cancel`.
+    /// otherwise its draft invoices and credit notes are cancelled, its coupons get their points
+    /// back and the state becomes `cancel`.
     /// Stricter than the reference, which cancels the order and leaves the posted invoice: what
     /// was invoiced stays recorded on the order. The write right on the orders comes first: the
     /// refusal describes their invoices, and names one only when the caller may read it.
@@ -469,6 +540,8 @@ impl SaleOrder {
                 let order = records.browse([id])?;
                 crate::downpayment::POLICY.cancel(tx, &order).await?;
             }
+            let coupons = crate::loyalty::card_lines(tx, records).await?;
+            crate::loyalty::release(tx, &coupons).await?;
             records.write_base(tx, state("cancel")).await
         })
         .await

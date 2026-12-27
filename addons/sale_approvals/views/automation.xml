@@ -85,6 +85,7 @@
   </record>
   <menuitem id="followup_menu" name="Quotation Follow-ups" parent="sale.menu_sale_config"
             action="followup_window" groups="sales_team.group_sale_manager" sequence="16"/>
+  <record id="followup_menu" model="ir.ui.menu"><field name="web_icon">lucide:alarm-clock</field></record>
   <record id="followup_action" model="ir.ui.view">
     <field name="name">ir.actions.server.followup</field>
     <field name="model">ir.actions.server</field>

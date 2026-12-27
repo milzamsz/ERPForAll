@@ -2,9 +2,11 @@
 //! Construction in Progress (CIP / Asset Under Construction) cost accumulation ledger
 //! (`account.asset.cip.line`) hooked automatically into journal entry posting and reset.
 
+use erp_sdk::Operation;
 use erp_sdk::prelude::*;
 
 use super::db;
+use crate::moves::AccountMoveLine;
 
 /// `account.asset.cip.line`: one posted cost item accumulated onto a CIP asset from a vendor
 /// bill or general ledger journal entry.
@@ -123,6 +125,25 @@ impl AccountAssetCipLine {
     }
 }
 
+#[methods(AccountMoveLine, addon = "account")]
+impl AccountMoveLine {
+    /// The cost of a project is posted to the account of the project.
+    #[onchange("asset_id")]
+    async fn _onchange_asset_id(
+        this: &RecordSet<AccountMoveLine>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let line = this.as_records();
+        let project = line.related(tx, "asset_id").await?;
+        if !project.is_empty() {
+            let account = project.cell(tx, "account_asset_id").await?;
+            line.write_base(tx, RawVals::new().set_cell("account_id", account))
+                .await?;
+        }
+        Ok(OnchangeResult::none())
+    }
+}
+
 /// Validates and records CIP cost accumulation rows for any posted journal items in `move_ids`
 /// tagged with a Construction in Progress (`asset_type = 'cip'`) asset.
 pub async fn record_cip_lines_for_moves(
@@ -155,7 +176,6 @@ pub async fn record_cip_lines_for_moves(
     }
 
     let mut vals_list = Vec::new();
-    let mut draft_cip_ids = Vec::new();
     let mut touched_assets = Vec::new();
 
     for row in rows {
@@ -186,13 +206,11 @@ pub async fn record_cip_lines_for_moves(
                 "Journal item '{label}' tagged with CIP asset '{asset_name}' must post to the asset's CIP GL account."
             )));
         }
-        if !matches!(state.as_str(), "draft" | "cip") {
+        // a settled project opens again: bills and credits arrive after the capitalization
+        if !matches!(state.as_str(), "draft" | "cip" | "settled") {
             return Err(Error::user(format!(
                 "CIP asset '{asset_name}' is already {state} and cannot accumulate additional costs."
             )));
-        }
-        if state == "draft" && !draft_cip_ids.contains(&asset_id) {
-            draft_cip_ids.push(asset_id);
         }
         if !touched_assets.contains(&asset_id) {
             touched_assets.push(asset_id);
@@ -216,18 +234,35 @@ pub async fn record_cip_lines_for_moves(
     }
     let clean_env = crate::moves::post::strip_default_context(env);
     clean_env
+        .records("account.asset")?
+        .browse(touched_assets.iter().copied())?
+        .check_access(tx, Operation::Write)
+        .await?;
+    clean_env
+        .sudo(true)
         .records("account.asset.cip.line")?
         .create(tx, vals_list)
         .await?;
+    refresh_projects(tx, &touched_assets).await
+}
 
-    if !draft_cip_ids.is_empty() {
-        tx.execute(
-            "UPDATE account_asset SET state = 'cip', write_date = now() AT TIME ZONE 'UTC' \
-             WHERE id = ANY($1::int8[]) AND state = 'draft'",
-            &[&draft_cip_ids],
-        )
-        .await?;
-    }
+/// Sets the status that the cost of the projects asks for: settled when a settlement left nothing
+/// open, under construction otherwise. Every project is written, also one that keeps its status, so
+/// a settlement that read the cost before this call is repeated instead of leaving the new cost out.
+pub(super) async fn refresh_projects(tx: &mut Transaction, assets: &[i64]) -> Result<()> {
+    tx.flush().await?;
+    tx.execute(
+        "UPDATE account_asset a SET write_date = now() AT TIME ZONE 'UTC', \
+             state = CASE WHEN EXISTS (SELECT 1 FROM account_asset_settlement s \
+                                       WHERE s.cip_asset_id = a.id AND s.state = 'posted') \
+                           AND (SELECT COALESCE(SUM(c.amount - c.settled_amount), 0) \
+                                FROM account_asset_cip_line c WHERE c.asset_id = a.id) = 0 \
+                          THEN 'settled' ELSE 'cip' END \
+         WHERE a.id = ANY($1::int8[]) AND a.asset_type = 'cip' \
+           AND a.state IN ('draft', 'cip', 'settled')",
+        &[&assets],
+    )
+    .await?;
     tx.invalidate_model(
         "account.asset",
         Some(&[
@@ -243,28 +278,32 @@ pub async fn record_cip_lines_for_moves(
 }
 
 /// Removes CIP accumulation lines when their originating journal entries are reset to draft;
-/// refuses if any linked CIP cost line has already been settled or its CIP asset is already settled/closed.
+/// refuses if any linked CIP cost line has already been settled.
 pub async fn remove_cip_lines_for_moves(tx: &mut Transaction, move_ids: &[i64]) -> Result<()> {
     if move_ids.is_empty() {
         return Ok(());
     }
-    let settled_count: i64 = tx
+    let lines = tx
         .query(
-            "SELECT count(*)::int8 \
+            "SELECT c.asset_id::int8, COALESCE(c.settled_amount, 0) <> 0 \
              FROM account_asset_cip_line c \
              JOIN account_move_line l ON l.id = c.move_line_id \
-             JOIN account_asset a ON a.id = c.asset_id \
-             WHERE l.move_id = ANY($1::int8[]) \
-               AND (COALESCE(c.settled_amount, 0) <> 0 \
-                    OR a.state IN ('settled', 'close', 'disposed'))",
+             WHERE l.move_id = ANY($1::int8[])",
             &[&move_ids],
         )
-        .await?[0]
-        .try_get(0)
-        .map_err(db)?;
-    if settled_count > 0 {
+        .await?;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut assets: Vec<i64> = Vec::new();
+    let mut settled = false;
+    for line in &lines {
+        assets.push(line.try_get(0).map_err(db)?);
+        settled |= line.try_get::<_, bool>(1).map_err(db)?;
+    }
+    if settled {
         return Err(Error::user(
-            "Cannot reset a journal entry whose CIP asset or cost lines have already been settled. Reverse the CIP settlement first.",
+            "Cannot reset a journal entry whose CIP cost lines have already been settled. Reverse the CIP settlement first.",
         ));
     }
     tx.execute(
@@ -274,15 +313,5 @@ pub async fn remove_cip_lines_for_moves(tx: &mut Transaction, move_ids: &[i64]) 
         &[&move_ids],
     )
     .await?;
-    tx.invalidate_model(
-        "account.asset",
-        Some(&[
-            "cip_line_ids",
-            "cip_accumulated_amount",
-            "cip_settled_amount",
-            "cip_unsettled_amount",
-            "value_residual",
-        ]),
-    )
-    .await
+    refresh_projects(tx, &assets).await
 }

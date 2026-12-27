@@ -78,7 +78,7 @@
       <list string="Signing evidence">
         <field name="name"/>
         <field name="recipient_id"/>
-        <field name="occurred_epoch"/>
+        <field name="occurred_at" string="Time"/>
       </list>
     </field>
   </record>
@@ -91,9 +91,26 @@
           <group>
             <field name="name"/>
             <field name="recipient_id" options="{'no_open': True}"/>
-            <field name="occurred_epoch"/>
+            <field name="occurred_at" string="Time"/>
           </group>
         </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="sender_change_form" model="ir.ui.view">
+    <field name="name">Change signing sender</field>
+    <field name="model">sign.sender.change</field>
+    <field name="arch" type="xml">
+      <form string="Change Sender" record_mode="record">
+        <group>
+          <field name="request_id" readonly="1"/>
+          <field name="sender_id" string="New sender" domain="[('active', '=', True), ('share', '=', False), ('company_ids', 'in', [company_id])]" options="{'no_create': True}" help="The links of the signers go on working with the rights of the new sender."/>
+          <field name="company_id" invisible="1"/>
+        </group>
+        <footer>
+          <button name="action_apply" type="object" string="Change Sender" class="btn-primary"/>
+          <button special="cancel" string="Discard" data-hotkey="j"/>
+        </footer>
       </form>
     </field>
   </record>
@@ -107,6 +124,7 @@
         <field name="sender_id" string="Sender"/>
         <field name="recipient_ids" string="Recipients"/>
         <field name="validity_days" string="Validity (days)"/>
+        <field name="expires_at" string="Expires"/>
         <field name="company_id"/>
       </list>
     </field>
@@ -136,13 +154,15 @@
         <header>
           <button name="action_edit" type="object" string="Prepare PDF and Recipients" class="btn-primary" invisible="state != 'draft'"/>
           <button name="action_send" type="object" string="Send for Signature" invisible="state != 'draft' or not document_ids or not recipient_ids"/>
-          <button name="action_remind" type="object" string="Send Reminders" invisible="state != 'sent'"/>
-          <button name="action_cancel" type="object" string="Cancel Request" invisible="state != 'sent'"/>
-          <button name="action_retry_seal" type="object" string="Retry Seal" invisible="state != 'sealing' or not seal_error"/>
+          <button name="action_remind" type="object" string="Send Reminders" invisible="state not in ('sent', 'completed')"/>
+          <button name="action_cancel" type="object" string="Cancel Request" invisible="state != 'sent' and (state != 'sealing' or not seal_error)"/>
+          <button name="action_retry_seal" type="object" string="Retry Seal" invisible="state != 'sealing'"/>
+          <button name="action_change_sender" type="object" string="Change Sender" groups="base.group_system" invisible="not id"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,sent,sealing,completed"/>
         </header>
         <sheet>
           <div class="oe_title"><h1><field name="name" readonly="state != 'draft'"/></h1></div>
+          <field name="id" invisible="1"/>
           <group>
             <group string="Request">
               <field name="sender_id" string="Sender"/>
@@ -151,6 +171,8 @@
             <group string="Signing">
               <field name="template_id" invisible="not template_id"/>
               <field name="validity_days" string="Validity (days)" readonly="state != 'draft'"/>
+              <field name="expires_at" string="Expires" invisible="not expires_at"/>
+              <field name="decline_reason" string="Reason for declining" invisible="not decline_reason"/>
               <field name="seal_error" invisible="not seal_error"/>
             </group>
           </group>

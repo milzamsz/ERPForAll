@@ -2058,7 +2058,7 @@ async fn overview_card_never_shows_another_companys_types_or_counts() {
 }
 
 #[tokio::test]
-async fn stock_late_counter_and_drill_use_each_companys_business_day() {
+async fn late_counter_and_transfer_numbers_use_each_companys_business_day() {
     let f = fixture().await;
     let mut tx = f.h.begin().await.unwrap();
     let boundaries = tx.query("SELECT (date_trunc('day',transaction_timestamp() AT TIME ZONE z) AT TIME ZONE z) AT TIME ZONE 'UTC'
@@ -2079,18 +2079,45 @@ async fn stock_late_counter_and_drill_use_each_companys_business_day() {
         )
         .await
         .unwrap();
+        let numbering = create(
+            &mut tx,
+            "ir.sequence",
+            RawVals::new()
+                .set_cell("name", text(zone))
+                .set_cell("prefix", text("%(year)s-%(month)s-%(day)s/"))
+                .set_cell("company_id", Cell::Id(company)),
+        )
+        .await;
+        let kind_row = row(&tx, "stock.picking.type", kind);
+        update(
+            &mut tx,
+            &kind_row,
+            RawVals::new().set_cell("sequence_id", Cell::Id(numbering)),
+        )
+        .await
+        .unwrap();
+        // the company comes from the operation type
         let picking = create(
             &mut tx,
             "stock.picking",
             RawVals::new()
-                .set_cell("name", text(zone))
-                .set_cell("company_id", Cell::Id(company))
                 .set_cell("picking_type_id", Cell::Id(kind))
                 .set_cell("location_id", Cell::Id(f.location))
                 .set_cell("location_dest_id", Cell::Id(f.other_location))
                 .set_cell("scheduled_date", Cell::DateTime(scheduled)),
         )
         .await;
+        let day = erp_addon_base::company_calendar::business_date(&mut tx, company)
+            .await
+            .unwrap();
+        assert_eq!(
+            row(&tx, "stock.picking", picking)
+                .cell(&mut tx, "name")
+                .await
+                .unwrap(),
+            text(&format!("{day}/1")),
+            "{zone}"
+        );
         move_in_state(&mut tx, &f, picking, company, "confirmed").await;
     }
     let types = tx

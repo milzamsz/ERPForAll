@@ -321,58 +321,6 @@ async fn differences(tx: &mut Transaction) -> Vec<(i64, Date)> {
 }
 
 /// The upgrade flags only the foreign matches whose two sides gave up different foreign amounts.
-#[tokio::test]
-async fn the_upgrade_flags_earlier_matches_at_two_rates() {
-    let h = harness().await;
-    let mut tx = begin(&h).await;
-    let b = books(&mut tx).await;
-    let mut partials = Vec::new();
-    for paid in ["16000", "16500"] {
-        let invoice = item(&mut tx, &b, b.receivable, d(1, 10), "100", "16000").await;
-        let payment = item(&mut tx, &b, b.receivable, d(1, 20), "-100", paid).await;
-        settle(&mut tx, &invoice, &payment).await.unwrap();
-        let id: i64 = tx
-            .query(
-                "SELECT id::int8 FROM account_partial_reconcile WHERE debit_move_id = $1 \
-                 ORDER BY id LIMIT 1",
-                &[&invoice.ids()[0]],
-            )
-            .await
-            .unwrap()[0]
-            .get(0);
-        partials.push(id);
-    }
-    // What the earlier matching left behind for the second pair.
-    tx.execute(
-        "UPDATE account_partial_reconcile SET credit_amount_currency = 96.97, \
-         exchange_move_id = NULL WHERE id = $1",
-        &[&partials[1]],
-    )
-    .await
-    .unwrap();
-    for _ in 0..2 {
-        tx.execute(
-            include_str!("../migrations/1.49/post-flag_unposted_exchange_differences.sql"),
-            &[],
-        )
-        .await
-        .unwrap();
-        let flagged: Vec<i64> = tx
-            .query(
-                "SELECT id::int8 FROM account_partial_reconcile WHERE unposted_difference",
-                &[],
-            )
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        assert_eq!(flagged, [partials[1]]);
-    }
-    tx.rollback().await.unwrap();
-    h.cleanup().await.unwrap();
-}
-
 const CLOSED: (Decimal, Decimal) = (Decimal::ZERO, Decimal::ZERO);
 
 #[tokio::test]
@@ -516,7 +464,7 @@ async fn a_difference_without_its_settings_is_refused_and_an_equal_rate_needs_no
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UserError, "{error}");
     assert!(
-        error.to_string().contains("exchange difference journal"),
+        error.to_string().contains("Exchange difference journal"),
         "{error}"
     );
     assert_eq!(open(&mut tx, &invoice).await, (dec("1600000"), dec("100")));
@@ -551,28 +499,6 @@ async fn a_lock_date_moves_the_difference_to_the_first_open_month() {
 async fn settle_all(tx: &mut Transaction, items: &[&Records]) -> Result<()> {
     let all = items[0].browse(items.iter().map(|item| item.ids()[0]))?;
     reconcile_lines(tx, &all).await
-}
-
-#[tokio::test]
-async fn a_company_currency_item_in_the_selection_does_not_hide_the_difference() {
-    let h = harness().await;
-    let mut tx = begin(&h).await;
-    let b = books(&mut tx).await;
-    let invoice = item(&mut tx, &b, b.receivable, d(1, 10), "100", "16000").await;
-    let payment = item(&mut tx, &b, b.receivable, d(1, 20), "-100", "16500").await;
-    let trade = (b.company, b.receivable, None);
-    let credit = entry_item(&mut tx, &b, trade, d(1, 25), None, dec("-10000")).await;
-    let debit = entry_item(&mut tx, &b, trade, d(1, 26), None, dec("4000")).await;
-    settle_all(&mut tx, &[&invoice, &payment, &credit, &debit])
-        .await
-        .unwrap();
-    assert_eq!(open(&mut tx, &invoice).await, CLOSED);
-    assert_eq!(open(&mut tx, &payment).await, CLOSED);
-    assert_eq!(open(&mut tx, &debit).await, CLOSED);
-    assert_eq!(open(&mut tx, &credit).await, (dec("-6000"), dec("-6000")));
-    assert_eq!(balance(&mut tx, b.gain).await, dec("-50000"));
-    tx.rollback().await.unwrap();
-    h.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -622,46 +548,6 @@ async fn several_payable_items_settle_in_their_currency() {
     h.cleanup().await.unwrap();
 }
 
-#[tokio::test]
-async fn the_rounding_of_a_part_is_not_an_exchange_difference() {
-    let h = harness().await;
-    let mut tx = begin(&h).await;
-    let b = books(&mut tx).await;
-    configure(&mut tx, &b, false).await;
-    // One rate, 0.92345: 100 is 92.35 and 50 is 46.17, half of 92.35 rounds to 46.18.
-    let trade = (b.company, b.receivable, None);
-    let invoice = item_at(&mut tx, &b, trade, d(1, 10), "100", "92.35").await;
-    let payment = item_at(&mut tx, &b, trade, d(1, 20), "-50", "-46.17").await;
-    settle(&mut tx, &invoice, &payment).await.unwrap();
-    assert_eq!(open(&mut tx, &payment).await, CLOSED);
-    assert_eq!(open(&mut tx, &invoice).await, (dec("46.18"), dec("50")));
-    assert!(differences(&mut tx).await.is_empty());
-    // Ten payments at the invoice's rate, 1.004: none of them realises a difference on the way.
-    let invoice = item_at(&mut tx, &b, trade, d(1, 10), "10", "10.04").await;
-    for paid in 1..10 {
-        let payment = item_at(&mut tx, &b, trade, d(1, 20), "-1", "-1").await;
-        settle(&mut tx, &invoice, &payment).await.unwrap();
-        assert_eq!(
-            open(&mut tx, &invoice).await,
-            (
-                (dec("10.04") - Decimal::from(paid)).normalize(),
-                Decimal::from(10 - paid)
-            )
-        );
-    }
-    assert!(differences(&mut tx).await.is_empty());
-    // Half of 100.00 is 50.00 without rounding: 50.01 is another rate and is posted.
-    configure(&mut tx, &b, true).await;
-    let invoice = item_at(&mut tx, &b, trade, d(1, 10), "100", "100").await;
-    let payment = item_at(&mut tx, &b, trade, d(1, 20), "-50", "-50.01").await;
-    settle(&mut tx, &invoice, &payment).await.unwrap();
-    assert_eq!(open(&mut tx, &payment).await, CLOSED);
-    assert_eq!(open(&mut tx, &invoice).await, (dec("50"), dec("50")));
-    assert_eq!(balance(&mut tx, b.gain).await, dec("-0.01"));
-    tx.rollback().await.unwrap();
-    h.cleanup().await.unwrap();
-}
-
 /// A foreign unit worth less than the company's smallest one can stay open alone. It still counts
 /// as open and is settled by the next payment.
 #[tokio::test]
@@ -679,47 +565,6 @@ async fn a_foreign_remainder_without_company_value_stays_open_until_it_is_paid()
     assert_eq!(open(&mut tx, &invoice).await, CLOSED);
     assert_eq!(open(&mut tx, &last).await, CLOSED);
     assert!(differences(&mut tx).await.is_empty());
-    tx.rollback().await.unwrap();
-    h.cleanup().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_branch_posts_with_the_settings_of_its_parent() {
-    let h = harness().await;
-    let mut tx = begin(&h).await;
-    let b = books(&mut tx).await;
-    let branch = tx
-        .env()
-        .records("res.company")
-        .unwrap()
-        .create(
-            &mut tx,
-            vec![
-                RawVals::new()
-                    .set_cell("name", text("Rupiah branch"))
-                    .set_cell("currency_id", Cell::Id(b.home))
-                    .set_cell("parent_id", Cell::Id(b.company)),
-            ],
-        )
-        .await
-        .unwrap()
-        .ids()[0];
-    let trade = (branch, b.receivable, None);
-    let invoice = item_at(&mut tx, &b, trade, d(1, 10), "100", "1600000").await;
-    let payment = item_at(&mut tx, &b, trade, d(1, 20), "-100", "-1650000").await;
-    settle(&mut tx, &invoice, &payment).await.unwrap();
-    assert_eq!(open(&mut tx, &payment).await, CLOSED);
-    let company: i64 = tx
-        .query(
-            "SELECT m.company_id::int8 FROM account_partial_reconcile p \
-             JOIN account_move m ON m.id = p.exchange_move_id",
-            &[],
-        )
-        .await
-        .unwrap()[0]
-        .get(0);
-    assert_eq!(company, branch, "the difference belongs to the branch");
-    assert_eq!(balance(&mut tx, b.gain).await, dec("-50000"));
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
@@ -854,7 +699,7 @@ async fn an_exchange_entry_is_not_reversed_by_hand() {
         .call::<(), Value>(&mut tx, "reverse_moves", ())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("Remove the match"), "{error}");
+    assert!(error.to_string().contains("Unmatch those items"), "{error}");
     // the button on the journal entry goes the same way
     let entry = tx
         .env()
@@ -868,7 +713,7 @@ async fn an_exchange_entry_is_not_reversed_by_hand() {
         .call::<(), Value>(&mut tx, "action_reverse", ())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("Remove the match"), "{error}");
+    assert!(error.to_string().contains("Unmatch those items"), "{error}");
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }

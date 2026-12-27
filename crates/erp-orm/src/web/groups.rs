@@ -715,7 +715,7 @@ fn read_group_order(
                 FieldType::Integer | FieldType::Float { .. } | FieldType::Monetary { .. }
             )
         {
-            spec.push(format!("{fname}:sum {direction}"));
+            spec.push(format!("{fname}:{} {direction}", field.aggregator));
         }
     }
     spec.extend(remaining);

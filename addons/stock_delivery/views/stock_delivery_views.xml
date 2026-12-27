@@ -11,7 +11,8 @@
     <field name="arch" type="xml">
       <xpath expr="//header" position="inside">
         <button name="action_compute_shipping_cost" type="object" string="Compute Shipping" invisible="not carrier_id or state == 'cancel'"/>
-        <button name="action_send_to_shipper" type="object" string="Dispatch to Carrier" invisible="not carrier_id or state in ('draft', 'cancel')"/>
+        <button name="action_send_to_shipper" type="object" string="Dispatch to Carrier" invisible="not carrier_id or state in ('draft', 'cancel')"
+                prompt="text" prompt-label="Tracking reference" prompt-required="1"/>
       </xpath>
       <xpath expr="//page[@name='extra']/group" position="inside">
         <group name="carrier_data" string="Shipping Information">

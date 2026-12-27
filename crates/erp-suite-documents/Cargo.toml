@@ -13,6 +13,7 @@ erp-addon-account.workspace = true
 erp-addon-analytic.workspace = true
 erp-addon-documents-business.workspace = true
 erp-addon-documents-hr.workspace = true
+erp-addon-documents-mail.workspace = true
 erp-addon-documents-sign.workspace = true
 erp-addon-hr.workspace = true
 erp-addon-mail.workspace = true

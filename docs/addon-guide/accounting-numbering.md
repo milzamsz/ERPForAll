@@ -67,9 +67,11 @@ let numbers = assign_numbers(tx, wait, &requests).await?;
 5. puts the transaction's own `lock_timeout` back and returns the numbers in request order.
 
 Call it **last** in the posting transaction: the chain rows stay locked until that transaction commits or rolls
-back, so only the numbering step and the commit run under the lock. The document table must carry the two unique
+back, so only the numbering step and the commit run under the lock. A document table should carry the two unique
 rules of ADR 0048 D2.5, `UNIQUE (journal_id, name)` and `UNIQUE (chain_id, sequence_number)`: then the database
-itself refuses a duplicate number, whatever path wrote it.
+itself refuses a duplicate number, whatever path wrote it. `account.move` does not have them yet, because a unique
+index across its monthly partitions is a step of its own. Its create and write refuse a number from the caller
+instead, and a [reset entry](account-moves.md#posting) keeps its number, journal and numbering period.
 
 <a id="concurrency"></a>
 ## Concurrency, rollback and the wait
@@ -138,6 +140,6 @@ checks both stored values so it cannot discard a Settings edit acknowledged afte
 ## Not in this slice
 
 - the journal's declared pattern fields and the `journal_id` many2one;
-- writing the numbers on `account.move` in the posting step, hand-typed and imported names;
-- the resequence engine, derived gap flags and the chain-end deletion rule, the opt-in gap-allowed mode, and the
+- hand-typed and imported numbers on `account.move`, and its unique index on journal and number;
+- the resequence engine, derived gap flags, the opt-in gap-allowed mode, and the
   self-billing partner kind: planned as follow-up work.

@@ -5,7 +5,7 @@ use erp_sdk::Operation;
 use erp_sdk::prelude::*;
 
 /// One component of an invoice or refund tax distribution.
-#[model(name = "account.tax.repartition.line", description = "Tax repartition line", order = "document_type, repartition_type, sequence, id", company_access = direct(field = "company_id", branch = "ancestor", empty = "allow", parent = "tax_id"), company_match = "parent_of")]
+#[model(name = "account.tax.repartition.line", description = "Tax repartition line", rec_name = "tax_id", order = "document_type, repartition_type, sequence, id", company_access = direct(field = "company_id", branch = "ancestor", empty = "allow", parent = "tax_id"), company_match = "parent_of")]
 pub struct AccountTaxRepartitionLine {
     /// Exact percentage, separate from presentation precision.
     #[field(float, digits = (16,12), default = 100, required = true)]
@@ -239,17 +239,22 @@ async fn owners(env: &Env, tx: &mut Transaction, ids: &[i64]) -> Result<()> {
         .await
 }
 pub(crate) fn defaults(vals: &mut RawVals) {
-    if vals.commands("repartition_line_ids").is_some() || vals.contains("repartition_line_ids") {
-        return;
-    }
+    let given = |vals: &RawVals, field| vals.commands(field).is_some() || vals.contains(field);
+    let complete = given(vals, "repartition_line_ids");
     for (field, doc) in [
         ("invoice_repartition_line_ids", "invoice"),
         ("refund_repartition_line_ids", "refund"),
     ] {
-        if vals.commands(field).is_some() || vals.contains(field) {
+        if given(vals, field) {
             continue;
         }
-        vals.insert_commands(field.into(), default_lines(doc, &RawVals::new()));
+        // an empty list keeps `default_get` from adding the default lines to a given distribution
+        let lines = if complete {
+            Vec::new()
+        } else {
+            default_lines(doc, &RawVals::new())
+        };
+        vals.insert_commands(field.into(), lines);
     }
 }
 

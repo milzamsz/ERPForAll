@@ -289,11 +289,6 @@ fn stock_panel_items_distinguish_available_addons_from_unavailable_features() {
         ),
         ("stock.module_delivery", "Carriers", "delivery"),
         (
-            "stock.module_stock_dropshipping",
-            "Direct supplier delivery",
-            "stock_dropshipping",
-        ),
-        (
             "stock.module_stock_landed_costs",
             "Landed costs",
             "stock_landed_costs",

@@ -282,7 +282,38 @@ async fn split_by_three_dimensions_conserves_one_total_and_reverses_immutable_fa
     )
     .await
     .unwrap();
+    // The draft reversal has to be cancelled first, so that the entry is not reversed twice.
+    let draft_reversal = co_env(&tx, company)
+        .records("account.move")
+        .unwrap()
+        .browse([pending])
+        .unwrap();
+    let error = tx
+        .savepoint(async |tx| mv.call::<_, ()>(tx, "button_draft", ()).await)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("draft or posted credit or reversal"),
+        "{}",
+        error.message()
+    );
+    draft_reversal
+        .call::<_, ()>(&mut tx, "button_cancel", ())
+        .await
+        .unwrap();
     mv.call::<_, ()>(&mut tx, "button_draft", ()).await.unwrap();
+    let error = tx
+        .savepoint(async |tx| draft_reversal.call::<_, ()>(tx, "button_draft", ()).await)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("requires a posted original document"),
+        "{error}"
+    );
     let archived_ids: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
     let archived=tx.query("SELECT f.active,f.amount,f.move_line_id,f.source_journal_item_number FROM account_analytic_line f WHERE f.id=ANY($1::int8[]) ORDER BY amount",&[&archived_ids]).await.unwrap();
     let current = current_item_ids(&mut tx, &project_account).await;
@@ -305,17 +336,13 @@ async fn split_by_three_dimensions_conserves_one_total_and_reverses_immutable_fa
         project_account.cell(&mut tx, "balance").await.unwrap(),
         Cell::Decimal(Decimal::ZERO)
     );
-    // A draft reversal may outlive the posting it referenced. If approved now, classify
-    // its own current journal lines without replaying or skipping retired versions.
-    let diagnostic=tx.savepoint(async |tx|{
-        let pending=co_env(tx,company).records("account.move")?.browse([pending])?;
-        pending.call::<_,()>(tx,"action_post",()).await?;
-        let recorded=tx.query("SELECT SUM(f.amount) FROM account_analytic_line f JOIN account_move_line l ON l.id=f.move_line_id WHERE f.active AND l.move_id=$1",&[&pending.int()?]).await?;
-        assert_eq!(recorded[0].get::<_,Decimal>(0),dec("100.01"));
-        Err::<(),_>(Error::validation("test branch completed"))
-    }).await.unwrap_err();
-    assert_eq!(diagnostic.message(), "test branch completed");
+    // Only after reposting the original can we restore the reversal. Its posting must
+    // reverse the current dimensions exactly once, even with the archived versions present.
     mv.call::<_, ()>(&mut tx, "action_post", ()).await.unwrap();
+    draft_reversal
+        .call::<_, ()>(&mut tx, "button_draft", ())
+        .await
+        .unwrap();
     let reposted=tx.query("SELECT f.id FROM account_analytic_line f JOIN account_move_line l ON f.move_line_id=l.id WHERE l.move_id=$1 AND f.active",&[&id]).await.unwrap();
     assert_eq!(reposted.len(), 2);
     let current = current_item_ids(&mut tx, &project_account).await;
@@ -334,15 +361,19 @@ async fn split_by_three_dimensions_conserves_one_total_and_reverses_immutable_fa
         )
         .await
         .unwrap();
-    let reversed = pending;
-    co_env(&tx, company)
-        .records("account.move")
-        .unwrap()
-        .browse([reversed])
-        .unwrap()
+    draft_reversal
         .call::<_, ()>(&mut tx, "action_post", ())
         .await
         .unwrap();
+    let recorded = tx
+        .query(
+            "SELECT SUM(f.amount) FROM account_analytic_line f \
+         JOIN account_move_line l ON l.id=f.move_line_id WHERE f.active AND l.move_id=$1",
+            &[&pending],
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded[0].get::<_, Decimal>(0), dec("100.01"));
     let sums=tx.query("SELECT d.account_id,SUM(f.amount) FROM account_analytic_line_dimension d JOIN account_analytic_line f ON f.id=d.line_id WHERE f.active GROUP BY d.account_id ORDER BY d.account_id",&[]).await.unwrap();
     assert_eq!(sums.len(), 4);
     assert!(sums.iter().all(|row| row.get::<_, Decimal>(1).is_zero()));
@@ -411,6 +442,19 @@ async fn verify_secondary_slices(
         )
         .await
         .unwrap();
+    // The project closed after the original posting, before period-end allocation.
+    let ended = env
+        .records("account.analytic.account")
+        .unwrap()
+        .browse([project])
+        .unwrap();
+    ended
+        .write(
+            tx,
+            RawVals::new().set_cell("valid_to", Cell::Date(d(2026, 6, 16))),
+        )
+        .await
+        .unwrap();
     run.call::<_, ()>(tx, "action_execute_allocation", ())
         .await
         .unwrap();
@@ -422,9 +466,136 @@ async fn verify_secondary_slices(
     run.call::<_, ()>(tx, "action_reverse_allocation", ())
         .await
         .unwrap();
+    ended
+        .write(tx, RawVals::new().set_cell("valid_to", Cell::Null))
+        .await
+        .unwrap();
     let rows=tx.query("SELECT r.dimension_key,o.dimension_key,r.amount+o.amount FROM account_analytic_line r JOIN account_analytic_line o ON o.id=r.reversal_of_id WHERE r.allocation_run_id=$1",&[&id]).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(
         |r| r.get::<_, String>(0) == r.get::<_, String>(1) && r.get::<_, Decimal>(2).is_zero()
     ));
+}
+
+#[tokio::test]
+async fn sender_rules_share_the_original_cost_and_later_credit_without_losing_a_cent() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    seed_security_groups(&mut tx).await;
+    let usd = ensure_currency(&mut tx, "USD", "$").await;
+    let company = make_company(&mut tx, "Services", usd).await;
+    let plan = make_plan(&mut tx, "Department").await;
+    let it = account_value(&mut tx, company, plan, "IT").await;
+    let plant = account_value(&mut tx, company, plan, "Plant").await;
+    let sales = account_value(&mut tx, company, plan, "Sales").await;
+    let env = co_env(&tx, company);
+    let item = |month, amount| {
+        RawVals::new()
+            .set_cell("account_id", Cell::Id(it))
+            .set_cell("name", Cell::Str("Support contract".into()))
+            .set_cell("date", Cell::Date(d(2026, month, 10)))
+            .set_cell("amount", Cell::Decimal(dec(amount)))
+    };
+    env.records("account.analytic.line")
+        .unwrap()
+        .create(&mut tx, vec![item(6, "-100.01"), item(7, "100.01")])
+        .await
+        .unwrap();
+
+    let rule = |receiver, share, fixed| {
+        Command::create(
+            RawVals::new()
+                .set_cell("name", Cell::Str(format!("Service for {receiver}").into()))
+                .set_cell("sender_center_id", Cell::Id(it))
+                .set_cell("sender_share_pct", Cell::Decimal(dec(share)))
+                .set_commands(
+                    "receiver_ids",
+                    [Command::create(
+                        RawVals::new()
+                            .set_cell("receiver_center_id", Cell::Id(receiver))
+                            .set_cell("fixed_pct", Cell::Decimal(dec(fixed))),
+                    )],
+                ),
+        )
+    };
+    let cycle = env
+        .records("account.cost.allocation.cycle")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_cell("name", Cell::Str("IT services".into()))
+                    .set_cell("code", Cell::Str("IT-SVC".into()))
+                    .set_commands(
+                        "rule_ids",
+                        [rule(plant, "60", "60"), rule(sales, "100", "100")],
+                    ),
+            ],
+        )
+        .await
+        .unwrap();
+    let runs = env.records("account.cost.allocation.run").unwrap();
+    let period = |month| {
+        RawVals::new()
+            .set_cell("name", Cell::Str(format!("Month {month}").into()))
+            .set_cell("cycle_id", Cell::Id(cycle.int().unwrap()))
+            .set_cell("date_from", Cell::Date(d(2026, month, 1)))
+            .set_cell("date_to", Cell::Date(d(2026, month, 30)))
+    };
+    let june = runs.create(&mut tx, vec![period(6)]).await.unwrap();
+    let rules = cycle.related(&mut tx, "rule_ids").await.unwrap();
+    let first = rules.browse([rules.ids()[0]]).unwrap();
+    let second = rules.browse([rules.ids()[1]]).unwrap();
+    let error = june
+        .call::<_, ()>(&mut tx, "action_execute_allocation", ())
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("must total 100%"), "{error}");
+    first
+        .related(&mut tx, "receiver_ids")
+        .await
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("fixed_pct", Cell::Decimal(dec("100"))),
+        )
+        .await
+        .unwrap();
+    let error = june
+        .call::<_, ()>(&mut tx, "action_execute_allocation", ())
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("above 100%"), "{error}");
+    assert!(june.related(&mut tx, "line_ids").await.unwrap().is_empty());
+    second
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("sender_share_pct", Cell::Decimal(dec("40"))),
+        )
+        .await
+        .unwrap();
+
+    let july = runs.create(&mut tx, vec![period(7)]).await.unwrap();
+    for (run, expected) in [
+        (june, ["100.01", "-60.01", "-40"]),
+        (july, ["-100.01", "60.01", "40"]),
+    ] {
+        run.call::<_, ()>(&mut tx, "action_execute_allocation", ())
+            .await
+            .unwrap();
+        let rows = tx.query(
+            "SELECT account_id, SUM(amount) FROM account_analytic_line WHERE allocation_run_id=$1
+             GROUP BY account_id ORDER BY account_id", &[&run.int().unwrap()],
+        ).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        for ((row, center), amount) in rows.iter().zip([it, plant, sales]).zip(expected) {
+            assert_eq!(row.get::<_, i64>(0), center);
+            assert_eq!(row.get::<_, Decimal>(1), dec(amount));
+        }
+    }
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
 }

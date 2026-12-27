@@ -195,4 +195,47 @@ pub(super) async fn check(
             .kind(),
         ErrorKind::Access
     );
+    drop(tx);
+
+    // An employee streams it once the ticket is shared with them, without access to Helpdesk.
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let internal = xid(&mut tx, "base", "group_user").await;
+    let (employee, contact) = user(&mut tx, "employee", company, contact, internal).await;
+    let team = xid(&mut tx, "helpdesk", "team_support").await;
+    tx.env()
+        .records("helpdesk.team")
+        .unwrap()
+        .browse([team])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("employee_enabled", Cell::Bool(true)),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    for shared in [false, true] {
+        if shared {
+            let mut tx = start(&orm, manager).await;
+            let contact = Command::Link(RecId::from_real(contact).unwrap());
+            tx.env()
+                .records("helpdesk.ticket")
+                .unwrap()
+                .browse([ticket])
+                .unwrap()
+                .write(
+                    &mut tx,
+                    RawVals::new().set_commands("shared_partner_ids", [contact]),
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let mut tx = start(&orm, employee).await;
+        let file = lookup_route(&mut tx, ids[0]).await.unwrap();
+        assert_eq!(matches!(file, ContentLookup::Found(_)), shared);
+    }
 }

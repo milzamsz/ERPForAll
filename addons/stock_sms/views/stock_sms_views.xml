@@ -11,7 +11,7 @@
         <field name="partner_id"/>
         <field name="channel" widget="badge" options="{'tone_info': ['email'], 'tone_success': ['sms']}"/>
         <field name="recipient"/>
-        <field name="state" widget="badge" options="{'tone_success': ['sent'], 'tone_warning': ['skipped']}"/>
+        <field name="state" widget="badge" options="{'tone_warning': ['logged', 'skipped']}"/>
       </list>
     </field>
   </record>

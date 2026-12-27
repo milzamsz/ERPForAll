@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use erp_addon_base::company_calendar::business_days;
 use erp_sdk::prelude::*;
 use erp_sdk::sequence::draw_by_id;
 use erp_sdk::{Load, Operation};
@@ -163,6 +164,18 @@ pub(crate) async fn fill_from_types(
         )
         .await?;
     }
+    // a number's year and month are those of the company's day, whoever makes the transfer
+    let numbered: Vec<i64> = vals_list
+        .iter()
+        .filter(|vals| unnamed(vals) && !default_named)
+        .filter_map(|vals| match vals.get("company_id") {
+            Some(cell) => cell_id(cell),
+            None => rows.get(&type_of(vals)?)?[3],
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let days = business_days(tx, records.env(), &numbered).await?;
     for vals in vals_list.iter_mut() {
         // a missing type is left to the foreign key
         let Some([sequence, source, dest, company]) = type_of(vals).and_then(|id| rows.get(&id))
@@ -188,7 +201,12 @@ pub(crate) async fn fill_from_types(
                      Prefix, or enter the transfer's reference.",
                 ));
             };
-            let name = draw_by_id(tx, records.env(), sequence, None).await?;
+            let day = vals
+                .get("company_id")
+                .and_then(cell_id)
+                .and_then(|company| days.get(&company))
+                .map(|day| day.date);
+            let name = draw_by_id(tx, records.env(), sequence, day).await?;
             vals.insert("name".into(), Cell::Str(name.into()));
         }
     }

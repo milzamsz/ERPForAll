@@ -6,7 +6,7 @@
 //! columns) and sets `blob_id` in one statement per batch.
 
 use base64::Engine as _;
-use erp_sdk::blob::{ContentKey, digests, normalize_declared, resolve, to_hex};
+use erp_sdk::blob::{digests, normalize_declared, resolve, to_hex};
 use erp_sdk::prelude::*;
 use erp_sdk::{BoxFuture, Cell, Env, Operation, UnlinkHook};
 
@@ -803,7 +803,13 @@ pub async fn for_record(
             return Ok(Vec::new());
         }
         let records = env.records(model)?.browse(res_ids.iter().copied())?;
-        visible = records.filtered_access(tx, Operation::Read).await?.ids();
+        visible = records
+            .filtered_access(
+                tx,
+                access::read_operation(model, options.res_field.is_some()),
+            )
+            .await?
+            .ids();
     }
     if visible.is_empty() {
         return Ok(Vec::new());
@@ -903,7 +909,7 @@ pub(crate) async fn handle_for_blob(
 ) -> Result<Option<BlobHandle>> {
     let rows = tx
         .query(
-            "SELECT b.sha256, b.store_id, b.size, i.data FROM ir_blob b \
+            "SELECT b.sha256, b.store_id, b.size, i.data, b.object_id::text FROM ir_blob b \
              LEFT JOIN ir_blob_inline i ON i.blob_id = b.id WHERE b.id = $1",
             &[&blob],
         )
@@ -915,6 +921,7 @@ pub(crate) async fn handle_for_blob(
     let store_id: Option<i16> = col!(row, 1);
     let blob_size: i64 = col!(row, 2);
     let inline: Option<Vec<u8>> = col!(row, 3);
+    let object: Option<String> = col!(row, 4);
     let sha256 = <[u8; 32]>::try_from(sha.as_slice())
         .map_err(|_| Error::db("an ir_blob digest is not 32 bytes"))?;
     let source = match (inline, store_id) {
@@ -923,7 +930,7 @@ pub(crate) async fn handle_for_blob(
             let rt = runtime(env)?;
             let store = store_by_id(tx, &rt, store_id).await?;
             HandleSource::Store {
-                key: ContentKey::new(store.namespace.clone(), sha256),
+                key: store.content_key(sha256, object.as_deref())?,
                 store: store.store.clone(),
             }
         }

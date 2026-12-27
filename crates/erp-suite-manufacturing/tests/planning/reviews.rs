@@ -329,6 +329,69 @@ fn adjustment_inbox_uses_the_real_manager_and_preserves_the_preparer() {
                 .await
                 .is_err()
         );
+        tx.commit().await.unwrap();
+        drop(tx);
+        // The system has no manager role and cannot withdraw this user's submission.
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let other = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("stock.cost.adjustment")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        let denied = other
+            .call::<_, ()>(&mut tx, "action_withdraw", ())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), erp_fields::ErrorKind::Validation);
+        assert!(denied.to_string().contains("Only the preparer"));
+        tx.rollback().await.unwrap();
+
+        let mut tx = orm.begin(UserId::new(manager).unwrap()).await.unwrap();
+        let pending = tx
+            .env()
+            .records("stock.cost.adjustment")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        pending
+            .call::<_, ()>(&mut tx, "action_withdraw", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.query(
+                "SELECT 1 FROM stock_cost_adjustment a JOIN ir_approval_request r
+             ON r.document_id=a.id AND r.target_model='stock.cost.adjustment'
+             WHERE a.id=$1 AND a.state='draft' AND a.submitted_by IS NULL AND a.write_uid=$2
+               AND r.state='cancelled' AND r.decider_id=$2 AND r.requester_id=$3",
+                &[&id, &manager, &preparer],
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(
+            pending
+                .call::<_, ()>(&mut tx, "action_withdraw", ())
+                .await
+                .is_err()
+        );
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = orm.begin(UserId::new(preparer).unwrap()).await.unwrap();
+        let draft = tx
+            .env()
+            .records("stock.cost.adjustment")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        draft
+            .call::<_, ()>(&mut tx, "action_submit", ())
+            .await
+            .unwrap();
         let row=tx.query("SELECT id,document_title,payload FROM ir_approval_request WHERE target_model='stock.cost.adjustment' AND document_id=$1 AND state='pending' AND requester_id=$2 AND document_company_id=$3",&[&id,&preparer,&company]).await.unwrap();
         assert_eq!(row.len(), 1);
         assert!(row[0].get::<_, String>(1).contains("45"));

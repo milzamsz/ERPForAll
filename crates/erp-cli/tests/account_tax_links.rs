@@ -345,6 +345,18 @@ async fn company_defaults() {
             .unwrap(),
         Cell::Id(purchase.ids()[0])
     );
+    for current in [&sale, &purchase] {
+        let error = write_error(
+            &mut tx,
+            current,
+            RawVals::new().set_cell("active", Cell::Bool(false)),
+        )
+        .await;
+        refused(
+            &error,
+            "Choose another default tax for the company before archiving this tax.",
+        );
+    }
     company
         .write(
             &mut tx,
@@ -589,6 +601,29 @@ async fn product_mixed() {
     assert_eq!(
         other.related(&mut tx, "taxes_id").await.unwrap().ids(),
         root_sale.ids()
+    );
+    // B inherits the root tax. A's tax on the shared product cannot be used there.
+    let shared = p.with_env(b_only.clone());
+    let proposed = erp_addon_account::fpos::product_taxes(&mut tx, &shared, true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        proposed.into_iter().map(RecId::get).collect::<Vec<_>>(),
+        root_sale.ids()
+    );
+    let cleared = product(
+        &mut tx,
+        &b_only,
+        RawVals::new()
+            .set_cell("name", text("Intentionally untaxed"))
+            .set_commands("taxes_id", [Command::clear()]),
+    )
+    .await;
+    assert!(
+        erp_addon_account::fpos::product_taxes(&mut tx, &cleared, true, None)
+            .await
+            .unwrap()
+            .is_empty()
     );
     p.with_env(b_only)
         .write(

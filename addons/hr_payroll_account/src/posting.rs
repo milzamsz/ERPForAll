@@ -42,11 +42,25 @@ async fn form(record: &Records, tx: &mut Transaction) -> Result<Value> {
 async fn related_id(r: &Records, tx: &mut Transaction, field: &str) -> Result<i64> {
     r.related(tx, field).await?.ensure_one()?.int()
 }
+/// The posting that counts in the ledger. The reversed ones before it are history.
 async fn posted(run: &Records, tx: &mut Transaction) -> Result<Records> {
+    let domain = Domain::field("run_id")?.eq(run.int()?) & Domain::field("reversal_id")?.eq(false);
     run.env()
         .records("hr.payroll.posting")?
-        .search(tx, &Domain::field("run_id")?.eq(run.int()?))
+        .search(tx, &domain)
         .await
+}
+/// The posting that counts, else the one that was reversed last.
+async fn latest(run: &Records, tx: &mut Transaction) -> Result<Records> {
+    let open = posted(run, tx).await?;
+    if !open.is_empty() {
+        return Ok(open);
+    }
+    let postings = run.env().records("hr.payroll.posting")?;
+    let all = postings
+        .search(tx, &Domain::field("run_id")?.eq(run.int()?))
+        .await?;
+    postings.browse(all.ids().into_iter().max())
 }
 async fn require_finance(env: &Env, tx: &mut Transaction) -> Result<()> {
     if env.su()
@@ -231,7 +245,7 @@ async fn post(tx: &mut Transaction, run: &Records) -> Result<Value> {
 }
 async fn reverse(tx: &mut Transaction, run: &Records) -> Result<Value> {
     authorize(run, tx).await?;
-    let result = posted(run, tx).await?;
+    let result = latest(run, tx).await?;
     if result.is_empty() {
         return Err(Error::validation(
             "Post the payroll batch before reversing it.",
@@ -267,6 +281,21 @@ async fn reverse(tx: &mut Transaction, run: &Records) -> Result<Value> {
 
 #[methods(Run, addon = "hr_payroll_account")]
 impl AccountRun {
+    #[compute(depends = ["posting_ids.reversal_id"])]
+    async fn _payroll_posted(
+        this: &RecordSet<Run>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Run>,
+    ) -> Result<()> {
+        for (index, run) in this.as_records().iter().enumerate() {
+            let mut open = false;
+            for posting in run.related(tx, "posting_ids").await?.iter() {
+                open |= posting.cell(tx, "reversal_id").await? == Cell::Null;
+            }
+            out.set(index, AccountRun::PAYROLL_POSTED, open)?;
+        }
+        Ok(())
+    }
     #[method]
     #[rpc(effect=write)]
     async fn action_post_payroll(this: &RecordSet<Run>, tx: &mut Transaction) -> Result<Value> {
@@ -292,7 +321,7 @@ impl AccountSlip {
         let slip = this.as_records().ensure_one()?;
         slip.check_access(tx, Operation::Read).await?;
         let run = slip.related(tx, "run_id").await?;
-        let posting = posted(&run, tx).await?;
+        let posting = latest(&run, tx).await?;
         if posting.is_empty() {
             return Err(Error::user(
                 "This payroll batch has no posted journal entry.",

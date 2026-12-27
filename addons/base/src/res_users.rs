@@ -28,6 +28,9 @@
 //! - **Self-service.** A user who is neither in `base.group_system` nor superuser may
 //!   write on their own record only the fields declared `user_writeable`, enforced
 //!   by a `#[field_access]` override of the model's field mask.
+//! - **Colleagues.** Only administrators read other users. An internal user still finds the
+//!   active internal users of their companies by name, to hand work to them: `web_name_search`
+//!   gives the name and nothing else.
 //! - **Default company.** `company_id` is required by rule,
 //!   not by a NOT NULL column (the bootstrap inserts the superuser before any company exists):
 //!   `default_get` defaults it, and `company_ids`, to the environment's
@@ -38,17 +41,20 @@
 //!   allowed companies; `company_ids` stays admin-only) and `ondelete = "restrict"`. The base
 //!   1.10 migration ([`crate::migrations::assign_user_companies`]) fills the existing rows or
 //!   refuses the upgrade.
+//! - **Time zone.** A new user without one starts in the zone of the default company
+//!   (`start_in_company_zone`). Users from before keep what they have: an empty zone reads as UTC,
+//!   and the times they typed were stored that way.
 //! - **Commands.** `res.users` does not allow sudo commands (`_allow_sudo_commands = false`):
 //!   x2many commands that target it run as the transaction's original user.
 //!
 //! Missing groups: the rules do not switch themselves off.
 //!
-//! The bootstrap partner link lives in `res_users_partner`; `res.partner.partner_share` follows
+//! A user's contact lives in `res_users_partner`; `res.partner.partner_share` follows
 //! the users' `share` and `active`, delegated partner fields remain in the
 //! broader partner slice.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use erp_sdk::access::{ElevationKind, PrincipalKind};
 use erp_sdk::domain::{Operator, Value as DomainValue};
@@ -85,7 +91,7 @@ pub struct ResUsersAccess {
     /// A zone the time zone database does not
     /// know is refused on write; the dialog offers the zones through the
     /// `web.preference_choice` widget (a dynamic selection has no human view renderer yet).
-    #[field(char, user_writeable)]
+    #[field(char, user_writeable, string = "Time Zone")]
     pub tz: Option<Arc<str>>,
     /// Language code: refused on write unless it is an installed language; the
     /// dialog offers the installed languages through the `web.preference_choice` widget.
@@ -420,6 +426,62 @@ async fn default_company(tx: &mut Transaction, env: &Env) -> Result<Option<i64>>
     }
 }
 
+/// A new user without a time zone gets the one of their default company: the times they type and
+/// the days they see are then the company's. A default for the zone itself wins. The caller's
+/// right to create users is checked before.
+async fn start_in_company_zone(
+    users: &Records,
+    tx: &mut Transaction,
+    vals_list: &mut [RawVals],
+) -> Result<()> {
+    let blank = |vals: &RawVals| match vals.get("tz") {
+        None | Some(Cell::Null | Cell::Bool(false)) => true,
+        Some(Cell::Str(zone)) => zone.is_empty(),
+        Some(_) => false,
+    };
+    if !vals_list.iter().any(blank) {
+        return Ok(());
+    }
+    let wanted = vec!["company_id".to_owned(), "tz".to_owned()];
+    let defaults: ValueMap = users.call(tx, "default_get", (wanted,)).await?;
+    let defaults = users.vals_from_values(&defaults)?;
+    if !blank(&defaults) {
+        return Ok(());
+    }
+    let company_of = |vals: &RawVals| match vals
+        .get("company_id")
+        .or_else(|| defaults.get("company_id"))
+    {
+        Some(Cell::Id(company)) => Some(*company),
+        _ => None,
+    };
+    let companies: Vec<i64> = vals_list.iter().filter_map(company_of).collect();
+    crate::company_lifecycle::flush(tx, "res.company", &["tz"]).await?;
+    let mut zones: HashMap<i64, Arc<str>> = HashMap::new();
+    for row in tx
+        .query(
+            "SELECT id::int8, tz FROM res_company WHERE id = ANY($1::int8[])",
+            &[&companies],
+        )
+        .await?
+    {
+        let zone: String = row
+            .try_get(1)
+            .map_err(|e| Error::db(format!("res.company.tz: {e}")))?;
+        zones.insert(
+            row.try_get(0)
+                .map_err(|e| Error::db(format!("res.company.id: {e}")))?,
+            zone.into(),
+        );
+    }
+    for vals in vals_list.iter_mut().filter(|vals| blank(vals)) {
+        if let Some(zone) = company_of(vals).and_then(|company| zones.get(&company)) {
+            vals.insert("tz".into(), Cell::Str(zone.clone()));
+        }
+    }
+    Ok(())
+}
+
 /// Pending writes of users and companies reach the tables before the company rules read them.
 async fn flush_company_models(tx: &mut Transaction) -> Result<()> {
     for name in ["res.users", "res.company"] {
@@ -621,6 +683,17 @@ pub async fn ensure_an_administrator(tx: &mut Transaction) -> Result<()> {
     Ok(())
 }
 
+/// Whether a condition's value is made of ids and flags alone: a text would search the names of the
+/// records behind the field, a sub-domain their other fields.
+fn is_id_or_flag(value: &DomainValue) -> bool {
+    match value {
+        DomainValue::Bool(_) | DomainValue::Int(_) => true,
+        DomainValue::List(items) => items.iter().all(is_id_or_flag),
+        DomainValue::Set(items) => items.iter().all(is_id_or_flag),
+        _ => false,
+    }
+}
+
 #[methods(ResUsers)]
 impl ResUsersAccess {
     /// The user's groups and every group they imply.
@@ -762,6 +835,7 @@ impl ResUsersAccess {
                 );
             }
         }
+        start_in_company_zone(this.as_records(), tx, &mut vals_list).await?;
         let membership =
             crate::governance::Edit::begin(tx, this.env(), crate::governance::Side::Users, &[])
                 .await?;
@@ -785,11 +859,12 @@ impl ResUsersAccess {
                 .await?;
         }
         membership.finish(tx, &created.ids()).await?;
+        crate::res_users_partner::give_contacts(&created, tx).await?;
         Ok(created)
     }
 
     /// See `create`; also the rules that depend on `active`, and
-    /// archiving ends the users' sessions.
+    /// archiving ends the users' sessions. The users' contacts follow a new name or email address.
     #[method(override, sealed)]
     async fn write(
         this: &RecordSet<ResUsers>,
@@ -841,7 +916,15 @@ impl ResUsersAccess {
         let active = vals.contains("active");
         let archives = crate::res_users_auth::archives(&vals);
         let renamed = crate::res_users_auth::renamed(this.as_records(), tx, &vals).await?;
+        let identities = if ["name", "login", "email"].iter().any(|f| vals.contains(f)) {
+            Some(crate::res_users_partner::identities(this.as_records(), tx).await?)
+        } else {
+            None
+        };
         sup.call(tx, this.as_records(), (vals,)).await?;
+        if let Some(before) = identities {
+            crate::res_users_partner::follow(this.as_records(), tx, before).await?;
+        }
         if lifecycle {
             crate::company_lifecycle::check_users(tx, this.as_records()).await?;
         }
@@ -857,6 +940,7 @@ impl ResUsersAccess {
         if active {
             check_user_types(this.as_records(), tx).await?;
             ensure_an_administrator(tx).await?;
+            crate::res_users_partner::give_contacts(this.as_records(), tx).await?;
         }
         if let Some(edit) = membership {
             edit.finish(tx, &this.as_records().ids()).await?;
@@ -926,6 +1010,56 @@ impl ResUsersAccess {
             ensure_an_administrator(tx).await?;
         }
         membership.finish(tx, &target_ids).await
+    }
+
+    /// The picker of every field that names a user. An internal user may read no other user, yet
+    /// hands work to colleagues: the search runs with full rights over the active internal users
+    /// of the caller's companies and gives their names. What would tell more of them, a field or
+    /// a condition on their login or email address, is refused.
+    #[method(override, sealed)]
+    async fn web_name_search(
+        this: &RecordSet<ResUsers>,
+        tx: &mut Transaction,
+        mut args: erp_sdk::web::WebNameSearch,
+        sup: Super,
+    ) -> Result<Vec<Value>> {
+        let env = this.env();
+        if env.is_superuser()
+            || !tx.has_group(env, GROUP_USER).await?
+            || tx.has_group(env, GROUP_SYSTEM).await?
+        {
+            return sup.call(tx, this.as_records(), (args,)).await;
+        }
+        let shown = args
+            .specification
+            .names()
+            .all(|field| matches!(field, "id" | "display_name"));
+        let asked = args
+            .domain
+            .iter_conditions()
+            .filter_map(Domain::as_condition)
+            .all(|condition| {
+                matches!(
+                    condition.field_expr(),
+                    "id" | "active" | "share" | "company_ids"
+                ) && is_id_or_flag(condition.value())
+            });
+        if !shown || !asked {
+            return Err(Error::access(
+                "You can look up other users by name only. Ask an administrator for their other \
+                 details.",
+            ));
+        }
+        let companies: Vec<i64> = env
+            .companies()?
+            .iter()
+            .map(|company| company.get())
+            .collect();
+        args.domain = args.domain
+            & Domain::field("active")?.eq(true)
+            & Domain::field("share")?.eq(false)
+            & Domain::field("company_ids")?.in_(companies);
+        sup.call(tx, &this.as_records().sudo(true), (args,)).await
     }
 
     #[method(sealed)]

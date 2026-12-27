@@ -128,6 +128,40 @@ it("scopes an unsaved line to its parent company's dimensions and retains the ol
   control.node.remove();
 });
 
+it("opens on the allocation the form holds by then", async () => {
+  const jobs: (() => Promise<void>)[] = [];
+  const env = {
+    field: { name: "analytic_distribution", kind: "text", readonly: false },
+    value: { "11": 100 } as Record<string, number>,
+    context: {},
+    rpc: {
+      call: async (model: string) =>
+        model === "account.analytic.plan" ? plans : [...values.values()],
+    },
+    change: vi.fn(),
+    run: (job: () => Promise<void>) => jobs.push(job),
+    report: (e: unknown) => {
+      throw e;
+    },
+  };
+  const control = allocationWidget(env as unknown as WidgetEnvironment);
+  document.body.append(control.node);
+  control.node.click();
+  // The server answers an earlier edit before the dialog opens.
+  env.value = { "11": 60, "12": 40 };
+  await jobs[0]!();
+  expect(
+    [
+      ...document.querySelectorAll<HTMLInputElement>(
+        'dialog input[type="number"]',
+      ),
+    ].map((input) => input.value),
+  ).toEqual(["60", "40"]);
+  expect(control.node.textContent).toBe("2 allocations");
+  control.dispose();
+  control.node.remove();
+});
+
 it("reads a saved archived value in a posted distribution", async () => {
   Object.defineProperties(HTMLDialogElement.prototype, {
     showModal: {

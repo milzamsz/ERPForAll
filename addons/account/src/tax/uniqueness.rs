@@ -77,6 +77,14 @@ pub(crate) async fn check(
         };
         let id = |field: &str| -> Result<i64> {
             match cells.get(field) {
+                Some(Cell::Null | Cell::Bool(false)) if field == "country_id" => {
+                    Err(Error::validation(
+                        "Choose the country of this tax. New taxes take it from the company: set \
+                         the Fiscal country in Accounting > Configuration > Settings > Configure \
+                         company accounting.",
+                    )
+                    .with_fields(["country_id"]))
+                }
                 Some(Cell::Id(id)) if *id > 0 => Ok(*id),
                 other => Err(Error::validation(format!(
                     "A tax needs a valid {field}: {other:?}"

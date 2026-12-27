@@ -24,7 +24,7 @@ use erp_sdk::ErrorKind;
 use erp_sdk::prelude::*;
 use erp_sdk::views::wire::{SettingsScope, WireId};
 use erp_security::{resolver::Resolver, source::PolicySource};
-use erp_testkit::TestDb;
+use erp_testkit::{TemplateDb, TestDb};
 
 #[path = "support/accounting.rs"]
 mod bill_books;
@@ -37,6 +37,10 @@ mod bill_snapshot;
 #[path = "purchase_orders/billing.rs"]
 mod billing;
 
+#[path = "purchase_orders/pricing.rs"]
+mod pricing;
+#[path = "purchase_orders/receiving.rs"]
+mod receiving;
 #[path = "purchase_orders/replenish.rs"]
 mod replenish;
 #[path = "purchase_orders/returns.rs"]
@@ -76,13 +80,11 @@ fn run_body<F: std::future::Future<Output = ()>>(build: impl FnOnce() -> F + Sen
         .unwrap();
 }
 
-/// A fresh database with `purchase` installed, and an ORM that enforces the installed access data
-/// as the server does.
-async fn install(db: &TestDb) -> Orm {
-    install_module(db, "purchase").await
+fn purchase_module_system(db: &TestDb) -> ModuleSystem {
+    module_system(db.pool().clone())
 }
 
-fn purchase_module_system(db: &TestDb) -> ModuleSystem {
+fn module_system(pool: deadpool_postgres::Pool) -> ModuleSystem {
     let mut index = AddonIndex::new(true);
     index.add_dev_path(addons_dir());
     let identities = index
@@ -98,7 +100,7 @@ fn purchase_module_system(db: &TestDb) -> ModuleSystem {
             (name, snapshot.digest().to_owned())
         })
         .collect();
-    ModuleSystem::builder(db.pool().clone(), index)
+    ModuleSystem::builder(pool, index)
         .view_types(erp_addon_web::view_type_contributions())
         .native_artifact_identities(identities)
         .code(erp_cli::native_addons::DESCRIPTORS.iter().copied())
@@ -109,33 +111,34 @@ fn purchase_module_system(db: &TestDb) -> ModuleSystem {
         .unwrap()
 }
 
-async fn install_module(db: &TestDb, module: &str) -> Orm {
-    install_modules(db, &[module]).await
-}
-
-async fn install_modules(db: &TestDb, modules: &[&str]) -> Orm {
-    let system = purchase_module_system(db);
-    let init = Box::pin(system.initialize(InitOptions::new().with_skip_auto_install(true)))
+/// A copy of a database with `modules` installed, and an ORM that enforces the installed access
+/// data as the server does. The install runs once per test run and list of modules.
+async fn installed(modules: &[&str]) -> (TestDb, Orm) {
+    let names: Vec<ModuleName> = modules
+        .iter()
+        .map(|name| ModuleName::new(*name).unwrap())
+        .collect();
+    let db = TemplateDb::builder(format!("erp-cli:purchase_orders:{}:v1", modules.join("-")))
+        .pool_size(8)
+        .clone_or_init(move |pool| async move {
+            let system = module_system(pool);
+            let init = Box::pin(system.initialize(InitOptions::new().with_skip_auto_install(true)))
+                .await
+                .map_err(|e| e.to_string())?;
+            let env = init.orm.env(SUPERUSER_ID, Context::new());
+            let installed = Box::pin(system.button_immediate_install(&env, &names))
+                .await
+                .map_err(|e| e.to_string())?;
+            if !installed.post_commit.is_clean() {
+                return Err(format!("{:?}", installed.post_commit));
+            }
+            Ok::<(), String>(())
+        })
         .await
         .unwrap();
-    let env = init.orm.env(SUPERUSER_ID, Context::new());
-    let installed = Box::pin(
-        system.button_immediate_install(
-            &env,
-            &modules
-                .iter()
-                .map(|name| ModuleName::new(*name).unwrap())
-                .collect::<Vec<_>>(),
-        ),
-    )
-    .await
-    .unwrap();
-    assert!(
-        installed.post_commit.is_clean(),
-        "{:?}",
-        installed.post_commit
-    );
-    purchase_policy_orm(db, &installed.orm, &[]).await
+    let loaded = Box::pin(purchase_module_system(&db).load()).await.unwrap();
+    let orm = purchase_policy_orm(&db, &loaded.orm, &[]).await;
+    (db, orm)
 }
 
 async fn purchase_policy_orm(
@@ -150,6 +153,13 @@ async fn purchase_policy_orm(
         .await
         .unwrap();
     Orm::builder(Arc::clone(installed.registry()), db.pool().clone())
+        .generation_attachment(erp_orm::GenerationAttachment::new(
+            Arc::clone(installed.registry()),
+            installed
+                .env(SUPERUSER_ID, Context::new())
+                .generation_attachment::<erp_sdk::views::PublishedViewTypes>()
+                .unwrap(),
+        ))
         .require_core_tables(erp_security::auth::core_tables())
         .require_core_tables(erp_addon_base::partner_hierarchy::core_tables())
         .resolver(Resolver::for_registry(installed.registry()).unwrap())
@@ -187,8 +197,7 @@ fn text(value: &str) -> Cell {
 #[test]
 fn purchase_installs_with_groups_access_sequence_and_settings() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         for name in ["purchase", "account", "analytic", "product"] {
             let states = strings(
@@ -471,8 +480,7 @@ async fn name(tx: &mut Transaction, records: &Records) -> String {
 #[test]
 fn order_lifecycle_as_purchase_user_and_administrator() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -659,10 +667,24 @@ fn order_lifecycle_as_purchase_user_and_administrator() {
         write(
             &mut tx,
             &first,
-            RawVals::new().set_cell("origin", text("SO042")),
+            RawVals::new()
+                .set_cell("origin", text("SO042"))
+                .set_cell("partner_ref", text("SO-7781")),
         )
         .await
         .unwrap();
+        assert_eq!(cell(&mut tx, &first, "partner_ref").await, text("SO-7781"));
+        let result = write(
+            &mut tx,
+            &first,
+            RawVals::new().set_cell("payment_term_id", Cell::Null),
+        )
+        .await;
+        refused(
+            result,
+            ErrorKind::Validation,
+            &["PO00001", "payment_term_id"],
+        );
 
         // lock: only a confirmed order; twice is no error; the buyer cannot unlock
         refused(
@@ -673,6 +695,12 @@ fn order_lifecycle_as_purchase_user_and_administrator() {
         act(&mut tx, &first, "button_lock").await.unwrap();
         assert_eq!(cell(&mut tx, &first, "locked").await, Cell::Bool(true));
         act(&mut tx, &first, "button_lock").await.unwrap();
+        let reference = || RawVals::new().set_cell("partner_ref", text("SO-7782"));
+        refused(
+            write(&mut tx, &first, reference()).await,
+            ErrorKind::Validation,
+            &["PO00001", "partner_ref"],
+        );
         refused(
             act(&mut tx, &first, "button_unlock").await,
             ErrorKind::Access,
@@ -702,6 +730,11 @@ fn order_lifecycle_as_purchase_user_and_administrator() {
         )
         .await;
         refused(result, ErrorKind::Validation, &["PO00002", "origin"]);
+        refused(
+            write(&mut tx, &second, reference()).await,
+            ErrorKind::Validation,
+            &["PO00002", "partner_ref"],
+        );
         let third = order(&mut tx, &[main], by_vendor()).await;
         let mixed = model.browse([third.ids()[0], second.ids()[0]]).unwrap();
         refused(
@@ -758,10 +791,95 @@ fn order_lifecycle_as_purchase_user_and_administrator() {
 }
 
 #[test]
+fn without_mail_a_request_is_not_sent_and_its_text_keeps_our_estimate() {
+    run(async {
+        let (_db, orm) = installed(&["purchase"]).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let main = xmlid(&mut tx, "base", "main_company").await;
+        let vendor = tx
+            .env()
+            .with_company(main)
+            .unwrap()
+            .records("res.partner")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![RawVals::new().set_cell("name", text("Vendor"))],
+            )
+            .await
+            .unwrap()
+            .ids()[0];
+        let order = order(
+            &mut tx,
+            &[main],
+            RawVals::new().set_cell("partner_id", Cell::Id(vendor)),
+        )
+        .await
+        .ids()[0];
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        tx.execute(
+            "UPDATE purchase_order SET amount_total=11100000 WHERE id=$1::bigint",
+            &[&order],
+        )
+        .await
+        .unwrap();
+        let defaults: erp_sdk::ValueMap = tx
+            .env()
+            .with_company(main)
+            .unwrap()
+            .with_context([("default_order_id", Value::Int(order))])
+            .records("purchase.rfq.send")
+            .unwrap()
+            .call(&mut tx, "default_get", (vec!["body".to_owned()],))
+            .await
+            .unwrap();
+        let Some(Value::Str(body)) = defaults.get("body") else {
+            panic!("no message: {defaults:?}")
+        };
+        assert!(body.contains("our Request for Quotation PO"), "{body}");
+        assert!(!body.contains("11,100,000"), "{body}");
+        assert!(!body.contains("11100000"), "{body}");
+        let request = tx
+            .env()
+            .records("purchase.order")
+            .unwrap()
+            .browse([order])
+            .unwrap();
+        let draft = RawVals::new().set_cell("email_to", text("sales@vendor.test"));
+        let wizard = tx
+            .env()
+            .with_context([("default_order_id", Value::Int(order))])
+            .records("purchase.rfq.send")
+            .unwrap()
+            .create(&mut tx, vec![draft])
+            .await
+            .unwrap();
+        let sent = wizard
+            .call::<_, Value>(&mut tx, "action_send_rfq", ())
+            .await;
+        refused(sent, ErrorKind::UserError, &["Mail application"]);
+        assert_eq!(state(&mut tx, &request).await, "draft");
+        let () = request.call(&mut tx, "button_confirm", ()).await.unwrap();
+        let reminded = request
+            .call::<_, Value>(&mut tx, "action_send_receipt_reminder", ())
+            .await;
+        refused(reminded, ErrorKind::UserError, &["Mail application"]);
+        assert_eq!(
+            cell(&mut tx, &request, "mail_reminder_confirmed").await,
+            Cell::Bool(false)
+        );
+        tx.rollback().await.unwrap();
+    });
+}
+
+#[test]
 fn each_order_follows_its_company_settings() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -969,8 +1087,7 @@ fn line_vals(product: i64) -> RawVals {
 #[test]
 fn order_lines_price_taxes_and_totals() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -1518,8 +1635,7 @@ async fn shown(
 #[test]
 fn lines_through_order_commands_and_a_copy() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -1650,8 +1766,7 @@ fn lines_through_order_commands_and_a_copy() {
 #[test]
 fn state_amounts_and_received_quantity_refused_by_every_path() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -1777,8 +1892,7 @@ fn state_amounts_and_received_quantity_refused_by_every_path() {
 #[test]
 fn purchase_access_for_users_of_two_companies() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -1908,8 +2022,7 @@ fn purchase_access_for_users_of_two_companies() {
 #[test]
 fn a_company_change_converts_the_approval_total() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -1958,11 +2071,11 @@ fn a_company_change_converts_the_approval_total() {
             )
             .await;
         }
-        // older rates; a rate counts from its own day, so 31 May 2019 is told apart from 1 June
+        // older rates; a rate counts from the day after its date, so 31 May 2019 is told apart from 1 June
         for (currency, rate, year, month, day) in [
             (eur, "1", 2018, 1, 1),
             (usd, "0.5", 2018, 1, 1),
-            (usd, "0.25", 2019, 6, 1),
+            (usd, "0.25", 2019, 5, 31),
         ] {
             create(
                 &mut tx,
@@ -2064,8 +2177,8 @@ fn a_company_change_converts_the_approval_total() {
         act(&mut tx, &draft, "button_confirm").await.unwrap();
         assert_eq!(state(&mut tx, &draft).await, "to approve");
         // the stored total converts at the UTC day of the deadline, whoever saves it: 20:00 UTC on
-        // 31 May 2019 is 1 June in Jakarta, but the rate of 1 June does not count yet, so every
-        // reader gets two euros to the dollar (22), not four (44)
+        // 31 May 2019 is 1 June in Jakarta, but the rate dated 31 May does not count before 31 May
+        // itself, so every reader gets two euros to the dollar (22), not four (44)
         let late_may = DateTime::parse_odoo("2019-05-31 20:00:00").unwrap();
         for zone in [Some("Asia/Jakarta"), None] {
             let (model_orders, model_lines) = match zone {
@@ -2118,8 +2231,7 @@ async fn try_unlink(tx: &mut Transaction, records: &Records) -> erp_sdk::Result<
 #[test]
 fn a_caller_without_the_right_is_refused_before_an_order_is_read() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2186,8 +2298,7 @@ fn a_caller_without_the_right_is_refused_before_an_order_is_read() {
 #[test]
 fn a_line_never_writes_the_copies_of_its_order() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2289,8 +2400,7 @@ fn a_line_never_writes_the_copies_of_its_order() {
 #[test]
 fn lines_of_an_approved_order_keep_the_approval_limit() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2436,8 +2546,7 @@ fn lines_of_an_approved_order_keep_the_approval_limit() {
 #[test]
 fn a_new_product_or_vendor_prices_the_line_again() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2568,8 +2677,7 @@ fn a_new_product_or_vendor_prices_the_line_again() {
 #[test]
 fn an_approved_order_in_a_foreign_currency_keeps_its_limit() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2753,8 +2861,7 @@ fn an_approved_order_in_a_foreign_currency_keeps_its_limit() {
 #[test]
 fn context_defaults_empty_tax_sets_and_a_tax_without_a_sequence() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2880,8 +2987,7 @@ fn context_defaults_empty_tax_sets_and_a_tax_without_a_sequence() {
 #[test]
 fn a_hand_priced_line_loses_the_row_and_discount_of_the_former_product_or_vendor() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -2967,8 +3073,7 @@ fn a_hand_priced_line_loses_the_row_and_discount_of_the_former_product_or_vendor
 #[test]
 fn approving_a_purchase_order_creates_one_direct_receipt() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_module(&db, "purchase_stock").await;
+        let (db, orm) = installed(&["purchase_stock"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -3164,8 +3269,7 @@ async fn assert_direct_receipt(
 #[test]
 fn original_receipt_is_visible_on_the_right_order_after_reopening() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_module(&db, "purchase_stock").await;
+        let (db, orm) = installed(&["purchase_stock"]).await;
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         let main = xmlid(&mut tx, "base", "main_company").await;
         let k = catalog(&mut tx, main).await;
@@ -3216,8 +3320,7 @@ fn original_receipt_is_visible_on_the_right_order_after_reopening() {
 #[test]
 fn direct_receipt_source_obeys_purchase_access_even_after_an_elevated_read() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_module(&db, "purchase_stock").await;
+        let (db, orm) = installed(&["purchase_stock"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -3279,8 +3382,7 @@ fn direct_receipt_source_obeys_purchase_access_even_after_an_elevated_read() {
 #[test]
 fn direct_receipt_requires_readable_demand_and_matching_stock_parents() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_module(&db, "purchase_stock").await;
+        let (db, orm) = installed(&["purchase_stock"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -3569,8 +3671,7 @@ fn leaf(field: &str, op: &str, value: Value) -> Value {
 #[test]
 fn the_vendor_and_product_buttons_count_readable_confirmed_orders() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();

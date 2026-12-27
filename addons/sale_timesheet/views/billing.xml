@@ -1,9 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <erp>
-<record id="contract_list" model="ir.ui.view"><field name="name">sale.timesheet.contract.list</field><field name="model">sale.timesheet.contract</field><field name="arch" type="xml"><list string="Hourly billing contracts"><field name="project_id"/><field name="rate_line_id"/><field name="company_id"/></list></field></record>
-<record id="contract_form" model="ir.ui.view"><field name="name">sale.timesheet.contract.form</field><field name="model">sale.timesheet.contract</field><field name="arch" type="xml"><form string="Hourly billing contract"><sheet><group><field name="company_id"/><field name="project_id"/><field name="rate_line_id" domain="[('company_id','=',company_id),('state','=','sale'),('invoice_policy','=','delivery')]" options="{'no_open': True}"/></group></sheet></form></field></record>
+<record id="contract_list" model="ir.ui.view"><field name="name">sale.timesheet.contract.list</field><field name="model">sale.timesheet.contract</field><field name="arch" type="xml"><list string="Hourly billing contracts"><field name="project_id"/><field name="rate_line_id"/><field name="sold_hours"/><field name="released_hours"/><field name="remaining_hours"/><field name="company_id"/></list></field></record>
+<record id="contract_form" model="ir.ui.view"><field name="name">sale.timesheet.contract.form</field><field name="model">sale.timesheet.contract</field><field name="arch" type="xml"><form string="Hourly billing contract"><sheet><group><field name="company_id"/><field name="project_id"/><field name="rate_line_id" domain="[('company_id','=',company_id),('state','=','sale'),('invoice_policy','=','delivery')]" options="{'no_open': True}"/></group><group string="Hours"><field name="sold_hours"/><field name="released_hours"/><field name="remaining_hours"/></group></sheet></form></field></record>
 <record id="contract_action" model="ir.actions.act_window"><field name="name">Hourly Billing Contracts</field><field name="res_model">sale.timesheet.contract</field><field name="view_mode">list,form</field></record>
-<record id="billable_action" model="ir.actions.act_window"><field name="name">Approved Billable Time</field><field name="res_model">hr.timesheet.entry</field><field name="domain">[('billable','=',True),('state','=','approved')]</field><field name="view_mode">list,form,pivot,graph</field></record>
+<record id="billable_search" model="ir.ui.view">
+  <field name="name">hr.timesheet.entry.search.billing</field>
+  <field name="model">hr.timesheet.entry</field>
+  <field name="inherit_id" ref="hr_timesheet.entry_search"/>
+  <field name="mode">primary</field>
+  <field name="priority" eval="90"/>
+  <field name="arch" type="xml">
+    <xpath expr="//filter[@name='billable']" position="replace">
+      <filter name="to_release" string="To release" groups="sales_team.group_sale_salesman" domain="[('release_ids','=',False)]"/>
+      <filter name="released" string="Released" groups="sales_team.group_sale_salesman" domain="[('release_ids','!=',False)]"/>
+    </xpath>
+  </field>
+</record>
+<record id="billable_list" model="ir.ui.view">
+  <field name="name">hr.timesheet.entry.list.billing</field>
+  <field name="model">hr.timesheet.entry</field>
+  <field name="priority" eval="90"/>
+  <field name="arch" type="xml">
+    <list string="Approved billable time" create="0">
+      <field name="work_date"/><field name="employee_id"/><field name="project_id"/><field name="task_id"/>
+      <field name="name"/><field name="minutes"/><field name="released_order_id"/>
+    </list>
+  </field>
+</record>
+<record id="action_release_selected" model="ir.actions.server">
+  <field name="name">Release to sales order</field>
+  <field name="model_id" ref="hr_timesheet.model_hr_timesheet_entry"/>
+  <field name="binding_model_id" ref="hr_timesheet.model_hr_timesheet_entry"/>
+  <field name="binding_view_types">list</field>
+  <field name="group_ids" eval="[Command.link(ref('sales_team.group_sale_salesman'))]"/>
+  <field name="state">release_hours</field>
+</record>
+<record id="billable_action" model="ir.actions.act_window"><field name="name">Approved Billable Time</field><field name="res_model">hr.timesheet.entry</field><field name="domain">[('billable','=',True),('state','=','approved')]</field><field name="search_view_id" ref="billable_search"/><field name="context">{'search_default_to_release': 1}</field><field name="view_mode">list,form,pivot,graph</field></record>
   <record id="billable_action_bind_pivot" model="ir.actions.act_window.view">
     <field name="act_window_id" ref="billable_action"/>
     <field name="view_mode">pivot</field>
@@ -18,9 +50,9 @@
   </record>
 <record id="release_list" model="ir.ui.view"><field name="name">sale.timesheet.release.list</field><field name="model">sale.timesheet.release</field><field name="arch" type="xml"><list string="Released time"><field name="entry_id"/><field name="rate_line_id"/><field name="sale_line_id"/></list></field></record>
 <record id="release_form" model="ir.ui.view"><field name="name">sale.timesheet.release.form</field><field name="model">sale.timesheet.release</field><field name="arch" type="xml"><form string="Released time"><sheet><group><field name="entry_id"/><field name="rate_line_id" options="{'no_open': True}"/><field name="sale_line_id" options="{'no_open': True}"/></group></sheet></form></field></record>
-<record id="time_entry_sales_form" model="ir.ui.view"><field name="name">hr.timesheet.entry.form.billing</field><field name="model">hr.timesheet.entry</field><field name="inherit_id" ref="hr_timesheet.entry_form"/><field name="mode">primary</field><field name="priority" eval="90"/><field name="arch" type="xml"><xpath expr="//header" position="inside"><button type="object" name="action_release_hours" string="Release or open sales order" groups="sales_team.group_sale_salesman"/></xpath><xpath expr="//sheet" position="inside"><group string="Billing history" groups="sales_team.group_sale_salesman"><field name="release_ids"/></group></xpath></field></record>
+<record id="time_entry_sales_form" model="ir.ui.view"><field name="name">hr.timesheet.entry.form.billing</field><field name="model">hr.timesheet.entry</field><field name="inherit_id" ref="hr_timesheet.entry_form"/><field name="mode">primary</field><field name="priority" eval="90"/><field name="arch" type="xml"><xpath expr="//header" position="inside"><button type="object" name="action_release_hours" string="Release or open sales order" groups="sales_team.group_sale_salesman"/><button type="object" name="action_withdraw_hours" string="Withdraw released hours" groups="sales_team.group_sale_salesman" invisible="not release_ids" confirm="Take these hours off the sales order? They can be released again."/></xpath><xpath expr="//sheet" position="inside"><group string="Billing history" groups="sales_team.group_sale_salesman"><field name="release_ids"/></group></xpath></field></record>
 <record id="billable_lines" model="ir.actions.act_window.view">
-  <field name="act_window_id" ref="billable_action"/><field name="view_id" ref="hr_timesheet.entry_list"/>
+  <field name="act_window_id" ref="billable_action"/><field name="view_id" ref="billable_list"/>
   <field name="view_mode">list</field><field name="sequence" eval="10"/>
 </record>
 <record id="billable_entry" model="ir.actions.act_window.view">

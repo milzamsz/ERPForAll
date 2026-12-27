@@ -105,17 +105,11 @@ export function matchPreview(
 export function bankDocumentMatch(env: WidgetEnvironment) {
   const node = el("div", undefined, "bank-document-match");
   const lifetime = new AbortController();
-  const values = env.values ?? {};
-  const company = relationId(
-    values["company_id"] ?? env.parentValues?.["company_id"],
-  );
-  const bankCurrency = relationId(values["currency_id"]);
-  const bankAmount = values["amount"];
   const selectedId = relationId(env.value);
   const readOnly =
     env.field.readonly ||
     env.mode === "read" ||
-    values["is_reconciled"] === true;
+    env.values?.["is_reconciled"] === true;
   const format = decimalFormatter(env.editorLocale?.lang);
   let dialog: HTMLDialogElement | undefined;
 
@@ -147,7 +141,7 @@ export function bankDocumentMatch(env: WidgetEnvironment) {
   const context = env.context;
   const choose = button(
     selectedId ? t("Change match") : t("Find invoice or bill"),
-    () => openSearch(),
+    () => env.run(async () => openSearch()),
   );
   choose.setAttribute("aria-haspopup", "dialog");
   choose.dataset["focusKey"] = env.field.name;
@@ -158,32 +152,41 @@ export function bankDocumentMatch(env: WidgetEnvironment) {
     node.append(clear);
   }
   node.append(status);
-  if (
-    !company ||
-    !bankCurrency ||
-    bankAmount == null ||
-    bankAmount === false ||
-    /^-?0(?:\.0+)?$/.test(String(bankAmount))
-  ) {
-    choose.disabled = true;
-    status.textContent = t(
-      "Choose a journal and enter a nonzero statement amount to find a match.",
+  /** What the form holds now; says in the status what a search still misses. */
+  function currentLine() {
+    status.textContent = "";
+    const values = env.values ?? {};
+    const companyId = relationId(
+      values["company_id"] ?? env.parentValues?.["company_id"],
     );
-    return { node, dispose };
+    const currencyId = relationId(values["currency_id"]);
+    const bankAmount = values["amount"];
+    if (
+      !companyId ||
+      !currencyId ||
+      bankAmount == null ||
+      bankAmount === false ||
+      /^-?0(?:\.0+)?$/.test(String(bankAmount))
+    ) {
+      status.textContent = t(
+        "Choose a journal and enter a nonzero statement amount to find a match.",
+      );
+      return undefined;
+    }
+    try {
+      const amount =
+        format(magnitude(bankAmount)) + " " + relationLabel(values["currency_id"]);
+      const outflow = String(bankAmount).startsWith("-");
+      return { companyId, currencyId, bankAmount, amount, outflow };
+    } catch (error) {
+      status.textContent =
+        error instanceof Error ? error.message : t("Invalid monetary amount.");
+      return undefined;
+    }
   }
-  const companyId = company,
-    currencyId = bankCurrency;
-  const outflow = String(bankAmount).startsWith("-");
-  let statementAmount: string;
-  try {
-    statementAmount = format(magnitude(bankAmount));
-  } catch (error) {
-    choose.disabled = true;
-    status.textContent =
-      error instanceof Error ? error.message : t("Invalid monetary amount.");
-    return { node, dispose };
-  }
-  if (selectedId) {
+  const drawn = currentLine();
+  if (drawn && selectedId) {
+    const { companyId, currencyId, bankAmount, outflow } = drawn;
     status.textContent = t("Checking open amount…");
     void env.rpc
       .call(
@@ -218,17 +221,16 @@ export function bankDocumentMatch(env: WidgetEnvironment) {
   }
   function openSearch() {
     if (dialog?.open || lifetime.signal.aborted) return;
+    const line = currentLine();
+    if (!line) return;
+    const { companyId, currencyId, bankAmount, amount, outflow } = line;
     const modal = el("dialog", undefined, "bank-match-dialog");
     dialog = modal;
     modal.setAttribute("aria-label", t("Find invoice or bill"));
     const title = el("h2", t("Find invoice or bill"));
     const statement = el(
       "p",
-      (outflow ? t("Money out") : t("Money in")) +
-        " · " +
-        statementAmount +
-        " " +
-        relationLabel(values["currency_id"]),
+      (outflow ? t("Money out") : t("Money in")) + " · " + amount,
     );
     const inputLabel = el("label", t("Document number, reference or partner"));
     const search = el("input");

@@ -26,6 +26,8 @@ fn sum(a: Decimal, b: Decimal) -> Result<Decimal> {
 #[derive(Default)]
 struct Share {
     items: Map<String, Json>,
+    /// The guest's part of every receipt line, so that a printed bill adds up to its total.
+    lines: Map<String, Json>,
     total: Decimal,
     tax: Decimal,
     discount: Decimal,
@@ -33,7 +35,7 @@ struct Share {
 
 impl Share {
     fn into_json(self) -> Json {
-        json!({"items": self.items, "total":self.total.normalize().to_string(), "tax":self.tax.normalize().to_string(),
+        json!({"items": self.items, "lines": self.lines, "total":self.total.normalize().to_string(), "tax":self.tax.normalize().to_string(),
             "net":(self.total-self.tax).normalize().to_string(), "discount":self.discount.normalize().to_string()})
     }
 }
@@ -148,8 +150,13 @@ pub(crate) fn split(quote: &Json, plan: &Json, increment: Decimal) -> Result<Vec
             let discounts = portions(field(line, "discount")?, &weights, quantity, increment)?;
             for (i, r) in result.iter_mut().enumerate() {
                 if weights[i] > Decimal::ZERO {
-                    r.items
-                        .insert(key.to_owned(), json!(weights[i].normalize().to_string()));
+                    let quantity = json!(weights[i].normalize().to_string());
+                    r.lines.insert(
+                        key.to_owned(),
+                        json!({"qty":quantity,"total":totals[i].normalize().to_string(),
+                            "tax":taxes[i].normalize().to_string(),"discount":discounts[i].normalize().to_string()}),
+                    );
+                    r.items.insert(key.to_owned(), quantity);
                 }
                 r.total = sum(r.total, totals[i])?;
                 r.tax = sum(r.tax, taxes[i])?;
@@ -216,6 +223,10 @@ mod tests {
         assert_eq!(result[0]["discount"], "29.17");
         assert_eq!(result[0]["items"]["gift"], "1");
         assert!(result[1]["items"].get("gift").is_none());
+        assert_eq!(
+            result[1]["lines"],
+            json!({"meal":{"qty":"2","total":"73.33","tax":"6.67","discount":"8.33"}})
+        );
     }
 
     #[test]

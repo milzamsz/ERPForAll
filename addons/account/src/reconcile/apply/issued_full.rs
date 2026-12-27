@@ -343,6 +343,7 @@ async fn create_settlement(
         &amounts,
         &debit_amounts,
         &credit_amounts,
+        &[],
     )
     .await?;
     let updated = closure(tx, members).await?;

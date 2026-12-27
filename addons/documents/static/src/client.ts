@@ -456,6 +456,12 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
   });
   const size = (n: unknown) =>
     typeof n === "number" ? (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.ceil(n / 1024) + " KB") : "—";
+  async function revokeLinks(model: string, id: number) {
+    const revoked = await call(model, "erp_revoke_public", { ids: [id] });
+    env.notice(revoked
+      ? tr("Links revoked.", "Tautan dicabut.")
+      : tr("No link was revoked.", "Tidak ada tautan yang dicabut."));
+  }
   async function inspect(row: WorkspaceRecord) {
     const seq = ++detailTicket;
     thumbnail?.abort();
@@ -601,7 +607,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
             copy.select();
           }),
           control(tr("Revoke links", "Cabut tautan"), async () => {
-            await call("documents.version", "erp_revoke_public", { ids: [version.id] });
+            await revokeLinks("documents.version", version.id);
             await inspect(row);
           }),
         );
@@ -656,7 +662,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     const docs = await read(
       "documents.request",
       domain,
-      ["name", "state", "deadline", "folder_id"],
+      { name: {}, state: {}, deadline: {}, folder_id: {}, assignee_id: { fields: { display_name: {} } } },
       "id desc",
       limit,
       offset,
@@ -719,7 +725,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
             output.select();
           }),
           control(tr("Revoke links", "Cabut tautan"), async () => {
-            await call("documents.request", "erp_revoke_public", { ids: [row.id] });
+            await revokeLinks("documents.request", row.id);
             await refresh();
           }),
           assign,
@@ -735,13 +741,15 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
       stateCell.append(badge);
       const due = el("td", typeof row["deadline"] === "string" ? String(row["deadline"]) : "—");
       due.className = "document-deadline";
-      line.append(stateCell, name, due, actions);
+      const assignee = row["assignee_id"];
+      const assigned = assignee && typeof assignee === "object" && "display_name" in assignee ? String(assignee.display_name) : "—";
+      line.append(stateCell, name, el("td", assigned), due, actions);
       body.append(line);
     }
     if (!docs.records.length) {
       const line = el("tr"),
         cell = el("td", tr("No file requests.", "Tidak ada permintaan berkas."));
-      cell.colSpan = 4;
+      cell.colSpan = 5;
       line.append(cell);
       body.append(line);
     }
@@ -802,7 +810,7 @@ export async function workspace(env: ClientActionEnvironment): Promise<ClientAct
     root.toggleAttribute("data-requests", isRequests);
     if (table.dataset["kind"] !== (isRequests ? "requests" : "files")) {
       const columns = isRequests
-        ? [tr("Status", "Status"), tr("Request", "Permintaan"), tr("Due date", "Tenggat"), tr("Actions", "Tindakan")]
+        ? [tr("Status", "Status"), tr("Request", "Permintaan"), tr("Assigned to", "Ditugaskan kepada"), tr("Due date", "Tenggat"), tr("Actions", "Tindakan")]
         : ["", tr("File", "Berkas"), tr("Folder", "Folder"), tr("Type", "Jenis"), tr("Modified", "Diubah"), tr("Size", "Ukuran")];
       headings.replaceChildren(...columns.map(label => el("th", label)));
       table.dataset["kind"] = isRequests ? "requests" : "files";

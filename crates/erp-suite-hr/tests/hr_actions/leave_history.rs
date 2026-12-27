@@ -67,8 +67,15 @@ fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically
             "start_on":"2026-02-17","end_on":"2026-02-17","state":"declined","source_state":"refused","minutes":240,
             "decisions":[{"source_key":"T2","from_state":"pending","to_state":"second review","source_actor":"reviewer-A","decided_at":"2026-02-10 07:54:00"},
                 {"source_key":"T3","from_state":"second review","to_state":"refused","source_actor":"reviewer-B","decided_at":"2026-02-12 12:34:56"}]});
+        // One hour on 27 February and one on 2 March, after the reconciliation date.
+        let spanning = json!({"scope":scope,"source":"fixture","source_key":"A3","evidence":"Original request across the cut-over",
+            "start_on":"2026-02-27","end_on":"2026-03-02","state":"approved","source_state":"validated","minutes":120,"decisions":[]});
         let histories = tx.env().records("hr.leave.history.request").unwrap();
-        let payloads = vec![original.to_string(), refused.to_string()];
+        let payloads = vec![
+            original.to_string(),
+            refused.to_string(),
+            spanning.to_string(),
+        ];
         let counts =
             |r: &tokio_postgres::Row| (r.get::<_, i64>(0), r.get::<_, i64>(1), r.get::<_, i64>(2));
         let count_sql = "SELECT (SELECT count(*) FROM ir_approval_request),(SELECT count(*) FROM mail_message),(SELECT count(*) FROM hr_leave_slot)";
@@ -112,10 +119,11 @@ fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically
             300
         );
         let receipt = json!({"scope":scope,"source":"fixture","source_key":"cutover","evidence":"Signed leave register",
-            "as_of":"2026-02-28","remaining_minutes":660,
+            "as_of":"2026-02-28","remaining_minutes":600,
             "grants":[{"source_key":"G1","name":"Closed grant","evidence":"Grant A","start_on":"2026-01-01","end_on":"2026-02-28","minutes":300,"allocation_id":grant},
                 {"source_key":"G2","name":"Open-ended grant","evidence":"Grant B","start_on":"2026-01-10","end_on":null,"minutes":480}],
-            "requests":[{"request_id":ids[0],"days":[{"day":"2026-02-17","minutes":120,"evidence":"Signed two-hour absence"}]}]});
+            "requests":[{"request_id":ids[0],"days":[{"day":"2026-02-17","minutes":120,"evidence":"Signed two-hour absence"}]},
+                {"request_id":ids[2],"days":[{"day":"2026-02-27","minutes":60,"evidence":"Signed hour before the cut-over"}]}]});
         let currency = records(&tx, "res.company", company)
             .cell(&mut tx, "currency_id")
             .await
@@ -135,12 +143,28 @@ fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically
                 .is_err()
         );
         let mut wrong = receipt.clone();
-        wrong["remaining_minutes"] = json!(661);
+        wrong["remaining_minutes"] = json!(601);
         let err = activations
             .call::<_, i64>(&mut tx, "reconcile_original", (wrong.to_string(),))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("660 minutes"), "{err}");
+        assert!(err.to_string().contains("600 minutes"), "{err}");
+        let mut later = receipt.clone();
+        later["requests"][1]["days"].as_array_mut().unwrap().push(
+            json!({"day":"2026-03-02","minutes":60,"evidence":"Signed hour after the cut-over"}),
+        );
+        let mut short = receipt.clone();
+        short["requests"][0]["days"][0]["minutes"] = json!(60);
+        for (charge, advice) in [
+            (later, "enter the later days as a live leave request"),
+            (short, "must add up to the archived approved duration"),
+        ] {
+            let err = activations
+                .call::<_, i64>(&mut tx, "reconcile_original", (charge.to_string(),))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(advice), "{err}");
+        }
         let mut refused_charge = receipt.clone();
         refused_charge["requests"][0]["request_id"] = json!(ids[1]);
         assert!(
@@ -167,7 +191,7 @@ fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically
                 .call::<_, i64>(&mut tx, "balance_at", balance("2026-02-28"))
                 .await
                 .unwrap(),
-            660
+            600
         );
         assert_eq!(
             activations
@@ -175,6 +199,22 @@ fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically
                 .await
                 .unwrap(),
             480
+        );
+        let adopted = records(&tx, "hr.leave.allocation", grant);
+        let vals = RawVals::new().set_cell("minutes", Cell::Int(600));
+        assert_eq!(
+            tx.savepoint(async |tx| adopted.write(tx, vals).await)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Validation
+        );
+        assert_eq!(
+            tx.savepoint(async |tx| adopted.unlink(tx).await)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Validation
         );
         let mut duplicate = receipt.clone();
         duplicate["source_key"] = json!("different-cutoff");
@@ -268,6 +308,21 @@ fn original_leave_replays_signed_decisions_and_validates_entitlements_atomically
                 .set_cell("end_on", Cell::Date(date(2026, 2, 17))),
         )
         .await;
+        // Two of the eight hours are charged original leave: a full day no longer fits, half does.
+        let overlap = call(&mut requester, "hr.leave.request", req, "action_submit")
+            .await
+            .unwrap_err();
+        assert!(
+            overlap.message().contains("already has approved leave"),
+            "{overlap}"
+        );
+        records(&requester, "hr.leave.request", req)
+            .write(
+                &mut requester,
+                RawVals::new().set_cell("unit", Cell::Str("am".into())),
+            )
+            .await
+            .unwrap();
         call(&mut requester, "hr.leave.request", req, "action_submit")
             .await
             .unwrap();

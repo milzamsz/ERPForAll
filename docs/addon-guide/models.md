@@ -283,9 +283,10 @@ static default as the column's database default; see
 [Database default of a fail-closed flag](#database-default-of-a-fail-closed-flag)), `compute`,
 `inverse`, `related`,
 `depends = [...]`, `reads = [...]`, `depends_context = [...]`, `precompute`, `compute_sudo`,
-`groups`. Kind parameters: `size` (char), `digits` (float), `currency_field` (monetary), `selection`,
+`groups`. Kind parameters: `aggregator = "avg"` (integer, float, monetary), `size` (char), `digits` (float), `currency_field` (monetary), `selection`,
 `selection_method`, `selection_add`, `ondelete` (selection: policies for added values at module uninstall; see [Extending other addons](cross-addon-extension.md#adding-selection-values-and-ondelete-policies)), `comodel`, `ondelete` (many2one, many2many), `delegate`,
-`bypass_search_access` (many2one), `inverse_name` (one2many), `relation`, `column1`, `column2`,
+`bypass_search_access` (relational fields; see
+[Links to records the reader may not read](#links-to-records-the-reader-may-not-read)), `inverse_name` (one2many), `relation`, `column1`, `column2`,
 `ondelete` (many2many), `domain = [("name", "ilike", "a")]`, `context = {...}`, `check_company`
 (relational fields).
 
@@ -972,8 +973,8 @@ let by_id = books.sorted_by_key(|b| b.ids(), false);
   (NULLs, `0`/`''` treated as "not set", negations): `search(D)` and
   `search([]).filtered_domain(D)` agree. It also works on non-stored computed fields and
   `display_name`, and follows relational conditions (`any`, paths, x2many `in`, `child_of`): the
-  targets are filtered in memory on the comodel, once for all records; `any!` and
-  `bypass_search_access` fields look at the targets as superuser. Text
+  targets are filtered in memory on the comodel, once for all records; `any!`, delegate links and
+  conditions on the names behind a `bypass_search_access` field look at the targets as superuser. Text
   follows the `C` collation of ERPForAll databases: code-point order, and `ilike` folds ASCII
   letters only (`É` does not match `é` unless `OrmConfig::unaccent` is on).
 - `sorted` takes the same order syntax as `search` and places NULLs the same way (last ascending,
@@ -1841,6 +1842,20 @@ let books: RecordSet<Book> = shelf.related(&mut tx, Shelf::BOOK_IDS).await?;
   `read` returns many2one values as `[id, display_name]` (`read_with(.., Load::Raw)` gives the
   bare id); a written many2one list must be exactly `[id, name or False]`.
 
+<a id="links-to-records-the-reader-may-not-read"></a>
+### Links to records the reader may not read
+
+A many2one shows the name of its target to whoever may read the record. A one2many or many2many
+leaves out the targets that the reader may not read, and refuses to link them. That is wrong where
+the name is part of the record: the assignees of a task are users, and only administrators read users.
+
+Declare such a field with `bypass_search_access`. Whoever reads the record then sees every link and
+the name behind it, may search by that name, and may link a record without the right to read it. A
+copy keeps the links. Any other value of a target, in a read, a line of a form, an export, an order
+or a condition such as `user_ids.login`, still follows the rights of the caller, and so do commands
+that create, change or delete a target. The name does not follow the client's context here: keys such
+as `show_email` are left out.
+
 <a id="relational-command-protocol"></a>
 ### Relational command protocol
 
@@ -2181,7 +2196,9 @@ let result: Value = books.as_records().web_call(&mut tx, "web_read", &kwargs).aw
 - `web_unlink` raises a `UserError` with Odoo's `UnlinkBlockedError` context (`Error::context()`)
   when a `restrict` reference blocks the deletion, directly or through a cascade; nothing is
   deleted and no table or constraint name reaches the client.
-- Ordering grouped lists by a numeric field orders by its sum (Odoo's default `aggregator`).
+- Grouped lists total a stored number with its `aggregator`: `"sum"` by default, `"avg"` for a value
+  that does not add up, such as `#[field(float, aggregator = "avg")]` on a percentage. Ordering the
+  groups by the field uses the same total. Graph and pivot measures need a field that adds up.
 - `search_panel_select_range` and `search_panel_select_multi_range` compute range and filter categories/tags for the web search panel, supporting hierarchical categories, counter badges via grouped counts, and custom domains.
   Omit `limit`, or send `false` or `0`, for an unlimited display range. A positive limit reaching
   the display boundary returns `{"error_msg": "Too many items to display."}`; counters remain complete.
@@ -2199,7 +2216,7 @@ let result: Value = books.as_records().web_call(&mut tx, "web_read", &kwargs).aw
   The returned `values` use `Value::Rows` internally, with a shared column layout, while JSON callers
   still receive an array of choice objects. Relational choices are filtered through comodel
   `search_with` and read with `read_rows`, preserving comodel visibility and display labels.
-- Not yet: `group_expand` and `fill_temporal` (M4), other field `aggregator`s (M4), pending
+- Not yet: `group_expand` and `fill_temporal` (M4), the `aggregator`s `min` and `max` (M4), pending
   attachments in `web_save` (M3).
 
 <a id="onchange-methods"></a>

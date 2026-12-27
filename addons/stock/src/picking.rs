@@ -347,6 +347,9 @@ pub struct StockPicking {
     /// A Ready transfer may still have demand to reserve under the direct shipping policy.
     #[field(boolean, compute = "_compute_can_check_availability")]
     pub can_check_availability: bool,
+    /// Goods of this completed return are not replaced yet.
+    #[field(boolean, compute = "_compute_can_exchange")]
+    pub can_exchange: bool,
     /// Plain text shown only in the negative stock confirmation dialog.
     #[field(text, compute = "_compute_negative_stock_warning", readonly = true)]
     pub negative_stock_warning: Option<Arc<str>>,

@@ -172,10 +172,12 @@ pub(crate) async fn assert_company(
     Ok(())
 }
 
+/// The team of `seller`, or of the current user when the deal has no salesperson.
 pub(crate) async fn default_team(
     env: &Env,
     tx: &mut Transaction,
     company: i64,
+    seller: Option<i64>,
 ) -> Result<Option<i64>> {
     // The generic sales-team selector may fall back to a team from another enabled
     // company. A CRM pipeline is company-specific, including in mixed-company imports.
@@ -184,7 +186,7 @@ pub(crate) async fn default_team(
         .call(
             tx,
             "_get_default_team_id",
-            (None::<i64>, Some(company), None::<i64>),
+            (seller, Some(company), None::<i64>),
         )
         .await
 }

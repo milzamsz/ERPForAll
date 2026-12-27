@@ -27,6 +27,8 @@ or interrupted request when testing an operation that changes business records.
 - `web/`: the web client runtime (TypeScript, pnpm workspace). The client side of an addon is in
   `addons/<name>/static/`.
 - `examples/`: sample WebAssembly addons. `wit/`: their interface. `fuzz/`: fuzz targets.
+- `formal/`: models of code whose steps a checker runs in every order. When you change code that a model names, bring
+  the model in line and run its `check.sh`.
 - `vendor/`: patched third-party crates; keep their licences, do not edit casually.
 - `testdata/`: shared test fixtures. `scripts/`: helper scripts. `docs/`: the guides.
 

@@ -17,13 +17,13 @@ WITH person AS (
               AND h.type_id IS NOT NULL AND h.day BETWEEN $3 AND $4 AND (h.location_id IS NULL OR h.location_id=p.work_location_id)
       ) dates
 ), working AS (
-    SELECT d.*, h.name AS holiday, h.type_id AS deduct_id,
+    SELECT d.*, h.id AS holiday_id, h.name AS holiday, h.type_id AS deduct_id,
            sh.segments AS shifts, wk.segments AS pattern,
            floor(extract(epoch FROM ((day + $5::integer * interval '1 minute') AT TIME ZONE zone))/60)::bigint AS requested_start,
            floor(extract(epoch FROM ((day + $6::integer * interval '1 minute') AT TIME ZONE zone))/60)::bigint AS requested_end
       FROM days d
       LEFT JOIN LATERAL (
-         SELECT h.name,h.type_id FROM hr_leave_holiday h
+         SELECT h.id,h.name,h.type_id FROM hr_leave_holiday h
           WHERE h.company_id=d.company_id AND h.day=d.day
             AND (h.location_id IS NULL OR h.location_id=d.work_location_id)
           ORDER BY (h.kind='national') DESC,(h.location_id IS NOT NULL) DESC,h.id LIMIT 1
@@ -44,5 +44,5 @@ WITH person AS (
       ) wk ON true
 )
 SELECT day, configured OR shifts IS NOT NULL, holiday, deduct_id::bigint, COALESCE(shifts,pattern,'[]'::jsonb),
-       requested_start, requested_end
+       requested_start, requested_end, holiday_id::bigint
 FROM working WHERE (NOT $7::boolean OR deduct_id IS NOT NULL) ORDER BY day

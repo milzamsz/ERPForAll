@@ -638,7 +638,12 @@ pub async fn until_database_quiet(h: &Harness) {
             .unwrap()
             .get(0);
         let waiting: i64 = client
-            .query_one("SELECT count(*) FROM pg_locks WHERE NOT granted", &[])
+            .query_one(
+                // `pg_locks` lists the whole cluster, where other tests wait for locks of their own
+                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                 WHERE NOT l.granted AND a.datname = current_database()",
+                &[],
+            )
             .await
             .unwrap()
             .get(0);

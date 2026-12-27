@@ -128,6 +128,7 @@ struct Inner {
     staging: BTreeMap<String, Arc<Vec<u8>>>,
     owners: BTreeMap<String, OwnerState>,
     contested: BTreeMap<String, ContestState>,
+    delete_requests: Vec<String>,
 }
 
 /// An in-memory store.
@@ -189,6 +190,20 @@ impl MemoryStore {
     /// Replace the bytes under a key (a test simulating corruption).
     pub fn corrupt(&self, key: &ContentKey, bytes: Vec<u8>) {
         self.put_content(key, bytes);
+    }
+
+    /// Lose every object without a delete request (a test simulating a damaged store).
+    pub fn lose_content(&self) {
+        self.lock().content.clear();
+    }
+
+    /// Carry out every delete request so far once more: a store may get a request twice, or only
+    /// after its sender has given up.
+    pub fn repeat_deletes(&self) {
+        let mut inner = self.lock();
+        for path in std::mem::take(&mut inner.delete_requests) {
+            inner.content.remove(&path);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -532,6 +547,9 @@ impl AttachmentStore for MemoryStore {
         keys: &'a [ContentKey],
     ) -> BoxFuture<'a, Result<DeleteReport, BlobError>> {
         Box::pin(async move {
+            self.lock()
+                .delete_requests
+                .extend(keys.iter().map(ContentKey::path));
             if self.faults.fire(Op::DeleteMany, When::Before) {
                 return Err(injected(Op::DeleteMany, When::Before));
             }

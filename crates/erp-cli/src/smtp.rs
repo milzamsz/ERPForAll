@@ -7,7 +7,7 @@ use lettre::{
     Address,
     message::{
         self, Mailbox, MultiPart, SinglePart,
-        header::{ContentTransferEncoding, ContentType},
+        header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
     },
     transport::smtp::{
         authentication::{Credentials, Mechanism},
@@ -38,6 +38,7 @@ pub(crate) struct Message {
     pub subject: String,
     pub text: String,
     pub html: Option<String>,
+    pub unsubscribe: Option<String>,
     pub message_id: String,
     pub attachments: Vec<Attachment>,
 }
@@ -133,6 +134,21 @@ fn message(relay: &Relay, msg: Message, to: Address) -> Result<Vec<u8>> {
     let reply_to = msg.reply_to.as_deref().map(address).transpose()?;
     if let Some(reply) = reply_to.as_ref().or(relay.reply.as_ref()) {
         builder = builder.reply_to(Mailbox::new(None, reply.clone()));
+    }
+    if let Some(url) = msg.unsubscribe {
+        // RFC 8058: with both headers a mail program posts the withdrawal itself.
+        for (name, value) in [
+            ("List-Unsubscribe", format!("<{url}>")),
+            (
+                "List-Unsubscribe-Post",
+                "List-Unsubscribe=One-Click".to_owned(),
+            ),
+        ] {
+            builder = builder.raw_header(HeaderValue::new(
+                HeaderName::new_from_ascii_str(name),
+                value,
+            ));
+        }
     }
     let body = SinglePart::builder()
         .header(ContentType::TEXT_PLAIN)

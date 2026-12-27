@@ -65,24 +65,14 @@ impl TicketEntry {
         // still log internal ticket time; a linked project is used only when the agent may read it.
         let mut source = RawVals::new();
         if tx.has_group(env, "project.group_project_user").await? {
-            let task = ticket.related(tx, "followup_task_id").await?;
-            let project = ticket.related(tx, "followup_project_id").await?;
-            if !task.is_empty() {
-                source = sup
-                    .call(
-                        tx,
-                        this.as_records(),
-                        ("project.task".to_owned(), task.int()?),
-                    )
-                    .await?;
-            } else if !project.is_empty() {
-                source = sup
-                    .call(
-                        tx,
-                        this.as_records(),
-                        ("project.project".to_owned(), project.int()?),
-                    )
-                    .await?;
+            for field in ["followup_task_id", "followup_project_id"] {
+                let work = ticket.related(tx, field).await?;
+                let work = work.filtered_access(tx, Operation::Read).await?;
+                if !work.is_empty() {
+                    let target = (work.model_name().to_owned(), work.int()?);
+                    source = sup.call(tx, this.as_records(), target).await?;
+                    break;
+                }
             }
         }
         Ok(source.set_cell("ticket_id", Cell::Id(id)))

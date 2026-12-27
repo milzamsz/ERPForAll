@@ -289,7 +289,12 @@ async fn estimates(
         let qty: Decimal = row.try_get(0).map_err(decode)?;
         let value: Decimal = row.try_get(1).map_err(decode)?;
         if qty > Decimal::ZERO {
-            average = Some(value.checked_div(qty).ok_or_else(arithmetic)?);
+            average = Some(
+                value
+                    .max(Decimal::ZERO)
+                    .checked_div(qty)
+                    .ok_or_else(arithmetic)?,
+            );
         }
     }
     let average = match average {

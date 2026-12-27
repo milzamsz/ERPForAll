@@ -292,6 +292,178 @@ fn unsupported_route_configuration_refuses_without_stock_side_effects() {
     });
 }
 
+/// A route with one rule from Vendors to the stock of the warehouse, on `product` or `category`.
+async fn route_on(
+    tx: &mut Transaction,
+    company: i64,
+    name: &str,
+    action: &str,
+    product: Option<i64>,
+    category: Option<i64>,
+) {
+    let env = tx.env().with_company(company).unwrap();
+    let route = env
+        .records("stock.route")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", Cell::Str(name.into()))
+                    .set_cell("product_selectable", Cell::Bool(true))
+                    .set_cell("product_categ_selectable", Cell::Bool(true)),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let row = &tx
+        .query(
+            "SELECT w.lot_stock_id,w.in_type_id,t.default_location_src_id FROM stock_warehouse w
+             JOIN stock_picking_type t ON t.id=w.in_type_id WHERE w.company_id=$1",
+            &[&company],
+        )
+        .await
+        .unwrap()[0];
+    let (stock, receipt, vendors): (i64, i64, i64) = (row.get(0), row.get(1), row.get(2));
+    env.records("stock.rule")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", Cell::Str(name.into()))
+                    .set_cell("action", Cell::Str(action.into()))
+                    .set_cell("route_id", Cell::Id(route))
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_cell("location_src_id", Cell::Id(vendors))
+                    .set_cell("location_dest_id", Cell::Id(stock))
+                    .set_cell("picking_type_id", Cell::Id(receipt)),
+            ],
+        )
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+    for (table, column, target) in [
+        ("stock_route_product", "product_id", product),
+        ("stock_route_categ", "categ_id", category),
+    ] {
+        if let Some(target) = target {
+            tx.execute(
+                &format!("INSERT INTO {table} (route_id,{column}) VALUES ($1,$2)"),
+                &[&route, &target],
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn only_a_route_that_pulls_the_goods_from_elsewhere_refuses_a_sale() {
+    run(async {
+        let (db, installed) = cloned_sales(true).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        admin(&mut tx).await;
+        let salesperson = user(&mut tx, "route-choice", "group_sale_salesman").await;
+        let world = world(&mut tx).await;
+        let goods = product(&mut tx, "Bought pump", "consu").await;
+        let variant = tx
+            .env()
+            .records("product.product")
+            .unwrap()
+            .browse([goods])
+            .unwrap();
+        let template = many2one(&mut tx, &variant, "product_tmpl_id")
+            .await
+            .unwrap();
+        let parent = xmlid(&mut tx, "product", "product_category_goods").await;
+        let category = tx
+            .env()
+            .records("product.category")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Pumps".into()))
+                        .set_cell("parent_id", Cell::Id(parent)),
+                ],
+            )
+            .await
+            .unwrap()
+            .ids()[0];
+        tx.env()
+            .records("product.template")
+            .unwrap()
+            .browse([template])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("categ_id", Cell::Id(category)),
+            )
+            .await
+            .unwrap();
+        let (order_id, _, reference) =
+            order_with_product(&mut tx, &world, salesperson, goods, RawVals::new()).await;
+        // A route that only says how goods come in, on the product and on a parent category.
+        advanced_routes(&mut tx, world.company).await;
+        route_on(
+            &mut tx,
+            world.company,
+            "Put away",
+            "push",
+            Some(template),
+            Some(parent),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let orders = tx.env().records("sale.order").unwrap();
+        act(
+            &mut tx,
+            &orders.browse([order_id]).unwrap(),
+            "action_confirm",
+        )
+        .await
+        .unwrap();
+        assert_eq!(transfers(&mut tx, &reference).await, 1);
+        tx.rollback().await.unwrap();
+        drop(tx);
+
+        let mut tx = installed.begin(SUPERUSER_ID).await.unwrap();
+        route_on(
+            &mut tx,
+            world.company,
+            "Bring on demand",
+            "pull",
+            None,
+            Some(parent),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = orm.begin(UserId::new(salesperson).unwrap()).await.unwrap();
+        let order = tx.env().records("sale.order").unwrap();
+        let order = order.browse([order_id]).unwrap();
+        refused(
+            act(&mut tx, &order, "action_confirm").await,
+            ErrorKind::UserError,
+            "'Bought pump' follows the route 'Bring on demand'",
+        );
+        assert_no_shipment(&mut tx, &order, &reference).await;
+        tx.rollback().await.unwrap();
+        drop(tx);
+        drop(orm);
+        db.cleanup().await.unwrap();
+    });
+}
+
 #[test]
 fn source_row_limit_counts_descriptive_lines_and_admits_the_exact_boundary() {
     run(async {
@@ -487,7 +659,7 @@ fn pick_pack_ship_short_pick_limits_native_downstream_transfers_and_delivery_qua
             .unwrap();
         let salesperson = user(&mut tx, "pick-pack-ship", "group_sale_salesman").await;
         let goods = product(&mut tx, "Staged product", "consu").await;
-        tx.execute("INSERT INTO stock_quant (company_id,product_id,location_id,quantity,reserved_quantity,in_date) VALUES ($1,$2,$3,2,0,now())",&[&world.company,&goods,&loc]).await.unwrap();
+        tx.execute("INSERT INTO stock_quant (company_id,product_id,location_id,quantity,reserved_quantity,in_date) VALUES ($1,$2,$3,3,0,now())",&[&world.company,&goods,&loc]).await.unwrap();
         let (order_id, line_id, _) = order_with_product(
             &mut tx,
             &world,
@@ -532,6 +704,9 @@ fn pick_pack_ship_short_pick_limits_native_downstream_transfers_and_delivery_qua
         tx.rollback().await.unwrap();
         drop(tx);
 
+        // One of the three reserved pieces is broken: two are left to pick.
+        scrap_from(&orm, world.company, ids[0], goods).await;
+
         for (stage, id) in ids.iter().enumerate() {
             let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
             let env = tx.env().with_company(world.company).unwrap();
@@ -573,4 +748,112 @@ fn pick_pack_ship_short_pick_limits_native_downstream_transfers_and_delivery_qua
         drop(orm);
         db.cleanup().await.unwrap();
     });
+}
+
+/// Scrap one piece of `goods` through the Scrap button of the ready transfer `picking`, then free
+/// what it had reserved, so that the next Check Availability takes what is left.
+async fn scrap_from(orm: &Orm, company: i64, picking: i64, goods: i64) {
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let env = tx.env().with_company(company).unwrap();
+    let transfer = env
+        .records("stock.picking")
+        .unwrap()
+        .browse([picking])
+        .unwrap();
+    let action: Value = transfer.call(&mut tx, "action_scrap", ()).await.unwrap();
+    let Value::Map(action) = action else {
+        panic!("the button opens a window")
+    };
+    let Value::Map(defaults) = &action["context"] else {
+        panic!("the window has defaults")
+    };
+    let scrap = env
+        .with_context(defaults.iter().map(|(k, v)| (k.to_string(), v.clone())))
+        .records("stock.scrap")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("product_id", Cell::Id(goods))
+                    .set_cell("scrap_qty", Cell::Decimal(Decimal::ONE)),
+            ],
+        )
+        .await
+        .unwrap();
+    scrap
+        .call::<(), ()>(&mut tx, "action_validate", ())
+        .await
+        .unwrap();
+    assert_eq!(text(&mut tx, &scrap, "state").await, "done");
+    let scrapped = tx
+        .query(
+            "SELECT m.quantity, l.usage FROM stock_move m \
+             JOIN stock_location l ON l.id = m.location_dest_id \
+             WHERE m.picking_id = $1 AND m.is_scrap AND m.state = 'done'",
+            &[&picking],
+        )
+        .await
+        .unwrap();
+    assert_eq!(scrapped.len(), 1, "the scrap stays linked to its transfer");
+    assert_eq!(scrapped[0].get::<_, Decimal>(0), Decimal::ONE);
+    assert_eq!(scrapped[0].get::<_, &str>(1), "inventory");
+    // other goods on this step would be missing in the later ones
+    let extra = env
+        .records("stock.move")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("picking_id", Cell::Id(picking))
+                    .set_cell("product_id", Cell::Id(goods))
+                    .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE)),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(extra.message().contains("staged order"), "{extra}");
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // and scrapped goods cannot be turned into such a demand afterwards
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let env = tx.env().with_company(company).unwrap();
+    let broken = env
+        .records("stock.move")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("picking_id", Cell::Id(picking))
+                    .set_cell("product_id", Cell::Id(goods))
+                    .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE))
+                    .set_cell("is_scrap", Cell::Bool(true)),
+            ],
+        )
+        .await
+        .unwrap();
+    let error = broken
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("is_scrap", Cell::Bool(false)),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("retains its original"), "{error}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let env = tx.env().with_company(company).unwrap();
+    env.records("stock.picking")
+        .unwrap()
+        .browse([picking])
+        .unwrap()
+        .call::<(), ()>(&mut tx, "do_unreserve", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }

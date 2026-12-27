@@ -12,12 +12,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { auditPage } from "../testing/axe.ts";
-import { preparePrivateOutputDirectory } from "./browser-erp-ui-states.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const output = process.env.FILE_EDITORS_BROWSER_OUTPUT ?? process.argv[2];
 assert.ok(output, "Set FILE_EDITORS_BROWSER_OUTPUT or pass a task-owned output directory.");
-await preparePrivateOutputDirectory(output);
+await mkdir(output, { recursive: true, mode: 0o700 });
 const hash = value => createHash("sha256").update(value).digest("hex");
 const client = name => JSON.stringify(path.join(root, "addons/web/static/src/client", name));
 const write = async (name, contents) => {

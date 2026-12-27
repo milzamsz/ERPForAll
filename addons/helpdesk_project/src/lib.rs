@@ -66,9 +66,11 @@ async fn create_or_link_task(tx: &mut Transaction, ticket: &Records) -> Result<V
     let task = if existing.is_empty() {
         project.check_access(tx, erp_sdk::Operation::Read).await?;
         let company = ticket.cell(tx, "company_id").await?;
-        if project.cell(tx, "company_id").await? != company {
+        // Every company shares a project without one. Its tasks have no company either.
+        let owner = project.cell(tx, "company_id").await?;
+        if owner != Cell::Null && owner != company {
             return Err(Error::validation(
-                "Choose a project in the ticket's company.",
+                "Choose a project in the ticket's company, or one that all companies share.",
             ));
         }
         if !project.related(tx, "partner_id").await?.is_empty() {
@@ -82,7 +84,7 @@ async fn create_or_link_task(tx: &mut Transaction, ticket: &Records) -> Result<V
         let vals = RawVals::new()
             .set_cell("name", ticket.cell(tx, "name").await?)
             .set_cell("project_id", Cell::Id(project.ids()[0]))
-            .set_cell("company_id", company)
+            .set_cell("company_id", owner)
             .set_cell("partner_id", ticket.cell(tx, "partner_id").await?);
         ticket
             .env()

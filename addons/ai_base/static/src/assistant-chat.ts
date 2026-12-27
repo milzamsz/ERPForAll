@@ -1,4 +1,5 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { dashboardAssistant } from "./dashboard-assistant.js";
 import { t } from "./conversation-i18n.js";
 import { icon, type Command, type IconName, type SystrayEnvironment } from "@erpforall/client";
 
@@ -181,6 +182,9 @@ export function assistantChat(env: SystrayEnvironment, request: typeof fetch = (
     if (!object(data) || typeof data["available"] !== "boolean") throw new Error(t("Invalid assistant availability response."));
     if (lifetime.signal.aborted || !data["available"]) return;
     screenEnabled = object(data["history"]) && data["history"]["screen_actions"] === true;
+    if (env.messages && object(data["history"]) && data["history"]["dashboard"] === true) {
+      dashboardAssistant(company, token, request, env.messages, lifetime.signal);
+    }
     const action = object(data["history"]) ? data["history"]["workspace_action_id"] : undefined;
     if (typeof action === "number" && Number.isSafeInteger(action) && action > 0) workspaceId = action;
     session = assistantSession(env.rpc ?? request, company, token, { ...(env.userId !== undefined && { userId: env.userId }), request, history: readHistoryPolicy(data["history"]) });

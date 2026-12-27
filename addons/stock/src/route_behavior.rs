@@ -445,6 +445,21 @@ impl StockRoute {
     }
 }
 
+/// Push options no transfer reads yet are refused, so a rule never does more than it says.
+fn guard_push_options(vals: &RawVals) -> Result<()> {
+    if matches!(vals.get("push_domain"), Some(Cell::Str(text)) if !text.trim().is_empty()) {
+        return Err(Error::user(
+            "A push rule cannot filter moves by itself. Leave Push Applicability empty and assign the route to the products, product categories, package types or warehouses it is for.",
+        ));
+    }
+    if matches!(vals.get("auto"), Some(Cell::Str(mode)) if mode.as_ref() == "transparent") {
+        return Err(Error::user(
+            "A push rule always creates a transfer that somebody validates. Set Automatic Move to Manual Operation.",
+        ));
+    }
+    Ok(())
+}
+
 #[methods(StockRule, addon = "stock")]
 impl StockRule {
     #[method(override)]
@@ -461,6 +476,9 @@ impl StockRule {
             "Advanced routes",
         )
         .await?;
+        for vals in &vals_list {
+            guard_push_options(vals)?;
+        }
         guard_generated_create(this.as_records(), tx, &mut vals_list).await?;
         with_caller(this.as_records(), tx, async |tx| {
             sup.call(tx, this.as_records(), (vals_list,)).await
@@ -477,6 +495,7 @@ impl StockRule {
     ) -> Result<()> {
         crate::features::require(this.env(), tx, crate::features::ROUTES, "Advanced routes")
             .await?;
+        guard_push_options(&vals)?;
         guard_generated_write(this.as_records(), tx, &vals).await?;
         with_caller(this.as_records(), tx, async |tx| {
             sup.call(tx, this.as_records(), (vals,)).await

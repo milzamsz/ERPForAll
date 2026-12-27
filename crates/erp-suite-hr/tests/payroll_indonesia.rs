@@ -13,6 +13,9 @@ mod payroll_views;
 #[path = "payroll_indonesia/review_access.rs"]
 mod review_access;
 
+#[path = "payroll_indonesia/scenarios.rs"]
+mod scenarios;
+
 use erp_fields::{Cell, Date, Decimal, RecId, Value};
 use erp_modules::{AddonIndex, InitOptions, ModuleName, ModuleSystem};
 use erp_orm::{Command, Context, RawVals, Records, SUPERUSER_ID, Transaction};
@@ -227,23 +230,32 @@ async fn check() {
     .int()
     .unwrap();
     // Ten approved frozen monthly statements plus one live November statement enter December.
+    // The bonus of June, 1,000,000 with 20,000 withheld, is imported after December was computed.
     let mut example_archive = None;
+    let source_slip = |month: u32, key: &str, gross: i64, withheld: i64| {
+        named("Source slip", company)
+            .set_cell("source_employee_id", Cell::Id(reference))
+            .set_cell("source_system", Cell::Str("synthetic".into()))
+            .set_cell("source_key", Cell::Str(key.into()))
+            .set_cell("state", Cell::Str("done".into()))
+            .set_cell("employee_id", Cell::Id(employee))
+            .set_cell("evidence", Cell::Str("{}".into()))
+            .set_cell("date_from", day(month, 1))
+            .set_cell("date_to", day(month, 28))
+            .set_cell("tax_totals_verified", Cell::Bool(month != 1))
+            .set_cell("taxable_gross", Cell::Decimal(Decimal::from(gross)))
+            .set_cell("tax_withheld", Cell::Decimal(Decimal::from(withheld)))
+    };
     for month in 1..=10 {
+        let (gross, withheld) = if month == 6 {
+            (9_000_000, 180_000)
+        } else {
+            (10_000_000, 200_000)
+        };
         let frozen = create(
             &mut tx,
             "hr.payroll.history.slip",
-            named("Source slip", company)
-                .set_cell("source_employee_id", Cell::Id(reference))
-                .set_cell("source_system", Cell::Str("synthetic".into()))
-                .set_cell("source_key", Cell::Str(month.to_string().into()))
-                .set_cell("state", Cell::Str("done".into()))
-                .set_cell("employee_id", Cell::Id(employee))
-                .set_cell("evidence", Cell::Str("{}".into()))
-                .set_cell("date_from", day(month, 1))
-                .set_cell("date_to", day(month, 28))
-                .set_cell("tax_totals_verified", Cell::Bool(month != 1))
-                .set_cell("taxable_gross", Cell::Decimal(Decimal::from(10_000_000)))
-                .set_cell("tax_withheld", Cell::Decimal(Decimal::from(200_000))),
+            source_slip(month, &month.to_string(), gross, withheld),
         )
         .await;
         if month == 1 {
@@ -297,6 +309,25 @@ async fn check() {
                 .call::<_, ()>(&mut tx, "action_compute", ())
                 .await
                 .unwrap();
+            let slip = batch.related(&mut tx, "slip_ids").await.unwrap();
+            assert_eq!(
+                slip.cell(&mut tx, "net_amount").await.unwrap(),
+                Cell::Decimal(Decimal::from(9_052_500))
+            );
+            create(
+                &mut tx,
+                "hr.payroll.history.slip",
+                source_slip(6, "6-bonus", 1_000_000, 20_000),
+            )
+            .await;
+            let e = tx
+                .savepoint(async |tx| batch.call::<_, ()>(tx, "action_approve", ()).await)
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("since computation"), "{e}");
+            for step in ["action_reset", "action_compute"] {
+                batch.call::<_, ()>(&mut tx, step, ()).await.unwrap();
+            }
             let slip = batch.related(&mut tx, "slip_ids").await.unwrap();
             assert_eq!(
                 slip.cell(&mut tx, "net_amount").await.unwrap(),
@@ -795,8 +826,8 @@ async fn check_standalone() {
         RawVals::new()
             .set_cell("name", Cell::Str("Standalone contract".into()))
             .set_cell("employee_id", Cell::Id(emp))
-            .set_cell("date_start", d(1, 1))
-            .set_cell("id_service_start", d(1, 1))
+            .set_cell("date_start", d(12, 1))
+            .set_cell("id_service_start", d(12, 1))
             .set_cell("payroll_structure_id", Cell::Id(structure.int().unwrap()))
             .set_cell("id_tax_recipient", Cell::Str("employee".into()))
             .set_cell("id_ptkp", Cell::Str("K/0".into()))
@@ -821,6 +852,190 @@ async fn check_standalone() {
         .await
         .unwrap();
     assert_eq!(batch.related(&mut tx, "slip_ids").await.unwrap().len(), 1);
+    verify_departure(&mut tx, company, structure.int().unwrap()).await;
+    verify_unpaid_leave(&mut tx, company, structure.int().unwrap()).await;
+}
+
+/// March 2026 has 22 office days of 8 hours. Two unpaid days take 2/22 off the basic wage and off
+/// the taxable gross.
+async fn verify_unpaid_leave(tx: &mut Transaction, company: i64, structure: i64) {
+    let day = |month, day| Cell::Date(Date::from_ymd(2026, month, day).unwrap());
+    tx.flush().await.unwrap();
+    let ids = tx
+        .query(
+            "SELECT s.res_id::int8,t.res_id::int8 FROM ir_model_data s, ir_model_data t \
+             WHERE s.module='hr_leave' AND s.name='office_schedule' \
+             AND t.module='hr_leave' AND t.name='type_unpaid'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (schedule, unpaid): (i64, i64) = (ids[0].get(0), ids[0].get(1));
+    let person = create(
+        tx,
+        "hr.employee",
+        named("On unpaid leave", company).set_cell("work_schedule_id", Cell::Id(schedule)),
+    )
+    .await
+    .int()
+    .unwrap();
+    create(
+        tx,
+        "hr.employee.version",
+        RawVals::new()
+            .set_cell("name", Cell::Str("On unpaid leave".into()))
+            .set_cell("employee_id", Cell::Id(person))
+            .set_cell("date_start", day(1, 1))
+            .set_cell("payroll_structure_id", Cell::Id(structure))
+            .set_cell("id_tax_recipient", Cell::Str("employee".into()))
+            .set_cell("id_ptkp", Cell::Str("K/0".into()))
+            .set_cell("id_jkk_risk", Cell::Str("none".into()))
+            .set_cell("wage", Cell::Decimal(Decimal::from(8_800_000))),
+    )
+    .await;
+    tx.flush().await.unwrap();
+    tx.execute(
+        "WITH request AS (INSERT INTO hr_leave_request\
+             (name,company_id,employee_id,type_id,unit,start_on,end_on,state) \
+             VALUES ('Leave',$1,$2,$3,'day','2026-03-02','2026-03-03','approved') RETURNING id) \
+         INSERT INTO hr_leave_slot(request_id,day,start_at,end_at) \
+         SELECT r.id,d::date,d+s*interval '1 hour',d+(s+4)*interval '1 hour' \
+         FROM request r, generate_series('2026-03-02'::timestamp,'2026-03-03','1 day') d, \
+              (VALUES (1),(6)) slot(s)",
+        &[&company, &person, &unpaid],
+    )
+    .await
+    .unwrap();
+    let batch = create(
+        tx,
+        "hr.payslip.run",
+        named("March with unpaid leave", company)
+            .set_cell("date_from", day(3, 1))
+            .set_cell("date_to", day(3, 31))
+            .set_commands(
+                "employee_ids",
+                [Command::Set(vec![RecId::from_real(person).unwrap()])],
+            ),
+    )
+    .await;
+    batch.call::<_, ()>(tx, "action_compute", ()).await.unwrap();
+    let slips = batch.related(tx, "slip_ids").await.unwrap();
+    let lines = slips.related(tx, "line_ids").await.unwrap();
+    let mut seen = 0;
+    for line in lines.read(tx, &["code", "amount"]).await.unwrap() {
+        let Some(Value::Str(code)) = line.get("code") else {
+            panic!("missing code")
+        };
+        if ["ID_BASIC", "ID_TAX_GROSS"].contains(&code.as_ref()) {
+            let expected = Value::Decimal(Decimal::from(8_000_000));
+            assert_eq!(line.get("amount"), Some(&expected), "{code}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 2);
+}
+
+/// June is the last tax month of an employee who leaves on 30 June, without a separate end of
+/// employment on the contract. July pays only the colleague.
+async fn verify_departure(tx: &mut Transaction, company: i64, structure: i64) {
+    let day = |month, day| Cell::Date(Date::from_ymd(2026, month, day).unwrap());
+    let mut people = Vec::new();
+    for name in ["June leaver", "Colleague"] {
+        let person = create(tx, "hr.employee", named(name, company))
+            .await
+            .int()
+            .unwrap();
+        create(
+            tx,
+            "hr.employee.version",
+            RawVals::new()
+                .set_cell("name", Cell::Str(name.into()))
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("date_start", day(6, 1))
+                .set_cell("payroll_structure_id", Cell::Id(structure))
+                .set_cell("id_tax_recipient", Cell::Str("employee".into()))
+                .set_cell("id_ptkp", Cell::Str("K/0".into()))
+                .set_cell("id_jkk_risk", Cell::Str("none".into()))
+                .set_cell("wage", Cell::Decimal(Decimal::from(10_000_000))),
+        )
+        .await;
+        people.push(person);
+    }
+    let reason = tx
+        .env()
+        .records("hr.departure.reason")
+        .unwrap()
+        .search(tx, &erp_sdk::Domain::TRUE)
+        .await
+        .unwrap()
+        .ids()[0];
+    create(
+        tx,
+        "hr.departure.wizard",
+        RawVals::new()
+            .set_cell("employee_id", Cell::Id(people[0]))
+            .set_cell("departure_reason_id", Cell::Id(reason))
+            .set_cell("departure_date", day(6, 30)),
+    )
+    .await
+    .call::<_, Value>(tx, "action_register_departure", ())
+    .await
+    .unwrap();
+    // for the leaver and the colleague: a slip, and the settlement of the last month of work
+    for (month, last, expected) in [
+        (6, 30, [(true, true), (true, false)]),
+        (7, 31, [(false, false), (true, false)]),
+    ] {
+        let batch = create(
+            tx,
+            "hr.payslip.run",
+            named("Payroll after a departure", company)
+                .set_cell("date_from", day(month, 1))
+                .set_cell("date_to", day(month, last)),
+        )
+        .await;
+        batch.call::<_, ()>(tx, "action_compute", ()).await.unwrap();
+        for (person, (has_slip, settled)) in people.iter().zip(expected) {
+            let line = tx
+                .env()
+                .records("hr.payslip.line")
+                .unwrap()
+                .search(
+                    tx,
+                    &erp_sdk::Domain::and([
+                        erp_sdk::Domain::condition(
+                            "slip_id.run_id",
+                            erp_sdk::Operator::Eq,
+                            batch.int().unwrap(),
+                        )
+                        .unwrap(),
+                        erp_sdk::Domain::condition(
+                            "slip_id.employee_id",
+                            erp_sdk::Operator::Eq,
+                            *person,
+                        )
+                        .unwrap(),
+                        erp_sdk::Domain::condition("code", erp_sdk::Operator::Eq, "ID_PPH21")
+                            .unwrap(),
+                    ]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(!line.is_empty(), has_slip, "month {month}, person {person}");
+            if !has_slip {
+                continue;
+            }
+            let Cell::Str(calculation) = line.cell(tx, "calculation").await.unwrap() else {
+                panic!("Missing statutory audit")
+            };
+            let calculation: serde_json::Value = serde_json::from_str(&calculation).unwrap();
+            assert_eq!(
+                calculation["localized"]["schedule"] == "Article 17 resident progressive",
+                settled,
+                "month {month}: {calculation}"
+            );
+        }
+    }
 }
 
 fn run_db<F: std::future::Future<Output = ()> + 'static>(work: fn() -> F) {

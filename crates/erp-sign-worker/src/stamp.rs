@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::{FieldKind, MAX_OUTPUT_BYTES, MAX_PDF_BYTES, Mark, Placement, Result, WorkerError};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use erp_pdf::{PageSelection, PdfLimits, StampPlacement};
+use erp_pdf::{PageSelection, PdfErrorKind, PdfLimits, StampPlacement};
 use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream,
     content::{Content, Operation},
@@ -120,55 +120,116 @@ fn geometry(doc: &Document, page: ObjectId) -> Result<Geometry> {
     })
 }
 
+fn dictionary<'a>(doc: &'a Document, value: &'a Object) -> Result<&'a Dictionary> {
+    resolve(doc, value)?.as_dict().map_err(|_| WorkerError::Pdf)
+}
+
+/// Whether `action` only moves the reader to a place or opens a web address.
+fn navigation(doc: &Document, action: &Object) -> Result<bool> {
+    let action = dictionary(doc, action)?;
+    let kind = action.get(b"S").map_err(|_| WorkerError::Pdf)?;
+    Ok(!action.has(b"Next") && matches!(resolve(doc, kind)?.as_name(), Ok(b"GoTo" | b"URI")))
+}
+
+/// Accept only a PDF that looks the same to everybody. Links and an opening page do not change
+/// what a page shows; scripts, form fields, layers and other annotations can.
 fn static_pdf(doc: &Document) -> Result<()> {
+    if doc.trailer.has(b"Encrypt") || doc.is_encrypted() || doc.was_encrypted() {
+        return Err(WorkerError::Encrypted);
+    }
     let catalog = doc.catalog().map_err(|_| WorkerError::Pdf)?;
-    if doc.trailer.has(b"Encrypt")
-        || [
-            b"AcroForm".as_slice(),
-            b"OpenAction",
-            b"AA",
-            b"Names",
-            b"OCProperties",
-        ]
-        .iter()
-        .any(|name| catalog.has(name))
+    if catalog.has(b"AcroForm") || catalog.has(b"Perms") || catalog.has(b"DSS") {
+        return Err(WorkerError::Form);
+    }
+    if catalog.has(b"OCProperties") {
+        return Err(WorkerError::Layers);
+    }
+    if catalog.has(b"AA") {
+        return Err(WorkerError::Active);
+    }
+    if let Ok(names) = catalog.get(b"Names")
+        && dictionary(doc, names)?
+            .iter()
+            .any(|(key, _)| key != b"Dests")
     {
-        return Err(WorkerError::Pdf);
+        return Err(WorkerError::Active);
+    }
+    if let Ok(open) = catalog.get(b"OpenAction") {
+        // Anything but an action dictionary is a destination.
+        let open = resolve(doc, open)?;
+        if open.as_dict().is_ok() && !navigation(doc, open)? {
+            return Err(WorkerError::Active);
+        }
     }
     let pages = doc.get_pages();
-    if pages.is_empty()
-        || pages.len() > 1000
-        || pages.values().any(|id| {
-            doc.get_dictionary(*id).is_err()
-                || doc
-                    .get_dictionary(*id)
-                    .is_ok_and(|page| page.has(b"Annots") || page.has(b"AA"))
-        })
-    {
+    if pages.is_empty() || pages.len() > 1000 {
         return Err(WorkerError::Pdf);
+    }
+    for id in pages.values() {
+        let page = doc.get_dictionary(*id).map_err(|_| WorkerError::Pdf)?;
+        if page.has(b"AA") {
+            return Err(WorkerError::Active);
+        }
+        let Ok(annotations) = page.get(b"Annots") else {
+            continue;
+        };
+        for annotation in resolve(doc, annotations)?
+            .as_array()
+            .map_err(|_| WorkerError::Pdf)?
+        {
+            let annotation = dictionary(doc, annotation)?;
+            let kind = annotation.get(b"Subtype").map_err(|_| WorkerError::Pdf)?;
+            match resolve(doc, kind)?.as_name() {
+                Ok(b"Link") => {}
+                Ok(b"Widget") => return Err(WorkerError::Form),
+                _ => return Err(WorkerError::Annotation),
+            }
+            if annotation.has(b"AA")
+                || match annotation.get(b"A") {
+                    Ok(action) => !navigation(doc, action)?,
+                    Err(_) => false,
+                }
+            {
+                return Err(WorkerError::Active);
+            }
+        }
     }
     Ok(())
 }
 
-pub(crate) fn validate(pdf: &[u8], fields: &[Placement]) -> Result<()> {
+fn load(pdf: &[u8]) -> Result<Document> {
     if pdf.len() > MAX_PDF_BYTES || !pdf.starts_with(b"%PDF-") {
         return Err(WorkerError::Pdf);
     }
-    let doc = Document::load_mem(pdf).map_err(|_| WorkerError::Pdf)?;
-    static_pdf(&doc)?;
-    let pages = doc.get_pages();
-    for field in fields {
-        let page = pages.get(&field.page).ok_or(WorkerError::Mark)?;
-        position(field, &geometry(&doc, *page)?)?;
+    Document::load_mem(pdf).map_err(|error| match error {
+        lopdf::Error::Decryption(_) => WorkerError::Encrypted,
+        _ => WorkerError::Pdf,
+    })
+}
+
+/// A dry run of [`apply`]: `marks` as they are, and for each of `fields` the values it may get.
+/// Pictures scale to their field, so a tick stands for them.
+pub(crate) fn validate(pdf: Vec<u8>, fields: Vec<Placement>, mut marks: Vec<Mark>) -> Result<()> {
+    for mut placement in fields {
+        let values = match placement.kind {
+            FieldKind::Selection | FieldKind::Radio => std::mem::take(&mut placement.options),
+            FieldKind::Date => vec!["2000-12-31".to_owned()],
+            FieldKind::Text => vec!["x".to_owned()],
+            FieldKind::Signature | FieldKind::Initials | FieldKind::Stamp | FieldKind::Checkbox => {
+                placement.kind = FieldKind::Checkbox;
+                vec!["true".to_owned()]
+            }
+        };
+        marks.extend(values.into_iter().map(|value| Mark {
+            placement: placement.clone(),
+            value,
+        }));
     }
-    Ok(())
+    apply(pdf, marks).map(drop)
 }
 
 pub(crate) fn apply(mut pdf: Vec<u8>, marks: Vec<Mark>) -> Result<Vec<u8>> {
-    if pdf.len() > MAX_PDF_BYTES || !pdf.starts_with(b"%PDF-") {
-        return Err(WorkerError::Pdf);
-    }
-    let doc = Document::load_mem(&pdf).map_err(|_| WorkerError::Pdf)?;
+    let doc = load(&pdf)?;
     static_pdf(&doc)?;
     let pages = doc.get_pages();
     let mut prepared = BTreeMap::new();
@@ -199,7 +260,13 @@ pub(crate) fn apply(mut pdf: Vec<u8>, marks: Vec<Mark>) -> Result<Vec<u8>> {
             out.extend_from_slice(bytes);
             Ok(())
         })
-        .map_err(|_| WorkerError::Pdf)?;
+        .map_err(|error| match error.kind() {
+            // The library names no kind for it; a test of the served worker holds the text.
+            PdfErrorKind::Unsupported if error.to_string().contains("archival") => {
+                WorkerError::Archive
+            }
+            _ => WorkerError::Pdf,
+        })?;
         pdf = out;
     }
     Ok(pdf)
@@ -278,7 +345,7 @@ fn make_overlay(geom: &Geometry, marks: &[Mark]) -> Result<Vec<u8>> {
                 }
             }
             FieldKind::Text | FieldKind::Date | FieldKind::Selection | FieldKind::Radio => {
-                text(&mut drawing, &mark.value, geometry)?
+                text(&mut drawing, &mark.value, geometry, mark.placement.page)?
             }
         }
     }
@@ -307,23 +374,79 @@ fn make_overlay(geom: &Geometry, marks: &[Mark]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn text(drawing: &mut Vec<Operation>, value: &str, [x, y, w, h]: [f64; 4]) -> Result<()> {
+/// Break `value` at words into lines of at most `columns` characters, and a longer word anywhere.
+fn wrap(value: &str, columns: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in value.split('\n') {
+        let mut line = String::new();
+        let mut used = 0;
+        for word in paragraph.split_whitespace() {
+            let word = word.chars().collect::<Vec<_>>();
+            for (index, part) in word.chunks(columns).enumerate() {
+                let space = usize::from(index == 0 && used > 0);
+                if used + space + part.len() > columns {
+                    lines.push(std::mem::take(&mut line));
+                    used = 0;
+                } else if space == 1 {
+                    line.push(' ');
+                    used += 1;
+                }
+                line.extend(part);
+                used += part.len();
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// The lines and the font size that fit `value` into a box. The signer's own lines stay as long
+/// as they are readable; otherwise the text is wrapped at the largest size that fits.
+fn layout(value: &str, w: f64, h: f64) -> Option<(Vec<String>, f64)> {
+    // A character is at most as wide as the font size.
+    let (room, height) = (w * 0.94, h * 0.8 / 1.2);
+    let longest = |parts: &mut dyn Iterator<Item = &str>| {
+        parts.map(|part| part.chars().count()).max().unwrap_or(1) as f64
+    };
+    let own = value.split('\n').map(str::to_owned).collect::<Vec<_>>();
+    let size = (height / own.len() as f64)
+        .min(room / longest(&mut value.split('\n')))
+        .min(16.0);
+    if size >= 6.0 {
+        return Some((own, size));
+    }
+    let word = room / longest(&mut value.split_whitespace());
+    let mut size = height.min(16.0);
+    if word >= 2.0 {
+        size = size.min(word); // Split a word only when it cannot fit in one piece.
+    }
+    while size >= 2.0 {
+        let columns = (room / size + 1e-6) as usize;
+        if columns > 0 {
+            let lines = wrap(value, columns);
+            if lines.len() as f64 * size <= height {
+                return Some((lines, size));
+            }
+        }
+        if size == 2.0 {
+            break;
+        }
+        size = (size * 0.97).max(2.0);
+    }
+    None
+}
+
+fn text(
+    drawing: &mut Vec<Operation>,
+    value: &str,
+    [x, y, w, h]: [f64; 4],
+    page: u32,
+) -> Result<()> {
     let value = value.trim();
     if value.is_empty() || value.len() > 4096 {
         return Err(WorkerError::Mark);
     }
-    let lines = value.split('\n').collect::<Vec<_>>();
-    let widest = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .ok_or(WorkerError::Mark)?;
-    let size = (h * 0.8 / (lines.len() as f64 * 1.2))
-        .min(w * 0.94 / widest.max(1) as f64)
-        .min(16.0);
-    if size < 2.0 {
-        return Err(WorkerError::Mark);
-    }
+    let (lines, size) = layout(value, w, h).ok_or(WorkerError::Fit { page })?;
     let baseline = y + h / 2. + (lines.len() as f64 - 1.) * size * 0.6 - size * 0.30;
     drawing.push(op("q", &[]));
     drawing.push(op("re", &[x, y, w, h]));
@@ -457,6 +580,34 @@ mod tests {
 
     fn sample(geom: &Geometry) -> Vec<u8> {
         make_overlay(geom, &[]).expect("fixture PDF")
+    }
+
+    #[test]
+    fn long_text_is_wrapped_at_words_to_the_size_of_its_field() {
+        // The field that the editor places, on A4.
+        let (w, h) = (595.28 * 0.23, 841.89 * 0.06);
+        let address =
+            "Jl. Jenderal Sudirman Kav. 52-53, Senayan, Kebayoran Baru, Jakarta Selatan 12190";
+        assert_eq!(address.len(), 80);
+        let (lines, size) = layout(address, w, h).expect("the address fits");
+        assert!(lines.len() > 1 && size >= 5.0, "{size}: {lines:?}");
+        assert_eq!(lines.join(" "), address);
+        assert!(lines.len() as f64 * size * 1.2 <= h * 0.8 + 1e-6);
+
+        // Readable text keeps the lines of the signer, and a tiny field still takes a date.
+        assert_eq!(
+            layout("Dara\nJakarta", w, h).expect("two lines").0,
+            ["Dara", "Jakarta"]
+        );
+        assert_eq!(
+            layout("2026-12-26", 40., 12.).expect("a date").0,
+            ["2026-12-26"]
+        );
+
+        // A word that cannot fit in one piece is split.
+        let number = "9".repeat(200);
+        assert_eq!(layout(&number, w, h).expect("split").0.concat(), number);
+        assert!(layout(&"agreed ".repeat(585), w, h).is_none());
     }
 
     #[test]

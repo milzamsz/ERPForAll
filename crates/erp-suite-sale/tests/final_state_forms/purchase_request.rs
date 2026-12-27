@@ -61,7 +61,9 @@ async fn quote(
 fn conversion_respects_approved_demand_and_restores_only_an_open_request() {
     run(async {
         let (_db, orm, _) = installed().await;
-        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
         let company: i64 = tx.query("SELECT res_id::int8 FROM ir_model_data WHERE module='base' AND name='main_company'", &[]).await.unwrap()[0].get(0);
         let unit: i64 = tx.query("SELECT res_id::int8 FROM ir_model_data WHERE module='uom' AND name='product_uom_unit'", &[]).await.unwrap()[0].get(0);
         let env = tx.env().with_company(company).unwrap();
@@ -175,6 +177,59 @@ fn conversion_respects_approved_demand_and_restores_only_an_open_request() {
             Cell::Decimal(Decimal::from(100))
         );
         let (first, line) = quote(&mut tx, &env, &request, None).await;
+        let copy = request.copy(&mut tx, None).await.unwrap();
+        assert_eq!(
+            copy.cell(&mut tx, "state").await.unwrap(),
+            Cell::Str("draft".into())
+        );
+        assert_ne!(
+            copy.cell(&mut tx, "name").await.unwrap(),
+            request.cell(&mut tx, "name").await.unwrap()
+        );
+        let copied = copy.related(&mut tx, "line_ids").await.unwrap();
+        assert_ne!(copied.ids(), source.ids());
+        for field in ["product_id", "product_qty", "uom_id", "price_unit"] {
+            assert_eq!(
+                copied.cell(&mut tx, field).await.unwrap(),
+                source.cell(&mut tx, field).await.unwrap()
+            );
+        }
+        assert!(
+            copied
+                .related(&mut tx, "purchase_line_ids")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let other_product = create(
+            &mut tx,
+            &env,
+            "product.product",
+            RawVals::new().set_cell("name", Cell::Str("Another item".into())),
+        )
+        .await;
+        let replacement = RawVals::new().set_cell("product_id", Cell::Id(other_product.ids()[0]));
+        let error = tx
+            .savepoint(async |tx| line.write(tx, replacement).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Validation);
+        assert!(error.message().contains("purchase request"), "{error}");
+        // A draft saved before this check existed still opens without counting the wrong item.
+        let change = "UPDATE purchase_order_line SET product_id=$1 WHERE id=$2";
+        tx.execute(change, &[&other_product.ids()[0], &line.ids()[0]])
+            .await
+            .unwrap();
+        tx.invalidate_all().await.unwrap();
+        assert_eq!(
+            source.cell(&mut tx, "rfq_qty").await.unwrap(),
+            Cell::Decimal(Decimal::ZERO)
+        );
+        tx.execute(change, &[&product.ids()[0], &line.ids()[0]])
+            .await
+            .unwrap();
+        tx.invalidate_all().await.unwrap();
+
         let alternative = create(
             &mut tx,
             &env,
@@ -205,7 +260,34 @@ fn conversion_respects_approved_demand_and_restores_only_an_open_request() {
         )
         .await
         .unwrap();
-        let _: () = first.call(&mut tx, "button_confirm", ()).await.unwrap();
+        // Both buyers have seen the full quantity. Services draw no stock numbers and there is
+        // no budget, so the request itself must protect the quantity across their two orders.
+        tx.commit().await.unwrap();
+        let mut stale = orm.begin(SUPERUSER_ID).await.unwrap();
+        let other = competing.with_env(stale.env().with_company(company).unwrap());
+        assert_eq!(
+            other.cell(&mut stale, "state").await.unwrap(),
+            Cell::Str("draft".into())
+        );
+        let mut winner = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let accepted = first.with_env(winner.env().with_company(company).unwrap());
+        let _: () = accepted
+            .call(&mut winner, "button_confirm", ())
+            .await
+            .unwrap();
+        winner.commit().await.unwrap();
+        drop(winner);
+        let retry = other
+            .call::<_, ()>(&mut stale, "button_confirm", ())
+            .await
+            .unwrap_err();
+        assert_eq!(retry.sqlstate(), Some("40001"), "{retry}");
+        stale.rollback().await.unwrap();
+        drop(stale);
+
+        // Retrying with a fresh snapshot sees the three units now ordered.
         let err = competing
             .call::<_, ()>(&mut tx, "button_confirm", ())
             .await

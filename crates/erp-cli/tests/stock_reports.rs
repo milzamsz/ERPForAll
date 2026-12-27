@@ -1425,4 +1425,63 @@ async fn dynamic_report_body() {
     transfers.sort_unstable();
     flour_transfers.sort_unstable();
     assert_eq!(transfers, flour_transfers);
+
+    // Done on the last evening of October in UTC, which is the first of November in Jakarta: the
+    // report and its drill count the move in the month of the reader.
+    tx.query(
+        "UPDATE stock_move SET date = '2026-10-31 23:30:00' WHERE picking_id = $1",
+        &[&receipt],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_all().await.unwrap();
+    for (zone, in_october) in [("UTC", true), ("Asia/Jakarta", false)] {
+        let env = tx.env().with_context([("tz", Value::Str(zone.into()))]);
+        for (from, to, counted) in [
+            ("2026-10-01", "2026-10-31", in_october),
+            ("2026-11-01", "2026-11-30", !in_october),
+        ] {
+            let mut month = opt.clone();
+            month["date"] = json!({"mode":"range","preset":"custom","from":from,"to":to});
+            let month =
+                report_options(&env, &mut tx, moves, &month).await.unwrap()["options"].clone();
+            let top = report_lines(&env, &mut tx, &month).await.unwrap();
+            let incoming = top["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "Incoming")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let detail = report_expand(&env, &mut tx, &month, &incoming, 0)
+                .await
+                .unwrap();
+            let row = detail["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "Dynamic stock unit");
+            assert_eq!(row.is_some(), counted, "{zone} {from}: {detail}");
+            let Some(row) = row else { continue };
+            let quantity: Decimal = row["cells"][0]["value"].as_str().unwrap().parse().unwrap();
+            assert_eq!(quantity, Decimal::from(8));
+            let id = row["id"].as_str().unwrap();
+            let action = report_drill(&env, &mut tx, &month, id, &json!({"cell":0}))
+                .await
+                .unwrap();
+            let matched = env
+                .records("stock.move")
+                .unwrap()
+                .search(&mut tx, &Domain::from_json(&action["domain"]).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                matched.values(&mut tx, "picking_id").await.unwrap(),
+                [Value::Int(receipt)],
+                "{zone} {from}"
+            );
+        }
+    }
 }

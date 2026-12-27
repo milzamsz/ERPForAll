@@ -272,6 +272,46 @@ pub async fn periods(orm: &Orm, company: i64) {
     .unwrap();
 }
 
+/// Set the fiscal year end of `company` through the settings.
+pub async fn fiscal_year_end(
+    tx: &mut Transaction,
+    company: i64,
+    day: i64,
+    month: u32,
+) -> Result<()> {
+    use erp_addon_account::fiscal::settings::{LAST_DAY_SETTING, LAST_MONTH_SETTING};
+    use erp_addon_base::ir_config_setting::{read_values, write_values};
+    use erp_sdk::views::wire::{SettingsScope, WireId};
+
+    let env = tx.env().with_company(company).unwrap();
+    let scope = SettingsScope::Company {
+        company_id: WireId::try_from(u64::try_from(company).unwrap()).unwrap(),
+    };
+    let read = read_values(
+        &env,
+        tx,
+        scope.clone(),
+        vec![LAST_DAY_SETTING.into(), LAST_MONTH_SETTING.into()],
+    )
+    .await?;
+    let revision = erp_sdk::serde_json::to_value(read).unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    write_values(
+        &env,
+        tx,
+        scope,
+        revision,
+        vec![
+            (LAST_DAY_SETTING.into(), Value::Int(day)),
+            (LAST_MONTH_SETTING.into(), Value::str(month.to_string())),
+        ],
+    )
+    .await
+    .map(drop)
+}
+
 /// A journal with monthly numbers of four digits, written directly so its numbering is fixed.
 pub async fn journal(
     tx: &mut Transaction,
@@ -378,6 +418,37 @@ pub async fn posted_invoice(
     amount: &str,
     date: Date,
 ) -> Records {
+    posted_document(tx, b, move_type, partner, amount, date, RawVals::new()).await
+}
+
+/// [`posted_invoice`] in `currency`.
+pub async fn posted_foreign_invoice(
+    tx: &mut Transaction,
+    b: &Books,
+    move_type: &str,
+    currency: i64,
+    amount: &str,
+    date: Date,
+) -> Records {
+    let partner = if move_type.starts_with("in_") {
+        b.vendor
+    } else {
+        b.customer
+    };
+    let vals = RawVals::new().set_cell("currency_id", Cell::Id(currency));
+    posted_document(tx, b, move_type, partner, amount, date, vals).await
+}
+
+/// [`posted_invoice`] with more header values in `vals`.
+pub async fn posted_document(
+    tx: &mut Transaction,
+    b: &Books,
+    move_type: &str,
+    partner: i64,
+    amount: &str,
+    date: Date,
+    vals: RawVals,
+) -> Records {
     let line = Command::create(
         RawVals::new()
             .set_cell("name", text("Service"))
@@ -388,8 +459,7 @@ pub async fn posted_invoice(
         .create(
             tx,
             vec![
-                RawVals::new()
-                    .set_cell("move_type", text(move_type))
+                vals.set_cell("move_type", text(move_type))
                     .set_cell("partner_id", Cell::Id(partner))
                     .set_cell("invoice_date", Cell::Date(date))
                     .set_cell("date", Cell::Date(date))
@@ -400,6 +470,132 @@ pub async fn posted_invoice(
         .unwrap();
     created.call::<(), ()>(tx, "action_post", ()).await.unwrap();
     created
+}
+
+/// The books of a company in rupiah that has its exchange settings.
+pub struct Rupiah {
+    pub books: Books,
+    pub usd: i64,
+    pub journal: i64,
+    pub gain: i64,
+    pub loss: i64,
+}
+
+/// A new root company in rupiah with rupiah per dollar in `rates`; each rate counts from the day
+/// after its date.
+pub async fn rupiah_books(orm: &Orm, rates: &[(Date, &str)]) -> (Transaction, Rupiah) {
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let idr = xml_id(&mut tx, "base", "IDR").await;
+    let usd = xml_id(&mut tx, "base", "USD").await;
+    tx.env()
+        .records("res.currency")
+        .unwrap()
+        .browse([idr, usd])
+        .unwrap()
+        .write(&mut tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+        .await
+        .unwrap();
+    let company = tx
+        .env()
+        .records("res.company")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Rupiah company"))
+                    .set_cell("currency_id", Cell::Id(idr)),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let rates = rates
+        .iter()
+        .map(|(date, value)| {
+            RawVals::new()
+                .set_cell("name", Cell::Date(*date))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("currency_id", Cell::Id(usd))
+                .set_cell("inverse_rate", Cell::Decimal(num(value)))
+        })
+        .collect();
+    tx.env()
+        .records("res.currency.rate")
+        .unwrap()
+        .create(&mut tx, rates)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    periods(orm, company).await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let books = books(&mut tx, company).await;
+    let journal = journal(&mut tx, company, "EXCH", "general", None).await;
+    let gain = account(&mut tx, company, "491000", "income_other").await;
+    let loss = account(&mut tx, company, "691000", "expense").await;
+    tx.env()
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("currency_exchange_journal_id", Cell::Id(journal))
+                .set_cell("income_currency_exchange_account_id", Cell::Id(gain))
+                .set_cell("expense_currency_exchange_account_id", Cell::Id(loss)),
+        )
+        .await
+        .unwrap();
+    let rupiah = Rupiah {
+        books,
+        usd,
+        journal,
+        gain,
+        loss,
+    };
+    (tx, rupiah)
+}
+
+/// What the posted items on `account` add up to in the company currency.
+pub async fn account_balance(tx: &mut Transaction, account: i64) -> Decimal {
+    tx.query(
+        "SELECT COALESCE(SUM(balance), 0) FROM account_move_line \
+         WHERE account_id = $1 AND parent_state = 'posted'",
+        &[&account],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+/// How many posted items on `account` are not settled.
+pub async fn unsettled_items(tx: &mut Transaction, account: i64) -> i64 {
+    tx.query(
+        "SELECT count(*)::int8 FROM account_move_line \
+         WHERE account_id = $1 AND parent_state = 'posted' AND full_reconcile_id IS NULL",
+        &[&account],
+    )
+    .await
+    .unwrap()[0]
+        .get(0)
+}
+
+/// The exchange entries of the matches of `document`, oldest first.
+pub async fn exchange_entries(tx: &mut Transaction, document: &Records) -> Records {
+    let found: Vec<i64> = tx
+        .query(
+            "SELECT DISTINCT p.exchange_move_id::int8 FROM account_partial_reconcile p \
+             JOIN account_move_line l ON l.id IN (p.debit_move_id, p.credit_move_id) \
+             WHERE l.move_id = ANY($1::int8[]) AND p.exchange_move_id IS NOT NULL ORDER BY 1",
+            &[&document.ids()],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    document.browse(found).unwrap()
 }
 
 /// A posted entry of two lines: `amount` (positive: a debit) on `account` for `partner`, the
@@ -413,16 +609,45 @@ pub async fn posted_entry(
     amount: &str,
     date: Date,
 ) -> Records {
+    let side = |amount: Decimal| RawVals::new().set_cell("balance", Cell::Decimal(amount));
+    posted_sides(tx, b, account, against, partner, amount, date, &side).await
+}
+
+/// A posted receipt of `amount` in `currency` from the customer.
+pub async fn posted_foreign_receipt(
+    tx: &mut Transaction,
+    b: &Books,
+    currency: i64,
+    amount: &str,
+    date: Date,
+) -> Records {
+    let side = |amount: Decimal| {
+        RawVals::new()
+            .set_cell("currency_id", Cell::Id(currency))
+            .set_cell("amount_currency", Cell::Decimal(amount))
+    };
+    let customer = Some(b.customer);
+    let amount = format!("-{amount}");
+    posted_sides(tx, b, b.receivable, b.bank, customer, &amount, date, &side).await
+}
+
+#[allow(clippy::too_many_arguments, reason = "the two entry fixtures share it")]
+async fn posted_sides(
+    tx: &mut Transaction,
+    b: &Books,
+    account: i64,
+    against: i64,
+    partner: Option<i64>,
+    amount: &str,
+    date: Date,
+    side: &(dyn Fn(Decimal) -> RawVals + Sync),
+) -> Records {
     let amount = num(amount);
-    let mut first = RawVals::new()
-        .set_cell("account_id", Cell::Id(account))
-        .set_cell("balance", Cell::Decimal(amount));
+    let mut first = side(amount).set_cell("account_id", Cell::Id(account));
     if let Some(partner) = partner {
         first.insert("partner_id".into(), Cell::Id(partner));
     }
-    let second = RawVals::new()
-        .set_cell("account_id", Cell::Id(against))
-        .set_cell("balance", Cell::Decimal(-amount));
+    let second = side(-amount).set_cell("account_id", Cell::Id(against));
     let created = moves(tx, b.company)
         .create(
             tx,

@@ -1,6 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { ClientError, t } from "@erpforall/client";
-import { instant, utc, type Agenda } from "./time.js";
+import { civil, dayStart, instant, shiftDay, utc, type Agenda } from "./time.js";
 
 type Row = Record<string, unknown>;
 type Predicate = (row: Row) => boolean;
@@ -97,7 +97,7 @@ function search(domain: unknown[]): Predicate {
   return (row) => predicates.every((p) => p(row));
 }
 
-export function calendarRecords(data: Agenda, domain: unknown[]): Row[] {
+export function calendarRecords(data: Agenda, domain: unknown[], viewer: string): Row[] {
   const visible = search(domain);
   let sequence = 0;
   const rows: Row[] = [];
@@ -108,25 +108,34 @@ export function calendarRecords(data: Agenda, domain: unknown[]): Row[] {
     start: string,
     end: string,
     allDay: boolean,
+    zone?: string,
   ): Row {
+    let first = instant(start),
+      last = new Date(instant(end).getTime() - (allDay ? 1000 : 0));
+    // Whole days belong to the zone they were entered in: every viewer sees the same dates.
+    if (allDay && zone && zone !== viewer) {
+      const until = shiftDay(civil(last, zone).slice(0, 10), 1);
+      first = dayStart(civil(first, zone).slice(0, 10), viewer);
+      last = new Date(dayStart(until, viewer).getTime() - 1000);
+    }
     return {
       id: ++sequence,
       name,
       display_name: name,
-      start_at: utc(instant(start)),
-      end_at: utc(new Date(instant(end).getTime() - (allDay ? 1000 : 0))),
+      start_at: utc(first),
+      end_at: utc(last),
       all_day: allDay,
       owner_id: false,
     };
   }
   for (const item of data.meetings) {
-    const row = base(item.name, item.start, item.end, item.all_day);
+    const row = base(item.name, item.start, item.end, item.all_day, item.zone);
     row.owner_id = { id: item.owner_id, display_name: item.owner };
     if (item.id) row.meeting = item;
     if (visible(row)) rows.push(row);
   }
   for (const absence of data.absences) {
-    const row = base(absence.name, absence.start, absence.end, absence.all_day);
+    const row = base(absence.name, absence.start, absence.end, absence.all_day, absence.zone);
     if (absence.user_id && absence.user_name)
       row.owner_id = { id: absence.user_id, display_name: absence.user_name };
     if (visible(row)) rows.push(row);

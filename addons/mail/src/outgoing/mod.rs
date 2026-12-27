@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Explicitly authorized external email. Each frozen message has one durable job per recipient.
 
+mod notice;
 mod worker;
+pub use notice::recover_stopped;
 pub(crate) use worker::link_kind;
-pub use worker::{Delivery, Envelope, PreparedSender, Transport, TransportService};
+pub use worker::{Delivery, Envelope, Prepared, PreparedSender, Transport, TransportService};
 
 use erp_sdk::jobs::EnqueueRequest;
 use erp_sdk::prelude::*;
@@ -232,7 +234,11 @@ pub(super) fn invalid_row() -> Error {
 pub async fn enqueue(tx: &mut Transaction, request: OutgoingRequest<'_>) -> Result<Vec<i64>> {
     let addresses = recipients(&request)?;
     let env = tx.env();
-    if env.company_id()? != Some(request.company_id) {
+    if !env
+        .companies()?
+        .iter()
+        .any(|company| company.get() == request.company_id)
+    {
         return Err(Error::access("Select the company that owns this email."));
     }
     tx.savepoint(async |tx| enqueue_message(tx, &env, &request, &addresses).await)
@@ -309,32 +315,57 @@ async fn enqueue_message(
             &[first, &file.filename, &file.mime_type, &file.bytes],
         ).await?;
     }
-    let requests = ids
-        .iter()
-        .map(|id| EnqueueRequest::new(KIND).payload(&json!({"id":id})))
-        .collect::<Result<Vec<_>>>()?;
-    let jobs = tx.enqueue_many(env, requests).await?;
-    let uuids = jobs
-        .iter()
-        .map(|j| j.job().uuid().to_string())
-        .collect::<Vec<_>>();
-    tx.execute(
-        "UPDATE mail_outgoing m SET job_uuid=p.job_uuid FROM unnest($1::bigint[],$2::text[]) p(id,job_uuid) WHERE m.id=p.id",
-        &[&ids,&uuids],
-    ).await?;
+    arm(tx, env, &ids).await?;
     Ok(ids)
 }
 
-async fn arm(tx: &mut Transaction, env: &Env, id: i64) -> Result<()> {
-    let job = tx
-        .enqueue(env, EnqueueRequest::new(KIND).payload(&json!({"id":id}))?)
-        .await?
-        .job();
-    tx.execute(
-        "UPDATE mail_outgoing SET job_uuid=$2::text WHERE id=$1::bigint",
-        &[&id, &job.uuid().to_string()],
-    )
-    .await?;
+/// Give each delivery its own job, run as the caller in the company of the email.
+async fn arm(tx: &mut Transaction, env: &Env, ids: &[i64]) -> Result<()> {
+    let companies = tx
+        .query(
+            "SELECT company_id::bigint,array_agg(id::bigint ORDER BY id) FROM mail_outgoing
+              WHERE id=ANY($1::bigint[]) GROUP BY company_id ORDER BY company_id",
+            &[&ids],
+        )
+        .await?;
+    for row in &companies {
+        let env = env.with_company(row.try_get(0).map_err(|_| invalid_row())?)?;
+        let ids: Vec<i64> = row.try_get(1).map_err(|_| invalid_row())?;
+        let requests = ids
+            .iter()
+            .map(|id| EnqueueRequest::new(KIND).payload(&json!({"id":id})))
+            .collect::<Result<Vec<_>>>()?;
+        let jobs = tx.enqueue_many(&env, requests).await?;
+        let uuids = jobs
+            .iter()
+            .map(|j| j.job().uuid().to_string())
+            .collect::<Vec<_>>();
+        tx.execute(
+            "UPDATE mail_outgoing m SET job_uuid=p.job_uuid FROM unnest($1::bigint[],$2::text[]) p(id,job_uuid) WHERE m.id=p.id",
+            &[&ids,&uuids],
+        ).await?;
+    }
+    Ok(())
+}
+
+/// Send failed deliveries again for an addon that has checked the caller's access to their source
+/// records. An uncertain outcome is skipped: only an administrator can compare the relay's log.
+pub async fn retry_failed(tx: &mut Transaction, env: &Env, ids: &[i64]) -> Result<()> {
+    // one enqueue takes at most 1,024 jobs
+    for ids in ids.chunks(1000) {
+        let rows = tx
+            .query(
+                "UPDATE mail_outgoing SET state='pending',last_error=NULL,attempts=0
+                 WHERE id=ANY($1::bigint[]) AND state='failed' RETURNING id::bigint",
+                &[&ids],
+            )
+            .await?;
+        let ids = rows
+            .iter()
+            .map(|row| row.try_get(0).map_err(|_| invalid_row()))
+            .collect::<Result<Vec<i64>>>()?;
+        arm(tx, env, &ids).await?;
+    }
     Ok(())
 }
 
@@ -411,7 +442,7 @@ impl MailOutgoing {
                     "This delivery is already active or accepted by its relay.",
                 ));
             }
-            arm(tx, env, id).await?;
+            arm(tx, env, &[id]).await?;
         }
         Ok(true)
     }

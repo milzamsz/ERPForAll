@@ -94,10 +94,10 @@
       <pivot string="Purchase Analysis" display_quantity="1">
         <field name="partner_id" type="row"/>
         <field name="product_id" type="col"/>
-        <field name="product_qty" type="measure"/>
-        <field name="qty_received" type="measure"/>
-        <field name="qty_invoiced" type="measure"/>
-        <field name="price_subtotal" type="measure"/>
+        <field name="product_uom_qty" type="measure"/>
+        <field name="product_qty_received" type="measure"/>
+        <field name="product_qty_invoiced" type="measure"/>
+        <field name="price_subtotal_cc" type="measure"/>
       </pivot>
     </field>
   </record>
@@ -108,7 +108,7 @@
     <field name="arch" type="xml">
       <graph string="Purchase Analysis" type="bar">
         <field name="partner_id"/>
-        <field name="price_subtotal" type="measure"/>
+        <field name="price_subtotal_cc" type="measure"/>
       </graph>
     </field>
   </record>
@@ -139,7 +139,7 @@
     <field name="view_mode">pivot,graph,list</field>
     <field name="view_id" ref="view_purchase_order_analysis_pivot"/>
     <field name="search_view_id" ref="view_purchase_order_analysis_search"/>
-    <field name="domain">[('product_id', '!=', False)]</field>
+    <field name="domain">[('product_id', '!=', False), ('state', '=', 'purchase')]</field>
   </record>
   <record id="action_purchase_order_analysis_pivot" model="ir.actions.act_window.view">
     <field name="act_window_id" ref="action_purchase_order_analysis"/>

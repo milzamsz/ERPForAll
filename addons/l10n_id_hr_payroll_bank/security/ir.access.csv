@@ -1,3 +1,4 @@
 id,name,model_id/id,group_id/id,operation,domain
 bank_wizard,Prepare payroll files,model_hr_payroll_bank_export,hr_payroll_account.group_payroll_finance,crud,"[('create_uid','=',user.id)]"
+bank_file,Prepared payroll bank files,model_hr_payroll_bank_file,hr_payroll_account.group_payroll_finance,ru,
 bank_beneficiary,Approved payroll beneficiaries,model_hr_payroll_bank_beneficiary,hr_payroll_account.group_payroll_finance,r,

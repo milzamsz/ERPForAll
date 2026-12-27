@@ -8,7 +8,7 @@ kind: "tutorial"
 module: "stock"
 version: "next"
 lang: "id"
-source_hash: "a845742266d4201dab7a1d8d68bc18271f5f3d05f54a76b3470b3740718eaf89"
+source_hash: "27136303a3be531fe6647e984c2fa35122c266d161e42357cbb7277629bd91e6"
 models: []
 rpc: []
 spec_ids: []
@@ -85,7 +85,7 @@ Bila pemeriksaan penerimaan menemukan kardus lembap pada sebagian lot:
 ## Langkah 5: Melakukan Stok Opname (`10 → 12`) dan Scrap Barang Rusak (`12 → 11`)
 
 1. **Stok Opname Fisik (`Record Stock Count`)**:
-   * Buka **Inventory → Operations → Record Stock Count**.
+   * Sebagai **Inventory Administrator**, buka **Inventory → Operations → Record Stock Count**.
    * Pilih **Location**: `Main/Stock`, produk terkait, **Lot/Serial**: `LOT-UM-QA-01`, masukkan **Counted Quantity**: `12` (misalnya ditemukan 2 unit berlebih saat penataan rak), isi **Adjustment Note**, lalu terapkan.
    * Buka **Inventory → Operations → Physical Inventory** untuk memverifikasi **On Hand = `12`** pada `LOT-UM-QA-01`.
 2. **Scrap Unit Rusak**:
@@ -109,6 +109,6 @@ Buka **Inventory → More → Reporting → Moves History** lalu saring berdasar
 | 3. Quality Alert | `QA/00001` (`Solved`) | Catatan Inspeksi | `0` | `10` | `$60.00` |
 | 4. Stok Opname | `Record Stock Count` | `Inventory Adj. → Main/Stock` | `+2` | `12` | `$60.00` |
 | 5. Scrap | Scrap (`Done`) | `Main/Stock → Scrap` | `-1` | **`11`** | `$60.00` |
-| 6. Pengiriman / Replenishment | Keluar `Main/OUT/...` (FIFO) | `Main/Stock → Customers` | `-qty` | `11 − qty` | Memicu RFQ Buy di bawah Min Qty |
+| 6. Pengiriman / Pengisian ulang | Keluar `Main/OUT/...` (FIFO) | `Main/Stock → Customers` | `-qty` | `11 − qty` | Aturan pengisian ulang membuat draf RFQ di bawah Min Qty |
 
 ![Moves History menampilkan setiap penerimaan, penyesuaian stok opname, scrap, dan pengiriman yang tervalidasi lengkap dengan jejak lot.](../../../assets/user-manual/inventory/moves-history.webp)

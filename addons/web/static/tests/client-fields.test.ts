@@ -347,7 +347,7 @@ test("many2one opens its list on click, not on focus, and a pick does not reopen
     expect(dropdown.style.display).toBe("none");
 
     input.click();
-    await Promise.all(jobs);
+    await vi.waitFor(() => expect(document.querySelector("[role=option]:not([aria-disabled=true])")).not.toBeNull());
     document.querySelector<HTMLElement>("[role=option]:not([aria-disabled=true])")!.click();
     await Promise.all(jobs);
     const next = control.node.querySelector<HTMLInputElement>("input.many2one-input")!;

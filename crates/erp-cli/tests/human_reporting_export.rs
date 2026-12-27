@@ -14,18 +14,21 @@
 mod native_http;
 #[path = "support/runtime_addons.rs"]
 mod runtime_addons;
+#[path = "support/workbook.rs"]
+mod workbook;
 
 use erp_testkit::TestDb;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
-    io::{Cursor, Read, Write},
+    future::Future,
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+use workbook::{first_column, part, sheet_cells};
 
 struct Server(Child);
 impl Drop for Server {
@@ -181,18 +184,6 @@ fn post(port: u16, cookies: Option<&str>, extra: &[(&str, &str)], body: &[u8]) -
     raw(port, "POST", "/erp/reporting/export", &unique, body)
 }
 
-fn part(bytes: &[u8], name: &str) -> String {
-    let mut archive =
-        zip::ZipArchive::new(Cursor::new(bytes)).expect("the answer is a zip archive");
-    let mut text = String::new();
-    archive
-        .by_name(name)
-        .unwrap_or_else(|_| panic!("the workbook has {name}"))
-        .read_to_string(&mut text)
-        .unwrap();
-    text
-}
-
 /// The text of every page of a PDF, white space removed, read back with an independent parser.
 fn pdf_text(bytes: &[u8]) -> String {
     let pdf = lopdf::Document::load_mem(bytes).expect("the answer is a PDF");
@@ -210,16 +201,23 @@ fn pdf_text(bytes: &[u8]) -> String {
 
 #[test]
 fn the_report_export_answers_files_and_refuses_what_it_must() {
-    run_native(false);
+    run_native(|| acceptance(false));
+}
+
+/// The file of a user who reads the report in another language, day and company than the server's
+/// own defaults: `context` is the one the screen sends with its report calls.
+#[test]
+fn a_file_has_the_companies_language_and_day_of_the_screen() {
+    run_native(screen_context);
 }
 
 #[test]
 #[ignore = "requires Chrome, web dependencies and ERP_UI_COMPILER pointing to erp-ui-compile"]
 fn browser_breadcrumb_replays_real_pdf_and_xlsx_as_the_clerk() {
-    run_native(true);
+    run_native(|| acceptance(true));
 }
 
-fn run_native(browser_replay: bool) {
+fn run_native<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
@@ -228,11 +226,191 @@ fn run_native(browser_replay: bool) {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(acceptance(browser_replay));
+                .block_on(test());
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+async fn screen_context() {
+    let fixture = native_http::NativeFixture::start().await;
+    let (port, admin) = (fixture.port, fixture.cookies.as_str());
+    let installed = native_http::request_within(
+        port,
+        "POST",
+        "/erp/module/install",
+        &[("cookie", admin), OK_HEADERS[0], OK_HEADERS[1]],
+        r#"{"modules":["account_reporting"]}"#,
+        Duration::from_secs(600),
+    );
+    assert_eq!(installed.status, 200, "{}", installed.body);
+    let call = |path: &str, body: Value| {
+        let path = format!("/erp/json/2/{path}");
+        ok(
+            &native_http::json_post(port, admin, &path, &body.to_string()),
+            &path,
+        )
+    };
+    let id = async |sql: &str| -> i64 {
+        let row = fixture.client.query_one(sql, &[]).await.unwrap();
+        row.get(0)
+    };
+    let xid = async |module: &str, name: &str| -> i64 {
+        id(&format!(
+            "SELECT res_id::int8 FROM ir_model_data WHERE module='{module}' AND name='{name}'"
+        ))
+        .await
+    };
+    let indonesian = xid("base", "lang_id").await;
+    call(
+        "res.lang/write",
+        json!({"ids":[indonesian],"vals":{"active":true}}),
+    );
+    // a second company of the administrator: its account codes are not those of the first one
+    let main = xid("base", "main_company").await;
+    let currency = id(&format!(
+        "SELECT currency_id::int8 FROM res_company WHERE id={main}"
+    ))
+    .await;
+    let branch = call(
+        "res.company/create",
+        json!({"vals_list":[{"name":"Second Books","currency_id":currency}]}),
+    )[0]
+    .as_i64()
+    .unwrap();
+    let user = id("SELECT id::int8 FROM res_users WHERE login='fixture-admin'").await;
+    call(
+        "res.users/write",
+        json!({"ids":[user],"vals":{"company_ids":[[4,branch]]}}),
+    );
+    // Before 10:00 UTC the first zone is still on yesterday, from then on the second one is on
+    // tomorrow: the user's day is never the server's.
+    let hour = id("SELECT extract(hour FROM now() AT TIME ZONE 'UTC')::int8").await;
+    let zone = if hour < 10 {
+        "Pacific/Pago_Pago"
+    } else {
+        "Pacific/Kiritimati"
+    };
+    let row = fixture
+        .client
+        .query_one(
+            "SELECT to_char(now() AT TIME ZONE $1, 'YYYY-MM-DD'), \
+             to_char((now() AT TIME ZONE 'UTC')::date - 2, 'YYYY-MM-DD')",
+            &[&zone],
+        )
+        .await
+        .unwrap();
+    let (today, booked): (String, String) = (row.get(0), row.get(1));
+    let book = |company: i64, code: &str, name: &str| {
+        let context = json!({"allowed_company_ids":[company]});
+        let accounts = call(
+            "account.account/create",
+            json!({"vals_list":[
+                {"code":code,"name":name,"account_type":"asset_current"},
+                {"code":"300100","name":"Opening Equity","account_type":"equity"}
+            ],"context":context}),
+        );
+        let journal = call(
+            "account.journal/create",
+            json!({"vals_list":[{"name":"General","type":"general"}],"context":context}),
+        );
+        let entry = call(
+            "account.move/create",
+            json!({"vals_list":[{"date":booked,"journal_id":journal[0],"line_ids":[
+                [0,0,{"account_id":accounts[0],"balance":12_500_000_000.25}],
+                [0,0,{"account_id":accounts[1],"balance":-12_500_000_000.25}]
+            ]}],"context":context}),
+        );
+        call(
+            "account.move/action_post",
+            json!({"ids":entry,"context":context}),
+        );
+    };
+    book(main, "110101", "Main Cash");
+    book(branch, "110201", "Branch Bank");
+
+    // the ledger of a user in Indonesian with a time zone of their own: the file of the shown options
+    let ledger = xid("account_reporting", "report_general_ledger").await;
+    let screen = json!({"allowed_company_ids":[main],"lang":"id_ID","tz":zone});
+    let options = |report: i64, context: &Value| {
+        call(
+            "reporting.report/erp_report_options",
+            json!({"report":report,"previous":{"report":report,"unfold_all":true},"context":context}),
+        )["options"]
+            .clone()
+    };
+    let export = |report: i64, options: &Value, format: &str, context: &Value| {
+        let body = json!({"report":report,"options":options,"format":format,"context":context});
+        post(port, Some(admin), &[], body.to_string().as_bytes())
+    };
+    let shown = options(ledger, &screen);
+    let file = export(ledger, &shown, "xlsx", &screen);
+    assert_eq!(file.status, 200, "{}", file.text());
+    let cells = sheet_cells(&file.body, "xl/worksheets/sheet1.xml");
+    let names = first_column(&cells, 3);
+    assert!(
+        names.iter().any(|name| name == "110101 Main Cash"),
+        "{names:?}"
+    );
+    assert!(cells.values().any(|v| v == "12500000000.25"), "{cells:?}");
+    let pdf = export(ledger, &shown, "pdf", &screen);
+    assert_eq!(pdf.status, 200, "{}", pdf.text());
+    let text = pdf_text(&pdf.body);
+    assert!(text.contains("12.500.000.000,25"), "{text}");
+    assert!(text.contains("-12.500.000.000,25"), "{text}");
+    let english = json!({"allowed_company_ids":[main],"lang":"en_US","tz":zone});
+    let pdf = export(ledger, &options(ledger, &english), "pdf", &english);
+    assert_eq!(pdf.status, 200, "{}", pdf.text());
+    let text = pdf_text(&pdf.body);
+    assert!(text.contains("12,500,000,000.25"), "{text}");
+
+    // the balance sheet of the other company: its day and its account codes
+    let position = xid("account_reporting", "report_balance_sheet").await;
+    let screen = json!({"allowed_company_ids":[branch],"lang":"en_US","tz":zone});
+    let shown = options(position, &screen);
+    assert_eq!(shown["companies"], json!([branch]));
+    assert_eq!(shown["date"]["to"], today);
+    assert_eq!(
+        shown["column_groups"],
+        json!([{"from":null, "to":today}]),
+        "the internal fiscal start is not part of the balance sheet cutoff"
+    );
+    let file = export(position, &shown, "xlsx", &screen);
+    assert_eq!(file.status, 200, "{}", file.text());
+    let cells = sheet_cells(&file.body, "xl/worksheets/sheet1.xml");
+    assert_eq!(cells["B1"], today);
+    let names = first_column(&cells, 3);
+    assert!(
+        names.iter().any(|name| name == "110201 Branch Bank"),
+        "{names:?}"
+    );
+    assert!(!names.iter().any(|name| name.contains("Main Cash")));
+
+    // the context is checked as in a report call: companies, language and shape
+    for (context, status) in [
+        (json!({"allowed_company_ids":[main, 999_999]}), 403),
+        (json!({"lang":"fr_FR"}), 422),
+        (json!([]), 422),
+    ] {
+        let refused = export(position, &shown, "xlsx", &context);
+        assert_eq!(refused.status, status, "{context}: {}", refused.text());
+    }
+
+    // a company that works without English still gets a file for a request that names no language
+    let english = xid("base", "lang_en").await;
+    call(
+        "res.lang/write",
+        json!({"ids":[english],"vals":{"active":false}}),
+    );
+    let file = export(
+        position,
+        &shown,
+        "xlsx",
+        &json!({"allowed_company_ids":[branch],"tz":zone}),
+    );
+    assert_eq!(file.status, 200, "{}", file.text());
+    fixture.cleanup().await;
 }
 
 async fn acceptance(browser_replay: bool) {
@@ -570,6 +748,15 @@ async fn acceptance(browser_replay: bool) {
             .as_bytes(),
     );
     assert_eq!(csv.status, 422, "{}", csv.text());
+    let all = post(
+        port,
+        Some(&admin),
+        &[],
+        json!({"report": report, "options": {}, "format": "xlsx", "all_rows": "yes"})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(all.status, 422, "{}", all.text());
 
     // a caller who may not read the definition gets the ordinary refusal and no file
     let denied = post(port, Some(&portal), &[], &request("xlsx"));
@@ -714,44 +901,8 @@ fn verify_replay_files(output: &Path) {
         serde_json::from_slice(&fs::read(output.join("rows.json")).unwrap()).unwrap();
     let book = fs::read(output.join("replay.xlsx")).unwrap();
     let strings = part(&book, "xl/sharedStrings.xml");
-    let labels: Vec<_> = strings
-        .split("<si>")
-        .skip(1)
-        .map(|term| {
-            let start = term.find("<t").unwrap();
-            term[start..]
-                .split_once('>')
-                .unwrap()
-                .1
-                .split_once("</t>")
-                .unwrap()
-                .0
-        })
-        .collect();
-    let sheet = part(&book, "xl/worksheets/sheet1.xml");
-    let cells: BTreeMap<_, _> = sheet
-        .split("<c r=\"")
-        .skip(1)
-        .filter_map(|cell| {
-            let (position, rest) = cell.split_once('"').unwrap();
-            let (attributes, body) = rest.split_once('>')?;
-            if attributes.ends_with('/') {
-                return None;
-            }
-            let value = body.split_once("<v>")?.1.split_once("</v>")?.0;
-            let value = if attributes.contains("t=\"s\"") {
-                labels[value.parse::<usize>().unwrap()]
-            } else {
-                value
-            };
-            Some((position, value))
-        })
-        .collect();
-    let xlsx_rows: Vec<_> = (3..)
-        .map_while(|row| cells.get(format!("A{row}").as_str()))
-        .copied()
-        .collect();
-    assert_eq!(xlsx_rows, expected);
+    let cells = sheet_cells(&book, "xl/worksheets/sheet1.xml");
+    assert_eq!(first_column(&cells, 3), expected);
     assert!(!strings.contains("NoAccess") && !strings.contains("Visible21"));
     let row = expected
         .iter()
@@ -760,9 +911,7 @@ fn verify_replay_files(output: &Path) {
         + 3;
     for (column, total) in [("B", 170.0), ("C", 34.0), ("D", 136.0)] {
         assert_eq!(
-            cells[format!("{column}{row}").as_str()]
-                .parse::<f64>()
-                .unwrap(),
+            cells[&format!("{column}{row}")].parse::<f64>().unwrap(),
             total
         );
     }

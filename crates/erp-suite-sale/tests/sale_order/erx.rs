@@ -708,6 +708,86 @@ fn erx_keeps_local_openings_and_private_coverage_when_an_order_changes_hands() {
     });
 }
 
+/// A campaign that still waits after its time, or without one, may have lost its sending job.
+#[test]
+fn my_work_shows_every_campaign_that_should_have_been_sent() {
+    run(async {
+        let (db, system, _) = cloned_sale_system().await;
+        let loaded = Box::pin(system.button_immediate_install(
+            &system.system_env(Context::new()),
+            &["erx", "mass_mailing"].map(|name| ModuleName::new(name).unwrap()),
+        ))
+        .await
+        .unwrap();
+        assert!(loaded.post_commit.is_clean());
+        let installed = loaded.orm;
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = world(&mut setup).await.company;
+        admin(&mut setup).await;
+        let operator = super::report_access::user(
+            &mut setup,
+            "campaign-operator",
+            company,
+            &[("erx", "group_work"), ("mass_mailing", "group_marketer")],
+        )
+        .await;
+        let campaigns = setup
+            .query(
+                "WITH list AS (INSERT INTO mailing_list(name,company_id) VALUES ('News',$1::bigint) RETURNING id,company_id),
+                 template AS (INSERT INTO mail_document_template(name,code,subject,body)
+                   VALUES ('News','mailing.news','{\"en_US\":\"News\"}','{\"en_US\":\"Hello\"}') RETURNING id)
+                 INSERT INTO mailing_mailing(name,company_id,list_id,template_id,state,scheduled_at)
+                 SELECT v.name,list.company_id,list.id,template.id,v.state,v.at FROM list,template,(VALUES
+                   ('At once','scheduled',NULL),('An hour ago','scheduled',(now() AT TIME ZONE 'UTC')-interval '1 hour'),
+                   ('Tomorrow','scheduled',(now() AT TIME ZONE 'UTC')+interval '1 day'),('Draft','draft',NULL),('Sent','queued',NULL)
+                 ) v(name,state,at) RETURNING id::bigint,name::text",
+                &[&company],
+            )
+            .await
+            .unwrap();
+        let campaign = |name: &str| {
+            campaigns
+                .iter()
+                .find(|row| row.get::<_, String>(1) == name)
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        setup.commit().await.unwrap();
+        drop(setup);
+        let orm = policy_orm(&db, &installed).await;
+        let mut tx = orm.begin(UserId::new(operator).unwrap()).await.unwrap();
+        let view = overview(&mut tx).await.unwrap();
+        let groups = view["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{view}");
+        assert_eq!(groups[0]["key"], "marketing_due");
+        assert_eq!(groups[0]["count"], 2);
+        let source = open_source(&mut tx, "marketing_due").await.unwrap();
+        assert_eq!(source["res_model"], "mailing.mailing");
+        let mut due = [campaign("An hour ago"), campaign("At once")];
+        assert_eq!(source["domain"][0], serde_json::json!(["id", "in", due]));
+        // The list that opens applies the same conditions again.
+        let listed = tx
+            .env()
+            .records("mailing.mailing")
+            .unwrap()
+            .search(
+                &mut tx,
+                &erp_sdk::Domain::from_json(&source["domain"]).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut listed = listed.ids();
+        listed.sort_unstable();
+        due.sort_unstable();
+        assert_eq!(listed, due);
+        tx.rollback().await.unwrap();
+        drop((tx, orm, installed, system));
+        db.cleanup().await.unwrap();
+    });
+}
+
 async fn inbox(tx: &mut Transaction, action: Option<(i64, &str)>) -> erp_fields::Result<Json> {
     let work = tx.env().records("erx.work")?;
     let result: Value = match action {

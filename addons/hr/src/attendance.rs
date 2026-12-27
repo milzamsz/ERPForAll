@@ -49,7 +49,7 @@ erp_sdk::client_action_declarations!(client_actions);
         equal = ["employee_id"],
         period = ("check_in", "check_out"),
         bounds = "[)",
-        message = "This employee already has attendance during this period."
+        message = "This employee already has attendance during this period. If that record is voided, correct it instead."
     )],
     indexes = [
         ("_company_history", "(company_id, check_in DESC, id DESC)"),
@@ -84,6 +84,10 @@ pub struct HrAttendance {
     pub check_out: Option<DateTime>,
     #[field(integer, required, default = 1)]
     pub revision: i32,
+    /// Recorded by mistake: the interval stays with its receipts and history and counts nowhere.
+    /// It is always closed, so an open interval is never a voided one.
+    #[field(boolean, readonly, default = false, string = "Voided")]
+    pub voided: bool,
 }
 
 // Separate from the editable interval: reopening a shift must never supersede an
@@ -393,7 +397,8 @@ impl HrAttendance {
         let (employee, company) = employee(this.env(), tx).await?;
         let domain = Domain::from_json(&json!([
             ["company_id", "=", company],
-            ["employee_id", "=", employee.int()?]
+            ["employee_id", "=", employee.int()?],
+            ["voided", "!=", true]
         ]))?;
         let page = this
             .as_records()

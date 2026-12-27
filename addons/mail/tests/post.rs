@@ -697,9 +697,8 @@ async fn log_batch_refuses_unsaved_and_repeated_ids() {
     h.cleanup().await.unwrap();
 }
 
-/// A user without a partner (or without a `res.users` row) cannot author a message (an invariant
-/// error: kind `Programming`, condition invariant violation): both the post
-/// and the log batch fail loudly and write nothing.
+/// Without a contact nobody can author a message: the post and the log batch write nothing. A person
+/// is told what to do; posting as the superuser is an error of the program.
 #[tokio::test]
 async fn an_author_without_a_partner_fails_loudly() {
     let h = harness().await;
@@ -727,13 +726,13 @@ async fn an_author_without_a_partner_fails_loudly() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Programming, "{error:?}");
     assert_eq!(error.message(), message);
-    // a user id with no res.users row at all: the post and the log batch
-    let no_row = "User 777 has no partner (no res.users row, or its partner_id is empty): a \
-                  message needs an author partner.";
+    // any other user: the post and the log batch
+    let no_contact = "Your user has no contact, and a message needs the contact of its author. Ask \
+                      an administrator to give your user one.";
     let record = record_of(&tx.env().with_user(777), TICKET, t);
     let error = post(&mut tx, &record, text_post("Hi")).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Programming, "{error:?}");
-    assert_eq!(error.message(), no_row);
+    assert_eq!(error.kind(), ErrorKind::UserError, "{error:?}");
+    assert_eq!(error.message(), no_contact);
     let error = record
         .call::<_, Vec<i64>>(
             &mut tx,
@@ -742,8 +741,8 @@ async fn an_author_without_a_partner_fails_loudly() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Programming, "{error:?}");
-    assert_eq!(error.message(), no_row);
+    assert_eq!(error.kind(), ErrorKind::UserError, "{error:?}");
+    assert_eq!(error.message(), no_contact);
     let count = ids(&mut tx, "mail.message", &Domain::TRUE).await;
     assert!(count.is_empty(), "{count:?}");
     tx.rollback().await.unwrap();

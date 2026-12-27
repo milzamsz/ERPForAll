@@ -27,7 +27,7 @@ SELECT p.name,blocker.reason
                 SELECT 1 FROM stock_cost_adjustment c
                  WHERE c.company_id=d.company_id AND c.book_id=d.book_id AND c.product_id=d.product_id
                    AND c.cost_site_id IS NOT DISTINCT FROM d.cost_site_id
-                   AND c.kind='period_close' AND c.state='posted' AND c.date=p.date_to
+                   AND c.kind='period_close' AND c.state='posted' AND c.date>=p.date_to
                    AND NOT EXISTS (
                        SELECT 1 FROM stock_cost_adjustment r WHERE r.reverses_id=c.id AND r.state='posted'
                    )

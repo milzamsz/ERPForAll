@@ -73,6 +73,7 @@
             </page>
             <page string="Attributes &amp; Variants" name="variants">
               <field name="attribute_line_ids"/>
+              <field name="attribute_value_ids" invisible="not attribute_value_ids"/>
             </page>
           </notebook>
         </sheet>

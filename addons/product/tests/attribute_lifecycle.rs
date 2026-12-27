@@ -321,6 +321,120 @@ async fn value_usage_price_flags_and_reassignment() {
     assert!(unused.exists(&mut tx).await.unwrap().is_empty());
 }
 
+/// An extra price entered on the product form reaches the sales price of the variants that have the
+/// value, and only of those.
+#[tokio::test]
+async fn an_extra_price_entered_on_the_product_changes_the_price_of_its_variants() {
+    let h = support::base_harness().await;
+    let company = support::seed_company(&h, "Extra price").await;
+    let mut tx = h.begin().await.unwrap();
+    let env = tx.env().with_company(company).unwrap();
+    let size = named(&mut tx, &env, "product.attribute", "Size").await;
+    let mut sizes = Vec::new();
+    for name in ["M", "XL"] {
+        sizes.extend(
+            value(&mut tx, &env, size.ids()[0], name)
+                .await
+                .rec_ids()
+                .to_vec(),
+        );
+    }
+    let extra_large_size = sizes[1].get();
+    let shirt = named(&mut tx, &env, "product.template", "Shirt").await;
+    shirt
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("list_price", Cell::Decimal("100000".parse().unwrap())),
+        )
+        .await
+        .unwrap();
+    env.records("product.template.attribute.line")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("product_tmpl_id", Cell::Id(shirt.ids()[0]))
+                    .set_cell("attribute_id", Cell::Id(size.ids()[0]))
+                    .set_cell("value_ids", Cell::Ids(sizes.into())),
+            ],
+        )
+        .await
+        .unwrap();
+    // no variant has the value of an attribute that never creates variants: it has no extra price
+    let engraving = named(&mut tx, &env, "product.attribute", "Engraving").await;
+    engraving
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("create_variant", Cell::Str("no_variant".into())),
+        )
+        .await
+        .unwrap();
+    let engraved = value(&mut tx, &env, engraving.ids()[0], "Yes").await;
+    line(&mut tx, &env, shirt.ids()[0], engraving.ids()[0], &engraved).await;
+    let own = Domain::condition("product_tmpl_id", Operator::Eq, shirt.ids()[0]).unwrap();
+    let variants = env
+        .records("product.product")
+        .unwrap()
+        .search(&mut tx, &own)
+        .await
+        .unwrap();
+    let extras = shirt.related(&mut tx, "attribute_value_ids").await.unwrap();
+    assert_eq!((variants.len(), extras.len()), (2, 2));
+    let extra_large = *extras
+        .rec_ids()
+        .iter()
+        .zip(
+            extras
+                .cells(&mut tx, "product_attribute_value_id")
+                .await
+                .unwrap(),
+        )
+        .find(|(_, size)| *size == Cell::Id(extra_large_size))
+        .unwrap()
+        .0;
+    // read first, so the prices are in the cache when the extra price changes
+    variants.cells(&mut tx, "lst_price").await.unwrap();
+    for (extra, expected) in [("25000", "125000"), ("30000", "130000"), ("0", "100000")] {
+        let extra: Decimal = extra.parse().unwrap();
+        let mut vals = RawVals::new();
+        vals.insert_commands(
+            "attribute_value_ids".into(),
+            vec![erp_sdk::Command::Update(
+                extra_large,
+                RawVals::new().set_cell("price_extra", Cell::Decimal(extra)),
+            )],
+        );
+        shirt.write(&mut tx, vals).await.unwrap();
+        for variant in variants.rec_ids() {
+            let variant = env
+                .records("product.product")
+                .unwrap()
+                .browse([variant.get()])
+                .unwrap();
+            let is_extra_large = variant
+                .related(&mut tx, "product_template_attribute_value_ids")
+                .await
+                .unwrap()
+                .rec_ids()
+                .contains(&extra_large);
+            let (own_extra, sales_price) = if is_extra_large {
+                (extra, expected.parse().unwrap())
+            } else {
+                (Decimal::ZERO, Decimal::from(100_000))
+            };
+            assert_eq!(
+                variant.cell(&mut tx, "price_extra").await.unwrap(),
+                Cell::Decimal(own_extra)
+            );
+            assert_eq!(
+                variant.cell(&mut tx, "lst_price").await.unwrap(),
+                Cell::Decimal(sales_price)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn custom_text_names_trim_and_restrict_template_value_deletion() {
     let h = support::base_harness().await;

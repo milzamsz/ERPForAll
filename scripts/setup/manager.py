@@ -164,7 +164,7 @@ def company_setup(folder, spec):
         compose(folder, "port", "app", "8080") == f"127.0.0.1:{spec['port']}",
         "Could not confirm the new application port.",
     )
-    company_id, partner_id = map(
+    company_id, partner_id, admin_id = map(
         int,
         compose(
             folder,
@@ -178,7 +178,7 @@ def company_setup(folder, spec):
             "-d",
             "erpforall",
             "-c",
-            "SELECT c.id,c.partner_id FROM res_company c "
+            "SELECT c.id,c.partner_id,(SELECT id FROM res_users WHERE login='admin') FROM res_company c "
             "JOIN ir_model_data d ON d.res_id=c.id AND d.model='res.company' "
             "WHERE d.module='base' AND d.name='main_company'",
         ).split("|"),
@@ -229,6 +229,8 @@ def company_setup(folder, spec):
         for model, record, values in [
             ("res.company", company_id, {"name": spec["company"], "tz": spec["zone"]}),
             ("res.partner", partner_id, {"name": spec["company"]}),
+            # The administrator was made before the company had its time zone.
+            ("res.users", admin_id, {"tz": spec["zone"]}),
         ]:
             url = f"/erp/json/2/{model}/"
             request(url + "write", {"ids": [record], "vals": values})

@@ -1,6 +1,6 @@
 name = "Payroll"
 summary = "Compute and approve employee pay using salary structures and exact Luau formulas"
-version = "1.3.2"
+version = "1.4.0"
 required_migrations = [
     "migrations/1.2/post-drop_administrator_implication.sql",
     "migrations/1.3/post-compensation-implication.sql",

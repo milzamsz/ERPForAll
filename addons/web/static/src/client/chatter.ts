@@ -723,15 +723,17 @@ export class Chatter {
       bodyArea.append(this.thread.element);
     };
 
-    // Answers of overlapping loads arrive in any order: only the latest request may replace the thread state.
+    // Answers of overlapping loads arrive in any order: only the latest request may replace the thread state. One that
+    // was overtaken settles with the newest, so whoever waited for it goes on with a thread that was read.
     let latestLoad = 0;
+    let newestLoad = Promise.resolve();
     let reloadLatest = false;
     jumpLatest.addEventListener("click", () => {
       reloadLatest = true;
       void pager.loadLatest(ref).catch(error => showInline(error));
     });
     const pager: ThreadPager = {
-      loadLatest: async (threadRef) => {
+      loadLatest: (threadRef) => (newestLoad = (async () => {
         const request = ++latestLoad;
         const fetchLatest = async (withSchema: boolean): Promise<Record<string, unknown>> => {
           const topics: Array<{ name: string; params?: Record<string, unknown> }> = [];
@@ -741,13 +743,17 @@ export class Chatter {
             params: { model: threadRef.model, id: threadRef.id, messages: true, attachments: !chat, limit: 30 },
           });
           return requireRecord(
-            await options.rpc.call("mail.store", "store_fetch", { wire: 1, topics, ...scoped }),
+            await options.rpc.call("mail.store", "store_fetch", { wire: 1, topics, ...scoped }).catch((error: unknown) => {
+              if (request === latestLoad) throw error;
+              return {};
+            }),
             "store_fetch"
           );
         };
 
         let res = await fetchLatest(store.generation === null);
-        if (this.disposed || request !== latestLoad) return;
+        if (this.disposed) return;
+        if (request !== latestLoad) return newestLoad;
         // An install, upgrade or uninstall that changes the threaded models gives the server a new schema
         // generation: renew the schema once; a second mismatch is refused when the payload is applied.
         let renew = false;
@@ -755,7 +761,8 @@ export class Chatter {
         if (store.generation !== null && answered !== undefined && answered !== store.generation) {
           renew = true;
           res = await fetchLatest(true);
-          if (this.disposed || request !== latestLoad) return;
+          if (this.disposed) return;
+          if (request !== latestLoad) return newestLoad;
         }
         const topicNamed = topicsOf(res);
 
@@ -829,7 +836,7 @@ export class Chatter {
         if (result.status !== "applied") {
           throw new ClientError("server", `The thread could not be updated: the store answer was ${result.status}.`);
         }
-      },
+      })()),
 
       loadOlder: (threadRef, before) => loadPage(threadRef, before, false),
     };

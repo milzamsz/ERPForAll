@@ -8,7 +8,7 @@ kind: "task"
 module: "stock"
 version: "next"
 lang: "id"
-source_hash: "12cf4968d7bcb54482c1b8ff2dd29cf630514d5b8eaa4ceb73f947022b569f77"
+source_hash: "31bec51b907a9ffcee2cdae9e2c3fd09b936ab0ab7424c8b60d3ae1ef35d9d9e"
 models: []
 rpc: []
 spec_ids: []
@@ -24,9 +24,9 @@ Aplikasi **Inventory** memberi operator gudang visibilitas real-time terhadap pe
 <a id="before-starting"></a>
 ## Prasyarat dan Peran
 
-* **Inventory User**: Memproses penerimaan, pengiriman, stok opname, pesanan scrap, serta membaca laporan stok.
-* **Inventory Administrator**: Mengatur Pengaturan Inventaris, Operation Types, Lokasi, Rute, Aturan, Putaway Rules, Storage Categories, Package Types, Quality Control Points, dan Landed Costs.
-* **Replenishment (Rute Buy)**: Membuat draf RFQ dari aturan pengisian ulang memerlukan modul **Purchase Stock** dan izin Purchase User.
+* **Inventory User** memproses penerimaan, pengiriman dan scrap, memasukkan hasil hitung di Physical Inventory serta melihat laporan stok.
+* **Inventory Administrator** memeriksa dan menerapkan hasil hitung, mencatat penghitungan langsung serta mengatur Inventory Settings, Operation Types, Locations, Routes, Rules, Putaway Rules, Storage Categories, Package Types, Quality Control Points dan Landed Costs.
+* Untuk membuat draf RFQ lewat aturan pengisian ulang rute **Buy**, pasang addon **Purchase Stock** dan gunakan hak akses Purchase User. Proses otomatis setiap jam tidak memerlukan pengguna.
 
 <a id="choose-transfer-and-track-lots"></a>
 ## Membuka Transfer dari Inventory Overview
@@ -36,7 +36,8 @@ Aplikasi **Inventory** memberi operator gudang visibilitas real-time terhadap pe
 3. Buka transfer berstatus **Ready** lalu periksa:
    * Tab **Operations**: Daftar produk yang direncanakan, permintaan awal, dan satuan ukur.
    * Tab **Detailed Operations**: Baris perpindahan detail berisi lokasi asal/tujuan, nomor lot/seri, tanggal kedaluwarsa, dan jumlah selesai.
-4. Klik **Validate** setelah jumlah diverifikasi agar status berubah menjadi **Done** dan stok on-hand gudang langsung terbarui. Pada transfer selesai, klik **Return** menyediakan tombol satu klik **Return All** untuk mengisi seluruh kuantitas awal sekaligus.
+4. Untuk mengubah lokasi, kontak, tipe operasi atau tanggal, ubah bagian atas transfer lalu simpan. Baris produk yang masih terbuka mengikuti perubahan itu. Sistem melepas cadangan dari lokasi sumber lama, mencadangkannya di sumber baru dan mengirim ke tujuan baru. Baris produk yang sama dari beberapa rak digabung bila lokasinya menjadi sama. Jika barang sudah diambil dari sumber lama, hapus lebih dahulu barisnya di **Detailed Operations**.
+5. Setelah memeriksa kuantitas, klik **Validate** agar transfer berstatus **Done** dan stok gudang diperbarui. Pada transfer selesai, klik **Return** lalu **Return All** untuk mengisi semua jumlah semula.
 
 <a id="receive-less-than-planned"></a>
 ## Menerima Lebih Sedikit dari Rencana dan Backorder
@@ -45,18 +46,25 @@ Aplikasi **Inventory** memberi operator gudang visibilitas real-time terhadap pe
 2. Klik **Validate**.
 3. Tergantung pengaturan **Create Backorder** pada tipe operasi:
    * **Ask**: Pilih **Create Backorder** untuk membuat penerimaan susulan bagi sisa `2` unit, atau **Close Remaining Demand** bila tidak ada kiriman lanjutan.
-   * **Always**: Otomatis membuat dokumen backorder tanpa dialog konfirmasi.
+   * **Always**: Otomatis membuat dokumen backorder tanpa dialog konfirmasi. Retur tidak memiliki backorder. Tutup sisa permintaan lalu buat retur baru untuk mengembalikan sisanya nanti.
    * **Never**: Menutup penerimaan pada jumlah diterima tanpa backorder.
+
+Di gudang dengan dua atau tiga tahap penerimaan atau pengiriman, transfer berikutnya dapat memakai jumlah yang sudah diselesaikan sebelumnya. Misalnya, setelah menerima atau mengambil `6` dari `10` unit, klik **Check Availability** pada transfer berikutnya, validasi `6` unit dan buat backorder untuk `4` unit. Sisa permintaan belum bisa ditutup selama barang masih dalam perjalanan. Selesaikan atau batalkan dahulu transfer yang membawanya. Membatalkan transfer itu juga menutup permintaan yang menunggunya.
 
 <a id="physical-inventory-and-scrap"></a>
 ## Stok Opname (Physical Inventory) dan Pesanan Scrap
 
 <a id="physical-stock-count"></a>
 ### Mencatat Penghitungan Stok Fisik
-1. Buka **Inventory → Operations → Record Stock Count** (wizard stok opname terpandu) untuk menyesuaikan jumlah stok:
+**Inventory User** memasukkan hasil hitung. Hanya **Inventory Administrator** yang bisa menerapkan koreksinya.
+
+1. Inventory User membuka **Inventory → Operations → Physical Inventory**, memilih baris produk dan lokasi, memasukkan **Counted Quantity**, memeriksa **Difference** yang langsung diperbarui, lalu menyimpan. Untuk lokasi kosong, biarkan kuantitas nol dan centang **Counted**.
+2. Inventory Administrator membuka daftar yang sama dengan filter **Counted**, memeriksa selisih lalu mengklik **Apply Count** pada baris tersebut. Jika barang bergerak setelah penghitungan, sistem menolak hasilnya. Klik **Clear Count** lalu hitung ulang.
+3. Inventory Administrator juga dapat mencatat hasil hitung langsung melalui **Inventory → Operations → Record Stock Count**, misalnya untuk produk yang belum tercantum di lokasi itu.
    * Pilih **Location**, **Product**, **Lot/Serial Number** (bila dilacak), dan **Counted Quantity**.
    * Isi **Adjustment Note** (misalnya `Stok Opname Bulanan`) lalu terapkan hasil hitung.
-2. Sebagai alternatif, buka **Inventory → Operations → Physical Inventory**, buka satu baris quant, masukkan **Counted Quantity** (**Difference** langsung terhitung otomatis), lalu klik **Apply Count**. Verifikasi saldo **On Hand**, **Reserved**, dan **Available** terbaru per lokasi dan lot.
+   * Untuk kemasan atau konsinyasi, satu penghitungan berlaku bagi satu kemasan dan satu pemilik. Jika lokasi juga menyimpan produk tersebut dalam kemasan atau kepemilikan lain, penghitungan akan ditolak. Pilih kemasan dan pemilik yang Anda hitung atau centang **Count Only the Selected Package and Owner** jika Anda mengecualikan barang lainnya.
+4. Periksa jumlah **On Hand**, **Reserved** dan **Available** per lokasi dan lot di **Physical Inventory**.
 
 ![Physical Inventory menampilkan jumlah On Hand, Reserved, dan Available secara langsung per produk, lokasi gudang, dan lot.](../../../assets/user-manual/inventory/physical-inventory.webp)
 
@@ -70,10 +78,15 @@ Aplikasi **Inventory** memberi operator gudang visibilitas real-time terhadap pe
 ## Pengisian Ulang Stok dengan Aturan Pemesanan (Rute Buy)
 
 1. Buka **Inventory → Operations → Replenishment** (atau **More → Configuration → Replenishment**).
-2. Tinjau atau buat aturan pengisian ulang berisi **Product**, **Location**, **Min Quantity**, **Max Quantity**, dan rute **Buy** (pastikan produk memiliki Vendor Pricelist aktif).
-3. Klik **Request Quotation** (atau biarkan jadwal replenishment mengevaluasi stok proyeksi):
-   * Saat stok proyeksi (on-hand + masuk − keluar) turun di bawah **Min Quantity**, ERPForAll menyusun draf RFQ untuk menutup selisih hingga **Max Quantity**.
-   * Jika stok proyeksi sudah berada pada atau di atas **Min Quantity**, sistem tidak membuat RFQ duplikat kecuali Anda memasukkan kuantitas manual.
+2. Tinjau atau buat aturan dengan **Product**, **Location**, **Min Quantity** dan **Max Quantity**. Pastikan produk memiliki daftar harga pemasok aktif. Aturan tanpa rute memakai pembelian. **On Hand** dan **Forecast** mencakup rak dan tempat penyimpanan di bawah lokasi itu.
+3. Klik **Request Quotation** atau **Order Once**. Sistem membuat draf RFQ sesuai **To Order** atau membuka penawaran aturan tersebut yang masih tertunda.
+   * Jika proyeksi stok (stok saat ini + barang masuk − barang keluar) turun di bawah **Min Quantity**, **To Order** menunjukkan jumlah untuk mencapai **Max Quantity**, dibulatkan ke atas sesuai kelipatan **Multiple**.
+   * Jika proyeksi sudah mencapai **Min Quantity**, sistem hanya memesan bila Anda mengisi **To Order Manual**. Jumlah ini berlaku sekali lalu dikosongkan.
+   * **Forecast** melihat ke depan sesuai **Replenishment horizon (days)** di pengaturan persediaan. Jika pesanan terakhir aturan itu baru akan tiba setelah batas tersebut, tombol membuka pesanan itu tanpa membuat RFQ kedua. Isi **To Order Manual** untuk menambah pesanan.
+4. Biarkan **Trigger** pada **Auto** agar sistem membuat draf setiap jam untuk aturan pembelian aktif dengan **Forecast** di bawah **Min Quantity**. Produk arsip, produk yang tidak bisa dibeli dan produk tanpa pelacakan stok dilewati. Jumlah manual saat stok sudah mencapai minimum menunggu klik tombol. Pembeli tetap meninjau dan mengonfirmasi setiap RFQ. Pilih **Manual** untuk memesan sendiri atau **Snooze 7 Days** untuk menjeda.
+5. Jika proses per jam gagal memesan, misalnya karena tidak ada harga pemasok, lihat penyebabnya pada **Not Ordered**. Filter bernama sama menampilkan aturan yang bermasalah.
+
+Tanpa addon **Purchase Stock** atau jika rutenya tidak membeli, **Order Once** membuat penerimaan mengikuti tahapan gudang. Proses per jam melewati aturan ini.
 
 <a id="verify-stock-records"></a>
 ## Mengaudit Posisi Stok dan Riwayat Pergerakan

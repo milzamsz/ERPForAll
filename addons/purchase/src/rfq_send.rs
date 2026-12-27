@@ -4,10 +4,12 @@
 
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
-use erp_sdk::{Operation, ValueMap};
+use erp_sdk::{Operation, Records, ValueMap};
 
 use crate::line::PurchaseOrderLine;
 use crate::order::{PurchaseOrder, strip_default_context};
+
+const NO_MAIL: &str = "Vendors are emailed through the Mail application, which is not installed. Ask an administrator to install it.";
 
 fn db(err: impl std::fmt::Display) -> Error {
     Error::db(format!("Purchase RFQ action query failed: {err}"))
@@ -88,15 +90,6 @@ impl PurchaseRfqSend {
                     )));
                 }
             };
-            let total = match order.cell(tx, "amount_total").await? {
-                Cell::Decimal(d) => d.to_string(),
-                Cell::Null => "0.00".to_owned(),
-                other => {
-                    return Err(Error::programming(format!(
-                        "purchase.order.amount_total returned {other:?}"
-                    )));
-                }
-            };
             let partner_id = match order.cell(tx, "partner_id").await? {
                 Cell::Id(pid) => Some(pid),
                 Cell::Null => None,
@@ -134,25 +127,36 @@ impl PurchaseRfqSend {
                     }
                 }
             }
-            if names.iter().any(|n| n == "subject") && !values.contains_key("subject") {
-                values.insert(
-                    "subject".into(),
-                    Value::Str(Arc::from(format!("Request for Quotation {oname}"))),
-                );
-            }
-            if names.iter().any(|n| n == "body") && !values.contains_key("body") {
-                values.insert(
-                    "body".into(),
-                    Value::Str(Arc::from(format!(
-                        "Hello,\n\nPlease find attached our Request for Quotation {oname} (estimated total: {total}). Kindly reply with your best pricing and delivery schedule.\n\nBest regards,"
-                    ))),
-                );
+            let (document, request) =
+                if order.cell(tx, "state").await? == Cell::Str("purchase".into()) {
+                    ("Purchase Order", "confirm the order and its delivery date")
+                } else {
+                    (
+                        "Request for Quotation",
+                        "reply with your best pricing and delivery schedule",
+                    )
+                };
+            // our own estimate stays out of the text: the vendor is asked for a price
+            for (field, text) in [
+                ("subject", format!("{document} {oname}")),
+                (
+                    "body",
+                    format!(
+                        "Hello,\n\nPlease find attached our {document} {oname}. Kindly {request}.\n\nBest regards,"
+                    ),
+                ),
+            ] {
+                if names.iter().any(|n| n == field) {
+                    values
+                        .entry(field.to_owned())
+                        .or_insert(Value::Str(text.into()));
+                }
             }
         }
         Ok(values)
     }
 
-    /// Marks draft RFQs as Sent, logs the RFQ communication, and notifies the caller.
+    /// Emails the document to the vendor and marks a draft RFQ as Sent, both or neither.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_send_rfq(
@@ -209,6 +213,7 @@ impl PurchaseRfqSend {
                     tx,
                     "_on_rfq_emailed",
                     (
+                        wizard.as_records().clone(),
                         email_to.trim().to_owned(),
                         subject.trim().to_owned(),
                         body.to_string(),
@@ -223,7 +228,7 @@ impl PurchaseRfqSend {
             "type": "ir.actions.client",
             "tag": "display_notification",
             "params": {
-                "message": format!("RFQ logged for {}.", email_to.trim()),
+                "message": format!("Email queued for {}.", email_to.trim()),
                 "type": "success",
                 "next": {"type": "ir.actions.act_window_close"},
             },
@@ -323,7 +328,7 @@ impl PurchaseAlternativeWizard {
                     _ => {
                         let key = format!("ALT-{origin_id}");
                         origin
-                            .write(
+                            .write_base(
                                 tx,
                                 RawVals::new()
                                     .set_cell("rfq_group_key", Cell::Str(key.clone().into())),
@@ -337,9 +342,12 @@ impl PurchaseAlternativeWizard {
                 po_vals.insert("partner_id".into(), Cell::Id(vendor_id));
                 po_vals.insert("company_id".into(), Cell::Id(company_id));
                 po_vals.insert("currency_id".into(), origin.cell(tx, "currency_id").await?);
-                po_vals.insert("rfq_group_key".into(), Cell::Str(group_key.into()));
-                if let Cell::Id(req_id) = origin.cell(tx, "requisition_id").await? {
-                    po_vals.insert("requisition_id".into(), Cell::Id(req_id));
+                let agreement = origin.related(tx, "requisition_id").await?;
+                if !agreement.is_empty()
+                    && (matches!(agreement.cell(tx, "requisition_type").await?, Cell::Str(kind) if kind.as_ref() == "purchase_template")
+                        || agreement.cell(tx, "vendor_id").await? == Cell::Id(vendor_id))
+                {
+                    po_vals.insert("requisition_id".into(), Cell::Id(agreement.int()?));
                 }
                 if let Cell::Str(orig_name) = origin.cell(tx, "name").await? {
                     po_vals.insert(
@@ -352,36 +360,12 @@ impl PurchaseAlternativeWizard {
                     .create(tx, vec![po_vals])
                     .await?;
                 let alt_id = alt.ensure_one()?.int()?;
+                alt.write_base(tx, RawVals::new().set_cell("rfq_group_key", Cell::Str(group_key.into()))).await?;
+                tx.invalidate_records(&origin, Some(&["alternative_count", "has_open_alternatives"])).await?;
 
                 if copy_products {
-                    let rows = tx
-                        .query(
-                            "SELECT product_id::int8, product_qty, uom_id::int8 \
-                             FROM purchase_order_line WHERE order_id = $1 AND product_id IS NOT NULL ORDER BY sequence, id",
-                            &[&origin_id],
-                        )
-                        .await?;
-                    let mut new_lines = Vec::with_capacity(rows.len());
-                    for row in rows {
-                        let pid: i64 = row.try_get(0).map_err(db)?;
-                        let qty: Decimal = row.try_get(1).map_err(db)?;
-                        let uom: Option<i64> = row.try_get(2).map_err(db)?;
-                        let mut lv = RawVals::new();
-                        lv.insert("order_id".into(), Cell::Id(alt_id));
-                        lv.insert("product_id".into(), Cell::Id(pid));
-                        lv.insert("product_qty".into(), Cell::Decimal(qty));
-                        if let Some(u) = uom {
-                            lv.insert("uom_id".into(), Cell::Id(u));
-                        }
-                        new_lines.push(lv);
-                    }
-                    if !new_lines.is_empty() {
-                        env.records("purchase.order.line")?
-                            .create(tx, new_lines)
-                            .await?;
-                    }
+                    copy_items(tx, &origin, &alt).await?;
                 }
-
                 wizard.as_records().unlink(tx).await?;
                 Ok(alt_id)
             })
@@ -397,23 +381,74 @@ impl PurchaseAlternativeWizard {
     }
 }
 
+/// Keep the requested product and its cost allocation, while the new supplier proposes prices.
+async fn copy_items(tx: &mut Transaction, origin: &Records, alternative: &Records) -> Result<()> {
+    let items = origin
+        .related(tx, "order_line")
+        .await?
+        .filtered_domain(tx, &Domain::field("product_id")?.ne(false))
+        .await?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut vals =
+        vec![RawVals::new().set_cell("order_id", Cell::Id(alternative.int()?)); items.len()];
+    for field in [
+        "product_id",
+        "product_qty",
+        "uom_id",
+        "name",
+        "analytic_account_id",
+        "analytic_distribution",
+        "asset_id",
+    ] {
+        for (line, value) in vals.iter_mut().zip(items.cells(tx, field).await?) {
+            if !value.is_null() {
+                line.insert(field.into(), value);
+            }
+        }
+    }
+    let sources = items.cells(tx, "request_line_id").await?;
+    let copies = alternative
+        .env()
+        .records("purchase.order.line")?
+        .create(tx, vals)
+        .await?;
+    for (line, source) in copies.iter().zip(sources) {
+        if let Cell::Id(id) = source {
+            crate::request_rfq::link_source(tx, &line, id).await?;
+        }
+    }
+    Ok(())
+}
+
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
-    /// Extension hook invoked after an RFQ is emailed (bridges such as `purchase_mail` override
-    /// this to post to chatter).
+    /// Sends the document of one order to its vendor; `wizard` is the approved draft. The
+    /// `purchase_mail` bridge does it. Without it nothing can be sent, so the step is refused.
     #[method]
     async fn _on_rfq_emailed(
         _this: &RecordSet<PurchaseOrder>,
         _tx: &mut Transaction,
+        _wizard: Records,
         _email_to: String,
         _subject: String,
         _body: String,
     ) -> Result<()> {
-        Ok(())
+        Err(Error::user(NO_MAIL))
+    }
+
+    /// Sends the receipt reminder of one confirmed order to its vendor, as [`Self::_on_rfq_emailed`].
+    #[method]
+    async fn _on_receipt_reminder(
+        _this: &RecordSet<PurchaseOrder>,
+        _tx: &mut Transaction,
+    ) -> Result<()> {
+        Err(Error::user(NO_MAIL))
     }
 
     /// Counts sibling alternative RFQs sharing `rfq_group_key` that are visible to the caller.
-    #[compute(depends = ["rfq_group_key"], depends_context = ["uid", "allowed_company_ids"])]
+    #[compute(depends = ["rfq_group_key", "company_id", "state"], depends_context = ["uid", "allowed_company_ids"])]
     async fn _compute_alternative_count(
         this: &RecordSet<PurchaseOrder>,
         tx: &mut Transaction,
@@ -427,7 +462,9 @@ impl PurchaseOrder {
             .filter(|k| !k.trim().is_empty())
             .map(|k| k.to_string())
             .collect();
-        let mut counts = std::collections::BTreeMap::<String, i32>::new();
+        let companies = this.mapped(tx, PurchaseOrder::COMPANY_ID).await?;
+        let states = this.mapped(tx, PurchaseOrder::STATE).await?;
+        let mut counts = std::collections::BTreeMap::<(String, i64), (i32, bool)>::new();
         if !non_empty.is_empty() {
             let visible = this
                 .env()
@@ -441,28 +478,39 @@ impl PurchaseOrder {
             if !visible_ids.is_empty() {
                 let rows = tx
                     .query(
-                        "SELECT rfq_group_key::text, COUNT(*)::int4 \
-                         FROM purchase_order WHERE id = ANY($1) GROUP BY rfq_group_key",
+                        "SELECT rfq_group_key::text, company_id::int8, COUNT(*)::int4,
+                                bool_or(state IN ('draft','sent'))
+                         FROM purchase_order WHERE id = ANY($1) AND state <> 'cancel'
+                         GROUP BY rfq_group_key, company_id",
                         &[&visible_ids],
                     )
                     .await?;
                 for row in rows {
-                    counts.insert(row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?);
+                    counts.insert(
+                        (row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?),
+                        (row.try_get(2).map_err(db)?, row.try_get(3).map_err(db)?),
+                    );
                 }
             }
         }
         for (i, key) in keys.iter().enumerate() {
-            let total = key
+            let (total, open) = key
                 .as_deref()
-                .and_then(|k| counts.get(k).copied())
-                .unwrap_or(0);
-            let siblings = (total - 1).max(0);
+                .zip(companies[i])
+                .and_then(|(k, c)| counts.get(&(k.to_owned(), c.get())).copied())
+                .unwrap_or_default();
+            let siblings = (total - i32::from(states[i].as_deref() != Some("cancel"))).max(0);
             out.set(i, PurchaseOrder::ALTERNATIVE_COUNT, siblings)?;
+            out.set(
+                i,
+                PurchaseOrder::HAS_OPEN_ALTERNATIVES,
+                open && states[i].as_deref() == Some("purchase"),
+            )?;
         }
         Ok(())
     }
 
-    /// Opens the Send RFQ by Email modal wizard.
+    /// Opens the Send by Email dialog of a request for quotation or a purchase order.
     #[method]
     #[rpc(effect = read)]
     pub async fn action_open_rfq_send(
@@ -474,7 +522,7 @@ impl PurchaseOrder {
         let oid = rec.as_records().ids()[0];
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.act_window",
-            "name": "Send RFQ by Email",
+            "name": "Send by Email",
             "res_model": "purchase.rfq.send",
             "target": "new",
             "views": [[false, "form"]],
@@ -482,7 +530,8 @@ impl PurchaseOrder {
         }))))
     }
 
-    /// Marks the vendor receipt reminder as logged for a confirmed purchase order.
+    /// Reminds the vendor of a confirmed purchase order once, and says so on the order only when
+    /// the reminder was queued.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_send_receipt_reminder(
@@ -491,27 +540,38 @@ impl PurchaseOrder {
     ) -> Result<Value> {
         let rec = this.ensure_one()?;
         rec.as_records().check_access(tx, Operation::Write).await?;
-        tx.flush().await?;
-        rec.as_records().lock_for_update(tx, true).await?;
-        let state = rec.get(tx, PurchaseOrder::STATE).await?;
-        if state.as_deref() != Some("purchase") {
-            return Err(Error::user(
-                "Receipt reminders can only be logged for confirmed purchase orders.",
-            ));
-        }
-        rec.as_records()
-            .write_base(
-                tx,
-                RawVals::new()
-                    .set_cell("receipt_reminder_email", Cell::Bool(true))
-                    .set_cell("mail_reminder_confirmed", Cell::Bool(true)),
-            )
-            .await?;
+        tx.savepoint(async |tx| {
+            tx.flush().await?;
+            rec.as_records().lock_for_update(tx, true).await?;
+            let state = rec.get(tx, PurchaseOrder::STATE).await?;
+            if state.as_deref() != Some("purchase") {
+                return Err(Error::user(
+                    "Receipt reminders can only be sent for confirmed purchase orders.",
+                ));
+            }
+            if rec.get(tx, PurchaseOrder::MAIL_REMINDER_CONFIRMED).await? {
+                return Err(Error::user(
+                    "The vendor was already reminded about this purchase order.",
+                ));
+            }
+            rec.as_records()
+                .write_base(
+                    tx,
+                    RawVals::new()
+                        .set_cell("receipt_reminder_email", Cell::Bool(true))
+                        .set_cell("mail_reminder_confirmed", Cell::Bool(true)),
+                )
+                .await?;
+            rec.as_records()
+                .call::<_, ()>(tx, "_on_receipt_reminder", ())
+                .await
+        })
+        .await?;
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.client",
             "tag": "display_notification",
             "params": {
-                "message": "Receipt reminder logged for vendor.",
+                "message": "Receipt reminder queued for the vendor.",
                 "type": "success",
             },
         }))))
@@ -537,6 +597,35 @@ impl PurchaseOrder {
         }))))
     }
 
+    /// The buyer selects the winning order after its approval. Reuse ordinary cancellation
+    /// so every sibling remains subject to its own access rules and workflow.
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn action_cancel_alternatives(
+        this: &RecordSet<PurchaseOrder>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let rec = this.ensure_one()?;
+        let winner = rec.as_records();
+        winner.check_access(tx, Operation::Write).await?;
+        winner.lock_for_update(tx, true).await?;
+        if rec.get(tx, PurchaseOrder::STATE).await?.as_deref() != Some("purchase") {
+            return Err(Error::validation(
+                "Confirm the selected order before cancelling its alternatives.",
+            ));
+        }
+        let siblings = alternatives(tx, winner, true).await?;
+        if !siblings.is_empty() {
+            siblings.call::<_, ()>(tx, "button_cancel", ()).await?;
+            tx.invalidate_records(
+                winner,
+                Some(&["alternative_count", "has_open_alternatives"]),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Opens a side-by-side comparison of order lines across all visible alternative RFQs in this group.
     #[method]
     #[rpc(effect = read)]
@@ -546,21 +635,7 @@ impl PurchaseOrder {
     ) -> Result<Value> {
         let rec = this.ensure_one()?;
         rec.as_records().check_access(tx, Operation::Read).await?;
-        let key = rec
-            .get(tx, PurchaseOrder::RFQ_GROUP_KEY)
-            .await?
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                Error::user("This RFQ has no alternatives yet. Click Create Alternative first.")
-            })?;
-        let visible = rec
-            .env()
-            .records("purchase.order")?
-            .search(
-                tx,
-                &Domain::condition("rfq_group_key", Operator::Eq, key.as_ref())?,
-            )
-            .await?;
+        let visible = alternatives(tx, rec.as_records(), false).await?;
         let po_ids = visible.ids();
         let views = tx
             .query(
@@ -585,6 +660,37 @@ impl PurchaseOrder {
             "target": "current",
         }))))
     }
+}
+
+/// Visible members of this company's comparison group, including the current order
+/// for comparison, or just the quotations that the buyer can still decline.
+async fn alternatives(tx: &mut Transaction, order: &Records, open_only: bool) -> Result<Records> {
+    let Cell::Str(key) = order.cell(tx, "rfq_group_key").await? else {
+        return Err(Error::user(
+            "This RFQ has no alternatives yet. Click Create Alternative first.",
+        ));
+    };
+    if key.trim().is_empty() {
+        return Err(Error::user("This RFQ has no comparison group."));
+    }
+    let company = order.related(tx, "company_id").await?.int()?;
+    let state = if open_only {
+        Domain::condition("state", Operator::In, vec!["draft", "sent"])?
+    } else {
+        Domain::field("state")?.ne("cancel")
+    };
+    order
+        .env()
+        .records("purchase.order")?
+        .search(
+            tx,
+            &Domain::and([
+                Domain::field("rfq_group_key")?.eq(key.as_ref()),
+                Domain::field("company_id")?.eq(company),
+                state,
+            ]),
+        )
+        .await
 }
 
 #[methods(PurchaseOrderLine, addon = "purchase")]

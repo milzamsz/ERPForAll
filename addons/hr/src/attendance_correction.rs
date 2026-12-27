@@ -36,6 +36,9 @@ pub struct HrAttendanceChange {
     pub corrected_out: Option<DateTime>,
     #[field(char, size = 500, required, string = "Reason")]
     pub reason: Option<Arc<str>>,
+    /// The interval was voided, not corrected.
+    #[field(boolean, readonly, default = false, string = "Voided")]
+    pub voided: bool,
 }
 
 #[model(name="hr.attendance.correction",kind="transient",description="Correct Attendance",
@@ -82,10 +85,15 @@ fn preserve_precision(before: &Cell, submitted: Cell) -> Cell {
     submitted
 }
 
-fn validate(start: DateTime, end: Option<DateTime>, now: DateTime, reason: &str) -> Result<()> {
+fn explained(reason: &str) -> Result<()> {
     if reason.trim().is_empty() || reason.chars().count() > 500 {
         return Err(Error::validation("Give a reason of 1–500 characters."));
     }
+    Ok(())
+}
+
+fn validate(start: DateTime, end: Option<DateTime>, now: DateTime, reason: &str) -> Result<()> {
+    explained(reason)?;
     if start > now || end.is_some_and(|e| e > now || e <= start) {
         return Err(Error::validation(
             "Use past times, with check-out after check-in.",
@@ -132,8 +140,133 @@ impl HrAttendance {
     }
 }
 
+/// What a saved dialog asks for, after the checks that every change shares.
+struct Change {
+    person: i64,
+    company: i64,
+    now: DateTime,
+    reason: Arc<str>,
+}
+
+/// Check the officer and the employee, and hold the employee's clock until the end of the
+/// transaction.
+async fn begin(wiz: &Records, tx: &mut Transaction) -> Result<Change> {
+    let env = wiz.env();
+    officer(env, tx).await?;
+    wiz.check_access(tx, Operation::Write).await?;
+    let Cell::Id(person) = wiz.cell(tx, "employee_id").await? else {
+        return Err(Error::validation("Choose an employee."));
+    };
+    let company = company(env, tx).await?;
+    let employee = env.records("hr.employee")?.browse([person])?;
+    employee.check_access(tx, Operation::Read).await?;
+    if employee.cell(tx, "company_id").await? != Cell::Id(company) {
+        return Err(Error::access("Choose an employee of the current company."));
+    }
+    let now = serialize(tx, person, env.uid()).await?;
+    let Cell::Str(reason) = wiz.cell(tx, "reason").await? else {
+        return Err(Error::validation("Enter a reason for the correction."));
+    };
+    explained(&reason)?;
+    Ok(Change {
+        person,
+        company,
+        now,
+        reason: reason.trim().into(),
+    })
+}
+
+/// The interval of the dialog and its revision, when nobody changed it since the dialog opened.
+async fn reviewed(
+    wiz: &Records,
+    tx: &mut Transaction,
+    change: &Change,
+    id: i64,
+) -> Result<(Records, i32)> {
+    let row = wiz.env().records("hr.attendance")?.browse([id])?;
+    row.check_access(tx, Operation::Read).await?;
+    if row.cell(tx, "employee_id").await? != Cell::Id(change.person)
+        || row.cell(tx, "company_id").await? != Cell::Id(change.company)
+    {
+        return Err(Error::access(
+            "The attendance belongs to another employee or company.",
+        ));
+    }
+    let rev = revision(&row, tx).await?;
+    if wiz.cell(tx, "expected_revision").await? != Cell::Int(rev) {
+        return Err(Error::conflict(
+            "Attendance changed. Reopen the correction and check the latest interval.",
+        ));
+    }
+    Ok((row, rev))
+}
+
+fn close() -> Value {
+    Value::Map(Arc::new(ValueMap::from([(
+        "type".into(),
+        Value::str("ir.actions.act_window_close"),
+    )])))
+}
+
 #[methods(HrAttendanceCorrection, addon = "hr")]
 impl HrAttendanceCorrection {
+    /// Take an interval that was recorded by mistake out of attendance and payroll. A correction
+    /// makes it count again.
+    #[method]
+    #[rpc(effect = write)]
+    async fn action_void(
+        this: &RecordSet<HrAttendanceCorrection>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let wiz = this.ensure_one()?.as_records();
+        let change = begin(wiz, tx).await?;
+        let Cell::Id(id) = wiz.cell(tx, "attendance_id").await? else {
+            return Err(Error::validation(
+                "Open the attendance record that you want to void.",
+            ));
+        };
+        let (row, rev) = reviewed(wiz, tx, &change, id).await?;
+        if row.cell(tx, "voided").await? == Cell::Bool(true) {
+            return Err(Error::validation("This attendance is already voided."));
+        }
+        let start = row.cell(tx, "check_in").await?;
+        let end = row.cell(tx, "check_out").await?;
+        // Closed, so that the employee can check in again.
+        let closed = match &end {
+            Cell::Null => Cell::DateTime(change.now),
+            end => end.clone(),
+        };
+        let sudo = wiz.env().sudo(true);
+        row.with_env(sudo.clone())
+            .write(
+                tx,
+                RawVals::new()
+                    .set_cell("voided", Cell::Bool(true))
+                    .set_cell("check_out", closed.clone())
+                    .set_cell("revision", next_revision(rev)?),
+            )
+            .await?;
+        sudo.records("hr.attendance.change")?
+            .create(
+                tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("attendance_id", Cell::Id(id))
+                        .set_cell("actor_id", Cell::Id(wiz.env().uid()))
+                        .set_cell("changed_at", Cell::DateTime(change.now))
+                        .set_cell("previous_in", start.clone())
+                        .set_cell("previous_out", end)
+                        .set_cell("corrected_in", start)
+                        .set_cell("corrected_out", closed)
+                        .set_cell("reason", Cell::Str(change.reason))
+                        .set_cell("voided", Cell::Bool(true)),
+                ],
+            )
+            .await?;
+        wiz.unlink(tx).await?;
+        Ok(close())
+    }
+
     #[method]
     #[rpc(effect = write)]
     async fn action_apply(
@@ -142,57 +275,30 @@ impl HrAttendanceCorrection {
     ) -> Result<Value> {
         let wiz = this.ensure_one()?.as_records();
         let env = wiz.env();
-        officer(env, tx).await?;
-        wiz.check_access(tx, Operation::Write).await?;
-        let Cell::Id(person) = wiz.cell(tx, "employee_id").await? else {
-            return Err(Error::validation("Choose an employee."));
-        };
-        let selected = company(env, tx).await?;
-        let employee = env.records("hr.employee")?.browse([person])?;
-        employee.check_access(tx, Operation::Read).await?;
-        if employee.cell(tx, "company_id").await? != Cell::Id(selected) {
-            return Err(Error::access("Choose an employee of the current company."));
-        }
-        let now = serialize(tx, person, env.uid()).await?;
+        let change = begin(wiz, tx).await?;
         let start = stamp(wiz.cell(tx, "check_in").await?)?
             .ok_or_else(|| Error::validation("Enter a check-in."))?;
         let end = stamp(wiz.cell(tx, "check_out").await?)?;
-        let Cell::Str(reason) = wiz.cell(tx, "reason").await? else {
-            return Err(Error::validation("Enter a reason for the correction."));
-        };
-        validate(start, end, now, &reason)?;
+        validate(start, end, change.now, &change.reason)?;
         let end_cell = end.map_or(Cell::Null, Cell::DateTime);
         let mut values = RawVals::new()
             .set_cell("check_in", Cell::DateTime(start))
             .set_cell("check_out", end_cell.clone());
         let mut audit = RawVals::new()
             .set_cell("actor_id", Cell::Id(env.uid()))
-            .set_cell("changed_at", Cell::DateTime(now))
+            .set_cell("changed_at", Cell::DateTime(change.now))
             .set_cell("corrected_in", Cell::DateTime(start))
             .set_cell("corrected_out", end_cell.clone())
-            .set_cell("reason", Cell::Str(reason.trim().into()));
+            .set_cell("reason", Cell::Str(change.reason.clone()));
         let sudo = env.sudo(true);
         let id = if let Cell::Id(id) = wiz.cell(tx, "attendance_id").await? {
-            let row = env.records("hr.attendance")?.browse([id])?;
-            row.check_access(tx, Operation::Read).await?;
-            if row.cell(tx, "employee_id").await? != Cell::Id(person)
-                || row.cell(tx, "company_id").await? != Cell::Id(selected)
-            {
-                return Err(Error::access(
-                    "The attendance belongs to another employee or company.",
-                ));
-            }
-            let rev = revision(&row, tx).await?;
-            if wiz.cell(tx, "expected_revision").await? != Cell::Int(rev) {
-                return Err(Error::conflict(
-                    "Attendance changed. Reopen the correction and check the latest interval.",
-                ));
-            }
+            let (row, rev) = reviewed(wiz, tx, &change, id).await?;
+            let voided = row.cell(tx, "voided").await? == Cell::Bool(true);
             let before = row.cell(tx, "check_in").await?;
             let after = row.cell(tx, "check_out").await?;
             let start_cell = preserve_precision(&before, Cell::DateTime(start));
             let end_cell = preserve_precision(&after, end_cell);
-            if before == start_cell && after == end_cell {
+            if !voided && before == start_cell && after == end_cell {
                 return Err(Error::validation(
                     "Change a time before applying the correction.",
                 ));
@@ -205,6 +311,7 @@ impl HrAttendanceCorrection {
             values = values
                 .set_cell("check_in", start_cell)
                 .set_cell("check_out", end_cell)
+                .set_cell("voided", Cell::Bool(false))
                 .set_cell("revision", next_revision(rev)?);
             row.with_env(sudo.clone()).write(tx, values).await?;
             id
@@ -214,8 +321,8 @@ impl HrAttendanceCorrection {
                     tx,
                     vec![
                         values
-                            .set_cell("employee_id", Cell::Id(person))
-                            .set_cell("company_id", Cell::Id(selected)),
+                            .set_cell("employee_id", Cell::Id(change.person))
+                            .set_cell("company_id", Cell::Id(change.company)),
                     ],
                 )
                 .await?
@@ -226,10 +333,7 @@ impl HrAttendanceCorrection {
             .await?;
         // A successful transient cannot be submitted again to add a second correction.
         wiz.unlink(tx).await?;
-        Ok(Value::Map(Arc::new(ValueMap::from([(
-            "type".into(),
-            Value::str("ir.actions.act_window_close"),
-        )]))))
+        Ok(close())
     }
 }
 

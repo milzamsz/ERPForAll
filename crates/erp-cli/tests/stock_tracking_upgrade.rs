@@ -637,3 +637,345 @@ fn upgrade_keeps_the_picking_company_index_the_model_no_longer_declares() {
         db.cleanup().await.unwrap();
     });
 }
+
+/// The company, stock location, delivery type and customer location of the first warehouse.
+async fn delivery_places(tx: &mut erp_orm::Transaction) -> [i64; 4] {
+    let warehouse = tx
+        .query(
+            "SELECT w.company_id, w.lot_stock_id, w.out_type_id, l.id FROM stock_warehouse w, \
+                    stock_location l WHERE l.usage = 'customer' ORDER BY w.id, l.id LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    std::array::from_fn(|n| warehouse[0].get(n))
+}
+
+/// A confirmed delivery of four units with its reserved line.
+async fn reserve_four(
+    tx: &mut erp_orm::Transaction,
+    [company, shelf, delivery, customer]: [i64; 4],
+    product: i64,
+) -> erp_orm::Records {
+    use erp_fields::{Cell, Decimal};
+    use erp_orm::RawVals;
+    let env = tx.env();
+    let transfer = env
+        .records("stock.picking")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_cell("picking_type_id", Cell::Id(delivery))
+                    .set_cell("location_id", Cell::Id(shelf))
+                    .set_cell("location_dest_id", Cell::Id(customer)),
+            ],
+        )
+        .await
+        .unwrap();
+    env.records("stock.move")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_cell("picking_id", Cell::Id(transfer.ids()[0]))
+                    .set_cell("product_id", Cell::Id(product))
+                    .set_cell("product_uom_qty", Cell::Decimal(Decimal::from(4)))
+                    .set_cell("location_id", Cell::Id(shelf))
+                    .set_cell("location_dest_id", Cell::Id(customer)),
+            ],
+        )
+        .await
+        .unwrap();
+    for step in ["action_confirm", "action_assign"] {
+        transfer.call::<(), ()>(tx, step, ()).await.unwrap();
+    }
+    transfer
+}
+
+/// A product that started or stopped being tracked in inventory with open lines left reservations
+/// that no longer agree with them; the upgrade takes them from the lines again.
+#[test]
+fn upgrade_takes_reservations_from_the_open_lines() {
+    use erp_fields::{Cell, Decimal};
+    use erp_orm::RawVals;
+    run(async {
+        let db = TestDb::create().await.unwrap();
+        let system = builder(&db).build().unwrap();
+        let initialized = system.initialize(InitOptions::new()).await.unwrap();
+        assert!(initialized.post_commit.is_clean());
+        let installed = system
+            .button_immediate_install(&system.system_env(Context::new()), &stock())
+            .await
+            .unwrap();
+        assert!(installed.post_commit.is_clean());
+        let orm = installed.orm;
+        let mut tx = orm.begin(erp_orm::SUPERUSER_ID).await.unwrap();
+        let places = delivery_places(&mut tx).await;
+        let [company, shelf, ..] = places;
+        let mut products = Vec::new();
+        // ordered as they are read below: right, switched on late, switched off and on again
+        for (name, storable) in [("Right", true), ("Late", false), ("Stale", true)] {
+            let env = tx.env();
+            let product = env
+                .records("product.product")
+                .unwrap()
+                .create(
+                    &mut tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("name", Cell::Str(name.into()))
+                            .set_cell("is_storable", Cell::Bool(storable)),
+                    ],
+                )
+                .await
+                .unwrap()
+                .ids()[0];
+            if storable {
+                erp_addon_stock::apply_quant_changes(
+                    &mut tx,
+                    &[erp_addon_stock::QuantChange::new(
+                        erp_addon_stock::QuantKey::new(company, product, shelf),
+                        Decimal::from(10),
+                        Decimal::ZERO,
+                    )],
+                )
+                .await
+                .unwrap();
+            }
+            let transfer = reserve_four(&mut tx, places, product).await;
+            products.push((product, transfer));
+        }
+        // the stale one was validated while it was not tracked: nothing left the shelf
+        let (_, done) = &products[2];
+        done.call::<(), ()>(&mut tx, "do_unreserve", ())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let ids: Vec<i64> = products.iter().map(|(id, _)| *id).collect();
+        drop(products);
+        drop(orm);
+        let client = db.client().await.unwrap();
+        client
+            .execute(
+                "UPDATE stock_quant SET reserved_quantity = 4 WHERE product_id = $1",
+                &[&ids[2]],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE product_template t SET is_storable = true FROM product_product p \
+                 WHERE p.product_tmpl_id = t.id AND p.id = $1",
+                &[&ids[1]],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE ir_module_module SET latest_version = '1.21.2' WHERE name = 'stock'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let system = builder(&db).build().unwrap();
+        assert_eq!(upgrade(&system, "reservations").await, Ok(()));
+        let stored: Vec<(i64, String)> = client
+            .query(
+                "SELECT product_id, trim_scale(quantity)::text || ' ' || trim_scale(reserved_quantity)::text \
+                 FROM stock_quant WHERE location_id = $1 ORDER BY product_id",
+                &[&shelf],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                (ids[0], "10 4".to_owned()),
+                (ids[1], "0 4".to_owned()),
+                (ids[2], "10 0".to_owned()),
+            ]
+        );
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// Packages had no company; the upgrade reads it from their goods, then from their last transfer.
+#[test]
+fn upgrade_gives_packages_the_company_of_their_goods() {
+    use erp_addon_stock::{QuantChange, QuantKey};
+    use erp_fields::{Cell, Decimal};
+    use erp_orm::RawVals;
+    run(async {
+        let db = TestDb::create().await.unwrap();
+        let system = builder(&db).build().unwrap();
+        let initialized = system.initialize(InitOptions::new()).await.unwrap();
+        assert!(initialized.post_commit.is_clean());
+        let installed = system
+            .button_immediate_install(&system.system_env(Context::new()), &stock())
+            .await
+            .unwrap();
+        assert!(installed.post_commit.is_clean());
+        let orm = installed.orm;
+        let mut tx = orm.begin(erp_orm::SUPERUSER_ID).await.unwrap();
+        let places = delivery_places(&mut tx).await;
+        let [first, shelf, ..] = places;
+        let env = tx.env();
+        let currency = env
+            .records("res.company")
+            .unwrap()
+            .browse([first])
+            .unwrap()
+            .cell(&mut tx, "currency_id")
+            .await
+            .unwrap();
+        let second = env
+            .records("res.company")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Second company".into()))
+                        .set_cell("currency_id", currency),
+                ],
+            )
+            .await
+            .unwrap()
+            .ids()[0];
+        let other_shelf: i64 = tx
+            .query(
+                "SELECT lot_stock_id FROM stock_warehouse WHERE company_id = $1",
+                &[&second],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let product = env
+            .records("product.product")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Crate".into()))
+                        .set_cell("is_storable", Cell::Bool(true)),
+                ],
+            )
+            .await
+            .unwrap()
+            .ids()[0];
+        erp_addon_stock::apply_quant_changes(
+            &mut tx,
+            &[QuantChange::new(
+                QuantKey::new(first, product, shelf),
+                Decimal::from(4),
+                Decimal::ZERO,
+            )],
+        )
+        .await
+        .unwrap();
+        let transfer = reserve_four(&mut tx, places, product).await.ids()[0];
+        // The delivery reserves only loose units. Package keys sort before
+        // loose stock at the same location, so receive the pallets separately.
+        tx.commit().await.unwrap();
+        drop(tx);
+        drop(env);
+        let mut tx = orm.begin(erp_orm::SUPERUSER_ID).await.unwrap();
+        let env = tx.env();
+        // name, position of its pallet in this list, company of its goods
+        let mut packages: Vec<i64> = Vec::new();
+        let mut contents = Vec::new();
+        for (name, pallet, goods) in [
+            ("1 pallet", None, None),
+            ("2 box on 1", Some(0), Some(second)),
+            ("3 empty box on 1", Some(0), None),
+            ("4 mixed pallet", None, None),
+            ("5 box on 4", Some(3), Some(first)),
+            ("6 box on 4", Some(3), Some(second)),
+            ("7 emptied", None, None),
+            ("8 unused", None, None),
+        ] {
+            let parent = pallet.map_or(Cell::Null, |at: usize| Cell::Id(packages[at]));
+            let id = env
+                .records("stock.package")
+                .unwrap()
+                .create(
+                    &mut tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("name", Cell::Str(name.into()))
+                            .set_cell("company_id", Cell::Null)
+                            .set_cell("parent_package_id", parent),
+                    ],
+                )
+                .await
+                .unwrap()
+                .ids()[0];
+            packages.push(id);
+            if let Some(company) = goods {
+                let bin = if company == first { shelf } else { other_shelf };
+                contents.push(QuantChange::new(
+                    QuantKey::new(company, product, bin).package_id(Some(id)),
+                    Decimal::ONE,
+                    Decimal::ZERO,
+                ));
+            }
+        }
+        // Pallet order interleaves companies. Let the engine lock all contents
+        // in balance-key order, independently of the package hierarchy.
+        erp_addon_stock::apply_quant_changes(&mut tx, &contents)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        drop(env);
+        drop(orm);
+        let client = db.client().await.unwrap();
+        client
+            .execute(
+                "UPDATE stock_move_line SET result_package_id = $1 WHERE picking_id = $2",
+                &[&packages[6], &transfer],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE ir_module_module SET latest_version = '1.21.2' WHERE name = 'stock'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let system = builder(&db).build().unwrap();
+        assert_eq!(upgrade(&system, "packages").await, Ok(()));
+        let stored: Vec<Option<i64>> = client
+            .query("SELECT company_id FROM stock_package ORDER BY name", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                Some(second),
+                Some(second),
+                Some(second),
+                None,
+                Some(first),
+                Some(second),
+                Some(first),
+                None,
+            ]
+        );
+        db.cleanup().await.unwrap();
+    });
+}

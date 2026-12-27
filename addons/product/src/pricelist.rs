@@ -3,8 +3,14 @@
 use crate::defaults::{company_currency_id, env_company_id, opt_id};
 use crate::error::ProductError;
 use crate::product::ProductProductMethods;
+use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, convert_with};
 use erp_sdk::ValueMap;
+use erp_sdk::money::{Increment, RateDateRule};
 use erp_sdk::prelude::*;
+
+/// Decimals a converted price keeps until its one rounding, in the unit and to the digits it is
+/// quoted in: a cent rounded per piece is ten dollars on a box of 1,000.
+pub const CONVERTED_PLACES: u32 = 12;
 
 /// Any other type is a
 /// programming error and is reported, not read as zero.
@@ -122,7 +128,7 @@ impl ProductPricelist {
 #[model(
     name = "product.pricelist.item",
     description = "Pricelist Rule",
-    order = "applied_on, min_quantity desc, date_start desc, id desc",
+    order = "applied_on, min_quantity desc, date_start desc nulls last, date_end, id desc",
     company_access = parent(edge = "pricelist_id"),
 )]
 pub struct ProductPricelistItem {
@@ -164,7 +170,13 @@ pub struct ProductPricelistItem {
     pub categ_id: Option<RecId>,
 
     /// Minimum threshold quantity.
-    #[field(float, digits = 0, string = "Min. Quantity")]
+    #[field(
+        float,
+        digits = 0,
+        default = 0,
+        required = true,
+        string = "Min. Quantity"
+    )]
     pub min_quantity: Decimal,
 
     /// Validity start datetime.
@@ -214,8 +226,13 @@ pub struct ProductPricelistItem {
     #[field(float, digits = "Discount", string = "Price Discount")]
     pub price_discount: Decimal,
 
-    /// Markup percentage.
-    #[field(float, digits = "Discount", compute = "_compute_price_markup")]
+    /// Markup percentage: the negative discount, written as `price_discount`.
+    #[field(
+        float,
+        digits = "Discount",
+        compute = "_compute_price_markup",
+        readonly = false
+    )]
     pub price_markup: Decimal,
 
     /// Fixed surcharge added after discount and rounding.
@@ -227,11 +244,11 @@ pub struct ProductPricelistItem {
     pub price_round: Decimal,
 
     /// Minimum margin floor above base price.
-    #[field(float, digits = "Product Price")]
+    #[field(float, digits = "Product Price", string = "Minimum Margin")]
     pub price_min_margin: Decimal,
 
     /// Maximum margin ceiling above base price.
-    #[field(float, digits = "Product Price")]
+    #[field(float, digits = "Product Price", string = "Maximum Margin")]
     pub price_max_margin: Decimal,
 }
 
@@ -247,9 +264,34 @@ impl ProductPricelistItem {
             .mapped(tx, ProductPricelistItem::PRICE_DISCOUNT)
             .await?;
         for (idx, discount) in discounts.into_iter().enumerate() {
-            out.set(idx, ProductPricelistItem::PRICE_MARKUP, -discount)?;
+            // normalized: no discount is no markup, not a negative zero
+            out.set(
+                idx,
+                ProductPricelistItem::PRICE_MARKUP,
+                (-discount).normalize(),
+            )?;
         }
         Ok(())
+    }
+
+    /// Keeps the discount of the form equal to its markup, so a later change of the price type
+    /// shows the percentage that is saved.
+    #[onchange("price_markup")]
+    async fn _onchange_price_markup(
+        this: &RecordSet<ProductPricelistItem>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let rule = this.as_records();
+        let markup = cell_decimal(rule.cell(tx, "price_markup").await?, "price_markup")?;
+        let discount = (-markup).normalize();
+        if cell_decimal(rule.cell(tx, "price_discount").await?, "price_discount")? != discount {
+            rule.write_base(
+                tx,
+                RawVals::new().set_cell("price_discount", Cell::Decimal(discount)),
+            )
+            .await?;
+        }
+        Ok(OnchangeResult::none())
     }
 
     #[method(override)]
@@ -355,7 +397,8 @@ impl ProductPricelistItem {
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 impl ProductPricelist {
-    /// Compute price for a given product variant, quantity, and date.
+    /// Compute price for a given product variant, quantity, and date, not rounded: the caller
+    /// rounds it once, in the unit and to the digits it is quoted in.
     ///
     /// # Errors
     ///
@@ -387,6 +430,8 @@ impl ProductPricelist {
 
     /// The rule of this one pricelist that applies to `product_id` at `quantity` on `date`, the
     /// first in the pricelist's rule order; `None` when no rule applies (the list price is used).
+    /// Without a `date` the rules of now apply. A returned quantity, which is negative, has the
+    /// price of its size.
     ///
     /// # Errors
     ///
@@ -430,6 +475,8 @@ impl ProductPricelist {
         let mut prod_cat_path: Option<String> = None;
         let mut rule_cat_paths = std::collections::BTreeMap::<i64, String>::new();
 
+        let quantity = quantity.abs();
+        let target_date = date.unwrap_or_else(DateTime::now);
         let mut best_item: Option<Records> = None;
         for (idx, item_rec_id) in items.rec_ids().iter().enumerate() {
             let min_qty = cell_decimal(min_qtys[idx].clone(), "min_quantity")?;
@@ -437,17 +484,15 @@ impl ProductPricelist {
                 continue;
             }
 
-            if let Some(target_date) = date {
-                if let Cell::DateTime(start) = date_starts[idx]
-                    && target_date < start
-                {
-                    continue;
-                }
-                if let Cell::DateTime(end) = date_ends[idx]
-                    && target_date > end
-                {
-                    continue;
-                }
+            if let Cell::DateTime(start) = date_starts[idx]
+                && target_date < start
+            {
+                continue;
+            }
+            if let Cell::DateTime(end) = date_ends[idx]
+                && target_date > end
+            {
+                continue;
             }
 
             let applied_on = cell_str(applied_ons[idx].clone(), "applied_on")?;
@@ -538,7 +583,7 @@ impl ProductPricelist {
             let lst_price_raw = cell_decimal(prod.cell(tx, "lst_price").await?, "lst_price")?;
             let lst_price = match target_currency {
                 Some(tc) if tc != company_currency => {
-                    convert_currency(
+                    convert_price(
                         env,
                         tx,
                         lst_price_raw,
@@ -575,16 +620,8 @@ impl ProductPricelist {
                         })?;
                     match target_currency {
                         Some(tc) if tc != company_currency => {
-                            convert_currency(
-                                env,
-                                tx,
-                                cost,
-                                company_currency,
-                                tc,
-                                company_id,
-                                rate_day,
-                            )
-                            .await?
+                            convert_price(env, tx, cost, company_currency, tc, company_id, rate_day)
+                                .await?
                         }
                         _ => cost,
                     }
@@ -620,7 +657,7 @@ impl ProductPricelist {
                             visited.remove(&base_pl_id);
                             match (base_pl_currency, target_currency) {
                                 (Some(src), Some(dst)) if src != dst => {
-                                    convert_currency(
+                                    convert_price(
                                         env, tx, raw_price, src, dst, company_id, rate_day,
                                     )
                                     .await?
@@ -651,7 +688,7 @@ impl ProductPricelist {
                             cell_decimal(prod.cell(tx, "price_extra").await?, "price_extra")?;
                         let extra = match target_currency {
                             Some(tc) if tc != company_currency && !extra_raw.is_zero() => {
-                                convert_currency(
+                                convert_price(
                                     env,
                                     tx,
                                     extra_raw,
@@ -689,7 +726,13 @@ impl ProductPricelist {
     }
 }
 
-async fn convert_currency(
+/// `amount` of one currency in another at the rate of `date`, with [`CONVERTED_PLACES`] decimals:
+/// the caller rounds the price once, in the unit and to the digits it is quoted in.
+///
+/// # Errors
+///
+/// As [`convert_with`].
+pub async fn convert_price(
     env: &Env,
     tx: &mut Transaction,
     amount: Decimal,
@@ -706,7 +749,22 @@ async fn convert_currency(
     let to = RecId::from_real(to_currency)
         .ok_or_else(|| Error::invariant("Invalid target currency id."))?;
     let comp = RecId::from_real(company).ok_or_else(|| Error::invariant("Invalid company id."))?;
-    erp_addon_base::money::convert(env, tx, amount, from, to, comp, date).await
+    let converted = convert_with(
+        env,
+        tx,
+        amount,
+        from,
+        to,
+        comp,
+        date,
+        RateDateRule::StrictlyBefore,
+        CURRENCY_ROUNDING_MODE,
+    )
+    .await?;
+    let places = Increment::from_places(CONVERTED_PLACES)?;
+    Ok(converted
+        .exact()
+        .quantize(&places, CURRENCY_ROUNDING_MODE)?)
 }
 
 /// Checked exact-decimal pricelist formula: discount/markup, rounding multiple, surcharge,
@@ -794,7 +852,8 @@ mod pricelist_formula_tests {
 
 #[methods(ProductPricelist, addon = "product")]
 impl ProductPricelist {
-    /// Internal entry point for addons pricing a variant in its sales unit.
+    /// Internal entry point for addons pricing a variant in its sales unit, rounded to
+    /// "Product Price".
     #[method]
     async fn _unit_price_at(
         this: &RecordSet<ProductPricelist>,
@@ -811,6 +870,10 @@ impl ProductPricelist {
             .browse([product_id])?
             .check_access(tx, erp_sdk::Operation::Read)
             .await?;
-        Self::get_product_price(this, tx, product_id, quantity, Some(at)).await
+        let price = Self::get_product_price(this, tx, product_id, quantity, Some(at)).await?;
+        let digits =
+            erp_addon_base::decimal_precision::precision_get(this.env(), tx, "Product Price")
+                .await?;
+        Ok(Increment::from_places(digits)?.quantize(price, CURRENCY_ROUNDING_MODE)?)
     }
 }

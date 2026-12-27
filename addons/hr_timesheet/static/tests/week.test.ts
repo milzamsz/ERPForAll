@@ -99,6 +99,41 @@ test("manager reviews a submitted week while missing capacity does not hide the 
   expect(env.host.querySelector(".ts-day button")).toBeNull();
   handle.dispose();
 });
+test("a reviewer reopens an approved week with a reason and cannot edit its entries", async () => {
+  const { env, call } = mount({
+    ...open,
+    owner: false,
+    manager: true,
+    gone: false,
+    state: "approved",
+    entries: [{ id: 4, name: "Ticket", date: "2026-11-23", minutes: 120, billable: true }],
+  });
+  const handle = await weekly(env);
+  const buttons = () => [...env.host.querySelectorAll("button")];
+  expect(buttons().some((b) => ["Approve week", "Correct time", "Discard entry"].includes(b.textContent ?? ""))).toBe(false);
+  env.host.querySelector("textarea")!.value = "Friday was forgotten";
+  buttons().find((b) => b.textContent === "Reopen week")!.click();
+  await vi.waitFor(() => expect(env.host.textContent).toContain("Week reopened"));
+  const decision = call.mock.calls.find((c) => c[1] === "decide") as unknown as unknown[];
+  expect(decision[2]).toMatchObject({ ids: [8], decision: "reopen", reason: "Friday was forgotten" });
+  handle.dispose();
+});
+test("the reviewer approves the open week of an employee who left and discards the running timer", async () => {
+  const entries = [
+    { id: 4, name: "Ticket", date: "2026-11-23", minutes: 120, billable: true },
+    { id: 5, name: "Handover", date: "2026-11-23", minutes: 0, running: true, billable: false },
+  ];
+  const { env, call } = mount({ ...open, owner: false, manager: true, gone: true, entries });
+  const handle = await weekly(env);
+  const buttons = (caption: string) => [...env.host.querySelectorAll("button")].filter((b) => b.textContent === caption);
+  expect(buttons("Submit week")).toHaveLength(0);
+  expect(buttons("Edit")).toHaveLength(0);
+  expect(buttons("Discard entry")).toHaveLength(1);
+  buttons("Approve week")[0]!.click();
+  await vi.waitFor(() => expect(env.host.textContent).toContain("Week approved"));
+  expect(call.mock.calls.map((c) => c[1])).toContain("decide");
+  handle.dispose();
+});
 test("negative linked adjustments retain their sign below one hour", () => {
   expect(clockMinutes(-30)).toBe("−0h 30");
 });

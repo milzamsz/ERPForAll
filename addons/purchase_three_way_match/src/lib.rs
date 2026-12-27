@@ -22,7 +22,7 @@ struct Bill {
         compute_sudo = false,
         readonly = true,
         copy = false,
-        groups = "purchase.group_purchase_user",
+        groups = "purchase.group_purchase_user,account.group_account_readonly",
         string = "Purchase Match"
     )]
     purchase_match_status: Option<Arc<str>>,
@@ -30,6 +30,22 @@ struct Bill {
 
 #[methods(AccountMove, addon = "purchase_three_way_match")]
 impl Bill {
+    /// Recheck a saved bill under the posting user's access. No item details
+    /// cross the approval boundary. An unavailable comparison cannot pass.
+    #[method]
+    async fn _purchase_match_for_approval(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+    ) -> Result<Option<bool>> {
+        let source = this.as_records().ensure_one()?;
+        source.check_access(tx, erp_sdk::Operation::Read).await?;
+        let id = source.int()?;
+        Ok(match review::evaluate(tx, source.env(), &[id]).await? {
+            review::Evaluation::Complete(bills) => bills.get(&id).map(review::Bill::matched),
+            review::Evaluation::Unverified(_) => None,
+        })
+    }
+
     // The explicit source-change hooks handle protected fields and cross-bill dependencies.
     #[compute(depends = ["move_type"], depends_context = ["uid","allowed_company_ids"])]
     async fn _compute_purchase_match(
@@ -60,7 +76,7 @@ struct BillItem {
         compute_sudo = false,
         readonly = true,
         copy = false,
-        groups = "purchase.group_purchase_user",
+        groups = "purchase.group_purchase_user,account.group_account_readonly",
         string = "Purchase Match"
     )]
     purchase_match_status: Option<Arc<str>>,

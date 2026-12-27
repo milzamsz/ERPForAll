@@ -31,7 +31,7 @@ Map tiles come from an external provider. Opening directions shares the destinat
 | Question | What to do | How to check the result |
 | --- | --- | --- |
 | Did a salesperson's target change? | Open **Sales Quotas**, select **Period Grid** and compare two months in the same company and currency. | Compare one cell with the quota in List. Edit the original quota to change a target. |
-| When did a campaign receive a response? | Open **Performance**, choose **Period Grid** and compare sends, opens, clicks and unsubscribes for a mailing. | Match the company and UTC event date in List. [How events are counted](email-marketing.md#compare-campaigns-by-day). |
+| When did a campaign receive a response? | Open **Performance**, choose **Period Grid** and compare sends, opens, clicks and unsubscribes for a mailing. | Match the company and its calendar day in List. [How events are counted](email-marketing.md#compare-campaigns-by-day). |
 | How much should we produce next week? | Prepare a [warehouse plan](manufacturing.md#plan-supply) and select **Prepare Forecast Grid**. | Edit a weekly **Forecast**, reopen the schedule and verify the product, warehouse, unit and week. |
 
 Quotas and campaign performance are read-only grids. An empty cell can mean that there is no source record for that period. A recorded zero is a different result. Use **Pivot** or **Graph** where available to aggregate across records.

@@ -108,6 +108,23 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+/// The product and location of a stock row, as the messages about its count name them.
+async fn row_label(env: &Env, tx: &mut Transaction, product: i64, location: i64) -> Result<String> {
+    let mut names = Vec::new();
+    for (model, id) in [("product.product", product), ("stock.location", location)] {
+        match env
+            .records(model)?
+            .browse([id])?
+            .cell(tx, "display_name")
+            .await?
+        {
+            Cell::Str(name) => names.push(name),
+            _ => return Err(Error::internal(format!("{model} {id} has no display name"))),
+        }
+    }
+    Ok(names.join(" in "))
+}
+
 /// Compute the next scheduled count date from the company's business date: if `location_id`
 /// defines a positive `cyclic_inventory_frequency`, returns `today + frequency days`; otherwise
 /// returns the next occurrence of the company's configured annual count month/day.
@@ -159,6 +176,7 @@ async fn post_inventory_adjustment(
     lot_id: Option<i64>,
     package_id: Option<i64>,
     owner_id: Option<i64>,
+    current: Decimal,
     diff_product_uom: Decimal,
     note: Option<&str>,
 ) -> Result<()> {
@@ -177,7 +195,14 @@ async fn post_inventory_adjustment(
     let uom_id: i64 = uom_row.try_get(0).map_err(db_err)?;
     let is_storable: bool = uom_row.try_get(1).map_err(db_err)?;
     let tracking: String = uom_row.try_get(2).map_err(db_err)?;
-    if matches!(tracking.as_str(), "lot" | "serial") && lot_id.is_none() {
+    let counted = current + diff_product_uom;
+    // stock from before a change of the tracking mode can only be counted down, never up
+    let counts_down = match current.cmp(&Decimal::ZERO) {
+        std::cmp::Ordering::Greater => (Decimal::ZERO..=current).contains(&counted),
+        std::cmp::Ordering::Less => (current..=Decimal::ZERO).contains(&counted),
+        std::cmp::Ordering::Equal => false,
+    };
+    if matches!(tracking.as_str(), "lot" | "serial") && lot_id.is_none() && !counts_down {
         return Err(Error::validation(
             "Choose the lot or serial number for this count.",
         ));
@@ -191,9 +216,14 @@ async fn post_inventory_adjustment(
             "SELECT 1 FROM stock_lot WHERE id=$1 AND product_id=$2 AND (company_id IS NULL OR company_id=$3)",
             &[&lot,&product_id,&company_id],
         ).await?;
-        if tracking == "none" || matching.is_empty() {
+        if matching.is_empty() {
             return Err(Error::validation(
                 "Choose a lot or serial belonging to the counted product and company.",
+            ));
+        }
+        if tracking == "none" && !counts_down {
+            return Err(Error::validation(
+                "This product no longer uses lots or serial numbers. Count its stock without one.",
             ));
         }
     }
@@ -363,7 +393,12 @@ async fn post_inventory_adjustment(
 
 #[methods(StockQuant, addon = "stock")]
 impl StockQuant {
-    #[compute(depends = ["quantity", "inventory_quantity", "inventory_quantity_set"])]
+    #[compute(depends = [
+        "quantity",
+        "inventory_quantity",
+        "inventory_quantity_set",
+        "inventory_quantity_base"
+    ])]
     async fn _compute_inventory_diff_quantity(
         this: &RecordSet<StockQuant>,
         tx: &mut Transaction,
@@ -372,8 +407,22 @@ impl StockQuant {
         let qtys = this.mapped(tx, StockQuant::QUANTITY).await?;
         let counted = this.mapped(tx, StockQuant::INVENTORY_QUANTITY).await?;
         let is_set = this.mapped(tx, StockQuant::INVENTORY_QUANTITY_SET).await?;
-        for (index, ((qty, cnt), set)) in qtys.into_iter().zip(counted).zip(is_set).enumerate() {
-            let diff = if set { cnt - qty } else { Decimal::ZERO };
+        let bases = this
+            .as_records()
+            .cells(tx, "inventory_quantity_base")
+            .await?;
+        for (index, (((qty, cnt), set), base)) in qtys
+            .into_iter()
+            .zip(counted)
+            .zip(is_set)
+            .zip(bases)
+            .enumerate()
+        {
+            let compared = match base {
+                Cell::Decimal(base) => base,
+                _ => qty,
+            };
+            let diff = if set { cnt - compared } else { Decimal::ZERO };
             out.set(index, StockQuant::INVENTORY_DIFF_QUANTITY, diff)?;
         }
         Ok(())
@@ -451,10 +500,12 @@ impl StockQuant {
         match counted {
             Some(c) => {
                 vals.insert("inventory_quantity_set".into(), Cell::Bool(true));
+                vals.insert("inventory_quantity_base".into(), Cell::Decimal(qty));
                 vals.insert("inventory_diff_quantity".into(), Cell::Decimal(c - qty));
             }
             None => {
                 vals.insert("inventory_quantity_set".into(), Cell::Bool(false));
+                vals.insert("inventory_quantity_base".into(), Cell::Null);
                 vals.insert(
                     "inventory_diff_quantity".into(),
                     Cell::Decimal(Decimal::ZERO),
@@ -523,7 +574,10 @@ impl StockQuant {
     }
 
     /// Apply counted inventory quantities on selected rows, posting exact inventory adjustment
-    /// moves and advancing `inventory_date` to the next cycle/annual count date.
+    /// moves and advancing `inventory_date` to the next cycle/annual count date. A row that is not
+    /// marked as counted is refused by name, so no count is lost without a message. So is a count
+    /// whose stock moved since: nobody can tell whether the goods left before or after they were
+    /// counted.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_apply_inventory(
@@ -554,7 +608,7 @@ impl StockQuant {
                     "SELECT id::int8, company_id::int8, product_id::int8, location_id::int8, \
                             lot_id::int8, package_id::int8, owner_id::int8, quantity, \
                             inventory_quantity, COALESCE(inventory_quantity_set, false), \
-                            inventory_note \
+                            inventory_note, inventory_quantity_base \
                      FROM stock_quant WHERE id = ANY($1) \
                      ORDER BY company_id, product_id, location_id, \
                               lot_id NULLS LAST, package_id NULLS LAST, owner_id NULLS LAST",
@@ -574,20 +628,32 @@ impl StockQuant {
                 let counted_opt: Option<Decimal> = row.try_get(8).map_err(db_err)?;
                 let is_set: bool = row.try_get(9).map_err(db_err)?;
                 let note: Option<String> = row.try_get(10).map_err(db_err)?;
+                let base: Option<Decimal> = row.try_get(11).map_err(db_err)?;
 
-                let counted = match (is_set, counted_opt) {
-                    (true, None) => {
-                        return Err(Error::validation(
-                            "Counted quantity is missing on a stock row marked as counted.",
-                        ));
-                    }
-                    (false, None) => continue,
-                    (_, Some(c)) => c,
-                };
-                let effective_set = is_set || counted != Decimal::ZERO;
-                if !effective_set {
-                    continue;
+                if !is_set {
+                    let row = row_label(env, tx, product_id, location_id).await?;
+                    return Err(Error::user(format!(
+                        "{row} is not marked as counted. Enter the counted quantity and save. If the location is empty, tick Counted and leave the quantity at zero."
+                    )));
                 }
+                if base != Some(quantity) {
+                    let row = row_label(env, tx, product_id, location_id).await?;
+                    let change = match base {
+                        Some(base) => format!(
+                            "The stock of {row} changed after it was counted: {} on hand then, {} now.",
+                            base.normalize(),
+                            quantity.normalize()
+                        ),
+                        None => format!(
+                            "The count of {row} does not say how much was on hand when it was entered."
+                        ),
+                    };
+                    return Err(Error::user(format!(
+                        "{change} Use Clear Count, count the location again and enter the new quantity."
+                    )));
+                }
+                // the form shows an empty quantity as zero, and Counted confirms what it shows
+                let counted = counted_opt.unwrap_or(Decimal::ZERO);
                 let diff = counted - quantity;
                 post_inventory_adjustment(
                     env,
@@ -598,6 +664,7 @@ impl StockQuant {
                     lot_id,
                     package_id,
                     owner_id,
+                    quantity,
                     diff,
                     note.as_deref(),
                 )
@@ -701,6 +768,13 @@ pub struct StockInventoryAdjustmentNew {
         string = "Counted Quantity"
     )]
     pub counted_quantity: Decimal,
+    /// Confirms that goods in a package or of another owner were left out of the count.
+    #[field(
+        boolean,
+        default = false,
+        string = "Count Only the Selected Package and Owner"
+    )]
+    pub exact_scope: bool,
     #[field(char, string = "Adjustment Note")]
     pub note: Option<Arc<str>>,
 }
@@ -758,7 +832,7 @@ impl StockInventoryAdjustmentNew {
                 .query(
                     "SELECT company_id::int8, product_id::int8, location_id::int8, \
                             lot_id::int8, package_id::int8, owner_id::int8, \
-                            counted_quantity, note \
+                            counted_quantity, note, COALESCE(exact_scope, false) \
                      FROM stock_inventory_adjustment_new WHERE id = $1",
                     &[&id],
                 )
@@ -774,6 +848,7 @@ impl StockInventoryAdjustmentNew {
             let owner_id: Option<i64> = row.try_get(5).map_err(db_err)?;
             let counted: Decimal = row.try_get(6).map_err(db_err)?;
             let note: Option<String> = row.try_get(7).map_err(db_err)?;
+            let exact_scope: bool = row.try_get(8).map_err(db_err)?;
 
             for (dimension, group, label) in [
                 (lot_id, crate::features::LOTS, "Company-wide lot tracking"),
@@ -782,6 +857,44 @@ impl StockInventoryAdjustmentNew {
             ] {
                 if dimension.is_some() {
                     crate::features::require(records.env(), tx, group, label).await?;
+                }
+            }
+
+            if !exact_scope {
+                let left_out = tx
+                    .query(
+                        "SELECT COALESCE(bool_or(package_id IS NOT NULL AND $5::int8 IS NULL), false), \
+                                COALESCE(bool_or(owner_id IS NOT NULL AND $6::int8 IS NULL), false) \
+                         FROM stock_quant \
+                         WHERE company_id = $1 AND product_id = $2 AND location_id = $3 \
+                           AND lot_id IS NOT DISTINCT FROM $4 AND quantity <> 0 \
+                           AND ($5 IS NULL OR package_id = $5) \
+                           AND ($6 IS NULL OR owner_id = $6)",
+                        &[
+                            &company_id,
+                            &product_id,
+                            &location_id,
+                            &lot_id,
+                            &package_id,
+                            &owner_id,
+                        ],
+                    )
+                    .await?;
+                let left_out = left_out
+                    .first()
+                    .ok_or_else(|| Error::internal("Count scope check returned no row."))?;
+                let packed: bool = left_out.try_get(0).map_err(db_err)?;
+                let consigned: bool = left_out.try_get(1).map_err(db_err)?;
+                if packed || consigned {
+                    let row = row_label(records.env(), tx, product_id, location_id).await?;
+                    let (what, choose) = match (packed, consigned) {
+                        (true, true) => ("goods in packages and goods of other owners", "package and the owner"),
+                        (true, false) => ("goods in packages", "package"),
+                        _ => ("goods of other owners", "owner"),
+                    };
+                    return Err(Error::user(format!(
+                        "{row} also has {what}. Select the {choose} that you counted. If you left those goods out of the count, tick Count Only the Selected Package and Owner."
+                    )));
                 }
             }
 
@@ -819,6 +932,7 @@ impl StockInventoryAdjustmentNew {
                 lot_id,
                 package_id,
                 owner_id,
+                current,
                 diff,
                 note.as_deref(),
             )

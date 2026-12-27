@@ -3,6 +3,6 @@ summary = "Compare vendor bills with purchase orders and receipts"
 category = "Supply Chain/Purchase"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.0.1"
+version = "1.1.0"
 depends = ["base", "purchase"]
 data = ["views/bill_match.xml"]

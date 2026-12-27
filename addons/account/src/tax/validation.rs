@@ -59,10 +59,63 @@ fn rounded(value: Decimal) -> Result<Decimal> {
         .map_err(|error| Error::validation(format!("Tax repartition rounding: {error}")))
 }
 
+/// A purchase tax can outlive a change of chart. Check both the distribution
+/// and later edits to its accounts, including an expense shared from a parent.
+pub(crate) async fn check_inventory_accounts(
+    tx: &mut Transaction,
+    taxes: &[i64],
+    accounts: &[i64],
+) -> Result<()> {
+    if taxes.is_empty() && accounts.is_empty() {
+        return Ok(());
+    }
+    tx.flush().await?;
+    if !tx
+        .query(
+            "SELECT 1 FROM account_tax_repartition_line r
+         JOIN account_tax t ON t.id=r.tax_id AND t.capitalize_stock_tax
+         JOIN account_account a ON a.id=r.account_id
+         JOIN res_company c ON c.id=t.company_id
+         WHERE (r.tax_id=ANY($1::bigint[]) OR r.account_id=ANY($2::bigint[]))
+           AND r.repartition_type='tax'
+           AND (a.internal_group IS DISTINCT FROM 'expense' OR NOT EXISTS (
+             SELECT 1 FROM account_account_res_company_rel l
+             JOIN res_company owner ON owner.id=l.res_company_id
+             WHERE l.account_account_id=a.id AND c.parent_path LIKE owner.parent_path || '%'))
+         LIMIT 1",
+            &[&taxes, &accounts],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::validation(
+            "A fully non-recoverable tax included in inventory cost needs a blank account or an expense account available to the tax company on both distributions.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn validate(taxes: &Records, tx: &mut Transaction) -> Result<()> {
     let limit = settings::limit(tx).await?;
+    let mut inventory = Vec::new();
     for tax in taxes.iter() {
         let rows = lines(&tax, tx).await?;
+        if matches!(
+            tax.cell(tx, "capitalize_stock_tax").await?,
+            Cell::Bool(true)
+        ) {
+            inventory.push(tax.int()?);
+            if !matches!(tax.cell(tx, "type_tax_use").await?, Cell::Str(kind) if kind.as_ref() == "purchase")
+                || !matches!(tax.cell(tx, "amount").await?, Cell::Decimal(rate) if rate >= Decimal::ZERO)
+                || rows.iter().any(|line| {
+                    line.kind == "tax" && (line.closing || line.percent < Decimal::ZERO)
+                })
+            {
+                return Err(Error::validation(
+                    "Only a fully non-recoverable purchase tax can enter inventory cost. Use a non-negative rate, no reverse charge and only blank or expense accounts outside tax closing on both distributions.",
+                ));
+            }
+        }
         let invoice: Vec<_> = rows.iter().filter(|l| l.document == "invoice").collect();
         let refund: Vec<_> = rows.iter().filter(|l| l.document == "refund").collect();
         for side in [&invoice, &refund] {
@@ -118,7 +171,7 @@ pub(crate) async fn validate(taxes: &Records, tx: &mut Transaction) -> Result<()
             ));
         }
     }
-    Ok(())
+    check_inventory_accounts(tx, &inventory, &[]).await
 }
 pub(crate) async fn derived(tax: &Records, tx: &mut Transaction) -> Result<(bool, Decimal)> {
     let mut negative = false;

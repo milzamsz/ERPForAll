@@ -161,6 +161,17 @@ pub(super) async fn split(
         header.insert("backorder_id".into(), Cell::Id(*parent));
         header.insert("user_id".into(), Cell::Null);
         let mut child_values = values(tx, &source, MOVEMENT).await?;
+        // The rest is due with its own earliest move, not with goods that arrive now.
+        if let Some(due) = child_values
+            .iter()
+            .filter_map(|vals| match vals.get("date") {
+                Some(Cell::DateTime(date)) => Some(*date),
+                _ => None,
+            })
+            .min()
+        {
+            header.insert("scheduled_date".into(), Cell::DateTime(due));
+        }
         let child = picking_model.create(tx, vec![header]).await?;
         let child_id = child.ensure_one()?.int()?;
         for (vals, shortage) in child_values.iter_mut().zip(shortages) {
@@ -196,8 +207,8 @@ pub(super) async fn split(
             .await?
             > 0;
         if staged {
-            // The remaining demand has the same suppliers and consumers as the
-            // original. All branches must settle before a subsequent stage can reserve.
+            // The remaining demand has the same suppliers and consumers as the original. A later
+            // step works with what arrived and waits for the open branches with the rest.
             tx.execute("WITH pairs AS (SELECT * FROM unnest($1::bigint[], $2::bigint[]) AS p(src,child))
                 INSERT INTO stock_move_move_rel(move_orig_id,move_dest_id)
                 SELECT r.move_orig_id,p.child FROM pairs p JOIN stock_move_move_rel r ON r.move_dest_id=p.src
@@ -237,6 +248,8 @@ pub(super) async fn guard_identity(
         "location_id",
         "location_dest_id",
         "uom_id",
+        // Scrapped goods ask nothing of the later stages; turned into demand they would.
+        "is_scrap",
     ];
     if !fields.iter().any(|field| vals.contains(field)) {
         return Ok(());
@@ -252,12 +265,26 @@ pub(super) async fn guard_identity(
     }
     let linked = moves.browse(linked)?;
     for field in fields {
-        if let Some(value) = vals.get(field)
-            && linked
-                .cells(tx, field)
-                .await?
-                .iter()
-                .any(|old| old != value)
+        let Some(value) = vals.get(field) else {
+            continue;
+        };
+        if field == "location_dest_id"
+            && let Some(id) = crate::move_counters::cell_id(value)
+            && crate::header_follow::follows_destination(tx, moves, id)
+        {
+            moves
+                .env()
+                .records("stock.location")?
+                .browse([id])?
+                .check_access(tx, Operation::Read)
+                .await?;
+            continue;
+        }
+        if linked
+            .cells(tx, field)
+            .await?
+            .iter()
+            .any(|old| old != value)
         {
             return Err(Error::validation(
                 "This warehouse demand retains its original product, unit, company, transfer and route.",

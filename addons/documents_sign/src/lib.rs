@@ -4,8 +4,8 @@ erp_sdk::addon!(
     depends = ["base", "documents", "sign"]
 );
 
-use erp_sdk::Operation;
 use erp_sdk::prelude::*;
+use erp_sdk::{Operation, ValueMap};
 erp_sdk::model_ref!(Version = "documents.version");
 erp_sdk::model_ref!(Request = "sign.request");
 erp_sdk::model_ref!(Document = "documents.document");
@@ -65,6 +65,74 @@ pub struct SigningSourceVersion {}
 #[extend(Request, addon = "documents_sign")]
 pub struct ArchivedSigningRequest {}
 
+/// Keep the exact version that `request` signs, once the caller may write its document.
+async fn link(
+    tx: &mut Transaction,
+    env: &Env,
+    request: i64,
+    version: i64,
+    document: i64,
+) -> Result<()> {
+    env.sudo(true)
+        .records("documents.sign.link")?
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("request_id", Cell::Id(request))
+                    .set_cell("version_id", Cell::Id(version))
+                    .set_cell("document_id", Cell::Id(document)),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+struct SignedDocument;
+#[methods(Document, addon = "documents_sign")]
+impl SignedDocument {
+    /// The signed copies are filed beside the document with the rights of the sender, who may have
+    /// no access to a confidential folder.
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<Document>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        let documents = this.as_records();
+        let folder = match vals.get("folder_id") {
+            Some(Cell::Id(id)) => *id,
+            Some(Cell::Int(id)) => i64::from(*id),
+            _ => return sup.call(tx, documents, (vals,)).await,
+        };
+        documents.check_access(tx, Operation::Write).await?;
+        // A caller without access to the destination must not learn its confidentiality
+        // from a different validation error on documents awaiting a signature.
+        let target = this.env().records("documents.folder")?.browse([folder])?;
+        target.check_access(tx, Operation::Read).await?;
+        if target.cell(tx, "confidential").await? != Cell::Bool(true) {
+            return sup.call(tx, documents, (vals,)).await;
+        }
+        let open = tx
+            .query(
+                "SELECT FROM documents_sign_link l JOIN sign_request r ON r.id=l.request_id
+                 JOIN documents_document d ON d.id=l.document_id
+                 JOIN documents_folder origin ON origin.id=d.folder_id
+                 WHERE d.id=ANY($1::int8[]) AND r.state IN ('draft','sent','sealing')
+                   AND origin.confidential IS NOT TRUE LIMIT 1",
+                &[&documents.ids()],
+            )
+            .await?;
+        if !open.is_empty() {
+            return Err(Error::validation(
+                "A signing request of this file is not finished, and its sender may be unable to file the signed copies in a confidential folder. Finish, cancel or delete the request first, then move the file.",
+            ));
+        }
+        sup.call(tx, documents, (vals,)).await
+    }
+}
+
 struct VersionSign;
 #[methods(Version, addon = "documents_sign")]
 impl VersionSign {
@@ -81,14 +149,17 @@ impl VersionSign {
             return Err(Error::validation("Choose a published document version."));
         }
         let document = relation(version.cell(tx, "document_id").await?)?;
-        this.env()
+        let source = this
+            .env()
             .records("documents.document")?
-            .browse([document])?
-            .check_access(tx, Operation::Write)
-            .await?;
+            .browse([document])?;
+        source.check_access(tx, Operation::Write).await?;
+        let company = relation(source.cell(tx, "company_id").await?)?;
         let attachment = relation(version.cell(tx, "attachment_id").await?)?;
+        // The company of the document signs, whichever company the user selected first.
         let action: Value = this
             .env()
+            .with_company(company)?
             .records("sign.request")?
             .call(tx, "erp_from_attachment", (attachment,))
             .await?;
@@ -104,19 +175,7 @@ impl VersionSign {
             },
             _ => return Err(Error::invariant("Sign returned an invalid action.")),
         };
-        this.env()
-            .sudo(true)
-            .records("documents.sign.link")?
-            .create(
-                tx,
-                vec![
-                    RawVals::new()
-                        .set_cell("request_id", Cell::Id(request))
-                        .set_cell("version_id", Cell::Id(version_id))
-                        .set_cell("document_id", Cell::Id(document)),
-                ],
-            )
-            .await?;
+        link(tx, this.env(), request, version_id, document).await?;
         Ok(action)
     }
 }
@@ -124,6 +183,71 @@ impl VersionSign {
 struct ArchiveResult;
 #[methods(Request, addon = "documents_sign")]
 impl ArchiveResult {
+    /// The copy signs the same version, and its result is archived beside the same document.
+    #[method(override)]
+    async fn copy(
+        this: &RecordSet<Request>,
+        tx: &mut Transaction,
+        default: Option<ValueMap>,
+        sup: Super,
+    ) -> Result<Records> {
+        let copies: Records = sup.call(tx, this.as_records(), (default,)).await?;
+        for (source, copy) in this.as_records().ids().into_iter().zip(copies.ids()) {
+            let links = tx
+                .query(
+                    "SELECT version_id, document_id FROM documents_sign_link WHERE request_id=$1",
+                    &[&source],
+                )
+                .await?;
+            let Some(row) = links.first() else {
+                continue;
+            };
+            let id = |column| {
+                row.try_get::<_, i64>(column)
+                    .map_err(|_| Error::internal("Invalid signing source."))
+            };
+            let (version, document) = (id(0)?, id(1)?);
+            this.env()
+                .records("documents.document")?
+                .browse([document])?
+                .check_access(tx, Operation::Write)
+                .await?;
+            link(tx, this.env(), copy, version, document).await?;
+        }
+        Ok(copies)
+    }
+
+    /// The signed copies are archived as those of the linked version, so its PDF has to be signed.
+    #[method(override)]
+    async fn erp_remove_document(
+        this: &RecordSet<Request>,
+        tx: &mut Transaction,
+        document_id: i64,
+        sup: Super,
+    ) -> Result<()> {
+        let req = this.as_records();
+        let request = req.ensure_one()?.int()?;
+        req.check_access(tx, Operation::Write).await?;
+        req.lock_for_update(tx, true).await?;
+        // The same file added twice may lose one of the two.
+        let source = tx
+            .query(
+                "SELECT 1 FROM documents_sign_link l
+                 JOIN sign_request r ON r.id=l.request_id AND r.state='draft'
+                 JOIN documents_version v ON v.id=l.version_id
+                 JOIN sign_document d ON d.request_id=r.id AND d.source_sha256=v.checksum
+                 WHERE r.id=$1 HAVING bool_and(d.id=$2)",
+                &[&request, &document_id],
+            )
+            .await?;
+        if !source.is_empty() {
+            return Err(Error::validation(
+                "This request was started from this PDF in Documents, and its signed copy is archived there. To sign another document instead, delete this draft and select Request signatures on the right document.",
+            ));
+        }
+        sup.call(tx, req, (document_id,)).await
+    }
+
     #[method(override)]
     async fn _on_finalized(
         this: &RecordSet<Request>,

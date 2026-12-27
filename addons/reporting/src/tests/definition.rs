@@ -146,3 +146,38 @@ fn grouped_values_preserve_offsets_nulls_and_typed_comparison_keys() {
     assert_eq!(last["qty"], Some(Decimal::from(-3)));
     assert_eq!(last["count"], Some(Decimal::from(6)));
 }
+
+#[test]
+fn negated_same_line_aggregates_keep_their_drill_domain() {
+    let mut income = line(
+        "INCOME",
+        None,
+        vec![],
+        &[
+            ("flipped", "0 - booked"),
+            ("negative", "-booked"),
+            ("remote", "0 - OTHER.booked"),
+            ("offset", "1 - booked"),
+            ("arithmetic", "0 - (booked + booked)"),
+        ],
+    );
+    income.exprs.push(ExprDef {
+        label: "booked".into(),
+        engine: Engine::Aggregate(Agg {
+            model: "account.move.line".into(),
+            domain_text: "[]".into(),
+            domain: Domain::from_json(&json!([])).unwrap(),
+            field: Some("balance".into()),
+            date: Some(("date".into(), false)),
+            date_scope: DateScope::StrictRange,
+        }),
+    });
+    for expr in &income.exprs {
+        assert_eq!(
+            expr.engine.drill_source(&income).is_some(),
+            matches!(expr.label.as_str(), "booked" | "flipped" | "negative"),
+            "{}",
+            expr.label
+        );
+    }
+}

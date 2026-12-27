@@ -9,4 +9,13 @@ Please find attached your invoice {document} totaling {total}.
 
 Best regards,</field>
   </record>
+  <record id="email_template_credit_note" model="mail.document.template">
+    <field name="name">Customer credit note</field><field name="code">customer_credit_note</field>
+    <field name="subject">Credit note {document}</field>
+    <field name="body">Hello,
+
+Please find attached your credit note {document} totaling {total}.
+
+Best regards,</field>
+  </record>
 </data></erp>

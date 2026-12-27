@@ -13,9 +13,20 @@ const SOURCES: [(&str, &str); 6] = [
     ("source_employee_id", "hr.employee"),
 ];
 
+/// Linking a file to a business record takes write access to that record. A copy of a linked file
+/// keeps the link, and whoever may read the record may file one.
+fn link_right(tx: &mut Transaction) -> Operation {
+    if tx.extension::<erp_addon_documents::FilingCopy>().0 {
+        Operation::Read
+    } else {
+        Operation::Write
+    }
+}
+
 /// A source link narrows visibility to the intersection of the folder and business record.
 /// Reassigning or clearing an existing link would silently change that audience.
 async fn check_links(records: &Records, tx: &mut Transaction, vals: &RawVals) -> Result<()> {
+    let right = link_right(tx);
     for (field, model) in SOURCES {
         let Some(value) = vals.get(field) else {
             continue;
@@ -30,7 +41,7 @@ async fn check_links(records: &Records, tx: &mut Transaction, vals: &RawVals) ->
         };
         if let Some(id) = source {
             let record = records.env().records(model)?.browse([id])?;
-            record.check_access(tx, Operation::Write).await?;
+            record.check_access(tx, right).await?;
             if record.exists(tx).await?.is_empty() {
                 return Err(Error::access("Business record unavailable."));
             }
@@ -42,6 +53,25 @@ async fn check_links(records: &Records, tx: &mut Transaction, vals: &RawVals) ->
                 return Err(Error::validation(
                     "A document's business record cannot be changed after linking.",
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check `right` on every business record that the files are linked to.
+async fn check_sources(documents: &Records, tx: &mut Transaction, right: Operation) -> Result<()> {
+    for document in documents.iter() {
+        for (field, model) in SOURCES {
+            if document.spec().field(field).is_some()
+                && let Cell::Id(id) = document.cell(tx, field).await?
+            {
+                document
+                    .env()
+                    .records(model)?
+                    .browse([id])?
+                    .check_access(tx, right)
+                    .await?;
             }
         }
     }
@@ -78,22 +108,20 @@ impl DocumentLinks {
         for vals in &vals_list {
             check_links(this.as_records(), tx, vals).await?;
         }
+        let right = link_right(tx);
         let records: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
         // Defaults and nested one-to-many commands are materialized by super.
-        for record in records.iter() {
-            for (field, model) in SOURCES {
-                if record.spec().field(field).is_some()
-                    && let Cell::Id(id) = record.cell(tx, field).await?
-                {
-                    record
-                        .env()
-                        .records(model)?
-                        .browse([id])?
-                        .check_access(tx, Operation::Write)
-                        .await?;
-                }
-            }
-        }
+        check_sources(&records, tx, right).await?;
         Ok(records)
+    }
+
+    /// A linked file is evidence of its business record. Like an attachment of that record, it is
+    /// deleted only by somebody who may change the record.
+    #[method(override)]
+    async fn unlink(this: &RecordSet<Document>, tx: &mut Transaction, sup: Super) -> Result<()> {
+        let documents = this.as_records();
+        documents.check_access(tx, Operation::Unlink).await?;
+        check_sources(documents, tx, Operation::Write).await?;
+        sup.call(tx, documents, ()).await
     }
 }

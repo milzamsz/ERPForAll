@@ -40,6 +40,14 @@ impl Fixture {
             .unwrap();
         let buyer = world(&mut tx).await;
         let company = buyer.company;
+        // The worker runs in UTC; choose a company whose local date is different.
+        tx.execute(
+            "UPDATE res_company SET tz=CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC')>=10
+                THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END WHERE id=$1",
+            &[&company],
+        )
+        .await
+        .unwrap();
         let author = report_access::user(
             &mut tx,
             "followup-author",
@@ -209,6 +217,15 @@ impl Fixture {
             .unwrap()[0]
             .get(0);
         assert_eq!(count, activities);
+        if activities > 0 {
+            let correct: bool=tx.query(
+                "SELECT bool_and(a.date_deadline=((a.create_date AT TIME ZONE 'UTC') AT TIME ZONE c.tz)::date)
+                   FROM mail_activity a JOIN res_company c ON c.id=$3
+                   WHERE a.res_model='sale.order' AND a.res_id=$1 AND a.user_id=$2 AND a.summary='Follow up quotation'",
+                &[&self.quote,&self.executor,&self.company],
+            ).await.unwrap()[0].get(0);
+            assert!(correct, "the deadline follows the quotation company's day");
+        }
         tx.rollback().await.unwrap();
     }
 }

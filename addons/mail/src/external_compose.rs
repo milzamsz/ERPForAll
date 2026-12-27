@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Explicit external mail shares only the composer text and its selected documents.
+pub use erp_addon_base::money_text;
 use erp_addon_base::{attachments, report_job, report_print};
 use erp_sdk::prelude::*;
 use erp_sdk::{Operation, Records};

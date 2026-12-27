@@ -148,6 +148,145 @@ struct AssetTotals {
     nbv: Decimal,
 }
 
+/// Only the movements that affect this reporting date. An existing fixed asset stores
+/// today's cost, so back out later capitalizations and restore amounts reversed later.
+#[derive(Default, Clone, Copy)]
+struct Activity {
+    cost_adjustment: Decimal,
+    posted: Decimal,
+    project_cost: Decimal,
+    settled: Decimal,
+    has_settlement: bool,
+}
+
+async fn activity(
+    cx: &mut ReportCx<'_>,
+    company: i64,
+    to: Date,
+    page: Option<&[i64]>,
+) -> Result<BTreeMap<i64, Activity>> {
+    let mut amounts = BTreeMap::<i64, Activity>::new();
+    if page.is_some_and(<[i64]>::is_empty) {
+        return Ok(amounts);
+    }
+    let scope = |field: &str| -> Result<Domain> {
+        if let Some(ids) = page {
+            cond(json!([[field, "in", ids]]))
+        } else {
+            cond(json!([
+                [format!("{field}.company_id"), "=", company],
+                [format!("{field}.state"), "!=", "draft"],
+                [format!("{field}.acquisition_date"), "<=", day(to)]
+            ]))
+        }
+    };
+    let costs = cx
+        .env()
+        .records("account.asset.cip.line")?
+        ._read_group(
+            cx.tx(),
+            ReadGroup::new(Domain::and([
+                scope("asset_id")?,
+                cond(json!([["date", "<=", day(to)]]))?,
+            ]))
+            .groupby(["asset_id"])
+            .aggregates(["amount:sum"]),
+        )
+        .await?;
+    for row in costs.rows() {
+        if let Some(id) = gid(row.first()) {
+            amounts.entry(id).or_default().project_cost += gnum(row.get(1))?;
+        }
+    }
+    let settlements = cx
+        .env()
+        .records("account.asset.settlement")?
+        ._read_group(
+            cx.tx(),
+            ReadGroup::new(Domain::and([
+                scope("cip_asset_id")?,
+                cond(json!([
+                    ["move_id.date", "<=", day(to)],
+                    "|",
+                    ["state", "=", "posted"],
+                    ["reversal_move_id.date", ">", day(to)]
+                ]))?,
+            ]))
+            .groupby(["cip_asset_id"])
+            .aggregates(["total_settled:sum"]),
+        )
+        .await?;
+    for row in settlements.rows() {
+        if let Some(id) = gid(row.first()) {
+            let a = amounts.entry(id).or_default();
+            a.settled += gnum(row.get(1))?;
+            a.has_settlement = true;
+        }
+    }
+    for (sign, dates) in [
+        (
+            -Decimal::ONE,
+            json!([
+                ["settlement_id.state", "=", "posted"],
+                ["settlement_id.move_id.date", ">", day(to)]
+            ]),
+        ),
+        (
+            Decimal::ONE,
+            json!([
+                ["settlement_id.move_id.date", "<=", day(to)],
+                ["settlement_id.reversal_move_id.date", ">", day(to)]
+            ]),
+        ),
+    ] {
+        let transfers = cx
+            .env()
+            .records("account.asset.settlement.line")?
+            ._read_group(
+                cx.tx(),
+                ReadGroup::new(Domain::and([scope("target_asset_id")?, cond(dates)?]))
+                    .groupby(["target_asset_id"])
+                    .aggregates(["amount:sum"]),
+            )
+            .await?;
+        for row in transfers.rows() {
+            if let Some(id) = gid(row.first()) {
+                amounts.entry(id).or_default().cost_adjustment += sign * gnum(row.get(1))?;
+            }
+        }
+    }
+    let depreciation = cx
+        .env()
+        .records("account.asset.depreciation.line")?
+        ._read_group(
+            cx.tx(),
+            ReadGroup::new(Domain::and([
+                scope("asset_id")?,
+                cond(json!([
+                    ["state", "=", "posted"],
+                    "|",
+                    ["move_id.date", "<=", day(to)],
+                    "&",
+                    ["move_id", "=", false],
+                    ["depreciation_date", "<=", day(to)]
+                ]))?,
+            ]))
+            .groupby(["asset_id"])
+            .aggregates(["amount:sum"]),
+        )
+        .await?;
+    for row in depreciation.rows() {
+        if let Some(id) = gid(row.first()) {
+            amounts.entry(id).or_default().posted += gnum(row.get(1))?;
+        }
+    }
+    Ok(amounts)
+}
+
+fn disposed_later(row: &Value, to: Date) -> Result<bool> {
+    Ok(matches!(get(row, "disposal_date")?, Value::Date(date) if date > to))
+}
+
 fn build_cells(report: &ReportDef, currency: i64, scale: u32, t: &AssetTotals) -> Vec<ReportCell> {
     let mut cells = Vec::with_capacity(report.columns.len());
     for col in &report.columns {
@@ -298,143 +437,76 @@ impl ReportProvider for AssetRegisterReport {
                 )
                 .await?;
 
-            // Derive CIP accumulation & settlement strictly from stored `account.asset.cip.line`
-            // rows dated <= `to` (never aggregating unstored computed fields on `account.asset`).
-            let cip_groups = cx
-                .env()
-                .records("account.asset.cip.line")?
-                ._read_group(
-                    cx.tx(),
-                    ReadGroup::new(cond(json!([
-                        ["asset_id.company_id", "=", company],
-                        ["asset_id.asset_type", "=", "cip"],
-                        ["asset_id.state", "!=", "draft"],
-                        ["asset_id.acquisition_date", "<=", day(to)],
-                        ["date", "<=", day(to)]
-                    ]))?)
-                    .groupby(["asset_id"])
-                    .aggregates(["amount:sum", "settled_amount:sum"]),
-                )
-                .await?;
-            let mut cip_by_asset = BTreeMap::<i64, (Decimal, Decimal)>::new();
-            for row in cip_groups.rows() {
-                if let Some(aid) = gid(row.first()) {
-                    let acc = gnum(row.get(1))?;
-                    let set = gnum(row.get(2))?;
-                    if !acc.is_zero() || !set.is_zero() {
-                        let slot = cip_by_asset
-                            .entry(aid)
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
-                        slot.0 += acc;
-                        slot.1 += set;
-                    }
-                }
-            }
-            let mut cip_by_cat = BTreeMap::<Option<i64>, (Decimal, Decimal, Decimal)>::new();
-            if !cip_by_asset.is_empty() {
-                let cip_asset_ids: Vec<i64> = cip_by_asset.keys().copied().collect();
-                let arows = asset_rec
-                    .browse(cip_asset_ids)?
-                    .read_rows(cx.tx(), &["id", "category_id"], Load::Raw)
-                    .await?;
-                for ar in arows.iter().map(Value::Row) {
-                    let aid = int_field(&ar, "id")?;
-                    let cat_id = opt_int_field(&ar, "category_id")?;
-                    if let Some(&(acc, set)) = cip_by_asset.get(&aid) {
-                        let uns = (acc - set).max(Decimal::ZERO);
-                        let slot = cip_by_cat.entry(cat_id).or_insert((
-                            Decimal::ZERO,
-                            Decimal::ZERO,
-                            Decimal::ZERO,
-                        ));
-                        slot.0 += acc;
-                        slot.1 += set;
-                        slot.2 += uns;
-                    }
-                }
-            }
-
-            // Derive Accumulated Depreciation strictly from posted depreciation lines <= `to`
-            // plus the opening depreciation brought forward by adoption (never
-            // `original_value - value_residual`, which misclassifies disposal write-offs as depreciation).
-            let dep_groups = cx
-                .env()
-                .records("account.asset.depreciation.line")?
-                ._read_group(
-                    cx.tx(),
-                    ReadGroup::new(cond(json!([
-                        ["asset_id.company_id", "=", company],
-                        ["asset_id.state", "!=", "draft"],
-                        ["asset_id.acquisition_date", "<=", day(to)],
-                        ["state", "=", "posted"],
-                        ["depreciation_date", "<=", day(to)]
-                    ]))?)
-                    .groupby(["asset_id"])
-                    .aggregates(["amount:sum"]),
-                )
-                .await?;
-            let mut dep_by_asset = BTreeMap::<i64, Decimal>::new();
-            for row in dep_groups.rows() {
-                if let Some(aid) = gid(row.first()) {
-                    let amt = gnum(row.get(1))?;
-                    if !amt.is_zero() {
-                        *dep_by_asset.entry(aid).or_insert(Decimal::ZERO) += amt;
-                    }
-                }
-            }
-            let mut dep_by_cat = BTreeMap::<Option<i64>, Decimal>::new();
-            let mut active_dep_by_cat = BTreeMap::<Option<i64>, Decimal>::new();
-            if !dep_by_asset.is_empty() {
-                let dep_asset_ids: Vec<i64> = dep_by_asset.keys().copied().collect();
-                let arows = asset_rec
-                    .browse(dep_asset_ids)?
-                    .read_rows(cx.tx(), &["id", "category_id", "state"], Load::Raw)
-                    .await?;
-                for ar in arows.iter().map(Value::Row) {
-                    let aid = int_field(&ar, "id")?;
-                    let cat_id = opt_int_field(&ar, "category_id")?;
-                    let st = text_field(&ar, "state")?;
-                    if let Some(&amt) = dep_by_asset.get(&aid) {
-                        *dep_by_cat.entry(cat_id).or_insert(Decimal::ZERO) += amt;
-                        if st != "disposed" {
-                            *active_dep_by_cat.entry(cat_id).or_insert(Decimal::ZERO) += amt;
-                        }
-                    }
-                }
-            }
-
             let mut by_cat = BTreeMap::<Option<i64>, AssetTotals>::new();
-            let mut active_orig_by_cat = BTreeMap::<Option<i64>, Decimal>::new();
             let mut cat_ids = BTreeSet::new();
-
             for row in grouped.rows() {
                 let cat_id = gid(row.first());
                 if let Some(cid) = cat_id {
                     cat_ids.insert(cid);
                 }
-                let atype = gtext(row.get(1))?;
-                let state = gtext(row.get(2))?;
-                let orig = gnum(row.get(3))?;
-                let opening = gnum(row.get(4))?;
-
                 let entry = by_cat.entry(cat_id).or_default();
-                if atype != "cip" {
+                if gtext(row.get(1))? != "cip" {
+                    let orig = gnum(row.get(3))?;
+                    let opening = gnum(row.get(4))?;
                     entry.gross += orig;
-                    *dep_by_cat.entry(cat_id).or_default() += opening;
-                    if state != "disposed" {
-                        *active_orig_by_cat.entry(cat_id).or_insert(Decimal::ZERO) += orig;
-                        *active_dep_by_cat.entry(cat_id).or_default() += opening;
+                    entry.depreciation += opening;
+                    if gtext(row.get(2))? != "disposed" {
+                        entry.nbv += orig - opening;
                     }
                 }
             }
-            for (cat_id, (cip_acc, cip_set, cip_uns)) in cip_by_cat {
-                if let Some(cid) = cat_id {
-                    cat_ids.insert(cid);
+
+            let mut changes = activity(cx, company, to, None).await?;
+            let disposed = asset_rec
+                .search(
+                    cx.tx(),
+                    &cond(json!([
+                        ["company_id", "=", company],
+                        ["state", "=", "disposed"],
+                        ["acquisition_date", "<=", day(to)],
+                        ["disposal_date", ">", day(to)]
+                    ]))?,
+                )
+                .await?;
+            for id in disposed.ids() {
+                changes.entry(id).or_default();
+            }
+            if !changes.is_empty() {
+                let rows = asset_rec
+                    .browse(changes.keys().copied())?
+                    .read_rows(
+                        cx.tx(),
+                        &[
+                            "id",
+                            "category_id",
+                            "state",
+                            "disposal_date",
+                            "original_value",
+                            "opening_depreciation",
+                        ],
+                        Load::Raw,
+                    )
+                    .await?;
+                for row in rows.iter().map(Value::Row) {
+                    let id = int_field(&row, "id")?;
+                    let Some(a) = changes.get(&id) else {
+                        continue;
+                    };
+                    let entry = by_cat
+                        .entry(opt_int_field(&row, "category_id")?)
+                        .or_default();
+                    entry.gross += a.project_cost + a.cost_adjustment;
+                    entry.settled += a.settled;
+                    entry.depreciation += a.posted;
+                    entry.nbv += a.project_cost - a.settled;
+                    if text_field(&row, "state")? != "disposed" {
+                        entry.nbv += a.cost_adjustment - a.posted;
+                    } else if disposed_later(&row, to)? {
+                        entry.nbv += dec_field(&row, "original_value")? + a.cost_adjustment
+                            - dec_field(&row, "opening_depreciation")?
+                            - a.posted;
+                    }
                 }
-                let entry = by_cat.entry(cat_id).or_default();
-                entry.gross += cip_acc;
-                entry.settled += cip_set;
-                entry.nbv += cip_uns;
             }
             if by_cat.len() > limit {
                 return Err(invalid(format!(
@@ -443,19 +515,7 @@ impl ReportProvider for AssetRegisterReport {
             }
 
             let mut grand = AssetTotals::default();
-            for (cat_id, totals) in &mut by_cat {
-                let dep = dep_by_cat.get(cat_id).copied().unwrap_or(Decimal::ZERO);
-                let active_orig = active_orig_by_cat
-                    .get(cat_id)
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                let active_dep = active_dep_by_cat
-                    .get(cat_id)
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                totals.depreciation = dep;
-                totals.nbv += (active_orig - active_dep).max(Decimal::ZERO);
-
+            for totals in by_cat.values() {
                 grand.gross += totals.gross;
                 grand.settled += totals.settled;
                 grand.depreciation += totals.depreciation;
@@ -486,14 +546,6 @@ impl ReportProvider for AssetRegisterReport {
             let root = LineId::root(report.id);
             let mut out = Vec::new();
             for (cat_id, totals) in by_cat {
-                if options.hide_zero
-                    && totals.gross.is_zero()
-                    && totals.settled.is_zero()
-                    && totals.depreciation.is_zero()
-                    && totals.nbv.is_zero()
-                {
-                    continue;
-                }
                 let (label, seg_val) = match cat_id {
                     Some(cid) => (
                         cat_names
@@ -587,6 +639,7 @@ impl ReportProvider for AssetRegisterReport {
                         "asset_type",
                         "state",
                         "original_value",
+                        "disposal_date",
                         "opening_depreciation",
                     ],
                     Load::Raw,
@@ -598,51 +651,7 @@ impl ReportProvider for AssetRegisterReport {
                 .map(Value::Row)
                 .map(|r| int_field(&r, "id"))
                 .collect::<Result<_>>()?;
-            let mut dep_by_asset = BTreeMap::<i64, Decimal>::new();
-            let mut cip_by_asset = BTreeMap::<i64, (Decimal, Decimal)>::new();
-            if !page_ids.is_empty() {
-                let dep_groups = cx
-                    .env()
-                    .records("account.asset.depreciation.line")?
-                    ._read_group(
-                        cx.tx(),
-                        ReadGroup::new(cond(json!([
-                            ["asset_id", "in", page_ids],
-                            ["state", "=", "posted"],
-                            ["depreciation_date", "<=", day(to)]
-                        ]))?)
-                        .groupby(["asset_id"])
-                        .aggregates(["amount:sum"]),
-                    )
-                    .await?;
-                for dr in dep_groups.rows() {
-                    if let Some(aid) = gid(dr.first()) {
-                        *dep_by_asset.entry(aid).or_insert(Decimal::ZERO) += gnum(dr.get(1))?;
-                    }
-                }
-                let cip_groups = cx
-                    .env()
-                    .records("account.asset.cip.line")?
-                    ._read_group(
-                        cx.tx(),
-                        ReadGroup::new(cond(json!([
-                            ["asset_id", "in", page_ids],
-                            ["date", "<=", day(to)]
-                        ]))?)
-                        .groupby(["asset_id"])
-                        .aggregates(["amount:sum", "settled_amount:sum"]),
-                    )
-                    .await?;
-                for cr in cip_groups.rows() {
-                    if let Some(aid) = gid(cr.first()) {
-                        let slot = cip_by_asset
-                            .entry(aid)
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
-                        slot.0 += gnum(cr.get(1))?;
-                        slot.1 += gnum(cr.get(2))?;
-                    }
-                }
-            }
+            let changes = activity(cx, company, to, Some(&page_ids)).await?;
 
             let mut out = Vec::new();
             for row in rows.iter().map(Value::Row) {
@@ -656,28 +665,34 @@ impl ReportProvider for AssetRegisterReport {
                 } else {
                     format!("{code} {name}")
                 };
+                let a = changes.get(&aid).copied().unwrap_or_default();
                 let totals = if atype == "cip" {
-                    let (acc, set) = cip_by_asset
-                        .get(&aid)
-                        .copied()
-                        .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                    let open = a.project_cost - a.settled;
                     AssetTotals {
                         kind_text: "CIP".to_owned(),
-                        state_text: state,
-                        gross: acc,
-                        settled: set,
+                        state_text: if a.has_settlement && open.is_zero() {
+                            "settled"
+                        } else {
+                            "cip"
+                        }
+                        .to_owned(),
+                        gross: a.project_cost,
+                        settled: a.settled,
                         depreciation: Decimal::ZERO,
-                        nbv: (acc - set).max(Decimal::ZERO),
+                        nbv: open,
                     }
                 } else {
-                    let orig = dec_field(&row, "original_value")?;
-                    let opening = dec_field(&row, "opening_depreciation")?;
-                    let posted = dep_by_asset.get(&aid).copied().unwrap_or(Decimal::ZERO);
-                    let accumulated = posted + opening;
+                    let orig = dec_field(&row, "original_value")? + a.cost_adjustment;
+                    let accumulated = a.posted + dec_field(&row, "opening_depreciation")?;
+                    let state = if state == "disposed" && disposed_later(&row, to)? {
+                        "open".to_owned()
+                    } else {
+                        state
+                    };
                     let nbv = if state == "disposed" {
                         Decimal::ZERO
                     } else {
-                        (orig - accumulated).max(Decimal::ZERO)
+                        orig - accumulated
                     };
                     AssetTotals {
                         kind_text: "Fixed Asset".to_owned(),

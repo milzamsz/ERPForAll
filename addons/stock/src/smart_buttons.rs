@@ -282,7 +282,7 @@ pub struct ProductTemplateStockButtons {
         string = "Forecasted"
     )]
     pub virtual_available: Decimal,
-    /// Inventory routes assigned specifically to this product (e.g. Replenish on Order / MTO).
+    /// Inventory routes assigned specifically to this product (e.g. Buy).
     #[field(
         many2many,
         comodel = "stock.route",

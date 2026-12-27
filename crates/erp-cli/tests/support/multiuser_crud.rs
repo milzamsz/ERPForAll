@@ -1128,6 +1128,8 @@ pub const MANIFEST: &[ModelCase] = &[
     service("product.barcode.scope", "product"),
     service("uom.reference.fence", "uom"),
     service("uom.reference.use", "uom"),
+    service("web.import.batch", "web"),
+    service("web.personal.dashboard", "web"),
     transient("change.password.own"),
     transient("change.password.user"),
     transient("change.password.wizard"),

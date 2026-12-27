@@ -4,7 +4,7 @@ use super::{create, installed, run};
 use erp_sdk::prelude::*;
 use erp_sdk::{Context, SUPERUSER_ID};
 
-async fn set_finance_features(tx: &mut Transaction, enabled: bool) {
+pub(super) async fn set_finance_features(tx: &mut Transaction, enabled: bool) {
     let env = tx.env();
     for group in [
         erp_addon_account::COST_CENTER_GROUP,
@@ -33,7 +33,7 @@ async fn assigned(tx: &mut Transaction, lines: &[(i64, Decimal)], expected: (i64
     }
 }
 
-async fn document(
+pub(super) async fn document(
     tx: &mut Transaction,
     records: &Records,
     method: &'static str,

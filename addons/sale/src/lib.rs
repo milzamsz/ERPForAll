@@ -21,6 +21,7 @@ erp_sdk::monthly_table!("sale.order", "date_order");
 erp_sdk::monthly_table!("sale.order.line", "date_order");
 
 mod amounts;
+pub use amounts::order_day;
 mod assistant_skills;
 pub mod bundle;
 mod consolidation;

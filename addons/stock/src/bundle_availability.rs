@@ -12,15 +12,15 @@ fn invalid() -> Error {
 }
 
 // Use one group query for all selected variants. Custom quant rules remain effective; consigned
-// balances belong to someone else. POS requests only the exact loose, untracked balance that its
-// current fulfilment path can actually consume.
+// balances belong to someone else. A register sells a component without a lot number, so POS
+// requests only the balances without one.
 async fn free(
     env: &Env,
     tx: &mut Transaction,
     company: i64,
     location: i64,
     ids: &[i64],
-    loose_only: bool,
+    lotless_only: bool,
 ) -> Result<BTreeMap<i64, Decimal>> {
     let root = env.records("stock.location")?.browse([location])?;
     root.check_access(tx, Operation::Read).await?;
@@ -36,16 +36,11 @@ async fn free(
         .await?;
     let mut domain = Domain::field("company_id")?.eq(company)
         & Domain::field("product_id")?.in_(ids.to_vec())
-        & Domain::field("owner_id")?.eq(false);
-    if loose_only {
-        domain = domain
-            & Domain::field("location_id")?.eq(location)
-            & Domain::field("package_id")?.eq(false)
-            & Domain::field("lot_id")?.eq(false);
-    } else {
-        domain = domain
-            & Domain::field("location_id")?.child_of(vec![location])
-            & Domain::field("location_id.usage")?.eq("internal");
+        & Domain::field("owner_id")?.eq(false)
+        & Domain::field("location_id")?.child_of(vec![location])
+        & Domain::field("location_id.usage")?.eq("internal");
+    if lotless_only {
+        domain = domain & Domain::field("lot_id")?.eq(false);
     }
     let groups = env
         .records("stock.quant")?

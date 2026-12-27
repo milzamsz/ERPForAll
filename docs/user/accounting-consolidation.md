@@ -22,8 +22,11 @@ When your organization operates a holding company and one or more subsidiaries�
 ## Prerequisites
 
 1. Ensure **Group Consolidation** is enabled under **Accounting → More → Configuration → Settings** (see [Controlling, Budgets & Fixed Assets](accounting-controlling-budgets-assets.md#enable-enterprise-finance)).
-2. Verify that all participating subsidiaries are created under **Settings → Users & Companies → Companies** and that your user account has access to the holding and subsidiary companies.
-3. Maintain up-to-date closing and average currency exchange rates under **Settings → Reference Data → Currencies** for any foreign-currency subsidiary.
+2. Verify that all participating subsidiaries are created under **Settings → Users & Companies → Companies** and that your user account has access to the holding and subsidiary companies. Only a user who has every company of a group active in the company switcher sees its runs, adjustments and consolidated reports. A run that was executed also needs the companies it holds figures of, including one that has left the group since.
+3. For any foreign-currency subsidiary, maintain these exchange rates under **Settings → Reference Data → Currencies**. A rate counts from its date until the next one, so a rate that you add later leaves earlier amounts as they were.
+   * **Closing**: one rate at the end of each period.
+   * **Monthly Average**: one rate per month, dated in that month.
+   * **Historical**: one rate per capital payment, dated on the day of the payment.
 
 <a id="configure-consolidation-group"></a>
 ## Configuring a Consolidation Group and Group FS Chart
@@ -32,10 +35,15 @@ When your organization operates a holding company and one or more subsidiaries�
 2. Define the group header:
    * **Group Name & Code**: Identify the reporting group (for example, `Holding Consolidated Group`).
    * **Reporting Currency**: The functional currency in which consolidated statements are presented.
+   * **IC Variance Tolerance**: The largest difference between two companies with which a run can be locked. The default is 0.
 3. On the **Entities** tab, add the parent and each subsidiary with:
-   * **Consolidation Method**: *Full Consolidation* (controlled subsidiaries), *Proportional*, or *Equity Method*.
+   * **Consolidation Method**: *Full Consolidation* (controlled subsidiaries), *Proportional*, or *Equity Method*. With a proportional entity, only the group's share of mutual invoices is eliminated; the share of the other owners stays in receivables, payables, revenue and cost. Balances with an equity-method associate stay completely, as with an outside company.
+   * **Parent Entity**: Tick it on the holding company. A group of several companies has exactly one; if the companies have no holding, tick the leading company.
+   * **Investment in Subsidiary Account**: The account on which this entity carries what it paid for other companies of the group. Use the company that was bought as the partner of the investment entry, so its share capital is eliminated and the difference becomes goodwill. A subsidiary that the group owns completely can hold companies too; for a holder that the group owns only partly, post an adjustment.
    * **Ownership Percentage**: Used automatically to calculate **Non-Controlling Interest (NCI)** when ownership is below 100%.
-4. Click **Bootstrap Group FS Chart** to generate a standard group-level financial statement structure (Assets, Liabilities, Equity, Revenue, Expenses, CTA, and NCI lines) and map each entity's local accounts to the corresponding group FS lines.
+   * **Branches**: The entries of the branches of an entity are included with it, so do not add them. Whoever executes a run needs access to the branches too. Invoices between a company and its own branch stay in the figures. When there are such invoices, add the branch as an entity of its own, with the method and percentage of its company, and they are eliminated.
+4. Transactions between the companies are found by their partner. Entries with the own contact of a group company, or with a contact person or address below it, count as intercompany. For another contact that stands for a group company, set **Trading Partner Company** on the **Invoicing** tab of the contact.
+5. Click **Bootstrap Group FS Chart** to generate a standard group-level financial statement structure (Assets, Liabilities, Equity, Revenue, Expenses, CTA, and NCI lines) and map each entity's local accounts to the corresponding group FS lines.
 
 <a id="run-consolidation"></a>
 ## Executing a Period Consolidation Run
@@ -43,55 +51,37 @@ When your organization operates a holding company and one or more subsidiaries�
 1. Open **Accounting → More → Consolidation → Consolidation Runs** and click **New**.
 2. Select the **Consolidation Group**, target **Period** (start and end dates), and run description (for example, `Holding consolidation Jan–Nov 2026`).
 3. Run the consolidation calculation. ERPForAll executes:
-   * **Currency Translation & CTA**: Translates foreign-subsidiary balance sheet items at closing rate, P&L items at average rate, and share capital and other historical items at the historical rate of each entry, posting the difference automatically to **Cumulative Translation Adjustment (CTA)**. The results of earlier years take the average rate of their own year.
-   * **Intercompany (IC) Elimination**: Matches and eliminates intercompany receivables/payables, revenues/expenses, and internal balances across group members.
+   * **Currency Translation & CTA**: Translates foreign-subsidiary balance sheet items at closing rate, P&L items at the average rate of their month, and historical equity at the historical rate of its posting date, posting the difference automatically to **Cumulative Translation Adjustment (CTA)**.
+     Profits of earlier years keep the average rate of their month, so retained earnings start with the profit that the run of that year showed. A month without an average rate uses the nearest one, for an earlier year the historical rate, and **Check Before Locking** names such months of the period.
+   * **Intercompany (IC) Elimination**: Matches and eliminates intercompany receivables/payables, revenues/expenses, and investments across group members. For loans between companies, dividends payable and advances see [Troubleshooting](#troubleshooting).
    * **Non-Controlling Interest (NCI)**: Separates minority share of subsidiary net income and equity based on ownership percentage.
    * **Automatic Balance Verification**: Confirms **Total Consolidated Assets = Total Consolidated Liabilities & Equity** (`Diff $0.00`).
-4. Review the **Totals**, **Verification**, and **Consolidation Ledger** tabs, then confirm/lock the consolidation run once audited.
+4. Review the totals, the verification and the **Consolidation Ledger**.
+5. Settle what **Check Before Locking** lists. It names investments and share capital that were not eliminated, which is right only for companies without a holding. When two companies booked the same deal differently, the run finishes and shows the difference, but it cannot be locked while the difference exceeds the **IC Variance Tolerance**:
+   * An invoice or a bill is missing: post it and execute the run again.
+   * The buyer put the goods in stock or booked a fixed asset, or a subsidiary paid a dividend to the holding: on the **Top-Side Manual Adjustments** tab, post an adjustment that debits **Intercompany Elimination Variance** with the internal price or the dividend, and execute the run again. Credit:
+     * For goods that the buyer sold on, **Cost of Revenue** with the internal price.
+     * For goods that the buyer still has, or uses as a fixed asset, **Cost of Revenue** with what they cost the seller, and the asset item only with the seller's profit. Goods that cost 80 and were sold inside the group for 100: debit 100, credit **Cost of Revenue** 80 and **Other Current Assets & Inventory** 20. The group then shows them in stock for 80.
+     * For a dividend, **Retained Earnings & Reserves**.
+
+   Figures that the run cannot work out need an adjustment too:
+     * **An Equity Method associate**: its entries are not read. Debit **Investment in Subsidiaries** and credit **Other Income** with the group's share of its profit.
+     * **A company that was bought during the year or with earlier profits**: the run counts the whole period and compares the investment with the share capital only. Debit **Retained Earnings & Reserves** with the profits of earlier years, debit the revenue and cost items with the net profit before the purchase, and credit **Goodwill on Consolidation**.
+     * **A share that changed during the year**: the run uses the current percentage for the whole period. Move the difference between **Retained Earnings & Reserves** and **Non-Controlling Interest (Equity)**.
+
+   These adjustments are needed in every later run. Click **Carry Forward Adjustments** on the new run: it copies the posted adjustments of the last locked run of the group as drafts. When that run ended before the new period starts, their profit and loss becomes **Retained Earnings & Reserves**. Check the drafts, delete the ones that no longer apply and post the others.
+
+   A posted adjustment cannot be changed. Post the opposite entry to take it back. The adjustments must match the differences: the run cannot be locked while they leave more than the tolerance on **Intercompany Elimination Variance**.
+6. Lock the run once it is audited. Its figures must match its input, so an executed run goes back to **Draft** and has to be executed again when you post an adjustment, change its group or period, or change the set-up of the group: its currency, rate types, entities, account mappings, or the role of a group item. A change of the set-up does this to every run of the group that is not locked, and the consolidated reports show such a run again after its next execution. Journal entries and exchange rates that change later do not set a run back: execute it again yourself.
+
+   A locked run keeps its figures, its currency and its sections. The currency of a group with a locked run and the section and role of its items therefore cannot be changed. For another reporting currency create a new group; for another section create a new item and map the accounts to it.
 
 ![A Consolidation Run summarizes group Assets, Liabilities & Equity, Net Profit, balance verification ($0.00 difference), and consolidation ledger entries.](../assets/user-manual/accounting/consolidation-run.webp)
-
-<a id="historical-rates"></a>
-### Historical rates and fixed amounts
-
-* Enter a rate of the type **Historical** on or before the day of each capital entry, and an **Average** rate inside every earlier year with a result. A later rate is never used.
-* If the group allows **Fallback to Spot Rate**, a missing historical rate takes the spot rate of that day, and **Warnings** on the run says so. A missing average rate of an earlier year stops the run.
-* For equity from before the first known rate, add a line on the **Fixed Group Amounts** tab of the group: company, account, last day covered, and the amount in group currency. A credit such as share capital is negative. Leave the account empty for the results of earlier years.
-* **Compare with Earlier Method** on an executed run repeats it with one historical rate for each whole balance and shows equity and goodwill side by side. The copy cannot be locked and does not use acquisition dates.
-* Posting a manual adjustment returns the run to draft. Execute it again before you lock it.
-
-<a id="acquisition-date"></a>
-### Companies the group bought
-
-A company the group founded needs no acquisition date: its share capital is eliminated against the investment. A company bought from others already had reserves and results. They are a part of the price and not of the group's retained earnings.
-
-1. On the **Entities** tab, open the company and set **Acquisition Date** to its first day in the group. It needs *Full Consolidation*.
-2. Post the investment in the parent on the investment account, with the company as trading partner. Later share capital belongs there too.
-3. Execute the run and open its **Acquisitions** tab: investment, equity at acquisition, later share capital and goodwill.
-
-Example: the parent pays 1,000 for 80% of a company with share capital of 500 and retained earnings of 400. The group's share of that equity is 720, so goodwill is 280.
-
-* The result from before the acquisition date moves from the profit of the group to equity at acquisition. A sale to the company before that day counts as a sale to a third party. A period that ends before the date leaves the company out.
-* For a company with another currency, equity at acquisition takes the **Historical** rate of the acquisition date, also for older entries. Goodwill is kept in the currency of the company and takes the closing rate of each period; the change goes to **CTA**.
-* If the older books are not in ERPForAll, enter the equity on the **Fixed Group Amounts** tab, one line for each equity account, with the day before the acquisition as the last day covered. Entries on the current-year earnings account count as results, so leave the account empty for them.
-* The first **locked** run fixes the goodwill. A later change of the investment that is not share capital goes to retained earnings, with a warning on the run.
-* A price below the share of the net assets stays a reserve, with a warning. An accountant decides whether it is income.
-* A purchase **Under Common Control** has no goodwill. A run refuses it until the accounts for the difference are decided.
-* Do not post a year-end closing entry in the year of the acquisition: a run refuses it, because the entry mixes the result before and after the date. ERPForAll carries earlier results forward without one.
-* Fair value adjustments, buying in steps, impairment and the sale of a company are not calculated. Enter them as manual adjustments. If you corrected the reserves of a bought company with a manual adjustment before, remove it when you set the date.
-* **Compare without Acquisition Dates** repeats an executed run as if the group had founded every company, and shows equity, goodwill and result side by side. Use it to decide whether published figures need a correction. Locked runs never change.
-
-<a id="who-reads-consolidation"></a>
-### Who can read a consolidation
-
-* A user finds a consolidation group, its runs, adjustments and statements only with access to **every** company of the group. The companies switched on at that moment do not matter for reading. Executing, adjusting and locking need all of them switched on.
-* A run stores its **Companies** when it is executed. A company that leaves the group later does not open earlier runs to other users.
-* After the upgrade to this version, earlier runs show **Companies to Confirm** and only an accounting administrator with access to all companies finds them. Open the run, remove the companies that were not part of the group at that time, and save. A company with figures in the run cannot be removed.
 
 <a id="review-consolidated-statements"></a>
 ## Reviewing Consolidated Reports and the IC Matrix
 
-Open **Accounting → More → Consolidation** to review group-level outputs:
+Open **Accounting → More → Consolidation** to review group-level outputs. The first line of each report names the run that it shows, with its group, period and status. Of several runs that fit the chosen period, the report takes the one that ends last, then the longest, and a locked run before one in review. When two groups have exactly the same companies, their runs count together and only one of them is shown, on a tie the newest.
 
 * **Consolidated Balance Sheet**: Presents group financial position after FX translation, IC eliminations, and NCI allocation.
 * **Consolidated Profit & Loss**: Presents group revenues, expenses, and net profit attributable to parent and non-controlling interests.
@@ -102,6 +92,9 @@ Open **Accounting → More → Consolidation** to review group-level outputs:
 <a id="troubleshooting"></a>
 ## Troubleshooting Consolidation Reports
 
-* **Report Shows "No data for these filters"**: Check the **Period** filter at the top of **Consolidated Balance Sheet** or **IC Reconciliation Matrix**—if the default filter is set to **Today**, switch it to **This year** or the exact date range covered by your completed **Consolidation Run**.
-* **Intercompany Imbalance in IC Matrix**: Open the **IC Reconciliation Matrix**, identify which two entities have an unmatched receivable/payable or revenue/expense pair, verify whether one subsidiary has an unposted draft invoice/bill, post it, and re-run consolidation.
+* **Report Shows "No data for these filters"**: No executed or locked run fits the filters. **Consolidated Profit & Loss** needs a run that lies completely inside the chosen **Period**. **Consolidated Balance Sheet** and **IC Reconciliation Matrix** need a run that ends in the chosen month, quarter or year; for a single date, a run that ends in the same calendar year up to that date. All companies of the group must be selected in the company filter.
+* **Several Groups Have a Run for the Period**: The report shows one group. Select the companies of that group in the company filter.
+* **Intercompany Imbalance in IC Matrix**: Open the **IC Reconciliation Matrix**, identify which two entities have an unmatched receivable/payable or revenue/expense pair, verify whether one subsidiary has an unposted draft invoice/bill, post it, and re-run consolidation. The matrix has every difference as soon as the run is executed; the tolerance is checked when you lock it.
+* **A Loan or Dividend Between Companies Is Not Eliminated**: Only accounts of the types *Receivable*, *Payable*, income and expense are matched by themselves. **Check Before Locking** names debts to group companies on other liability accounts. Keep such balances on accounts of their own. On the **Entity Account Mappings** tab, map the account of the debtor to **Intercompany Payables** and the account of the creditor to **Intercompany Receivables**, and execute the run again. The matrix then shows the pair too.
 * **Unmapped Local Account**: If a subsidiary posts to a newly added local account, map that account to its target **Group FS Chart** line inside the Consolidation Group before re-running the period consolidation.
+* **A Subsidiary Has Several Equity Accounts**: Share capital is eliminated against the investment, retained earnings are not, and the account type *Equity* does not tell them apart. **Auto-Map Entity Accounts** leaves these accounts out and the run asks for them: on the **Entity Account Mappings** tab, map each one to **Share Capital** or to **Retained Earnings & Reserves**. Groups that were mapped with an earlier version may have all of them on **Share Capital**, which makes goodwill too low. **Check Before Locking** names the accounts that count as share capital, so correct the mapping there.

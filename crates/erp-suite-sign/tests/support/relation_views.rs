@@ -21,9 +21,18 @@ pub(super) async fn check_request(tx: &mut Transaction, request: i64, document: 
             .iter()
             .any(|node| { node["field"]["name"] == "state" && node["widget"] == "badge" })
     );
-    for field in ["sender_id", "recipient_ids", "validity_days"] {
+    for field in ["sender_id", "recipient_ids", "validity_days", "expires_at"] {
         assert!(
             list.as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["field"]["name"] == field)
+        );
+    }
+    for field in ["expires_at", "decline_reason"] {
+        assert!(
+            form["views"][0]["nodes"]
+                .as_array()
                 .unwrap()
                 .iter()
                 .any(|node| node["field"]["name"] == field)
@@ -88,7 +97,8 @@ pub(super) async fn check_request(tx: &mut Transaction, request: i64, document: 
         let row = row.dict().unwrap();
         row.get("name").unwrap() == Value::str("signed")
             && row.get("recipient_id").unwrap().is_truthy()
-            && row.get("occurred_epoch").unwrap().is_truthy()
+            && row.get("occurred_at").unwrap().is_truthy()
+            && row.get("occurred_epoch").is_err()
     }));
 }
 
@@ -160,7 +170,7 @@ pub(super) async fn check_document_link(
     }
 }
 
-async fn views(tx: &mut Transaction, records: &Records, types: &[&str]) -> Json {
+pub(super) async fn views(tx: &mut Transaction, records: &Records, types: &[&str]) -> Json {
     let requested = types
         .iter()
         .map(|kind| Value::list([Value::False, Value::str(kind)]))

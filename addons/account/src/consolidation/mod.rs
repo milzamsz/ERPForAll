@@ -3,10 +3,8 @@
 //! `account.consolidation.unit`, `account.consolidation.account`,
 //! `account.consolidation.account.map`) and Trading Partner intercompany tagging.
 
-pub mod acquisition;
 pub mod engine;
-pub mod historical;
-mod members;
+mod rates;
 
 use erp_addon_base::ResPartner;
 use erp_sdk::Operation;
@@ -17,6 +15,43 @@ pub(crate) fn db(err: impl std::fmt::Display) -> Error {
 }
 
 pub(crate) use crate::moves::post::strip_default_context;
+
+/// SQL for the group company that a contact stands for, or NULL. `partner` is the expression of the
+/// contact's id. The link on the contact comes first, then the company whose own contact it is. A
+/// contact person or address without either stands for the company that it belongs to.
+pub fn partner_company_sql(partner: &str) -> String {
+    let own = |alias: &str| {
+        format!(
+            "{alias}.trading_partner_company_id, \
+             (SELECT c.id FROM res_company c WHERE c.partner_id = {alias}.id ORDER BY c.id LIMIT 1)"
+        )
+    };
+    format!(
+        "(SELECT COALESCE({}, {}) FROM res_partner contact \
+          LEFT JOIN res_partner firm ON firm.id = contact.commercial_partner_id \
+          WHERE contact.id = {partner})",
+        own("contact"),
+        own("firm")
+    )
+}
+
+/// SQL for the contact that an item `l` was dealt with: the contact `h` that the header of its
+/// entry names while the item carries the firm of that contact, else the partner of the item.
+pub(crate) const ITEM_CONTACT: &str =
+    "CASE WHEN h.commercial_partner_id = l.partner_id THEN h.id ELSE l.partner_id END";
+
+/// SQL that tells whether an entity can post on an account. Branches use the accounts of the
+/// companies above them, and their entries belong to the entity.
+fn entity_account_sql(account: &str, company: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM account_account_res_company_rel rel \
+                 JOIN res_company holder ON holder.id = rel.res_company_id \
+                 JOIN res_company entity ON entity.id = {company} \
+                 WHERE rel.account_account_id = {account} \
+                   AND (entity.parent_path LIKE holder.parent_path || '%' \
+                        OR holder.parent_path LIKE entity.parent_path || '%'))"
+    )
+}
 
 /// Ensures the caller is authorized for every legal entity (company) in `group_id`.
 pub(crate) async fn ensure_group_company_access(
@@ -51,6 +86,49 @@ pub(crate) async fn ensure_group_company_access(
         }
     }
     Ok(())
+}
+
+/// The groups of units, items or mappings.
+async fn groups_of(tx: &mut Transaction, records: &Records) -> Result<Vec<i64>> {
+    let mut groups: Vec<i64> = records
+        .cells(tx, "group_id")
+        .await?
+        .into_iter()
+        .filter_map(|group| match group {
+            Cell::Id(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    Ok(groups)
+}
+
+/// Sets the runs `runs` and those of `groups` back to draft unless they are locked: the stored
+/// figures no longer match the input, so they have to be executed again. A draft run is written
+/// too, so that an execution that is under way at the same time starts again.
+pub(crate) async fn reopen_runs(
+    tx: &mut Transaction,
+    env: &Env,
+    runs: &[i64],
+    groups: &[i64],
+) -> Result<()> {
+    tx.flush().await?;
+    let reopened = tx
+        .query(
+            "UPDATE account_consolidation_run \
+             SET state = 'draft', write_uid = $3, write_date = now() AT TIME ZONE 'UTC' \
+             WHERE (id = ANY($1::int8[]) OR group_id = ANY($2::int8[])) AND state <> 'locked' \
+             RETURNING id::int8",
+            &[&runs, &groups, &env.uid()],
+        )
+        .await?;
+    let reopened = reopened
+        .iter()
+        .map(|row| row.try_get(0).map_err(db))
+        .collect::<Result<Vec<i64>>>()?;
+    let reopened = env.records("account.consolidation.run")?.browse(reopened)?;
+    tx.invalidate_records(&reopened, Some(&["state"])).await
 }
 
 /// Extends `res.partner` with a Trading Partner Company link for automatic intercompany
@@ -159,14 +237,6 @@ pub struct AccountConsolidationGroup {
         string = "Entity Account Mappings"
     )]
     pub mapping_ids: Vec<RecId>,
-    /// Historical balances the group carries at a fixed amount up to a date.
-    #[field(
-        one2many,
-        comodel = "account.consolidation.fixed.amount",
-        inverse_name = "group_id",
-        string = "Fixed Group Amounts"
-    )]
-    pub fixed_amount_ids: Vec<RecId>,
     /// Consolidation execution runs.
     #[field(
         one2many,
@@ -392,7 +462,36 @@ impl AccountConsolidationGroup {
                 ensure_group_company_access(tx, this.env(), gid).await?;
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        if let Some(Cell::Id(currency)) = vals.get("currency_id") {
+            tx.flush().await?;
+            let locked = tx
+                .query(
+                    "SELECT 1 FROM account_consolidation_group g \
+                     JOIN account_consolidation_run r ON r.group_id = g.id AND r.state = 'locked' \
+                     WHERE g.id = ANY($1::int8[]) AND g.currency_id <> $2 LIMIT 1",
+                    &[&this.as_records().ids(), currency],
+                )
+                .await?;
+            if !locked.is_empty() {
+                return Err(Error::user(
+                    "The locked runs of this group keep its reporting currency. Create a new group to report in another currency.",
+                ));
+            }
+        }
+        let translation = [
+            "currency_id",
+            "closing_rate_type_code",
+            "average_rate_type_code",
+            "historical_rate_type_code",
+            "fallback_to_spot",
+        ]
+        .iter()
+        .any(|name| vals.contains(name));
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        if translation {
+            reopen_runs(tx, this.env(), &[], &this.as_records().ids()).await?;
+        }
+        Ok(())
     }
 
     #[method(override)]
@@ -525,7 +624,8 @@ impl AccountConsolidationGroup {
 
         let units = tx
             .query(
-                "SELECT company_id::int8, investment_account_id::int8 \
+                "SELECT company_id::int8, investment_account_id::int8, \
+                        COALESCE(is_parent, false) \
                  FROM account_consolidation_unit WHERE group_id = $1 ORDER BY id",
                 &[&gid],
             )
@@ -551,27 +651,40 @@ impl AccountConsolidationGroup {
         for urow in units {
             let company_id: i64 = urow.try_get(0).map_err(db)?;
             let inv_acc_id: Option<i64> = urow.try_get(1).map_err(db)?;
+            let is_parent: bool = urow.try_get(2).map_err(db)?;
 
             let accounts = tx
                 .query(
-                    "SELECT a.id::int8, a.account_type::text \
-                     FROM account_account a \
-                     JOIN account_account_res_company_rel rel ON rel.account_account_id = a.id \
-                     WHERE rel.res_company_id = $1 \
-                       AND a.account_type <> 'off_balance' \
-                       AND (a.active = true OR EXISTS ( \
-                            SELECT 1 FROM account_move_line l \
-                            WHERE l.account_id = a.id AND l.company_id = $1 \
-                              AND l.parent_state = 'posted' \
-                       )) \
-                     ORDER BY a.id",
+                    &format!(
+                        "SELECT a.id::int8, a.account_type::text \
+                         FROM account_account a \
+                         WHERE {} \
+                           AND a.account_type <> 'off_balance' \
+                           AND (a.active = true OR EXISTS ( \
+                                SELECT 1 FROM account_move_line l \
+                                JOIN res_company c ON c.id = l.company_id \
+                                JOIN res_company entity ON entity.id = $1 \
+                                WHERE l.account_id = a.id AND l.parent_state = 'posted' \
+                                  AND c.parent_path LIKE entity.parent_path || '%' \
+                           )) \
+                         ORDER BY a.id",
+                        entity_account_sql("a.id", "$1::int8")
+                    ),
                     &[&company_id],
                 )
                 .await?;
-            for arow in accounts {
-                let acc_id: i64 = arow.try_get(0).map_err(db)?;
-                let atype: String = arow.try_get(1).map_err(db)?;
-                if existing_pairs.contains(&(company_id, acc_id)) {
+            let accounts = accounts
+                .into_iter()
+                .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+                .collect::<Result<Vec<(i64, String)>>>()?;
+            // The type of several equity accounts does not tell share capital from earnings. The
+            // accountant maps them; executing a run asks for it.
+            let ambiguous_equity =
+                !is_parent && accounts.iter().filter(|(_, t)| t == "equity").count() > 1;
+            for (acc_id, atype) in accounts {
+                if existing_pairs.contains(&(company_id, acc_id))
+                    || (ambiguous_equity && atype == "equity")
+                {
                     continue;
                 }
                 let fs_code = if Some(acc_id) == inv_acc_id {
@@ -700,31 +813,23 @@ pub struct AccountConsolidationUnit {
         string = "Investment in Subsidiary Account"
     )]
     pub investment_account_id: Option<RecId>,
-    /// The first day of a company the group bought; empty for one the group founded.
-    #[field(
-        date,
-        string = "Acquisition Date",
-        help = "For a company bought from others. Its equity from before this day is eliminated \
-                against the investment. Leave empty for a company the group founded."
-    )]
-    pub acquisition_date: Option<Date>,
-    /// Who sold the company.
-    #[field(
-        selection,
-        selection = [
-            ("purchase", "Purchase from Others"),
-            ("common_control", "Under Common Control"),
-        ],
-        default = "purchase",
-        string = "Acquisition Type",
-        help = "A purchase between companies with the same owner has no goodwill. A run refuses \
-                it until its treatment is decided."
-    )]
-    pub acquisition_kind: Option<Arc<str>>,
 }
 
 #[methods(AccountConsolidationUnit, addon = "account")]
 impl AccountConsolidationUnit {
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountConsolidationUnit>,
+        tx: &mut Transaction,
+        vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        let groups = groups_of(tx, &created).await?;
+        reopen_runs(tx, this.env(), &[], &groups).await?;
+        Ok(created)
+    }
+
     #[method(override)]
     async fn write(
         this: &RecordSet<AccountConsolidationUnit>,
@@ -732,22 +837,23 @@ impl AccountConsolidationUnit {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        let acquired = vals.contains("acquisition_date") || vals.contains("acquisition_kind");
-        let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
-        if !acquired {
-            return Ok(());
+        let mut groups = groups_of(tx, this.as_records()).await?;
+        if let Some(Cell::Id(group)) = vals.get("group_id") {
+            groups.push(*group);
         }
-        // the results on record belong to the earlier dates: they are executed again before a lock
-        tx.flush().await?;
-        tx.execute(
-            "UPDATE account_consolidation_run SET state = 'draft' \
-             WHERE state = 'executed' AND group_id IN ( \
-                 SELECT group_id FROM account_consolidation_unit WHERE id = ANY($1::int8[]))",
-            &[&this.as_records().ids()],
-        )
-        .await?;
-        tx.invalidate_model("account.consolidation.run", Some(&["state"]))
-            .await
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        reopen_runs(tx, this.env(), &[], &groups).await
+    }
+
+    #[method(override)]
+    async fn unlink(
+        this: &RecordSet<AccountConsolidationUnit>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let groups = groups_of(tx, this.as_records()).await?;
+        sup.call(tx, this.as_records(), ()).await?;
+        reopen_runs(tx, this.env(), &[], &groups).await
     }
 
     #[constrains(
@@ -756,8 +862,7 @@ impl AccountConsolidationUnit {
         "group_id",
         "company_id",
         "investment_account_id",
-        "consolidation_method",
-        "acquisition_date"
+        "consolidation_method"
     )]
     async fn _check_unit_integrity(
         this: &RecordSet<AccountConsolidationUnit>,
@@ -804,31 +909,15 @@ impl AccountConsolidationUnit {
                 "A Consolidation Group can have at most one Parent Entity.",
             ));
         }
-        let bad_date = tx
-            .query(
-                "SELECT 1 FROM account_consolidation_unit \
-                 WHERE id = ANY($1::int8[]) AND acquisition_date IS NOT NULL \
-                   AND (COALESCE(is_parent, false) OR consolidation_method <> 'full') LIMIT 1",
-                &[&ids],
-            )
-            .await?;
-        if !bad_date.is_empty() {
-            return Err(Error::validation(
-                "Only a subsidiary with full consolidation can have an acquisition date.",
-            ));
-        }
         let bad_inv = tx
             .query(
-                "SELECT u.id::int8 \
-                 FROM account_consolidation_unit u \
-                 WHERE u.id = ANY($1::int8[]) \
-                   AND u.investment_account_id IS NOT NULL \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM account_account_res_company_rel rel \
-                       WHERE rel.account_account_id = u.investment_account_id \
-                         AND rel.res_company_id = u.company_id \
-                   ) \
-                 LIMIT 1",
+                &format!(
+                    "SELECT u.id::int8 \
+                     FROM account_consolidation_unit u \
+                     WHERE u.id = ANY($1::int8[]) AND u.investment_account_id IS NOT NULL \
+                       AND NOT {} LIMIT 1",
+                    entity_account_sql("u.investment_account_id", "u.company_id")
+                ),
                 &[&ids],
             )
             .await?;
@@ -937,19 +1026,48 @@ impl AccountConsolidationAccount {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        if !this.env().su() {
-            let group_ids: std::collections::BTreeSet<i64> = this
-                .mapped(tx, AccountConsolidationAccount::GROUP_ID)
-                .await?
-                .into_iter()
-                .flatten()
-                .map(|id| id.get())
-                .collect();
-            for gid in group_ids {
-                ensure_group_company_access(tx, this.env(), gid).await?;
+        let groups = groups_of(tx, this.as_records()).await?;
+        for gid in &groups {
+            ensure_group_company_access(tx, this.env(), *gid).await?;
+        }
+        let text = |name: &str| match vals.get(name) {
+            Some(Cell::Str(value)) => Some(value.to_string()),
+            _ => None,
+        };
+        let group = match vals.get("group_id") {
+            Some(Cell::Id(group)) => Some(*group),
+            _ => None,
+        };
+        let (section, role) = (text("section"), text("ic_role"));
+        if group.is_some() || section.is_some() || role.is_some() {
+            tx.flush().await?;
+            let locked = tx
+                .query(
+                    "SELECT fs.name::text FROM account_consolidation_account fs \
+                     WHERE fs.id = ANY($1::int8[]) \
+                       AND (fs.group_id <> $2::int8 OR fs.section <> $3::text OR fs.ic_role <> $4::text) \
+                       AND EXISTS (SELECT 1 FROM account_consolidation_line l \
+                                   JOIN account_consolidation_run r ON r.id = l.run_id \
+                                   WHERE l.consolidation_account_id = fs.id AND r.state = 'locked') \
+                     LIMIT 1",
+                    &[&this.as_records().ids(), &group, &section, &role],
+                )
+                .await?;
+            if let Some(row) = locked.first() {
+                return Err(Error::user(format!(
+                    "Locked runs show {} in its section. Create a new item and map the accounts to it instead.",
+                    row.try_get::<_, String>(0).map_err(db)?
+                )));
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let treatment = ["group_id", "code", "section", "rate_method", "ic_role"]
+            .iter()
+            .any(|name| vals.contains(name));
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        if treatment {
+            reopen_runs(tx, this.env(), &[], &groups).await?;
+        }
+        Ok(())
     }
 
     #[method(override)]
@@ -958,17 +1076,8 @@ impl AccountConsolidationAccount {
         tx: &mut Transaction,
         sup: Super,
     ) -> Result<()> {
-        if !this.env().su() {
-            let group_ids: std::collections::BTreeSet<i64> = this
-                .mapped(tx, AccountConsolidationAccount::GROUP_ID)
-                .await?
-                .into_iter()
-                .flatten()
-                .map(|id| id.get())
-                .collect();
-            for gid in group_ids {
-                ensure_group_company_access(tx, this.env(), gid).await?;
-            }
+        for gid in groups_of(tx, this.as_records()).await? {
+            ensure_group_company_access(tx, this.env(), gid).await?;
         }
         sup.call(tx, this.as_records(), ()).await
     }
@@ -1029,6 +1138,45 @@ pub struct AccountConsolidationAccountMap {
 
 #[methods(AccountConsolidationAccountMap, addon = "account")]
 impl AccountConsolidationAccountMap {
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountConsolidationAccountMap>,
+        tx: &mut Transaction,
+        vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        let created: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        let groups = groups_of(tx, &created).await?;
+        reopen_runs(tx, this.env(), &[], &groups).await?;
+        Ok(created)
+    }
+
+    #[method(override)]
+    async fn write(
+        this: &RecordSet<AccountConsolidationAccountMap>,
+        tx: &mut Transaction,
+        vals: RawVals,
+        sup: Super,
+    ) -> Result<()> {
+        let mut groups = groups_of(tx, this.as_records()).await?;
+        if let Some(Cell::Id(group)) = vals.get("group_id") {
+            groups.push(*group);
+        }
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        reopen_runs(tx, this.env(), &[], &groups).await
+    }
+
+    #[method(override)]
+    async fn unlink(
+        this: &RecordSet<AccountConsolidationAccountMap>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let groups = groups_of(tx, this.as_records()).await?;
+        sup.call(tx, this.as_records(), ()).await?;
+        reopen_runs(tx, this.env(), &[], &groups).await
+    }
+
     #[constrains("group_id", "company_id", "account_id", "consolidation_account_id")]
     async fn _check_mapping_integrity(
         this: &RecordSet<AccountConsolidationAccountMap>,
@@ -1056,15 +1204,12 @@ impl AccountConsolidationAccountMap {
         }
         let bad_acc = tx
             .query(
-                "SELECT m.id::int8 \
-                 FROM account_consolidation_account_map m \
-                 WHERE m.id = ANY($1::int8[]) \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM account_account_res_company_rel rel \
-                       WHERE rel.account_account_id = m.account_id \
-                         AND rel.res_company_id = m.company_id \
-                   ) \
-                 LIMIT 1",
+                &format!(
+                    "SELECT m.id::int8 \
+                     FROM account_consolidation_account_map m \
+                     WHERE m.id = ANY($1::int8[]) AND NOT {} LIMIT 1",
+                    entity_account_sql("m.account_id", "m.company_id")
+                ),
                 &[&ids],
             )
             .await?;

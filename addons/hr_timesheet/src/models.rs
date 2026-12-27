@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use erp_sdk::prelude::*;
 
-#[model(name="hr.timesheet.week", description="Weekly Timesheet",order="week_start desc, employee_id", company_access=direct(field="company_id", branch="exact", empty="deny"),constraints=[("_employee_week","UNIQUE(employee_id,week_start)","An employee already has a timesheet for this week.")])]
+#[model(name="hr.timesheet.week", description="Weekly Timesheet",order="week_start desc, employee_id", company_access=direct(field="company_id", branch="exact", empty="deny"),constraints=[("_employee_week","UNIQUE(employee_id,company_id,week_start)","An employee already has a timesheet for this week.")])]
 pub struct Week {
     #[field(
         boolean,
@@ -29,6 +29,14 @@ pub struct Week {
     pub week_start: Option<Date>,
     #[field(many2one, comodel = "hr.employee", required, ondelete = "restrict")]
     pub employee_id: Option<RecId>,
+    /// False also without a user. Elevated because a reviewer cannot read the users of others.
+    #[field(
+        boolean,
+        related = "employee_id.user_id.active",
+        compute_sudo = true,
+        string = "Employee can sign in"
+    )]
+    pub user_active: bool,
     #[field(many2one, comodel = "res.company", required, ondelete = "restrict")]
     pub company_id: Option<RecId>,
     #[field(selection, selection=[("draft","Open"),("submitted","Awaiting approval"),("approved","Approved")],default="draft",required)]

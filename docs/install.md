@@ -62,7 +62,7 @@ GHCR, which can differ from a checkout of `main`.
 
 ### Check the new company
 
-1. In **Settings → Users & Companies → Companies**, open the main company. Check the name and time zone. Verify the currency and accounting configuration before entering transactions.
+1. In **Settings → Users & Companies → Companies**, open the main company. Check the name and time zone. The wizard also gives the administrator this time zone. After an installation with `erp db init` the company and the administrator are in UTC: set **Time Zone** on the company first, then on the administrator under **Users**. New users start in the zone of their company. Verify the currency and accounting configuration before entering transactions: the currency cannot change once the company or one of its branches has a journal entry.
 2. In **Apps**, confirm the expected modules are installed. Open an app in the chosen company. If its menu is missing, check [roles and feature settings](feature-settings.md).
 3. Create a separate test user with the intended role and allowed companies. Sign in as that user and check one permitted record and the boundary of another company using synthetic records.
 4. On a clean installation, check the sales and purchase lists for the apps you enabled. A clean workspace still has configuration and reference records. To practise with example transactions, create another workspace with **Include sample data** selected.

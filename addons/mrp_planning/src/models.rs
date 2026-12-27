@@ -122,7 +122,7 @@ pub struct MrpForecast {
     pub projection_available: bool,
 }
 
-#[model(name = "mrp.supply.rule", description = "Manufacturing Supply Rule", check_company_auto = true, company_access = direct(field = "company_id", branch = "exact", empty = "deny"), rec_name = "product_id", keys = [key(name = "_product_wh", fields = ["warehouse_id", "product_id"], message = "Only one supply rule is allowed per warehouse and product.")], constraints = [("_parameters","CHECK (lead_days BETWEEN 0 AND 3650 AND lot_multiple > 0 AND lot_multiple < 'Infinity' AND (sourcing <> 'buy' OR vendor_id IS NOT NULL))","Choose a vendor for buying, a positive lot multiple, and a valid lead time.")])]
+#[model(name = "mrp.supply.rule", description = "Manufacturing Supply Rule", check_company_auto = true, company_access = direct(field = "company_id", branch = "exact", empty = "deny"), rec_name = "product_id", keys = [key(name = "_product_wh", fields = ["warehouse_id", "product_id"], message = "Only one supply rule is allowed per warehouse and product.")], constraints = [("_parameters","CHECK (lead_days BETWEEN 0 AND 3650 AND lot_multiple > 0 AND lot_multiple < 'Infinity' AND safety_stock >= 0 AND safety_stock < 'Infinity' AND (sourcing <> 'buy' OR vendor_id IS NOT NULL))","Choose a vendor for buying, a positive lot multiple, a safety stock of zero or more, and a valid lead time.")])]
 pub struct MrpSupplyRule {
     #[field(
         many2one,
@@ -168,6 +168,14 @@ pub struct MrpSupplyRule {
         default = 1
     )]
     pub lot_multiple: Decimal,
+    #[field(
+        float,
+        digits = "Product Unit",
+        required = true,
+        string = "Safety stock",
+        default = 0
+    )]
+    pub safety_stock: Decimal,
 }
 
 #[model(name = "mrp.supply.proposal", description = "Supply Proposal", check_company_auto = true, company_access = direct(field = "company_id", branch = "exact", empty = "deny"), rec_name = "product_id", order = "need_date, id", constraints = [("_supply","CHECK (quantity > 0 AND quantity < 'Infinity' AND start_date <= need_date AND ((sourcing='make' AND bom_id IS NOT NULL) OR (sourcing='buy' AND vendor_id IS NOT NULL)))","A proposal must identify positive supply and its source."),("_approval","CHECK ((state='proposed' AND production_id IS NULL AND purchase_id IS NULL) OR (state='approved' AND ((sourcing='make' AND production_id IS NOT NULL AND purchase_id IS NULL) OR (sourcing='buy' AND purchase_id IS NOT NULL AND production_id IS NULL))))","An approved proposal must link exactly its own supply document.")])]
@@ -243,7 +251,7 @@ pub struct MrpSupplyProposal {
         many2one,
         comodel = "mrp.production",
         index = true,
-        ondelete = "restrict",
+        ondelete = "cascade",
         check_company = true
     )]
     pub production_id: Option<RecId>,

@@ -15,6 +15,7 @@ rules for contributions (licence, sign-off, pull requests) and the build and tes
 | `examples/` | Sample addons built as WebAssembly components (`examples/wasm`). |
 | `wit/` | The WebAssembly interface (WIT) that addon components implement, with its golden files. |
 | `fuzz/` | Fuzz targets. |
+| `formal/` | Models of code where a rare order of steps would do harm, checked in every order. `formal/attachment-cleanup/check.sh` (needs Java 11 or later) answers whether a saved attachment can lose its file while the cleanup jobs run, and names the one open finding. |
 | `vendor/` | Patched copies of third-party crates, wired in through `[patch.crates-io]` in the root `Cargo.toml`. They are not workspace members and keep their own licences. |
 | `testdata/` | Shared fixtures used by tests. |
 | `scripts/` | Helper scripts: `check.sh` (format, lints, build, tests), `web-toolchain.sh` (pinned Node and pnpm), generators and checks. |
@@ -544,7 +545,7 @@ CSV and XLSX downloads support the selected records or the current search, up to
 
 The import dialog offers blank CSV and XLSX templates before upload. The first Excel worksheet is for data.
 The Guide worksheet describes the columns and, for Contacts, includes example values. Users can drop a file or select one,
-choose a worksheet or CSV separator, preview records and map columns by label, field name or relation path such as
+choose a worksheet or the CSV delimiter and decimal separator, preview records and map columns by label, field name or relation path such as
 `partner_id/id`. An unmatched column needs a mapping or an explicit choice to ignore it. **Test import** runs the same
 loader as **Import** and rolls back its transaction. Loader errors identify the affected source rows. Browser uploads use
 session-authenticated multipart requests and accept up to 10 MiB and 10,000 data rows.
@@ -559,6 +560,8 @@ JSON-2 clients can also read a file with `read_import_file` on any model. The pa
 `file_type` (`csv` or `xlsx`), and optionally `sheet` (the worksheet; required when a workbook has more than one) or
 `separator` (`,`, `;` or a tab, CSV only). It answers `{header, rows, sheet}`: the first row as column titles and the
 data rows as strings, squared to the titles, without entirely empty rows. Clients can pass this matrix to `load`.
+`load` takes numbers as
+plain literals with a point unless the context key `import_decimal` names the decimal separator (`,` or `.`) of the text.
 Workbook cells are read as text `load`
 understands: numbers as stored, booleans as `1`/`0`, date-formatted cells as `YYYY-MM-DD` (with ` HH:MM:SS` when
 they have a time), formulas as their saved value. An error value, a formula saved without its value, a date before
@@ -585,9 +588,10 @@ menu under Operations and an Add to Batch button on the transfer form. Every bat
   batch, wrong state) is named in the refusal and nothing is added. Confirm confirms the draft transfers; Check
   Availability reserves them; Cancel lets the open transfers go and keeps the done ones.
 - Validate does not run in one transaction. It queues the job `stock.batch_validate`; each chunk validates up to
-  `stock.batch_validate_chunk` transfers (system parameter, default 20, from 1 to 500), every transfer in its own
-  savepoint, and writes one result row per transfer and run (`stock.picking.batch.result`: done, failed with the reason,
-  or removed from the batch when nothing is reserved). A failed transfer stays in the batch; Validate again retries it
+  `stock.batch_validate_chunk` transfers (system parameter, default 20, from 1 to 500; one receipt at a time with
+  Inventory Accounting), every transfer in its own savepoint, and writes one result row per transfer and run (`stock.picking.batch.result`: done, failed with the reason,
+  or removed from the batch when nothing is reserved). If the next transfer would take a stock balance lock out of order,
+  the worker saves completed results and resumes with that transfer in a new transaction. A failed transfer stays in the batch. Validate again retries it
   as a new run. While a live job holds the batch, nothing joins, cancels or validates it again; if the job is gone, the
   batch is free again.
 - `batch_id` of a transfer, and the status and transfer list of a batch, are written by the batch actions only. The type
@@ -777,6 +781,34 @@ bootstrap (`GET /erp`) decides them once per load:
 A stored choice never widens access. `get_res_users_settings` and the bootstrap keep only the companies the user is
 still allowed, in the stored order. When none is left, the default companies apply again.
 
+### Personal dashboard compatibility
+
+Install matching server and browser assets. Existing databases need the `web` 1.11.0 module upgrade
+to install the private table and the `web.personal_dashboard` client action and menu. Follow the
+[upgrade procedure](deployment.md#upgrades) with `web` among the changed modules. Rebuild the browser
+with the installed client addons, including reporting and assistant addons where present. Existing
+action dashboards, favorites and local layout preferences remain independent.
+
+Use `web.personal.dashboard.erp_load_personal_dashboard` to obtain the caller's revision and cards.
+Submit the complete ordered card array and `expected_revision` to `erp_save_personal_dashboard`.
+Use `dry_run` for validation and a distinct write identity for applying the result. Retry an uncertain
+write with the same body and idempotency key. A confirmed conflict needs a fresh read. Each internal
+user has one layout per current company, limited to 64 cards and 256 KiB. The first save creates it.
+The service checks the source again on load and save. Keep unavailable placeholders opaque or remove
+them. Never put result rows, draft values, company context, assistant proofs or method actions in a card.
+
+For one existing form, `web_read` accepts `with_revision: true` and returns an opaque `__revision`
+alongside the readable values. Remove it from form data. Pass it back as `expected_revision` to
+`web_save` with the same specification and request `with_revision` for the next token. A create has
+no expected revision. The check locks the source row and compares the readable projection including
+nested lines. Unrequested fields are outside that comparison. Existing calls without these options
+keep their original response shape and write behaviour.
+
+The optional assistant verifies eligible aggregate reads in a short-lived, process-local cache
+(at most 256 entries, ten minutes). Restarting the process or routing a later request to another
+worker can leave only the latest reading. A design preview uses the same validation as a manual edit.
+See [Building My Dashboard](user/configure-your-workspace.md#building-my-dashboard) for the user flow.
+
 ### Navigation from addon code
 
 Systray items, service controllers, client actions and field widgets (in the main form, list cells and kanban cards;
@@ -912,12 +944,19 @@ declared a budget of 37,203 minified bytes and 13,379 compressed bytes.
 | Main `3215c5f8` | 95,543 | 30,926 |
 | M2/M3 tree `0e4a9557` | 95,543 | 30,926 |
 | M4 with restricted cards | 98,556 | 32,025 |
+| Main `507dd535` | 99,353 | 32,339 |
 
 The optional card renderer accounts for 2,985 of the 3,013 additional minified bytes. It checks
 the authorized card identity, field projections, HTML allowlists and output bounds. The remaining
 28 bytes export the renderer. M4 adds 1,099 bytes to the compressed full API. For a consumer
 importing only `signal`, esbuild retains just the card module's 49-byte license comment. An
 ordinary CI test checks that the allowlists and renderer are removed from that consumer.
+
+Rebuilding `0bf93067` and `507dd535` with the same tools reproduced the M4 sizes and a
+797-byte increase in the minified runtime (314 bytes compressed). The keyboard shortcuts added
+547 bytes, the translation scanner added 158, and CSS priority parsing added 97. Loop diagnostics
+added 6 bytes and event handling dropped 38. The remaining 27 bytes are outside the per-module
+contributions reported by esbuild. The exact minified size and 32-byte gzip tolerance still apply.
 
 ### Installed shell browser acceptance
 
@@ -1148,9 +1187,9 @@ the original start tag's line and column. A missing compiler produces an explici
 
 ### Sending documents by email
 
-A user with write access to a business record can open **Email…** from its chatter, select contacts or enter email addresses, and attach files from that record. Internal notes and the Discuss composer have their own posting paths. Quotation and posted customer invoice forms offer **Send by Email** with a PDF from the document's installed report. **Preview PDF** retains the exact PDF bytes for that draft, report and language. Discard the draft and open a new one to render a changed document.
+A user with write access to a business record can open **Email…** from its chatter, select contacts or enter email addresses, and attach files from that record. Internal notes and the Discuss composer have their own posting paths. Quotation, posted customer invoice, request for quotation and confirmed purchase order forms offer **Send by Email** with a PDF from the document's installed report. **Preview PDF** retains the exact PDF bytes for that draft, report and language. Discard the draft and open a new one to render a changed document.
 
-Settings administrators can edit **Document Email Templates** under technical automation. The subject and body support the literal placeholders `{document}` and `{total}`. Their translatable fields use the contact's language when available. After enabling Indonesian, import the supplied `i18n/id_ID.po` catalogues from the sale and account_mail addons through the translation catalogue importer. The operator can change the subject and body before queuing. The queue keeps a copy of the approved message and attachments for each recipient.
+Settings administrators can edit **Document Email Templates** under technical automation. The subject and body support the literal placeholders `{document}` and `{total}`. The receipt reminder to a vendor has `{date}`, the expected arrival, instead of a total. Their translatable fields use the contact's language when available. After enabling Indonesian, import the supplied `i18n/id_ID.po` catalogues from the sale and account_mail addons through the translation catalogue importer. The operator can change the subject and body before queuing. The queue keeps a copy of the approved message and attachments for each recipient.
 
 
 For a two-company SMTP acceptance run, use `python3 scripts/check-outgoing-documents.py --help`.

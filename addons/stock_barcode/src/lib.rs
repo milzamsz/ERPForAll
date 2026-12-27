@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use erp_addon_barcodes_gs1_nomenclature::{WeightUnit, parse_gs1_elements, split_combined_barcode};
+use erp_addon_barcodes_gs1_nomenclature::{
+    WeightUnit, gtin_forms, parse_gs1_elements, split_combined_barcode,
+};
 use erp_addon_base::ir_config_setting::read_values;
-use erp_addon_stock::StockPicking;
+use erp_addon_stock::{StockMove, StockPicking};
 use erp_sdk::money::{ExactRatio, Increment, RoundingMode};
 use erp_sdk::sequence::draw_by_code;
 use erp_sdk::views::wire::SettingsScope;
@@ -54,6 +56,8 @@ pub struct DecodedScan {
     pub quantity: Decimal,
     /// Physical unit explicitly supplied by the label.
     pub unit: Option<WeightUnit>,
+    /// Expiration date printed on the label (GS1 AI 17).
+    pub expiration: Option<Date>,
 }
 
 /// Parse a raw scanned string using GS1-128 decoding first, falling back to combined separator
@@ -82,11 +86,13 @@ pub fn decode_scan_input(raw: &str, separator: &str) -> Result<DecodedScan> {
         let mut lot_name = None;
         let mut quantity = None;
         let mut unit = None;
+        let mut expiration = None;
         for el in elements {
             match el.kind.as_str() {
                 "product" => multiple_products |= product_key.replace(el.value).is_some(),
                 "package" => package_reference = Some(el.value),
                 "lot" | "serial" => lot_name = Some(el.value),
+                "expiration_date" => expiration = Date::parse_odoo(&el.value),
                 "quantity" => {
                     if quantity.is_some() {
                         return Err(Error::validation(
@@ -118,6 +124,7 @@ pub fn decode_scan_input(raw: &str, separator: &str) -> Result<DecodedScan> {
                 lot_name,
                 quantity: quantity.unwrap_or(Decimal::ONE),
                 unit,
+                expiration,
             });
         }
     }
@@ -132,6 +139,7 @@ pub fn decode_scan_input(raw: &str, separator: &str) -> Result<DecodedScan> {
             lot_name: None,
             quantity: Decimal::ONE,
             unit: None,
+            expiration: None,
         });
     }
     let parts = split_combined_barcode(trimmed, separator)?;
@@ -157,19 +165,41 @@ pub fn decode_scan_input(raw: &str, separator: &str) -> Result<DecodedScan> {
         lot_name,
         quantity,
         unit: None,
+        expiration: None,
     })
 }
 
-/// Convert an encoded mass at the same precision and rounding used for stock move lines.
+/// Convert the encoded quantity to the product's unit `target`, at the same precision and rounding
+/// used for stock move lines: a mass from its unit on the label, a count of packs from `packaging`.
 async fn inventory_quantity(
     env: &Env,
     tx: &mut Transaction,
     scan: &DecodedScan,
+    packaging: Option<i64>,
     target: i64,
 ) -> Result<Decimal> {
-    let Some(unit) = scan.unit else {
-        return Ok(scan.quantity);
+    let source = match (scan.unit, packaging) {
+        (Some(unit), _) => weight_unit(env, tx, unit).await?,
+        (None, Some(unit)) => env.records("uom.uom")?.browse([unit])?,
+        (None, None) => return Ok(scan.quantity),
     };
+    let exact: ExactRatio = source
+        .call(tx, "_compute_quantity", (scan.quantity, target))
+        .await?;
+    let digits = erp_addon_base::decimal_precision::precision_get(env, tx, "Product Unit").await?;
+    let quantity = exact.quantize(
+        &Increment::from_places(digits)?,
+        RoundingMode::HalfAwayFromZero,
+    )?;
+    if quantity <= Decimal::ZERO {
+        return Err(Error::validation(
+            "The scanned quantity rounds to zero at the product unit precision.",
+        ));
+    }
+    Ok(quantity)
+}
+
+async fn weight_unit(env: &Env, tx: &mut Transaction, unit: WeightUnit) -> Result<Records> {
     let xmlid = match unit {
         WeightUnit::Kilogram => "uom.product_uom_kgm",
         WeightUnit::Pound => "uom.product_uom_lb",
@@ -187,20 +217,33 @@ async fn inventory_quantity(
             "{xmlid} must identify a unit of measure."
         )));
     }
-    let exact: ExactRatio = source
-        .call(tx, "_compute_quantity", (scan.quantity, target))
-        .await?;
-    let digits = erp_addon_base::decimal_precision::precision_get(env, tx, "Product Unit").await?;
-    let quantity = exact.quantize(
-        &Increment::from_places(digits)?,
-        RoundingMode::HalfAwayFromZero,
-    )?;
-    if quantity <= Decimal::ZERO {
-        return Err(Error::validation(
-            "Net weight rounds to zero at the product unit precision.",
-        ));
-    }
-    Ok(quantity)
+    Ok(source)
+}
+
+/// The lower-case forms under which a product can be stored for the scanned key.
+fn lookup_keys(key: &str) -> Vec<String> {
+    gtin_forms(&key.to_lowercase())
+}
+
+/// Goods can be used until the end of the day on their label, in the time zone of the user.
+fn end_of_day(env: &Env, date: Date) -> Result<DateTime> {
+    const DAY: i64 = 86_400_000_000;
+    let second = 1_000_000;
+    let end = date
+        .checked_at_midnight()
+        .map(|start| start.micros() + DAY - second)
+        .ok_or_else(|| Error::validation("The expiration date on the label is out of range."))?;
+    let offset = DateTime::from_micros(end)
+        .offset_seconds(env.tz())
+        .ok_or_else(|| Error::validation(format!("Unknown time zone '{}'.", env.tz())))?;
+    Ok(DateTime::from_micros(end - i64::from(offset) * second))
+}
+
+/// Whether the installed addons keep an expiration date on `model`.
+fn keeps_expiration(env: &Env, model: &str) -> bool {
+    env.registry()
+        .model(model)
+        .is_some_and(|m| m.field("expiration_date").is_some())
 }
 
 async fn global_barcode_separator(tx: &mut Transaction) -> Result<String> {
@@ -406,6 +449,9 @@ pub struct StockBarcodeScanLine {
     /// Matched or decoded lot/serial name.
     #[field(char, string = "Lot/Serial")]
     pub lot_name: Option<Arc<str>>,
+    /// Expiration date on the label of a scanned lot.
+    #[field(datetime, string = "Expiration Date")]
+    pub expiration_date: Option<DateTime>,
     /// Location associated with this scan.
     #[field(
         many2one,
@@ -435,6 +481,33 @@ pub struct StockBarcodeScanLine {
     /// Quantity scanned.
     #[field(float, digits = "Product Unit", default = 1, string = "Quantity")]
     pub quantity: Decimal,
+    /// On-hand quantity of the counted balance at the scan. The count applies only while the stock
+    /// is still the same; empty for a transfer.
+    #[field(
+        float,
+        digits = "Product Unit",
+        readonly = true,
+        string = "On Hand at Scan"
+    )]
+    pub on_hand_quantity: Decimal,
+    /// Line of the transfer that holds the scanned quantity.
+    #[field(
+        many2one,
+        comodel = "stock.move.line",
+        ondelete = "set null",
+        index = "btree_not_null",
+        readonly = true,
+        string = "Transfer Line"
+    )]
+    pub move_line_id: Option<RecId>,
+    /// What the transfer line held before the first scan replaced it.
+    #[field(
+        float,
+        digits = "Product Unit",
+        readonly = true,
+        string = "Replaced Quantity"
+    )]
+    pub replaced_quantity: Decimal,
     /// UTC timestamp of the scan.
     #[field(datetime, required = true, default_fn = default_now, string = "Scanned On")]
     pub scanned_at: Option<DateTime>,
@@ -524,11 +597,16 @@ async fn apply_package(
         Error::user("Select an internal transfer before scanning a whole pallet.")
     })?;
     let target = transfer::lock_target(records.env(), tx, picking, company).await?;
+    let session_id = records.int()?;
+    let known = tx
+        .query("SELECT id FROM stock_move WHERE picking_id=$1", &[&picking])
+        .await?;
+    let known = transfer::ids(&known)?;
     target
         .call::<(i64,), ()>(tx, "_scan_whole_package", (package,))
         .await?;
+    transfer::mark_added(tx, &target, &known, session_id).await?;
     let note = "Pallet and contents staged. Validate the transfer when scanning is complete.";
-    let session_id = records.int()?;
     if tx.query("SELECT 1 FROM stock_barcode_scan_line WHERE session_id=$1 AND package_id=$2 AND product_id IS NULL LIMIT 1",&[&session_id,&package]).await?.is_empty() {
         let reference=records.env().records("stock.package")?.browse([package])?.cell(tx,"name").await?;
         let vals = RawVals::new()
@@ -671,7 +749,7 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
     }
     let package = if let Some(reference) = decoded.package_reference.as_deref() {
         Some(
-            scope::package_for_ref(tx, reference)
+            scope::package_for_ref(tx, company_id, reference)
                 .await?
                 .ok_or_else(|| Error::user("This pallet reference does not exist."))?,
         )
@@ -693,22 +771,37 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
         scope::check_package(&env, tx, company_id, id).await?;
     }
     // Look up product by barcode or default_code scoped to the session's company.
-    let prod_rows = tx
+    let keys = lookup_keys(&decoded.product_key);
+    let mut prod_rows = tx
         .query(
-            "SELECT pp.id::int8, pt.uom_id::int8, COALESCE(pt.tracking,'none') \
+            "SELECT pp.id::int8, pt.uom_id::int8, COALESCE(pt.tracking,'none'), NULL::int8 \
              FROM product_product pp \
              JOIN product_template pt ON pt.id = pp.product_tmpl_id \
              WHERE pp.active IS TRUE \
                AND (pt.company_id IS NULL OR pt.company_id = $2) \
                AND ( \
-                 lower(COALESCE(pp.barcode, '')) = lower($1) \
-                 OR lower(COALESCE(pp.default_code, '')) = lower($1) \
-                 OR lower(COALESCE(pt.barcode, '')) = lower($1) \
-                 OR lower(COALESCE(pt.default_code, '')) = lower($1) \
+                 lower(pp.barcode) = ANY($1) OR lower(pp.default_code) = ANY($1) \
+                 OR lower(pt.barcode) = ANY($1) OR lower(pt.default_code) = ANY($1) \
                ) ORDER BY pt.company_id NULLS LAST, pp.id LIMIT 2",
-            &[&decoded.product_key, &company_id],
+            &[&keys, &company_id],
         )
         .await?;
+    if prod_rows.is_empty() {
+        // The barcode of a carton names the product and the unit that is counted.
+        prod_rows = tx
+            .query(
+                "SELECT pp.id::int8, pt.uom_id::int8, COALESCE(pt.tracking,'none'), pack.uom_id::int8 \
+                 FROM product_uom pack \
+                 JOIN product_product pp ON pp.id = pack.product_id \
+                 JOIN product_template pt ON pt.id = pp.product_tmpl_id \
+                 WHERE pp.active IS TRUE AND lower(pack.barcode) = ANY($1) \
+                   AND (pack.company_id IS NULL OR pack.company_id = $2) \
+                   AND (pt.company_id IS NULL OR pt.company_id = $2) \
+                 ORDER BY pack.id LIMIT 2",
+                &[&keys, &company_id],
+            )
+            .await?;
+    }
     if prod_rows.len() > 1 {
         return Err(Error::user(
             "This barcode identifies several active products. Scan the unique barcode of the intended variant.",
@@ -718,7 +811,7 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
         if decoded.lot_name.is_none()
             && decoded.unit.is_none()
             && package.is_none()
-            && let Some(id) = scope::package_for_ref(tx, &decoded.product_key).await?
+            && let Some(id) = scope::package_for_ref(tx, company_id, &decoded.product_key).await?
         {
             scope::check_package(&env, tx, company_id, id).await?;
             return apply_package(&records, tx, &mode, picking_id, company_id, id).await;
@@ -731,16 +824,25 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
     let product_id: i64 = prow.try_get(0).map_err(db_err)?;
     let uom_id: i64 = prow.try_get(1).map_err(db_err)?;
     let tracking: String = prow.try_get(2).map_err(db_err)?;
+    let packaging: Option<i64> = prow.try_get(3).map_err(db_err)?;
     let prod_rec = env.records("product.product")?.browse(vec![product_id])?;
     prod_rec.check_access(tx, Operation::Read).await?;
-    let quantity = inventory_quantity(&env, tx, &decoded, uom_id).await?;
+    let quantity = inventory_quantity(&env, tx, &decoded, packaging, uom_id).await?;
     validate_tracking(&tracking, decoded.lot_name.as_deref(), quantity)?;
     let product_label = match prod_rec.cell(tx, "display_name").await? {
         Cell::Str(s) if !s.trim().is_empty() => s.to_string(),
         _ => decoded.product_key.clone(),
     };
 
+    let expiration = decoded
+        .expiration
+        .filter(|_| decoded.lot_name.is_some())
+        .map(|date| end_of_day(&env, date))
+        .transpose()?;
+
+    let mut scan_vals = RawVals::new();
     let mut line_location_id = location_id;
+    let mut on_hand = None;
     let note = match mode.as_str() {
         "transfer" => {
             let Some(pid) = picking_id else {
@@ -748,9 +850,10 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
                     "Select a transfer before scanning items in Transfer mode.",
                 ));
             };
-            let (dest, progress) = transfer::stage(
+            let staged = transfer::stage(
                 &env,
                 tx,
+                session_id,
                 &transfer::Scan {
                     picking: pid,
                     company: company_id,
@@ -762,11 +865,14 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
                     scope: count_scope,
                     quantity,
                     lot_name: decoded.lot_name.as_deref(),
+                    expiration,
                 },
             )
             .await?;
-            line_location_id = Some(dest);
-            format!("{product_label} · {progress}")
+            line_location_id = Some(staged.destination);
+            scan_vals.insert("move_line_id".into(), Cell::Id(staged.line));
+            scan_vals.insert("replaced_quantity".into(), Cell::Decimal(staged.replaced));
+            format!("{product_label} · {}", staged.progress)
         }
         "inventory" => {
             let loc = location_id
@@ -777,6 +883,19 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
                 .await?;
             if tracking=="serial" && !tx.query("SELECT 1 FROM stock_barcode_scan_line WHERE session_id=$1 AND product_id=$2 AND lot_name=$3 LIMIT 1",
                 &[&session_id,&product_id,&decoded.lot_name]).await?.is_empty() {return Err(Error::user("This serial has already been counted in the current session."));}
+            if expiration.is_some() && !tx.query("SELECT 1 FROM stock_barcode_scan_line WHERE session_id=$1 AND product_id=$2 AND lot_name=$3 AND expiration_date<>$4 LIMIT 1",
+                &[&session_id,&product_id,&decoded.lot_name,&expiration]).await?.is_empty() {return Err(Error::user("Another label of this lot shows a different expiration date. Check the lot number and the date on the goods."));}
+            on_hand = Some(
+                count_scope
+                    .on_hand(
+                        tx,
+                        company_id,
+                        loc,
+                        product_id,
+                        decoded.lot_name.as_deref().map(str::trim),
+                    )
+                    .await?,
+            );
             format!("Counted +{quantity} of {product_label}.")
         }
         other => {
@@ -786,12 +905,14 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
         }
     };
 
-    let mut scan_vals = RawVals::new();
     scan_vals.insert("session_id".into(), Cell::Id(session_id));
     scan_vals.insert("barcode".into(), Cell::Str(raw.trim().into()));
     scan_vals.insert("product_id".into(), Cell::Id(product_id));
     if let Some(lot) = &decoded.lot_name {
         scan_vals.insert("lot_name".into(), Cell::Str(lot.as_str().into()));
+    }
+    if let Some(date) = expiration {
+        scan_vals.insert("expiration_date".into(), Cell::DateTime(date));
     }
     if let Some(loc) = line_location_id {
         scan_vals.insert("location_id".into(), Cell::Id(loc));
@@ -799,6 +920,9 @@ async fn process_scan(records: Records, tx: &mut Transaction, session_id: i64) -
     count_scope.add_to(&mut scan_vals);
     scan_vals.insert("exact_scope".into(), Cell::Bool(count_scope.exact));
     scan_vals.insert("quantity".into(), Cell::Decimal(quantity));
+    if let Some(on_hand) = on_hand {
+        scan_vals.insert("on_hand_quantity".into(), Cell::Decimal(on_hand));
+    }
     scan_vals.insert("note".into(), Cell::Str(note.as_str().into()));
     record_scan(&env, tx, scan_vals).await?;
 
@@ -883,7 +1007,11 @@ async fn validate_session(
             let agg_rows = tx
                 .query(
                     "SELECT product_id::int8, location_id::int8, \
-                            NULLIF(trim(COALESCE(lot_name, '')), ''), sum(quantity),package_id,owner_id,bool_and(COALESCE(exact_scope,false)) \
+                            NULLIF(trim(COALESCE(lot_name, '')), ''), sum(quantity),package_id,owner_id,bool_and(COALESCE(exact_scope,false)), \
+                            CASE WHEN count(on_hand_quantity)=count(*) AND min(on_hand_quantity)=max(on_hand_quantity) \
+                                 THEN min(on_hand_quantity) END, \
+                            min(min(expiration_date)) OVER (PARTITION BY product_id, \
+                              NULLIF(trim(COALESCE(lot_name, '')), '')) \
                      FROM stock_barcode_scan_line \
                      WHERE session_id = $1 AND product_id IS NOT NULL \
                      GROUP BY product_id, location_id,package_id,owner_id, \
@@ -939,6 +1067,18 @@ async fn validate_session(
                 count_scope
                     .validate(tx, company_id, loc_id, product_id, lot_name.as_deref())
                     .await?;
+                let scanned: Option<Decimal> = arow.try_get(7).map_err(db_err)?;
+                let on_hand = count_scope
+                    .on_hand(tx, company_id, loc_id, product_id, lot_name.as_deref())
+                    .await?;
+                if scanned != Some(on_hand) {
+                    let Cell::Str(name) = product.cell(tx, "display_name").await? else {
+                        return Err(Error::invariant("A counted product has no name."));
+                    };
+                    return Err(Error::user(format!(
+                        "The stock of {name} changed after it was scanned. Cancel this session and count the location again.",
+                    )));
+                }
                 let lot_id =
                     if let Some(ref lname) = lot_name {
                         let existing = tx
@@ -957,6 +1097,12 @@ async fn validate_session(
                             lv.insert("name".into(), Cell::Str(lname.as_str().into()));
                             lv.insert("product_id".into(), Cell::Id(product_id));
                             lv.insert("company_id".into(), Cell::Id(company_id));
+                            if keeps_expiration(&env, "stock.lot")
+                                && let Some(date) =
+                                    arow.try_get::<_, Option<DateTime>>(8).map_err(db_err)?
+                            {
+                                lv.insert("expiration_date".into(), Cell::DateTime(date));
+                            }
                             let created = lot_model.create(tx, vec![lv]).await?;
                             tx.flush().await?;
                             Some(created.ids().into_iter().next().ok_or_else(|| {
@@ -978,6 +1124,8 @@ async fn validate_session(
                 }
                 count_scope.add_to(&mut av);
                 av.insert("counted_quantity".into(), Cell::Decimal(counted));
+                // the scans were checked above, before any of them changed the stock
+                av.insert("exact_scope".into(), Cell::Bool(true));
                 av.insert("note".into(), Cell::Str("Barcode Inventory Count".into()));
                 if policy == "serial" && !serials.insert((product_id, lot_id)) {
                     return Err(Error::user(
@@ -1024,15 +1172,59 @@ async fn validate_session(
     Ok(Value::False)
 }
 
+async fn cancel_session(records: &Records, tx: &mut Transaction, id: i64) -> Result<()> {
+    tx.flush().await?;
+    transfer::lock_for_session(tx, id).await?;
+    let rows = tx
+        .query(
+            "SELECT s.state, p.id, p.company_id FROM stock_barcode_session s \
+             LEFT JOIN stock_picking p ON p.id = s.picking_id AND s.mode = 'transfer' \
+               AND p.state NOT IN ('done', 'cancel') \
+               AND EXISTS (SELECT 1 FROM stock_barcode_scan_line l WHERE l.session_id = s.id) \
+             WHERE s.id = $1 FOR UPDATE OF s",
+            &[&id],
+        )
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::missing("Barcode session not found."))?;
+    if row.try_get::<_, String>(0).map_err(db_err)? != "open" {
+        return Err(Error::user("Only open barcode sessions can be cancelled."));
+    }
+    let mut message = "Session cancelled.";
+    if let Some(picking) = row.try_get::<_, Option<i64>>(1).map_err(db_err)? {
+        let company = row.try_get(2).map_err(db_err)?;
+        let target = transfer::lock_target(records.env(), tx, picking, company).await?;
+        message = if transfer::undo(records.env(), tx, id, &target).await? == 0 {
+            "Session cancelled. Its quantities were taken off the transfer."
+        } else {
+            "Session cancelled. Some of its quantities could not be taken off. Check Detailed Operations on the transfer."
+        };
+    }
+    let uid = records.env().uid();
+    tx.execute(
+        "UPDATE stock_barcode_session \
+         SET state = 'cancel', last_message = $3, write_uid = $2, \
+             write_date = (now() AT TIME ZONE 'UTC') \
+         WHERE id = $1",
+        &[&id, &uid, &message],
+    )
+    .await?;
+    records
+        .modified_external(tx, &["state", "last_message"])
+        .await
+}
+
 #[methods(StockBarcodeSession, addon = "stock_barcode")]
 impl StockBarcodeSession {
-    /// Domain addons share the scanner's configured GS1 and combined-code decoder.
+    /// Domain addons share the scanner's configured GS1 and combined-code decoder. The product is
+    /// given by the lower-case forms of its barcode or reference.
     #[method]
     async fn _decode_stock_scan(
         _this: &RecordSet<StockBarcodeSession>,
         tx: &mut Transaction,
         raw: String,
-    ) -> Result<(String, Option<String>, Decimal)> {
+    ) -> Result<(Vec<String>, Option<String>, Decimal)> {
         let separator = global_barcode_separator(tx).await?;
         let scan = decode_scan_input(&raw, &separator)?;
         if scan.unit.is_some() {
@@ -1040,7 +1232,7 @@ impl StockBarcodeSession {
                 "This scanner requires a quantity in product units. Use a stock scan session for net-weight labels.",
             ));
         }
-        Ok((scan.product_key, scan.lot_name, scan.quantity))
+        Ok((lookup_keys(&scan.product_key), scan.lot_name, scan.quantity))
     }
 
     #[method(override)]
@@ -1322,7 +1514,7 @@ impl StockBarcodeSession {
             .await
     }
 
-    /// Cancel an open barcode scanning session.
+    /// Cancel an open barcode scanning session and take its scans off the open transfer.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_cancel_session(
@@ -1332,32 +1524,24 @@ impl StockBarcodeSession {
         let records = this.as_records().clone();
         records.check_access(tx, Operation::Write).await?;
         let id = records.ensure_one()?.int()?;
-        let uid = records.env().uid();
-        tx.flush().await?;
-        let rows = tx
-            .query(
-                "SELECT state FROM stock_barcode_session WHERE id = $1 FOR UPDATE",
-                &[&id],
-            )
-            .await?;
-        let state: String = rows
-            .first()
-            .ok_or_else(|| Error::missing("Barcode session not found."))?
-            .try_get(0)
-            .map_err(db_err)?;
-        if state != "open" {
-            return Err(Error::user("Only open barcode sessions can be cancelled."));
-        }
-        tx.execute(
-            "UPDATE stock_barcode_session \
-             SET state = 'cancel', write_uid = $2, write_date = (now() AT TIME ZONE 'UTC') \
-             WHERE id = $1",
-            &[&id, &uid],
-        )
-        .await?;
-        records.modified_external(tx, &["state"]).await?;
-        Ok(())
+        tx.savepoint(async move |tx| cancel_session(&records, tx, id).await)
+            .await
     }
+}
+
+#[extend(StockMove, addon = "stock_barcode")]
+pub struct StockMoveBarcode {
+    /// Barcode session that added this product to the transfer.
+    #[field(
+        many2one,
+        comodel = "stock.barcode.session",
+        ondelete = "set null",
+        index = "btree_not_null",
+        readonly = true,
+        copy = false,
+        string = "Added by Barcode Session"
+    )]
+    pub scan_session_id: Option<RecId>,
 }
 
 #[extend(StockPicking, addon = "stock_barcode")]
@@ -1375,7 +1559,7 @@ impl StockPickingBarcode {
         let rows = tx
             .query(
                 "SELECT DISTINCT s.picking_id FROM stock_barcode_session s
-             WHERE s.picking_id=ANY($1) AND s.mode='transfer'
+             WHERE s.picking_id=ANY($1) AND s.mode='transfer' AND s.state<>'cancel'
                AND EXISTS (SELECT 1 FROM stock_barcode_scan_line l WHERE l.session_id=s.id)",
                 &[&this.ids()],
             )

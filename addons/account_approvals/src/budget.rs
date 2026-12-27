@@ -270,24 +270,6 @@ struct Activation {
 #[methods(AccountBudget, addon = "account_approvals")]
 impl Activation {
     #[method(override)]
-    async fn create(
-        this: &RecordSet<AccountBudget>,
-        tx: &mut Transaction,
-        mut vals_list: Vec<RawVals>,
-        sup: Super,
-    ) -> Result<Records> {
-        for vals in &mut vals_list {
-            if let Some(state) = vals.get("state")
-                && !matches!(state, Cell::Str(value) if value.as_ref() == "draft")
-            {
-                return Err(Error::user("Create a draft budget before confirming it."));
-            }
-            vals.insert("state".into(), Cell::Str("draft".into()));
-        }
-        sup.call(tx, this.as_records(), (vals_list,)).await
-    }
-
-    #[method(override)]
     async fn write(
         this: &RecordSet<AccountBudget>,
         tx: &mut Transaction,

@@ -168,6 +168,45 @@ fn quota_report_binds_both_readonly_views() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// A lost lead has a Reopen button, so the Leads screen must be able to list it.
+#[test]
+fn the_leads_screen_opens_with_open_leads_and_can_show_lost_ones()
+-> Result<(), Box<dyn std::error::Error>> {
+    use erp_data::{DataOperation, FieldValue, parse_xml_str};
+    let source = include_str!("../../../addons/crm/views/leads.xml");
+    let mut found = 0;
+    for op in parse_xml_str(source, "views/leads.xml", "crm", false)? {
+        let DataOperation::Record(record) = op else {
+            continue;
+        };
+        let text = |key| match record.field(key).map(|field| field.value()) {
+            Some(FieldValue::Text(value) | FieldValue::Xml(value)) => value.as_str(),
+            _ => "",
+        };
+        match record.id().map(|id| id.name()) {
+            Some("lead_window") => {
+                assert_eq!(text("domain"), "[('kind','=','lead')]");
+                assert_eq!(
+                    text("context"),
+                    "{'default_kind':'lead','search_default_open':1}"
+                );
+            }
+            Some("lead_search") => {
+                for state in ["open", "lost"] {
+                    assert!(
+                        text("arch").contains(&format!("domain=\"[('state','=','{state}')]\""))
+                    );
+                    assert!(text("arch").contains(&format!("name=\"{state}\"")));
+                }
+            }
+            _ => continue,
+        }
+        found += 1;
+    }
+    assert_eq!(found, 2);
+    Ok(())
+}
+
 /// Import the addon's actual data files with the installer XML reader. Combine every inherited
 /// form with its real parent before passing the layouts through the native metadata builder.
 #[test]

@@ -377,9 +377,10 @@ impl AccountBatchPayment {
 
             let rows = tx
                 .query(
-                    "SELECT id::int8, state::text, journal_id::int8, payment_type::text, \
-                            currency_id::int8 \
-                     FROM account_payment WHERE batch_payment_id = $1 ORDER BY id FOR UPDATE",
+                    "SELECT p.id::int8, p.state::text, p.journal_id::int8, p.payment_type::text, \
+                            p.currency_id::int8, p.date, pa.name::text \
+                     FROM account_payment p LEFT JOIN res_partner pa ON pa.id = p.partner_id \
+                     WHERE p.batch_payment_id = $1 ORDER BY p.id FOR UPDATE OF p",
                     &[&bid],
                 )
                 .await?;
@@ -411,9 +412,14 @@ impl AccountBatchPayment {
                     ));
                 }
                 if pstate == "canceled" || pstate == "rejected" {
-                    return Err(Error::user(
-                        "Cancelled or rejected payments cannot be validated in a batch.",
-                    ));
+                    let date: Date = row.try_get(5).map_err(db)?;
+                    let partner: Option<String> = row.try_get(6).map_err(db)?;
+                    return Err(Error::user(format!(
+                        "The payment of {date}{} is cancelled or rejected. Reset it to draft first. \
+                         Then validate the batch again, or cancel the payment to take it out of the \
+                         batch.",
+                        partner.map_or(String::new(), |name| format!(" with {name}"))
+                    )));
                 }
                 if pstate == "draft" {
                     draft_ids.push(pid);

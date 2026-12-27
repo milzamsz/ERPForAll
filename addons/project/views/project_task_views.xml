@@ -23,6 +23,7 @@
         <filter name="closed" string="Closed" domain="[('state', 'in', ['done', 'cancelled'])]"/>
         <separator/>
         <filter name="waiting" string="Waiting" domain="[('state', '=', 'waiting')]"/>
+        <filter name="blocked" string="Blocked" domain="[('state', 'not in', ['done', 'cancelled']), ('depend_on_ids.state', 'in', ['in_progress', 'changes_requested', 'approved', 'waiting'])]"/>
         <filter name="changes_requested" string="Changes Requested" domain="[('state', '=', 'changes_requested')]"/>
         <filter name="approved" string="Approved" domain="[('state', '=', 'approved')]"/>
         <separator/>
@@ -72,6 +73,7 @@
               <field name="tag_ids" widget="many2many_tags"/>
               <field name="user_ids" widget="many2many_tags"/>
               <field name="state" widget="badge" options="{'tone_info': ['in_progress'], 'tone_warning': ['waiting', 'changes_requested'], 'tone_success': ['approved', 'done'], 'tone_muted': ['cancelled']}"/>
+              <field name="dependency_state" widget="badge" options="{'tone_danger': ['blocked']}"/>
             </footer>
           </t>
         </templates>
@@ -96,6 +98,7 @@
         <field name="tag_ids" widget="many2many_tags"/>
         <field name="stage_id"/>
         <field name="state" widget="badge" options="{'tone_info': ['in_progress'], 'tone_warning': ['waiting', 'changes_requested'], 'tone_success': ['approved', 'done'], 'tone_muted': ['cancelled']}"/>
+        <field name="dependency_state" widget="badge" options="{'tone_danger': ['blocked']}"/>
       </list>
     </field>
   </record>
@@ -120,6 +123,7 @@
               <field name="stage_id" domain="[('project_id', '=', project_id)]" readonly="not project_id"/>
               <field name="milestone_id" domain="[('project_id', '=', project_id)]" readonly="not project_id"/>
               <field name="state"/>
+              <field name="dependency_state" widget="badge" options="{'tone_danger': ['blocked']}" invisible="not dependency_state"/>
               <field name="user_ids" widget="many2many_tags"/>
               <field name="partner_id"/>
               <field name="parent_id"/>
@@ -141,7 +145,7 @@
               <field name="description" widget="html"/>
             </page>
             <page name="subtasks" string="Subtasks">
-              <field name="child_ids"/>
+              <field name="child_ids" context="{'default_project_id': project_id}"/>
             </page>
             <page name="dependencies" string="Blocked By">
               <field name="depend_on_ids"/>
@@ -178,12 +182,15 @@
     </field>
   </record>
 
+  <!-- Tasks of an archived project leave the general screens; the Tasks button of the project still lists them.
+       The domain excludes what is archived, so a task whose project the user may not read stays. -->
   <record id="project_task_action" model="ir.actions.act_window">
     <field name="name">Tasks</field>
     <field name="res_model">project.task</field>
     <field name="view_mode">kanban,list,gantt,form,calendar,pivot,graph</field>
     <field name="view_id" ref="project_task_view_kanban"/>
     <field name="search_view_id" ref="project_task_view_search"/>
+    <field name="domain">[('project_id', 'not any', [('active', '=', False)])]</field>
   </record>
 
   <!-- Planning opens directly on the Quarter Gantt timeline across projects. -->
@@ -193,6 +200,7 @@
     <field name="view_mode">gantt,kanban,list,form,calendar</field>
     <field name="view_id" ref="project_task_view_gantt"/>
     <field name="search_view_id" ref="project_task_view_search"/>
+    <field name="domain">[('project_id', 'not any', [('active', '=', False)])]</field>
   </record>
 
   <!-- My Tasks opens on the list: the tasks assigned to the current user across all projects. -->
@@ -202,6 +210,7 @@
     <field name="view_mode">list,kanban,gantt,form,calendar</field>
     <field name="view_id" ref="project_task_view_list"/>
     <field name="search_view_id" ref="project_task_view_search"/>
+    <field name="domain">[('project_id', 'not any', [('active', '=', False)])]</field>
     <field name="context">{'search_default_my_tasks': 1, 'search_default_open': 1}</field>
   </record>
 </erp>

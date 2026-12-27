@@ -14,10 +14,10 @@ mod users_support;
 
 use std::sync::Arc;
 
-use company_rows_support::UserKind::Internal;
+use company_rows_support::UserKind::{External, Internal};
 use company_rows_support::fixture_user;
 use erp_orm::{Orm, PolicyProvider, UserId};
-use erp_sdk::{Error, ErrorKind, Transaction, Value};
+use erp_sdk::{Error, ErrorKind, Operation, Transaction, Value};
 use erp_security::resolver::Resolver;
 use erp_security::source::PolicySource;
 use erp_testkit::Harness;
@@ -471,5 +471,335 @@ async fn audit_group_selection_refreshes_database_membership() {
     tx.rollback().await.unwrap();
     drop(client);
     drop(orm);
+    h.cleanup().await.unwrap();
+}
+
+/// Whoever may make or change a user need not hold rights on contacts. The user still gets a contact,
+/// which follows the user's name and email address, and contacts stay closed to whoever did it.
+#[tokio::test]
+async fn the_contact_of_a_user_needs_no_rights_on_contacts() {
+    let h = harness().await;
+    let client = connect(&h).await;
+    let internal = group(&client, "Internal User", "base.group_user").await;
+    let system = group(&client, "Administrator", "base.group_system").await;
+    let users_model = model(&client, "res.users", "User").await;
+    let groups_model = model(&client, "res.groups", "Access Groups").await;
+    let companies = model(&client, "res.company", "Companies").await;
+    company_rows_support::insert_generated(&client, h.registry(), &["res.users"]).await;
+    access(&client, "make users", users_model, system, "crud", None).await;
+    let own = Some("[('id', '=', user.id)]");
+    access(&client, "change oneself", users_model, internal, "ru", own).await;
+    access(&client, "read groups", groups_model, system, "r", None).await;
+    access(&client, "read companies", companies, system, "r", None).await;
+    let company = company_rows_support::fixture_company(&client).await;
+    let maker = fixture_user(&client, "maker", &[internal, system], Internal, company).await;
+    let orm = production_orm(&h).await;
+
+    let mut tx = begin(&orm, maker).await;
+    let made = create(
+        &mut tx,
+        "res.users",
+        &[
+            ("name", s("New")),
+            ("login", s("new")),
+            ("group_ids", set_cmd(&[internal])),
+        ],
+    )
+    .await;
+    let contacts = tx.env().records("res.partner").unwrap();
+    for op in [Operation::Read, Operation::Create] {
+        let refused = contacts.check_access(&mut tx, op).await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+    let sql = "SELECT count(*) FROM res_users u JOIN res_partner p ON p.id = u.partner_id \
+               WHERE u.id = $1 AND p.name = $2 AND p.email IS NOT DISTINCT FROM $3";
+    let none = None::<&str>;
+    assert_eq!(one(&client, sql, &[&made, &"New", &none]).await, 1);
+
+    // an administrator, then the user on their own record
+    for (who, name, email) in [
+        (maker, "Renamed", "renamed@example.test"),
+        (made, "Own Choice", "own@example.test"),
+    ] {
+        let mut tx = begin(&orm, who).await;
+        let user = tx.env().records("res.users").unwrap();
+        user.browse([made])
+            .unwrap()
+            .write_values(&mut tx, &map(&[("name", s(name)), ("email", s(email))]))
+            .await
+            .unwrap();
+        let contacts = tx.env().records("res.partner").unwrap();
+        let refused = contacts.check_access(&mut tx, Operation::Write).await;
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::Access);
+        tx.commit().await.unwrap();
+        drop(tx);
+        assert_eq!(one(&client, sql, &[&made, &name, &email]).await, 1);
+    }
+    drop(client);
+    h.cleanup().await.unwrap();
+}
+
+/// An addon whose group makes an account one that only its steward may manage.
+static VAULT: erp_registry::AddonDescriptor = erp_registry::AddonDescriptor {
+    name: "vault",
+    depends: &["base"],
+    exact_only: false,
+};
+
+#[erp_sdk::__private::linkme::distributed_slice(erp_sdk::access::GOVERNANCE)]
+#[linkme(crate = erp_sdk::__private::linkme)]
+static VAULT_ACCOUNTS: erp_sdk::access::GovernanceDecl = erp_sdk::access::GovernanceDecl {
+    addon: "vault",
+    groups: &[("vault.member", "vault.steward")],
+    models: false,
+};
+
+/// The address of a protected account's contact is as guarded as the account's own, also against a
+/// change that would reach it over another user with the same contact.
+#[tokio::test]
+async fn only_who_may_manage_a_protected_account_reaches_the_address_of_its_contact() {
+    let h = Harness::builder([&erp_addon_base::ADDON, &erp_data::model_data::ADDON, &VAULT])
+        .identify_transactions()
+        .with_decls([erp_data::ir_model_data_decl()])
+        .build()
+        .await
+        .unwrap();
+    let client = connect(&h).await;
+    let internal = group(&client, "Internal User", "base.group_user").await;
+    let system = group(&client, "Administrator", "base.group_system").await;
+    let member = group(&client, "Vault member", "vault.member").await;
+    group(&client, "Vault steward", "vault.steward").await;
+    let users_model = model(&client, "res.users", "User").await;
+    company_rows_support::insert_generated(&client, h.registry(), &["res.users"]).await;
+    access(&client, "change users", users_model, system, "ru", None).await;
+    let own = Some("[('id', '=', user.id)]");
+    access(&client, "change oneself", users_model, internal, "ru", own).await;
+    let company = company_rows_support::fixture_company(&client).await;
+    let admin = fixture_user(&client, "admin", &[internal, system], Internal, company).await;
+    let (keeper, contact) = company_rows_support::fixture_user_with_partner(
+        &client,
+        "keeper",
+        &[internal, member],
+        Internal,
+        company,
+    )
+    .await;
+    let other = fixture_user(&client, "other", &[internal], Internal, company).await;
+    exec(
+        &client,
+        "UPDATE res_users SET partner_id = $1 WHERE id = $2",
+        &[&contact, &other],
+    )
+    .await;
+    exec(
+        &client,
+        "INSERT INTO ir_access_protection (id, enabled, fence) VALUES (1, true, false)",
+        &[],
+    )
+    .await;
+    let orm = production_orm(&h).await;
+
+    for (who, user) in [(admin, keeper), (admin, other), (other, other)] {
+        let mut tx = begin(&orm, who).await;
+        let users = tx.env().records("res.users").unwrap();
+        let changed = users
+            .browse([user])
+            .unwrap()
+            .write_values(&mut tx, &map(&[("email", s("taken@example.test"))]))
+            .await;
+        let Err(err) = changed else {
+            panic!("user {who} gave user {user} another address");
+        };
+        assert_error(
+            &err,
+            ErrorKind::Access,
+            "Only the account itself, a steward, or System may manage a protected account.",
+        );
+    }
+    let mut tx = begin(&orm, keeper).await;
+    let users = tx.env().records("res.users").unwrap();
+    users
+        .browse([keeper])
+        .unwrap()
+        .write_values(&mut tx, &map(&[("email", s("keeper@example.test"))]))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let sql = "SELECT count(*) FROM res_partner WHERE id = $1 AND email = 'keeper@example.test'";
+    assert_eq!(one(&client, sql, &[&contact]).await, 1);
+    drop(client);
+    h.cleanup().await.unwrap();
+}
+
+/// The picker of every field that names a user: an employee finds the active internal users of the
+/// own companies by name and learns nothing else of them. Reading the accounts stays with
+/// administrators, and so does the picker over all of them.
+#[tokio::test]
+async fn internal_users_find_colleagues_by_name_and_nothing_else() {
+    use erp_orm::ir_default::json_to_value;
+    use erp_sdk::serde_json::json;
+
+    let h = harness().await;
+    let client = connect(&h).await;
+    let internal = group(&client, "Internal User", "base.group_user").await;
+    let system = group(&client, "Administrator", "base.group_system").await;
+    let portal = group(&client, "Portal", "base.group_portal").await;
+    let users_model = model(&client, "res.users", "User").await;
+    company_rows_support::insert_generated(&client, h.registry(), &["res.users"]).await;
+    // the two rows that base ships
+    let own = Some("[('id', '=', user.id)]");
+    access(&client, "administrators", users_model, system, "crud", None).await;
+    access(&client, "own account", users_model, internal, "r", own).await;
+    access(&client, "own portal account", users_model, portal, "r", own).await;
+    let here = company_rows_support::fixture_company(&client).await;
+    let elsewhere = one(
+        &client,
+        "INSERT INTO res_company (tz, name, currency_id, active) \
+         SELECT 'UTC', 'Elsewhere', currency_id, true FROM res_company WHERE id = $1 \
+         RETURNING id::int8",
+        &[&here],
+    )
+    .await;
+    let boss = fixture_user(&client, "Ana Boss", &[internal, system], Internal, here).await;
+    let me = fixture_user(&client, "Ana Me", &[internal], Internal, here).await;
+    let mate = fixture_user(&client, "Ana Mate", &[internal], Internal, here).await;
+    let left = fixture_user(&client, "Ana Left", &[internal], Internal, here).await;
+    let away = fixture_user(&client, "Ana Away", &[internal], Internal, elsewhere).await;
+    let guest = fixture_user(&client, "Ana Guest", &[portal], External, here).await;
+    exec(
+        &client,
+        "UPDATE res_users SET active = false WHERE id = $1",
+        &[&left],
+    )
+    .await;
+    exec(
+        &client,
+        "UPDATE res_users SET email = 'mate@example.com' WHERE id = $1",
+        &[&mate],
+    )
+    .await;
+    let orm = production_orm(&h).await;
+    let found = |rows: Value| -> Vec<(i64, String)> {
+        let rows = erp_fields::convert::value_to_json(&rows).unwrap();
+        let mut found: Vec<(i64, String)> = Vec::new();
+        for row in rows.as_array().unwrap() {
+            for key in row.as_object().unwrap().keys() {
+                assert!(
+                    ["id", "display_name", "__formatted_display_name"].contains(&key.as_str()),
+                    "an id and a name, nothing else: {row}"
+                );
+            }
+            let name = row["display_name"].as_str().unwrap();
+            assert_eq!(row["__formatted_display_name"], name);
+            found.push((row["id"].as_i64().unwrap(), name.to_owned()));
+        }
+        found.sort_unstable();
+        found
+    };
+    let ask = |name: &str, domain| {
+        json_to_value(&json!({
+            "name": name, "specification": {"display_name": {}}, "domain": domain,
+        }))
+    };
+    let named = |ids: &[(i64, &str)]| -> Vec<(i64, String)> {
+        ids.iter().map(|(id, name)| (*id, (*name).into())).collect()
+    };
+
+    let mut tx = begin(&orm, me).await;
+    let users = tx.env().records("res.users").unwrap();
+    // the domains of the shipped pickers: none, internal users only, one company
+    for domain in [
+        json!([]),
+        json!([["share", "=", false], ["active", "=", true]]),
+        json!([["company_ids", "in", [here]]]),
+    ] {
+        let rows = users
+            .web_call(&mut tx, "web_name_search", &ask("Ana", domain))
+            .await
+            .unwrap();
+        assert_eq!(
+            found(rows),
+            named(&[(boss, "Ana Boss"), (me, "Ana Me"), (mate, "Ana Mate")])
+        );
+    }
+    // asking for another company or for archived accounts opens neither
+    for domain in [
+        json!([["company_ids", "in", [elsewhere]]]),
+        json!([["active", "=", false]]),
+        json!([["id", "=", away]]),
+        json!([["share", "=", true]]),
+    ] {
+        let rows = users
+            .web_call(&mut tx, "web_name_search", &ask("Ana", domain))
+            .await
+            .unwrap();
+        assert_eq!(found(rows), []);
+    }
+    // a condition or a column that tells more than the name is refused, whatever it would find
+    let more = [
+        ask("Ana", json!([["email", "=", "mate@example.com"]])),
+        ask("Ana", json!([["login", "ilike", "Mate"]])),
+        ask(
+            "Ana",
+            json!(["|", ["group_ids", "in", [system]], ["id", "=", 0]]),
+        ),
+        ask("Ana", json!([["company_ids", "ilike", "Else"]])),
+        ask("Ana", json!([["company_ids.name", "=", "Elsewhere"]])),
+        json_to_value(&json!({
+            "name": "Ana", "specification": {"display_name": {}, "email": {}},
+        })),
+    ];
+    for request in more {
+        let refused = users
+            .web_call(&mut tx, "web_name_search", &request)
+            .await
+            .unwrap_err();
+        assert_error(
+            &refused,
+            ErrorKind::Access,
+            "You can look up other users by name only. Ask an administrator for their other \
+             details.",
+        );
+    }
+    // the account itself stays closed
+    let refused = users
+        .browse([mate])
+        .unwrap()
+        .value(&mut tx, "email")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    // an administrator picks with full rights, a portal user only the own account
+    for (caller, expected) in [
+        (
+            boss,
+            named(&[
+                (boss, "Ana Boss"),
+                (me, "Ana Me"),
+                (mate, "Ana Mate"),
+                (away, "Ana Away"),
+                (guest, "Ana Guest"),
+            ]),
+        ),
+        (guest, named(&[(guest, "Ana Guest")])),
+    ] {
+        let mut tx = begin(&orm, caller).await;
+        let rows = tx
+            .env()
+            .records("res.users")
+            .unwrap()
+            .web_call(&mut tx, "web_name_search", &ask("Ana", json!([])))
+            .await
+            .unwrap();
+        assert_eq!(found(rows), expected);
+        tx.rollback().await.unwrap();
+    }
+    drop(client);
     h.cleanup().await.unwrap();
 }

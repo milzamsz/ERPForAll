@@ -11,7 +11,6 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { connectCaptureBrowser, runStateCaptures, finishCapture, preparePrivateOutputDirectory } from "./browser-erp-ui-states.mjs";
 import { auditPage } from "../testing/axe.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -61,6 +60,24 @@ window.buttonFixture={log,menuHandle,dispose(){menuHandle.dispose();layout.dispo
 window.fixtureReady=true;`;
 }
 
+// Every state in every appearance and width; a failure is kept and the remaining states still run.
+async function runStateCaptures({ states, appearances, viewports, setViewport, prepareState, captureState, auditState }) {
+  const captures = [], failures = [];
+  for (const appearance of appearances) for (const viewport of viewports) {
+    await setViewport(viewport);
+    for (const state of states) {
+      const file = path.join(appearance, viewport.name, `${state}.png`);
+      try {
+        await prepareState(state, { appearance, viewport });
+        await captureState(state, { file });
+        await auditState(state, { appearance, viewport });
+        captures.push(file);
+      } catch (error) { failures.push({ file, message: error instanceof Error ? error.stack : String(error) }); }
+    }
+  }
+  return { captures, failures };
+}
+
 async function main() {
   const captureStates = selected("BUTTON_CAPTURE_STATES", states);
   const captureAppearances = selected("BUTTON_CAPTURE_APPEARANCES", ["light", "dark"]);
@@ -68,7 +85,7 @@ async function main() {
   const output = process.env.CLIENT_BROWSER_OUTPUT;
   if (!output) throw new Error("Set CLIENT_BROWSER_OUTPUT to an isolated output directory.");
   const endpoint = process.env.MOLI_CDP_URL;
-  await preparePrivateOutputDirectory(output);
+  await mkdir(output, { recursive: true, mode: 0o700 });
   let browser, server, activePage;
   const checks = [], browserErrors = [];
   const result = {
@@ -102,7 +119,7 @@ async function main() {
     const origin = `http://127.0.0.1:${server.address().port}`;
     const qaRequire = createRequire(path.join(process.env.HOME, ".local/share/erpforall-qa/package.json"));
     const { chromium } = qaRequire("playwright");
-    browser = await connectCaptureBrowser(chromium, { moliCdpUrl: endpoint, executablePath: process.env.CHROME_BIN });
+    browser = endpoint ? await chromium.connectOverCDP(endpoint) : await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN });
     result.browser = browser.version();
     const page = await browser.newPage(); activePage = page;
     page.setDefaultTimeout(5000);
@@ -183,9 +200,8 @@ async function main() {
     });
     await page.mouse.up();
     assert.deepEqual(browserErrors, [], "No component page errors");
-    const { manifest } = await finishCapture(output, { generatedAt: result.time_utc, origin, browserVersion: result.browser, appearances: captureAppearances, viewports: captureViewports, states: captureStates, entries: capture.entries, failures: capture.failures });
-    result.capture_manifest = manifest;
-    assert.equal(capture.exitCode, 0, `State captures failed: ${JSON.stringify(capture.failures)}`);
+    Object.assign(result, capture);
+    assert.deepEqual(capture.failures, [], "State captures failed");
     // Exercise actual dismissal/selection after capture, preserving the captured states.
     await page.goto(`${origin}/?appearance=light`); await page.waitForFunction(() => window.fixtureReady === true);
     await page.locator("#component-menu-opener").focus(); await page.keyboard.press("Enter"); await page.keyboard.press("Escape");
@@ -209,6 +225,7 @@ async function main() {
     if (cleanupErrors.length) { result.status = "FAIL"; result.cleanup_errors = cleanupErrors; process.exitCode = 1; }
     result.browser_errors = browserErrors;
     await writeFile(path.join(output, "buttons.json"), JSON.stringify(result, null, 2) + "\n", { mode: 0o600 });
+    console.log(JSON.stringify({ status: result.status, host: result.host, revision: result.source_revision, captures: result.captures?.length, failures: result.failures?.length, output }));
   }
 }
 

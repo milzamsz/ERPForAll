@@ -183,7 +183,7 @@ impl Transition {
             ));
         }
         if !approved {
-            // The original preparer can withdraw the submission, including all related
+            // The preparer or an accounting manager can withdraw the submission, including related
             // landed costs. A rejected request cannot be posted from the form.
             return Ok(());
         }
@@ -277,21 +277,24 @@ impl Transition {
     async fn action_withdraw(this: &RecordSet<Transition>, tx: &mut Transaction) -> Result<()> {
         let rec = this.ensure_one()?.as_records().clone();
         require_state(&rec, tx, Operation::Write, "submitted").await?;
+        let manager = crate::reviews::can_withdraw_others(tx, rec.env()).await?;
+        tx.savepoint(async |tx| {
         let updated = tx
             .execute(
                 "UPDATE stock_posting_transition SET state='draft',submitted_by=NULL,
              old_method=NULL,new_method=NULL,quantity=0,value=0,account_id=NULL,currency_id=NULL,
-             write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1 AND submitted_by=$2",
-                &[&rec.int()?, &rec.env().uid()],
+             write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1 AND state='submitted' AND (submitted_by=$2 OR $3)",
+                &[&rec.int()?, &rec.env().uid(), &manager],
             )
             .await?;
         if updated != 1 {
             return Err(Error::access(
-                "Only the preparer can withdraw this unapproved transition.",
+                "Only the preparer or an accounting manager can withdraw this unapproved transition.",
             ));
         }
         crate::reviews::cancel(tx, &rec).await?;
         tx.invalidate_records(&rec, None).await
+        }).await
     }
 }
 
@@ -304,7 +307,7 @@ struct Carry {
     account: i64,
     currency: i64,
 }
-pub(super) fn supported_pair(from: &str, to: &str) -> bool {
+pub(crate) fn supported_pair(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
         ("average", "periodic_average") | ("periodic_average", "average")

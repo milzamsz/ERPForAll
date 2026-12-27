@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_sdk::Operation;
+use erp_sdk::attachments::PRIVATE_FILES;
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{Value as Json, json};
 use erp_sdk::store_wire::FieldValue as Wire;
@@ -90,8 +91,9 @@ crate::store_topic!(
         .params(THREAD_PARAMS)
         .access(check_thread)
         .needs_groups()
-        // 11, and one for the stored history values of a page that has history messages
-        .statements(12)
+        // 11, one for the stored history values of a page that has history messages and one for
+        // the deliveries of a page that has outgoing emails
+        .statements(13)
 );
 
 crate::store_topic!(
@@ -101,8 +103,9 @@ crate::store_topic!(
         .params(MESSAGES_PARAMS)
         .access(check_messages)
         .needs_groups()
-        // 6, and one for the stored history values of a page that has history messages
-        .statements(7)
+        // 6, one for the stored history values of a page that has history messages and one for
+        // the deliveries of a page that has outgoing emails
+        .statements(8)
         // `around` runs two searches, one per side of the cursor
         .statements_plus(&[("around", 1)])
 );
@@ -197,13 +200,15 @@ impl MailMessageStore {
         let rows = rows_of(tx, &trusted, &store::MESSAGE_PAGE_FIELDS).await?;
         // the stored history values are closed to every user (`groups = "."`); read here in
         // superuser mode, for the history messages of the page only (one statement when it has any)
-        let history: Vec<i64> = rows
-            .iter()
-            .filter(|(_, row)| {
-                matches!(row.get("message_type"), Some(Value::Str(t)) if t.as_ref() == "tracking")
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let of_type = |wanted: &str| -> Vec<i64> {
+            rows.iter()
+                .filter(|(_, row)| {
+                    matches!(row.get("message_type"), Some(Value::Str(t)) if t.as_ref() == wanted)
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let history = of_type("tracking");
         let stored: BTreeMap<i64, _> = if history.is_empty() {
             BTreeMap::new()
         } else {
@@ -217,6 +222,7 @@ impl MailMessageStore {
         let mut subtypes = BTreeSet::new();
         // the reader's environment decides which tracked changes are shown
         let reader = records.env().clone();
+        let deliveries = own_deliveries(tx, &reader, &of_type("email_outgoing")).await?;
         let mut allowed = BTreeMap::new();
         store::stage_partners(
             tx,
@@ -242,6 +248,9 @@ impl MailMessageStore {
             {
                 entries.push(("tracking", Wire::String(text)));
             }
+            if let Some(sent) = deliveries.get(id) {
+                entries.push(("delivery", Wire::String(sent.clone())));
+            }
             if let Some(Value::Int(subtype)) = row.get("subtype_id") {
                 subtypes.insert(*subtype);
             }
@@ -256,6 +265,36 @@ impl MailMessageStore {
         }
         Ok(fields)
     }
+}
+
+/// What became of the emails the reader sent with `messages`: address, state and the reason of a
+/// refusal. Another reader sees the message without it.
+async fn own_deliveries(
+    tx: &mut Transaction,
+    reader: &Env,
+    messages: &[i64],
+) -> Result<BTreeMap<i64, String>> {
+    if messages.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = tx
+        .query(
+            "SELECT o.message_id::bigint,
+                    jsonb_agg(jsonb_build_object('recipient',o.recipient,'state',o.state,'reason',o.last_error) ORDER BY o.recipient,o.id)::text
+               FROM mail_outgoing o JOIN mail_message m ON m.id=o.message_id
+              WHERE o.message_id=ANY($1::bigint[]) AND m.create_uid=$2::bigint GROUP BY o.message_id",
+            &[&messages, &reader.uid()],
+        )
+        .await?;
+    let invalid = |_| Error::invariant("Invalid outgoing email record.");
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get(0).map_err(invalid)?,
+                row.try_get(1).map_err(invalid)?,
+            ))
+        })
+        .collect()
 }
 
 #[extend(MailThread)]
@@ -771,13 +810,19 @@ fn run_thread<'a>(
         facts.set("id", json!(id))?;
         let mut document = json!({});
         if flag(params, "attachments", false)? {
-            // the thread read was checked by the access check: its files follow
+            // the thread read was checked by the access check: its files follow, unless the model
+            // keeps them from its readers
             let limit = params
                 .opt_int("attachments_limit")?
                 .unwrap_or(MAX_PANEL_ATTACHMENTS);
             let mut fields = StoreFields::new();
-            let (panel, count) =
-                message_attachments::stage_of_record(tx, model, id, limit, &mut fields).await?;
+            let (panel, count) = if PRIVATE_FILES.contains(&model)
+                && !record.has_access(tx, Operation::Write).await?
+            {
+                (json!({"attachment_ids": [], "has_more": false}), 0)
+            } else {
+                message_attachments::stage_of_record(tx, model, id, limit, &mut fields).await?
+            };
             fields.apply(out);
             facts.set("attachment_count", json!(count))?;
             document["attachments"] = panel;

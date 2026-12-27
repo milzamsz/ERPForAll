@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erp_addon_base::money::convert;
+use erp_addon_base::money::CURRENCY_ROUNDING_MODE;
+use erp_addon_product::pricelist::{CONVERTED_PLACES, convert_price};
+use erp_sdk::money::{ExactRatio, Increment};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json;
 use serde::{Deserialize, Serialize};
@@ -146,10 +148,11 @@ async fn quote(
     let product = parent.int()?;
     let currency = relation(&parent.cell(tx, "currency_id").await?, "currency")?;
     let mut price = if def.pricing == "parent" {
-        amounts::price_of(tx, &env, head, product, count, parent_unit).await?
+        amounts::exact_price_of(tx, &env, head, product, count, parent_unit).await?
     } else {
-        Decimal::ZERO
+        ExactRatio::zero()
     };
+    let precision = amounts::price_increment(tx, &env).await?;
     let mut parts = Vec::new();
     let mut seen = BTreeSet::new();
     for slot in def.slots {
@@ -161,35 +164,30 @@ async fn quote(
             .find(|o| o.product_id == pid)
             .ok_or_else(|| invalid(format!("choose an available option for {}", slot.name)))?;
         let item = env.records("product.product")?.browse([pid])?;
+        // Only the package price is rounded: a price rounded per piece would multiply its error by
+        // the pieces of the slot.
         let unit_price =
-            amounts::price_of(tx, &env, head, pid, mul(slot.qty, count)?, slot.uom_id).await?;
-        let exchange = async |tx: &mut Transaction, amount: Decimal| -> Result<Decimal> {
-            if currency == head.currency || amount.is_zero() {
-                return Ok(amount);
-            }
-            convert(
-                &env,
-                tx,
-                amount,
-                RecId::from_real(currency).ok_or_else(|| invalid("currency"))?,
-                RecId::from_real(head.currency).ok_or_else(|| invalid("currency"))?,
-                RecId::from_real(head.company).ok_or_else(|| invalid("company"))?,
-                amounts::order_day(&env, head.date_order)?,
-            )
-            .await
+            amounts::exact_price_of(tx, &env, head, pid, mul(slot.qty, count)?, slot.uom_id)
+                .await?;
+        let day = amounts::order_day(&env, head.date_order)?;
+        let exchange = async |tx: &mut Transaction, amount: Decimal| {
+            convert_price(&env, tx, amount, currency, head.currency, head.company, day).await
         };
         let extra = exchange(tx, opt.extra).await?;
         let weight = if opt.weight > Decimal::ZERO {
             exchange(tx, opt.weight).await?
         } else {
+            let places = Increment::from_places(CONVERTED_PLACES)?;
             unit_price
+                .quantize(&places, CURRENCY_ROUNDING_MODE)?
+                .normalize()
         };
-        let component = if def.pricing == "components" {
-            add(unit_price, extra)?
-        } else {
-            extra
-        };
-        price = add(price, mul(slot.qty, component)?)?;
+        let mut component = ExactRatio::from_decimal(extra)?;
+        if def.pricing == "components" {
+            component = component.checked_add(&unit_price)?;
+        }
+        let component = component.checked_mul(&ExactRatio::from_decimal(slot.qty)?)?;
+        price = price.checked_add(&component)?;
         let name = match item.cell(tx, "display_name").await? {
             Cell::Str(name) => name.to_string(),
             _ => return Err(invalid("missing component name")),
@@ -202,8 +200,8 @@ async fn quote(
         parts.push(Part {
             slot: slot.id,
             slot_name: slot.name,
-            standalone_unit_price: unit_price,
-            extra,
+            standalone_unit_price: unit_price.quantize(&precision, CURRENCY_ROUNDING_MODE)?,
+            extra: precision.quantize(extra, CURRENCY_ROUNDING_MODE)?,
             product: pid,
             unit: slot.uom_id,
             qty: slot.qty,
@@ -230,7 +228,7 @@ async fn quote(
             )?,
             parts,
         },
-        price,
+        price.quantize(&precision, CURRENCY_ROUNDING_MODE)?,
     ))
 }
 
@@ -395,6 +393,18 @@ async fn configure(
     line.write_base(tx, values).await
 }
 
+/// `net`, the price of a package line less its discount, over the components.
+pub(crate) fn part_amounts(
+    data: &Snapshot,
+    net: Decimal,
+    rounding: Decimal,
+) -> Result<Vec<Decimal>> {
+    let weights: Vec<_> = data.parts.iter().map(|part| part.weight).collect();
+    let rounded = erp_sdk::money::Increment::new(rounding)?
+        .quantize(net, erp_sdk::money::RoundingMode::HalfAwayFromZero)?;
+    erp_addon_product::bundle::allocate(rounded, &weights, rounding)
+}
+
 /// Allocated component prices, expressed per component unit before component-specific taxes.
 pub(crate) fn unit_prices(
     data: &Snapshot,
@@ -410,11 +420,7 @@ pub(crate) fn unit_prices(
         mul(price, count)?,
         Decimal::ONE - discount / Decimal::from(100),
     )?;
-    let weights: Vec<_> = data.parts.iter().map(|part| part.weight).collect();
-    let rounded = erp_sdk::money::Increment::new(rounding)?
-        .quantize(net, erp_sdk::money::RoundingMode::HalfAwayFromZero)?;
-    let allocations = erp_addon_product::bundle::allocate(rounded, &weights, rounding)?;
-    allocations
+    part_amounts(data, net, rounding)?
         .into_iter()
         .zip(&data.parts)
         .map(|(amount, part)| {
@@ -516,29 +522,40 @@ fn remaining(
     stock: &BTreeMap<i64, (Decimal, Decimal)>,
     billed: &BTreeMap<i64, Decimal>,
 ) -> Result<Vec<Decimal>> {
-    let complete = data
-        .parts
-        .iter()
-        .map(|p| {
-            let gross = stock.get(&p.slot).map_or(Decimal::ZERO, |q| q.0);
-            gross
-                .checked_div(p.qty)
-                .map(|n| n.floor())
-                .ok_or_else(overflow)
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .min()
-        .unwrap_or_default();
-    let packs = if policy == "delivery" {
-        complete
+    let mut packs = if policy == "delivery" {
+        Decimal::MAX
     } else {
         ordered
     };
+    let whole = data.returns == "whole";
+    let mut returned_sets = Decimal::MAX;
+    for p in &data.parts {
+        let (sent, returned) = stock.get(&p.slot).copied().unwrap_or_default();
+        let sets = |units: Decimal| {
+            units
+                .checked_div(p.qty)
+                .map(|q| q.floor())
+                .ok_or_else(overflow)
+        };
+        if policy == "delivery" {
+            packs = packs.min(sets(sent)?);
+        }
+        if whole {
+            returned_sets = returned_sets.min(sets(returned)?);
+        }
+    }
+    // A whole-package return may span several shipments. Credit only complete sets.
+    if whole {
+        packs = packs.checked_sub(returned_sets).ok_or_else(overflow)?;
+    }
     data.parts
         .iter()
         .map(|p| {
-            let returned = stock.get(&p.slot).map_or(Decimal::ZERO, |q| q.1);
+            let returned = if whole {
+                Decimal::ZERO
+            } else {
+                stock.get(&p.slot).map_or(Decimal::ZERO, |q| q.1)
+            };
             let target = (mul(packs, p.qty)? - returned).max(Decimal::ZERO);
             target
                 .checked_sub(billed.get(&p.slot).copied().unwrap_or_default())
@@ -615,9 +632,10 @@ pub(crate) async fn invoice_balance(
     })
 }
 
-/// Reconcile the next installment to the actual remaining billed value. Earlier drafts can
-/// be cancelled out of order, including the draft that originally absorbed the rounding cent.
-pub(crate) fn installment_price(
+/// The value of the next `delta` units: what all of them cost less what is billed already. Earlier
+/// drafts can be cancelled out of order, including the draft that originally absorbed the
+/// rounding cent.
+pub(crate) fn installment_amount(
     price: Decimal,
     billed: Decimal,
     billed_amount: Decimal,
@@ -626,11 +644,10 @@ pub(crate) fn installment_price(
 ) -> Result<Decimal> {
     let increment = erp_sdk::money::Increment::new(rounding)?;
     let cumulative = mul(add(billed, delta)?, price)?;
-    let amount = increment
+    increment
         .quantize(cumulative, erp_sdk::money::RoundingMode::HalfAwayFromZero)?
         .checked_sub(billed_amount)
-        .ok_or_else(overflow)?;
-    amount.checked_div(delta).ok_or_else(overflow)
+        .ok_or_else(overflow)
 }
 
 #[cfg(test)]
@@ -681,14 +698,33 @@ mod tests {
         );
     }
     #[test]
+    fn a_split_package_is_credited_only_after_its_last_component_comes_back() {
+        let d = Decimal::from;
+        let mut demo = kit();
+        demo.returns = "whole".into();
+        let billed = BTreeMap::from([(1, d(1)), (2, d(2))]);
+        for policy in ["order", "delivery"] {
+            let mut stock = BTreeMap::from([(1, (d(1), d(1))), (2, (d(2), d(1)))]);
+            assert_eq!(
+                remaining(policy, d(1), &demo, &stock, &billed).unwrap(),
+                [d(0), d(0)]
+            );
+            stock.insert(2, (d(2), d(2)));
+            assert_eq!(
+                remaining(policy, d(1), &demo, &stock, &billed).unwrap(),
+                [d(-1), d(-2)]
+            );
+        }
+    }
+    #[test]
     fn installments_and_refunds_preserve_the_last_cent() {
         let cent = Decimal::new(1, 2);
         let unit = Decimal::ONE / Decimal::from(3);
         let first =
-            installment_price(unit, Decimal::ZERO, Decimal::ZERO, Decimal::ONE, cent).unwrap();
-        let second = installment_price(unit, Decimal::ONE, first, Decimal::ONE, cent).unwrap();
+            installment_amount(unit, Decimal::ZERO, Decimal::ZERO, Decimal::ONE, cent).unwrap();
+        let second = installment_amount(unit, Decimal::ONE, first, Decimal::ONE, cent).unwrap();
         let last =
-            installment_price(unit, Decimal::from(2), first + second, Decimal::ONE, cent).unwrap();
+            installment_amount(unit, Decimal::from(2), first + second, Decimal::ONE, cent).unwrap();
         assert_eq!(
             [first, second, last],
             [
@@ -698,13 +734,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            installment_price(unit, Decimal::from(3), Decimal::ONE, -Decimal::ONE, cent).unwrap(),
-            last
+            installment_amount(unit, Decimal::from(3), Decimal::ONE, -Decimal::ONE, cent).unwrap(),
+            -last
         );
         // Cancel the middle draft that had absorbed the rounding cent; the next
         // installment must reproduce the accepted total with the two surviving drafts.
         assert_eq!(
-            installment_price(unit, Decimal::from(2), first + last, Decimal::ONE, cent).unwrap(),
+            installment_amount(unit, Decimal::from(2), first + last, Decimal::ONE, cent).unwrap(),
             second
         );
     }

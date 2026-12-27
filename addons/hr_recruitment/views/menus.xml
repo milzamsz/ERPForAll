@@ -15,4 +15,8 @@
   <menuitem id="onboarding_menu" parent="recruitment_menu" name="Onboarding" sequence="40"
             groups="hr.group_hr_user" action="onboarding"/>
   <record id="onboarding_menu" model="ir.ui.menu"><field name="web_icon">lucide:user-check</field></record>
+  <!-- Recruitment is hidden from most assignees, Employees is not. -->
+  <menuitem id="my_onboarding_menu" parent="hr.hr_menu_root" name="My Onboarding Tasks" sequence="27"
+            groups="base.group_user" action="my_onboarding"/>
+  <record id="my_onboarding_menu" model="ir.ui.menu"><field name="web_icon">lucide:list-todo</field></record>
 </erp>

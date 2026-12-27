@@ -17,6 +17,11 @@ pub const SPOT_RATE_TYPE: &str = "spot";
     name = "res.currency.rate.type",
     description = "Currency Rate Type",
     order = "sequence, id",
+    constraints = [(
+        "_validity_days_check",
+        "CHECK (validity_days > 0)",
+        "The validity of a rate type must be at least one day."
+    )],
     keys = [key(
         name = "_unique_code",
         fields = ["code"],
@@ -44,15 +49,9 @@ pub struct ResCurrencyRateType {
     /// Only `spot` allows it; any other type reports a missing rate.
     #[field(boolean, default = false)]
     pub later_fallback: bool,
-    /// How many days a rate of this type is valid; zero for until the next rate. A rate can name
-    /// another last day. A lookup does not check it: the caller decides what an expired rate means.
-    #[field(
-        integer,
-        default = 0,
-        string = "Validity (Days)",
-        help = "Zero: a rate is valid until the next one. The taxes of an invoice refuse an expired rate."
-    )]
-    pub validity_days: i32,
+    /// How many days a rate of this type is valid, counted from its date; empty for no end.
+    #[field(integer, string = "Validity (Days)")]
+    pub validity_days: Option<i32>,
     /// Display order.
     #[field(integer, default = 10)]
     pub sequence: i32,

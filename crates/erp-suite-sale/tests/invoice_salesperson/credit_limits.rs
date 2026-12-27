@@ -5,7 +5,11 @@ fn number(value: i64) -> Cell {
     Cell::Decimal(Decimal::from(value))
 }
 
-async fn wizard(tx: &mut Transaction, source: &Records, method: &str) -> erp_fields::Result<Value> {
+pub(super) async fn wizard(
+    tx: &mut Transaction,
+    source: &Records,
+    method: &str,
+) -> erp_fields::Result<Value> {
     let values = RawVals::new()
         .set_cell("move_id", Cell::Id(source.int()?))
         .set_cell("date", source.cell(tx, "date").await?)

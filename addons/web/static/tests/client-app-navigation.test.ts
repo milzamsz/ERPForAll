@@ -716,3 +716,344 @@ test("a period grid opened from its action uses the stored model and warehouse f
   await vi.waitFor(() => expect(root.querySelector(".period-grid-empty p")?.textContent).toBe("Open a warehouse plan to prepare its forecast periods."));
   expect(root.querySelector(".period-grid .pager")).toBeNull();
 });
+
+function dashboardFetch(reads: number[], writes: Record<string, unknown>[], cards: unknown[]) {
+  const fallback = mockNoteFetch(), reply = (value: unknown) => Response.json(value);
+  return vi.fn(async (path: string, init?: RequestInit) => {
+    const args = JSON.parse(String(init?.body ?? "{}"));
+    if (path.endsWith("erp_load_web_menus")) return reply({ wire_major: 1, registry_version: "r1", roots: [10, 11], nodes: [
+      { module: null, id: 10, parent_id: null, label: "Notes", action_id: 20, children: [], icon: null },
+      { module: "web", id: 11, parent_id: null, label: "My Dashboard", action_id: 30, action_kind: "client", children: [], icon: null }
+    ] });
+    if (path.endsWith("erp_load_web_client_action")) return reply({ wire_major: 1, result: { kind: "client", id: 30, name: "My Dashboard", tag: "web.personal_dashboard", params: {} } });
+    if (path.endsWith("erp_load_personal_dashboard")) return reply({ revision: 2, cards });
+    if (path.endsWith("erp_save_personal_dashboard")) { writes.push(args); return reply({ revision: 3, cards: args.cards }); }
+    if (path.endsWith("default_get")) return reply({});
+    if (path.endsWith("web_read")) {
+      const id = args.ids[0]; reads.push(id);
+      return reply([{ id, name: "Note " + id, ...(args.with_revision ? { __revision: "revision-" + id } : {}) }]);
+    }
+    if (path.endsWith("web_save")) {
+      writes.push(args); return reply([{ id: args.ids[0] ?? 5, ...args.vals, ...(args.with_revision ? { __revision: "updated" } : {}) }]);
+    }
+    return fallback(path, init);
+  });
+}
+function dashboardNotes() {
+  return [5, 6].map(id => ({ id: "00000000-0000-4000-8000-00000000000" + id,
+    title: "Note " + id, width: 6, height: 4, model: "test.note", route: { action: "20", view_type: "form", id: String(id) } }));
+}
+function dashCommand(root: ParentNode, label: string): HTMLButtonElement {
+  const command = Array.from(root.querySelectorAll("button")).find(b => b.textContent?.trim() === label);
+  if (!command) throw new Error("Command missing " + label);
+  return command;
+}
+
+test("pinning a customized list saves its search and columns without leaving the source", async () => {
+  history.replaceState(null, "", "/erp/action-20?view_type=list&search=Agenda");
+  const writes: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", dashboardFetch([], writes, []));
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  root.querySelector<HTMLButtonElement>(".personal-pin")!.click();
+  dashCommand(document, "Add").click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ expected_revision: 2, cards: [{ model: "test.note", title: "Notes",
+    route: { action: "20", view_type: "list", search: "Agenda" }, state: { columns: ["name"], order: "id asc" } }] });
+  expect(root.querySelector(".control-panel-list")).not.toBeNull();
+});
+
+test("pinning a newly saved form uses the published ID and excludes the document's contents", async () => {
+  history.replaceState(null, "", "/erp/action-20?view_type=form");
+  const writes: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", dashboardFetch([], writes, []));
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  const pin = () => root.querySelector<HTMLButtonElement>(".personal-pin")!.click();
+  pin();
+  expect(root.textContent).toContain("Open a saved document");
+  const name = root.querySelector<HTMLInputElement>("input[name=name]")!;
+  name.value = "Document contents";
+  name.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(dashCommand(root, "Save").disabled).toBe(false));
+  dashCommand(root, "Save").click();
+  await vi.waitFor(() => expect(entryUrl().searchParams.get("id")).toBe("5"));
+  pin(); dashCommand(document, "Add").click();
+  await vi.waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toMatchObject({ cards: [{ route: { view_type: "form", id: "5" } }] });
+  expect(JSON.stringify(writes[1])).not.toContain("Document contents");
+});
+
+test("retrying a confirmed pin conflict keeps the other tab's cards", async () => {
+  history.replaceState(null, "", "/erp/action-20?view_type=list");
+  const writes: Record<string, unknown>[] = [], fetch = dashboardFetch([], writes, []);
+  let conflict = true;
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path.endsWith("erp_save_personal_dashboard") && conflict) {
+      conflict = false;
+      return Response.json({ message: "Layout changed" }, { status: 409 });
+    }
+    if (path.endsWith("erp_load_personal_dashboard") && !conflict) return Response.json({ revision: 3, cards: dashboardNotes() });
+    return fetch(path, init);
+  });
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  root.querySelector<HTMLButtonElement>(".personal-pin")!.click();
+  dashCommand(document, "Add").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Layout changed"));
+  dashCommand(document, "Add").click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ expected_revision: 3, cards: [...dashboardNotes(), { title: "Notes" }] });
+});
+
+test("a design on an empty dashboard only offers readable menu actions, without mounting their views", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const fetch = dashboardFetch([], [], []);
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path.endsWith("erp_load_web_menus")) {
+      const menus = await (await fetch(path, init)).json();
+      menus.nodes.push({ ...menus.nodes[0], id: 12, action_id: 40, label: "Restricted" });
+      menus.roots.push(12);
+      return Response.json(menus);
+    }
+    if (path.endsWith("erp_load_web_action") && JSON.parse(String(init?.body)).ids[0] === 40)
+      return Response.json({ message: "Unavailable" }, { status: 403 });
+    return fetch(path, init);
+  });
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  await vi.waitFor(() => expect(root.querySelector(".personal-placeholder")).not.toBeNull());
+  let actions: Promise<unknown> | undefined;
+  document.addEventListener("erp:dashboard-assistant", event => {
+    actions = (event as CustomEvent).detail.resolveActions(); event.preventDefault();
+  }, { once: true });
+  dashCommand(root, "Design with AI").click();
+  await expect(actions).resolves.toEqual([{ action: "20", title: "Notes", model: "test.note", view_type: "list" }]);
+  expect(fetch.mock.calls.some(([path]) => path.endsWith("erp_load_web_action_views"))).toBe(false);
+});
+
+test("a revocation while another card is dirty survives both Cancel and a new assistant request", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const cards = dashboardNotes(), fetch = dashboardFetch([], [], cards);
+  let first = true;
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path.endsWith("erp_load_personal_dashboard")) {
+      if (!first) return Response.json({ revision: 3, cards: [{ id: cards[0]!.id, unavailable: true }, cards[1]] });
+      first = false;
+    }
+    return fetch(path, init);
+  });
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  const inputs = () => root.querySelectorAll<HTMLInputElement>(".personal-view input[name=name]");
+  await vi.waitFor(() => expect(inputs()).toHaveLength(2));
+  const name = inputs()[1]!;
+  name.value = "Still editing";
+  name.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(root.querySelectorAll(".has-draft")).toHaveLength(1));
+  dashCommand(root, "Refresh").click();
+  await vi.waitFor(() => expect(root.querySelectorAll(".personal-card"), root.querySelector(".personal-feedback")?.textContent ?? "").toHaveLength(1));
+  dashCommand(root, "Edit layout").click(); dashCommand(root, "Cancel").click();
+  expect(root.textContent).not.toContain("Note 5");
+  expect(inputs()[0]?.value).toBe("Still editing");
+  let sent: unknown;
+  document.addEventListener("erp:dashboard-assistant", event => { sent = (event as CustomEvent).detail.cards; event.preventDefault(); }, { once: true });
+  dashCommand(root, "Design with AI").click();
+  expect(sent).toEqual([cards[1]]);
+});
+
+test("two embedded forms preserve independent drafts, save conditionally and never take the dashboard address", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const reads: number[] = [], writes: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", dashboardFetch(reads, writes, dashboardNotes()));
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  const inputs = () => [...root.querySelectorAll<HTMLInputElement>(".personal-view input[name=name]")];
+  await vi.waitFor(() => expect(inputs(), root.querySelector(".personal-view")?.textContent ?? "No card").toHaveLength(2));
+  for (const [index, field] of inputs().entries()) {
+    field.value = "Draft " + index;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  await vi.waitFor(() => expect(root.querySelectorAll(".has-draft")).toHaveLength(2));
+  dashCommand(root, "Refresh").click();
+  await vi.waitFor(() => expect(root.textContent).toContain("Refresh pending"));
+  expect(reads.sort()).toEqual([5, 6]);
+  expect(inputs().map(i => i.value)).toEqual(["Draft 0", "Draft 1"]);
+  dashCommand(root.querySelector(".personal-card")!, "Save").click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ ids: [5], with_revision: true, expected_revision: "revision-5", vals: { name: "Draft 0" } });
+  await vi.waitFor(() => expect(root.querySelectorAll(".has-draft")).toHaveLength(1));
+  expect(inputs().at(-1)?.value).toBe("Draft 1");
+  expect(entryUrl().pathname).toBe("/erp/action-30");
+});
+
+test("layout edits use the same cards, cancel restores order and resizing does not reread business data", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const reads: number[] = [], writes: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", dashboardFetch(reads, writes, dashboardNotes()));
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  await vi.waitFor(() => expect(root.querySelectorAll(".personal-view input[name=name]")).toHaveLength(2));
+  const first = () => root.querySelector(".personal-card")!;
+  dashCommand(root, "Edit layout").click(); dashCommand(first(), "Later").click();
+  expect(first().querySelector("h2")!.textContent).toBe("Note 6");
+  dashCommand(root, "Cancel").click();
+  expect(first().querySelector("h2")!.textContent).toBe("Note 5");
+  dashCommand(root, "Edit layout").click(); dashCommand(first(), "Wider").click();
+  dashCommand(root, "Save dashboard layout").click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ cards: [{ width: 7 }, { width: 6 }] });
+  expect(reads).toHaveLength(2);
+});
+
+/** Exercise actual action resolution and mounting on both sides of a pin, including views with no graph or pivot. */
+function personalViewFixture(kind: string) {
+  const field = (name: string) => ({ model: "test.note", name });
+  const name = noteDescription.fields["test.note"].name, node = noteDescription.views[1]!.nodes[1]!;
+  const fields = { name, starts: { ...name, type: "date", label: "Starts" }, ends: { ...name, type: "date", label: "Ends" },
+    qty: { ...name, type: "integer", label: "Quantity" }, parent_id: { ...name, type: "many2one", label: "Parent", relation: "test.note" },
+    latitude: { ...name, type: "float", label: "Latitude" }, longitude: { ...name, type: "float", label: "Longitude" } };
+  const nodes: Record<string, unknown[]> = {
+    gantt: [{ kind, date_start: field("starts"), date_stop: field("ends"), label_field: field("name"),
+      default_scale: "week", expand_groups: false, create: false }],
+    grid: [{ kind, row: field("name"), period: field("starts"), measure: field("qty"), edit: true }],
+    map: [{ kind, latitude: field("latitude"), longitude: field("longitude") }],
+    hierarchy: [{ kind, children: [1], parent_field: field("parent_id"), draggable: false }, node],
+    activity: [{ kind, children: [1] }, node],
+    calendar: [{ kind, children: [], date_start: field("starts"), date_stop: field("ends"), mode: "week",
+      scales: ["day", "week", "month"], create: false, edit: false, delete: false, quick_create: false,
+      hide_date: false, hide_time: false, month_overflow: true, event_limit: 2 }],
+    graph: [{ kind, children: [], mode: "bar", stacked: false, cumulated: false, disable_linking: false }],
+    pivot: [{ kind, children: [], disable_linking: false, display_quantity: true }],
+    kanban: [{ kind, children: [1], quick_create: false, records_draggable: true, groups_draggable: true, archivable: true, can_open: true },
+      { kind: "kanban_card", children: [2] }, node],
+  };
+  const views = noteDescription.views;
+  const extra = nodes[kind] ? [{ identity: { kind: "stored", id: 3 }, type: kind, renderer: "web." + kind, schema_major: 1, root: 0, nodes: nodes[kind] }] : [];
+  const description = { ...noteDescription, fields: { "test.note": fields }, views: [...views, ...extra] };
+  const action = { wire_major: 1, id: 20, name: "Notes", model: "test.note", target: "current", domain: null, context: null,
+    views: description.views.map(view => ({ id: view.identity.id, type: view.type })) };
+  const writes: Record<string, unknown>[] = [], cards: unknown[] = [];
+  const fallback = dashboardFetch([], writes, cards);
+  const reads: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const args = JSON.parse(String(init?.body ?? "{}"));
+    if (path.endsWith("erp_load_web_action_views") || path.endsWith("erp_load_web_action")) return Response.json(actionMetadata(path, action, description));
+    if (path.endsWith("get_views")) return Response.json({ ...description, views: [
+      { identity: { kind: "generated" }, type: "search", renderer: "web.search", schema_major: 1, root: 0, nodes: [{ kind: "search", children: [] }] }
+    ] });
+    if (path.endsWith("fields_get")) return Response.json({ name: { string: "Name", type: "char", groupable: true } });
+    if (path.endsWith("erp_read_values")) return Response.json({ wire_major: 1, values: args.keys.map((key: string) => ({ key, value: 100 })) });
+    if (path.endsWith("formatted_read_grouping_sets")) { reads.push(args); return Response.json(args.grouping_sets.map(() => [])); }
+    if (path.endsWith("web_search_read")) { reads.push(args); return Response.json({ length: 0, records: [] }); }
+    if (path.endsWith("web_read")) reads.push(args);
+    return fallback(path, init);
+  });
+  return { cards, writes, reads };
+}
+
+test.each(["list", "form", "calendar", "gantt", "grid", "map", "hierarchy", "activity", "kanban", "graph", "pivot"])(
+  "personal board captures and remounts a %s action without changing the outer address", async kind => {
+    const params: Record<string, string> = { view_type: kind };
+    if (kind === "form") params["id"] = "5";
+    else if (kind === "calendar") Object.assign(params, { calendar_date: "2026-12-07", calendar_scale: "month" });
+    else if (kind === "gantt") Object.assign(params, { gantt_date: "2026-12-07", gantt_scale: "month" });
+    else if (kind === "graph") Object.assign(params, { graph_mode: "line", graph_groupby: "name" });
+    else if (kind === "pivot") Object.assign(params, { pivot_rows: "name" });
+    else params["search"] = "Agenda";
+    const { cards, writes, reads } = personalViewFixture(kind);
+    history.replaceState(null, "", "/erp/action-20?" + new URLSearchParams(params));
+    const source = host();
+    const session = { ...bootstrap, locale: { ...bootstrap.locale, decimal_point: ".", thousands_sep: ",", grouping: [3, 0] } };
+    app = new HumanApp(source, session); await app.start();
+    source.querySelector<HTMLButtonElement>(".personal-pin")!.click();
+    dashCommand(document, "Add").click();
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    const route = { action: "20", ...params };
+    expect(writes[0]).toMatchObject({ cards: [{ model: "test.note", route }] });
+    cards.push(...writes[0]!["cards"] as unknown[]);
+    expect(reads.length).toBeGreaterThan(0);
+    const before = reads.splice(0);
+    app.dispose(); document.body.replaceChildren();
+    history.replaceState(null, "", "/erp/action-30");
+    const root = host(); app = new HumanApp(root, session); await app.start();
+    await vi.waitFor(() => expect(root.querySelector(".personal-view [data-control-panel]"), root.querySelector(".personal-view")?.textContent ?? "").not.toBeNull());
+    expect(reads.map(r => [r["domain"], r["ids"], r["grouping_sets"]])).toEqual(before.map(r => [r["domain"], r["ids"], r["grouping_sets"]]));
+    if (kind === "form") expect(root.querySelector<HTMLInputElement>(".personal-view input[name=name]")?.value).toBe("Note 5");
+    else if (kind === "list") expect(root.querySelector(".personal-view .control-panel-list")).not.toBeNull();
+    else expect(root.querySelector(`.personal-view [aria-label="${kind} view"]`)?.getAttribute("aria-current")).toBe("page");
+    dashCommand(root, "Keep view").click();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toMatchObject({ cards: [{ route }] });
+    expect(entryUrl().pathname).toBe("/erp/action-30");
+  }
+);
+
+test("personal board defers a refresh only for the edited card and resumes it when the draft is discarded", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const reads: number[] = [], writes: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", dashboardFetch(reads, writes, dashboardNotes()));
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  const input = () => root.querySelector<HTMLInputElement>(".personal-view input[name=name]");
+  await vi.waitFor(() => expect(root.querySelectorAll(".personal-view input[name=name]")).toHaveLength(2));
+  const edited = input()!;
+  edited.value = "Pending"; edited.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(root.querySelectorAll(".has-draft")).toHaveLength(1));
+  dashCommand(root, "Refresh").click();
+  await vi.waitFor(() => expect(reads.filter(id => id === 6)).toHaveLength(2));
+  expect(reads.filter(id => id === 5)).toHaveLength(1);
+  expect(root.querySelector(".has-draft")!.textContent).toContain("Refresh pending");
+  expect(input()?.value).toBe("Pending");
+  dashCommand(root.querySelector(".has-draft")!, "Discard").click();
+  await vi.waitFor(() => expect(reads.filter(id => id === 5)).toHaveLength(2));
+  await vi.waitFor(() => expect(input()?.value).toBe("Note 5"));
+  expect(root.textContent).not.toContain("Refresh pending");
+  expect(writes).toEqual([]);
+});
+
+test("personal board cannot restore a revoked card when its old read completes or a layout edit is cancelled", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const cards = dashboardNotes().slice(0, 1), fallback = dashboardFetch([], [], cards);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requested = false;
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path.endsWith("erp_load_personal_dashboard") && requested) {
+      return Response.json({ revision: 3, cards: [{ id: cards[0]!.id, unavailable: true }] });
+    }
+    if (path.endsWith("web_read")) {
+      requested = true;
+      await gate;
+      return Response.json([{ id: 5, name: "Old data", __revision: "before" }]);
+    }
+    return fallback(path, init);
+  });
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  await vi.waitFor(() => expect(requested).toBe(true));
+  dashCommand(root, "Refresh").click();
+  await vi.waitFor(() => expect(root.querySelector(".personal-placeholder")).not.toBeNull());
+  release();
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  dashCommand(root, "Edit layout").click();
+  dashCommand(root, "Cancel").click();
+  expect(root.querySelector(".personal-placeholder")?.textContent).toContain("This view is no longer available.");
+  expect(root.querySelector(".personal-view")).toBeNull();
+  expect(root.textContent).not.toContain("Note 5");
+});
+
+test("personal board does not revert to a superseded revision when two refreshes finish out of order", async () => {
+  history.replaceState(null, "", "/erp/action-30");
+  const cards = dashboardNotes().slice(0, 1), fallback = dashboardFetch([], [], cards);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let loads = 0;
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (!path.endsWith("erp_load_personal_dashboard")) return fallback(path, init);
+    const revision = ++loads;
+    if (revision === 2) await gate;
+    return Response.json({ revision, cards: [{ ...cards[0], title: "Layout " + revision }] });
+  });
+  const root = host(); app = new HumanApp(root, bootstrap); await app.start();
+  const title = () => root.querySelector(".personal-card h2")?.textContent;
+  await vi.waitFor(() => expect(title()).toBe("Layout 1"));
+  dashCommand(root, "Refresh").click();
+  await vi.waitFor(() => expect(loads).toBe(2));
+  dashCommand(root, "Refresh").click();
+  await vi.waitFor(() => expect(title()).toBe("Layout 3"));
+  release();
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  expect(title()).toBe("Layout 3");
+});

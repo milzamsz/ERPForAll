@@ -165,14 +165,22 @@ impl Config {
         })
     }
 
-    fn render(&self, number: i32, date: Date, start: Date) -> Result<String> {
+    /// Whether a number says which period it belongs to.
+    fn dated(&self) -> bool {
+        [&self.prefix, &self.suffix]
+            .into_iter()
+            .flatten()
+            .any(|text| text.contains("%("))
+    }
+
+    fn render(&self, number: i32, date: Date, start: Date, today: Date) -> Result<String> {
         sequence::format_number(
             self.name.as_deref().unwrap_or("New"),
             self.prefix.as_deref(),
             self.suffix.as_deref(),
             self.padding,
             number,
-            [date, start, DateTime::now().date()],
+            [date, start, today],
         )
     }
 
@@ -209,7 +217,7 @@ impl Config {
     ) -> Result<Vec<String>> {
         let today = seq.env().context_today()?;
         if !self.ranges {
-            return Ok(vec![self.render(self.next, today, today)?]);
+            return Ok(vec![self.render(self.next, today, today, today)?]);
         }
         let period = self.period.as_deref().unwrap_or("year");
         let (mut start, _) = sequence::period_bounds(today, period)?;
@@ -238,11 +246,11 @@ impl Config {
                     next = value;
                     start = from;
                 } else {
-                    names.push(self.render(value, from, from)?);
+                    names.push(self.render(value, from, from, today)?);
                 }
             }
         }
-        names.push(self.render(next, today, start)?);
+        names.push(self.render(next, today, start, today)?);
         Ok(names)
     }
 }
@@ -337,11 +345,142 @@ async fn check_and_audit(
         .await
 }
 
-fn forward(next: i32, vals: &RawVals) -> Result<()> {
-    if matches!(vals.get("number_next"), Some(Cell::Int(n)) if *n < next) {
+fn given_next(vals: &RawVals) -> Option<i32> {
+    match vals.get("number_next") {
+        Some(Cell::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn forward(next: i32, given: Option<i32>) -> Result<()> {
+    if given.is_some_and(|n| n < next) {
         return Err(Error::validation("The next number cannot move backwards."));
     }
     Ok(())
+}
+
+/// Give every day of `seq` from `first` to `last` that has no date range one that goes on from
+/// `next`, period by period, as a draw on that day would have done.
+async fn fill_periods(
+    tx: &mut Transaction,
+    seq: &RecordSet<IrSequence>,
+    first: Date,
+    last: Date,
+    period: &str,
+    next: i32,
+) -> Result<()> {
+    let id = seq.as_records().int()?;
+    let decode = |error| Error::db(format!("dates of a sequence range: {error}"));
+    let mut taken: Vec<(Date, Date)> = Vec::new();
+    for row in tx
+        .query(
+            "SELECT date_from, date_to FROM ir_sequence_date_range WHERE sequence_id = $1",
+            &[&id],
+        )
+        .await?
+    {
+        taken.push((
+            row.try_get(0).map_err(decode)?,
+            row.try_get(1).map_err(decode)?,
+        ));
+    }
+    let mut missing = Vec::new();
+    let mut day = first;
+    while day <= last {
+        let end = if let Some((_, to)) = taken.iter().find(|(from, to)| *from <= day && day <= *to)
+        {
+            *to
+        } else {
+            let (_, end) = sequence::period_bounds(day, period)?;
+            let later = taken
+                .iter()
+                .map(|(from, _)| *from)
+                .filter(|from| *from > day);
+            let end = later
+                .map(|from| Date::from_days(from.days() - 1))
+                .fold(end, Date::min);
+            missing.push(
+                RawVals::new()
+                    .set_cell("sequence_id", Cell::Id(id))
+                    .set_cell("date_from", Cell::Date(day))
+                    .set_cell("date_to", Cell::Date(end))
+                    .set_cell("number_next", Cell::Int(next)),
+            );
+            end
+        };
+        day = Date::from_days(end.days() + 1);
+    }
+    if !missing.is_empty() {
+        let ranges = seq.env().records("ir.sequence.date_range")?;
+        ranges.create(tx, missing).await?;
+    }
+    Ok(())
+}
+
+/// The next number of a series with date ranges is the first number of a new period; without them
+/// it is the counter itself. Keep every number unique when a save turns ranges on or off or lowers
+/// that first number: `old` is the series before the save, `given` the number it brought.
+async fn carry_counter(
+    tx: &mut Transaction,
+    seq: &RecordSet<IrSequence>,
+    old: &Config,
+    given: Option<i32>,
+) -> Result<()> {
+    let id = seq.as_records().int()?;
+    let ranges = seq.get(tx, IrSequence::USE_DATE_RANGE).await?;
+    let next = if old.ranges && !ranges {
+        let rows = tx
+            .query(
+                "SELECT max(number_next) FROM ir_sequence_date_range WHERE sequence_id = $1",
+                &[&id],
+            )
+            .await?;
+        let highest: Option<i32> = match rows.first() {
+            Some(row) => row.try_get(0).map_err(|e| Error::db(e.to_string()))?,
+            None => None,
+        };
+        let next = highest.map_or(old.next, |highest| highest.max(old.next));
+        forward(next, given)?;
+        given.unwrap_or(next)
+    } else if ranges && (!old.ranges || given.is_some_and(|given| given < old.next)) {
+        let period = seq.get(tx, IrSequence::RANGE_PERIOD).await?;
+        let period = period.as_deref().unwrap_or("year");
+        let today = seq.env().context_today()?;
+        let (start, end) = sequence::period_bounds(today, period)?;
+        let yesterday = Date::from_days(start.days() - 1);
+        // the running period goes on; a lower number is the first of the later periods
+        let (running, first) = match given {
+            Some(given) if given < old.next => (old.next, given),
+            _ => (given.unwrap_or(old.next), 1),
+        };
+        if old.ranges || old.dated() {
+            // A document of an earlier month or year can still come in. Its numbers may be in use,
+            // also from before the series was made here.
+            let rows = tx
+                .query(
+                    "SELECT (LEAST(create_date, now() AT TIME ZONE 'UTC') - interval '1 year')::date \
+                     FROM ir_sequence WHERE id = $1",
+                    &[&id],
+                )
+                .await?;
+            let row = rows
+                .first()
+                .ok_or_else(|| Error::programming("the sequence of a change is gone"))?;
+            let since: Date = row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+            let (since, _) = sequence::period_bounds(since, period)?;
+            fill_periods(tx, seq, since, yesterday, period, running).await?;
+        }
+        if !old.ranges {
+            fill_periods(tx, seq, today, end, period, running).await?;
+        }
+        first
+    } else {
+        return Ok(());
+    };
+    seq.as_records()
+        .write_base(tx, RawVals::new().set_cell("number_next", Cell::Int(next)))
+        .await?;
+    tx.flush_model(seq.as_records().model_id()).await
 }
 
 const GAPLESS: &str =
@@ -483,13 +622,17 @@ impl IrSequence {
                 }
             }
             let mut before = Vec::new();
+            let given = given_next(&vals);
+            let turns_on = matches!(vals.get("use_date_range"), Some(Cell::Bool(true)));
             let mut vals = vals;
             let mut ranges = Vec::new();
             let gapless =
                 matches!(vals.get("implementation"), Some(Cell::Str(v)) if v.as_ref() == "no_gap");
             for seq in records.iter() {
                 let config = Config::read(tx, &seq).await?;
-                forward(config.next, &vals)?;
+                if seq.env().su() || !(config.ranges || turns_on) {
+                    forward(config.next, given)?;
+                }
                 if !seq.env().su() {
                     if vals.contains("code") || vals.contains("company_id") {
                         return Err(Error::validation(
@@ -540,7 +683,7 @@ impl IrSequence {
                         ranges.push((row, next));
                     }
                 }
-                before.push(config.audit_text(tx, &seq).await?);
+                before.push((config.audit_text(tx, &seq).await?, config));
             }
             sup.call(tx, records.as_records(), (vals,)).await?;
             tx.flush_model(records.as_records().model_id()).await?;
@@ -548,7 +691,10 @@ impl IrSequence {
                 row.write(tx, RawVals::new().set_cell("number_next", Cell::Int(next)))
                     .await?;
             }
-            for (seq, old) in records.iter().zip(before) {
+            for (seq, (old, config)) in records.iter().zip(before) {
+                if !seq.env().su() {
+                    carry_counter(tx, &seq, &config, given).await?;
+                }
                 check_and_audit(tx, &seq, old).await?;
             }
             Ok(())
@@ -605,7 +751,7 @@ async fn range_audit(
         ));
     }
     let today = row.env().context_today()?;
-    let reference = config.render(next, today.clamp(from, to), from)?;
+    let reference = config.render(next, today.clamp(from, to), from, today)?;
     check_names(tx, row.env(), &config, vec![reference]).await?;
     let key = format!(
         "base.sequence.{}.range.{}",
@@ -686,7 +832,7 @@ impl IrSequenceDateRange {
                     return Err(Error::validation(GAPLESS));
                 }
                 let next = range_next(tx, &row, standard).await?;
-                forward(next, &vals)?;
+                forward(next, given_next(&vals))?;
                 before.push(next);
             }
             sup.call(tx, records.as_records(), (vals,)).await?;

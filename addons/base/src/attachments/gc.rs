@@ -3,15 +3,21 @@
 //! kind is a leased job that any node may claim, and a singleton key keeps one run per database.
 //!
 //! **Rule R.** A content key is removed only by the sweep, and only while it holds the `FOR
-//! UPDATE` lock on the `ir_blob` row of that digest. Everything else records what it wants gone
+//! UPDATE` lock on the `ir_blob` row of that object. Everything else records what it wants gone
 //! durably (a `deleting` row, a candidate) and lets the sweep decide.
+//!
+//! **Never reusing an address.** A delete request can reach the store after the sweep that sent it
+//! has ended: a client repeats it, or the database session was lost while it was on its way. So a
+//! row that a sweep started on (`sweep_started_at`) is dead: no writer links to it again. The
+//! same content attached later gets a new row and an object under the id of its own upload
+//! (`object_id`), which no earlier request can name.
 //!
 //! **Never deleting what another node is still writing.** A writer holds `FOR KEY SHARE` on the
 //! blob row from its link until commit, and the sweep takes `FOR UPDATE ... SKIP LOCKED`, so a row
 //! a writer holds is skipped, not removed. A blob nobody references is first only marked
 //! `deleting` (Phase A); its bytes leave after `attachments.gc_grace_secs` and only if, in a second
 //! transaction, the row is still unreferenced, still `deleting` and not locked (Phase B). A writer
-//! that arrives in between revives the row after proving its bytes (see [`super::link`]). The
+//! that arrives before Phase B revives the row after proving its bytes (see [`super::link`]). The
 //! upload row of a staged object is the write-ahead marker: it commits before the first byte
 //! reaches the store and outlives the link, so an object promoted by a transaction that rolled
 //! back is found through its expired upload row, never by listing the store.
@@ -45,7 +51,7 @@ use erp_sdk::prelude::*;
 use erp_sdk::{BoxFuture, Env, Orm, PrincipalKind, SUPERUSER_ID};
 
 use super::link::{BlobRow, prove_present};
-use super::runtime::{blob_error, col_error, runtime, store_by_id};
+use super::runtime::{StoreRef, blob_error, col_error, runtime, store_by_id};
 
 /// Candidates one Phase A chunk claims, and keys one Phase B chunk removes (the `DeleteObjects`
 /// limit of S3).
@@ -87,6 +93,8 @@ async fn require_maintenance(tx: &mut Transaction, env: &Env) -> Result<()> {
 /// Phase A, one chunk: claim candidates, lock their blob rows (`FOR UPDATE SKIP LOCKED`), and
 /// mark the unreferenced ones `deleting`, restarting the grace of rows already `deleting`.
 /// Candidates whose rows a writer holds are queued again; candidates without a row are dropped.
+/// A writer whose snapshot still shows a marked row in use gets a serialization failure when it
+/// links, because this lock is that strong.
 ///
 /// # Errors
 ///
@@ -225,12 +233,13 @@ pub struct SweepMark {
 }
 
 /// Phase B, first transaction: mark the `deleting` rows older than the grace as swept
-/// (`sweep_attempted_at`), so a later revive must prove their bytes, and return their ids. No
-/// rows while any hold is active. Takes [`GC_HOLD_LOCK`] shared until the transaction ends.
-/// Each external store is admitted once per call; the rows of a store that is not admitted
-/// (ownership, observation, capability or contest) are left out, the refusal is logged at
-/// error level and returned in [`SweepMark::refused`], so inline rows and other stores are
-/// still swept.
+/// (`sweep_started_at`), so nothing links to them any more, and return their ids. The rows are
+/// locked `FOR UPDATE` first: a writer that read them before the mark gets a serialization failure
+/// when it links, and uses another row when it starts again. No rows while any hold is active.
+/// Takes [`GC_HOLD_LOCK`] shared until the transaction ends. Each external store is admitted once
+/// per call; the rows of a store that is not admitted (ownership, observation, capability or
+/// contest) are left out, the refusal is logged at error level and returned in
+/// [`SweepMark::refused`], so inline rows and other stores are still swept.
 ///
 /// # Errors
 ///
@@ -271,7 +280,7 @@ pub async fn sweep_mark(tx: &mut Transaction, grace_secs: u64, limit: i64) -> Re
     let rows = tx
         .query(
             &format!(
-                "UPDATE ir_blob SET sweep_attempted_at=now() WHERE id IN ( \
+                "UPDATE ir_blob SET sweep_started_at=now() WHERE id IN ( \
                  SELECT id FROM ir_blob b WHERE {due} \
                  AND (store_id IS NULL OR store_id = ANY($3::int2[])) \
                  ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING id"
@@ -293,8 +302,8 @@ pub async fn sweep_mark(tx: &mut Transaction, grace_secs: u64, limit: i64) -> Re
 
 /// Phase B, second transaction: lock the same rows again, re-check state, grace and references,
 /// re-read the holds, remove the rows, then remove the keys of external stores before the commit.
-/// A store error fails the chunk: the rows stay `deleting` with `sweep_attempted_at` set, so no
-/// writer revives them without proving the bytes. Takes [`GC_HOLD_LOCK`] shared before it reads
+/// A store error fails the chunk: the rows stay `deleting` with `sweep_started_at` set, and the
+/// next sweep takes them again. Takes [`GC_HOLD_LOCK`] shared before it reads
 /// the holds, until the transaction ends, so a [`hold`] waits for the keys it removes.
 ///
 /// # Errors
@@ -325,29 +334,32 @@ pub async fn sweep_remove(
     let grace = grace_secs as f64;
     let locked = tx
         .query(
-            "SELECT b.id, b.sha256, b.store_id FROM ir_blob b \
-             WHERE b.id = ANY($1::int8[]) AND b.state = 1 AND b.sweep_attempted_at IS NOT NULL \
+            "SELECT b.id, b.sha256, b.store_id, b.object_id::text FROM ir_blob b \
+             WHERE b.id = ANY($1::int8[]) AND b.state = 1 AND b.sweep_started_at IS NOT NULL \
                AND b.deleting_since < now() - make_interval(secs => $2::float8) \
                AND NOT EXISTS (SELECT 1 FROM ir_attachment a WHERE a.blob_id = b.id) \
              ORDER BY b.id FOR UPDATE SKIP LOCKED",
             &[&ids, &grace],
         )
         .await?;
-    let mut rows: Vec<(i64, [u8; 32], Option<i16>)> = Vec::with_capacity(locked.len());
+    let mut remove: Vec<i64> = Vec::with_capacity(locked.len());
+    let mut external: Vec<(i16, [u8; 32], Option<String>)> = Vec::new();
     for row in &locked {
         let sha: Vec<u8> = row.try_get(1).map_err(|e| col_error("gc", e))?;
         let sha = <[u8; 32]>::try_from(sha.as_slice())
             .map_err(|_| Error::db("an ir_blob digest is not 32 bytes"))?;
-        rows.push((
-            row.try_get(0).map_err(|e| col_error("gc", e))?,
-            sha,
-            row.try_get(2).map_err(|e| col_error("gc", e))?,
-        ));
+        remove.push(row.try_get(0).map_err(|e| col_error("gc", e))?);
+        if let Some(store_id) = row.try_get(2).map_err(|e| col_error("gc", e))? {
+            external.push((
+                store_id,
+                sha,
+                row.try_get(3).map_err(|e| col_error("gc", e))?,
+            ));
+        }
     }
-    if rows.is_empty() {
+    if remove.is_empty() {
         return Ok(SweepReport::default());
     }
-    let remove: Vec<i64> = rows.iter().map(|r| r.0).collect();
     let removed = tx
         .execute("DELETE FROM ir_blob WHERE id = ANY($1::int8[])", &[&remove])
         .await?;
@@ -357,10 +369,9 @@ pub async fn sweep_remove(
     };
     // external keys, grouped by store, before the commit
     let mut by_store: Vec<(i16, Vec<ContentKey>)> = Vec::new();
-    for (_, sha, store_id) in &rows {
-        let Some(store_id) = store_id else { continue };
+    for (store_id, sha, object) in &external {
         let store = store_by_id(tx, &rt, *store_id).await?;
-        let key = ContentKey::new(store.namespace.clone(), *sha);
+        let key = store.content_key(*sha, object.as_deref())?;
         match by_store.iter_mut().find(|(id, _)| id == store_id) {
             Some((_, keys)) => keys.push(key),
             None => by_store.push((*store_id, vec![key])),
@@ -384,7 +395,7 @@ pub struct CleanReport {
     pub consumed: u64,
     /// Expired uploads removed with their staging objects.
     pub expired: u64,
-    /// `deleting` rows created for keys an expired upload may have promoted (rule R).
+    /// `deleting` rows created for objects that a rolled-back link may have promoted (rule R).
     pub adopted: u64,
     /// Files uploaded for a composer and never posted for a day, removed (their blobs become
     /// garbage candidates through the table's statement trigger).
@@ -403,9 +414,11 @@ pub struct CleanReport {
 const PENDING_PLACEHOLDERS: [&str; 1] = ["mail.compose.message"];
 
 /// One chunk of the staging cleaner: consumed uploads (their object, if still staged, and row),
-/// then expired ones. An expired upload whose digest has no blob row may have had its bytes
-/// promoted by a transaction that rolled back: a `deleting` row is created for it so the sweep
-/// removes the key. Each external store is admitted once per chunk; the rows of a store that is
+/// then expired ones. An upload without a blob row of its own may have had its bytes promoted by a
+/// transaction that rolled back: a `deleting` row is created for it so the sweep removes the key.
+/// For an expired upload that is always done (the copy may still be on its way); a consumed one
+/// found its content already stored by another upload, and there the store is asked first.
+/// Each external store is admitted once per chunk; the rows of a store that is
 /// not admitted stay with their reservations, are counted in [`CleanReport::skipped`] and the
 /// store is named in [`CleanReport::refused`], so inline rows and the rows of admitted stores are
 /// still cleaned.
@@ -476,7 +489,8 @@ pub async fn clean_staging(tx: &mut Transaction, env: &Env, limit: i64) -> Resul
         let rows = tx
             .query(
                 &format!(
-                    "SELECT id::text, store_id, sha256, size, (inline_data IS NOT NULL) \
+                    "SELECT id::text, store_id, sha256, size, (inline_data IS NOT NULL), \
+                            EXISTS (SELECT 1 FROM ir_blob b WHERE b.object_id = ir_blob_upload.id) \
                      FROM ir_blob_upload WHERE ({state_sql}) \
                      AND (store_id IS NULL OR inline_data IS NOT NULL OR store_id = ANY($2::int2[])) \
                      ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED"
@@ -491,17 +505,23 @@ pub async fn clean_staging(tx: &mut Transaction, env: &Env, limit: i64) -> Resul
             let sha: Option<Vec<u8>> = row.try_get(2).map_err(|e| col_error("gc", e))?;
             let size: Option<i64> = row.try_get(3).map_err(|e| col_error("gc", e))?;
             let inline: bool = row.try_get(4).map_err(|e| col_error("gc", e))?;
+            let linked: bool = row.try_get(5).map_err(|e| col_error("gc", e))?;
             if let (Some(store_id), false) = (store_id, inline) {
                 let store = store_by_id(tx, &rt, store_id).await?;
                 let key = StagingKey::new(store.namespace.clone(), &id).map_err(blob_error)?;
                 store.store.delete_staged(&key).await.map_err(blob_error)?;
-                if !consumed && let (Some(sha), Some(size)) = (&sha, size) {
+                if !linked
+                    && let (Some(sha), Some(size)) = (&sha, size)
+                    && (!consumed || stored(&store, sha, &id).await?)
+                {
+                    // waits for a link of this upload that is still open, and yields to it
                     let adopted = tx
                         .execute(
-                            "INSERT INTO ir_blob (sha256, size, store_id, state, deleting_since, \
-                             sweep_attempted_at) VALUES ($1, $2, $3, 1, now(), now()) \
-                             ON CONFLICT (sha256) DO NOTHING",
-                            &[sha, &size, &store_id],
+                            "INSERT INTO ir_blob (sha256, object_id, size, store_id, state, \
+                             deleting_since, sweep_started_at) \
+                             VALUES ($1, $2::text::uuid, $3, $4, 1, now(), now()) \
+                             ON CONFLICT (object_id) WHERE object_id IS NOT NULL DO NOTHING",
+                            &[sha, &id, &size, &store_id],
                         )
                         .await?;
                     report.adopted += adopted;
@@ -539,6 +559,18 @@ pub async fn clean_staging(tx: &mut Transaction, env: &Env, limit: i64) -> Resul
     Ok(report)
 }
 
+/// Whether the store holds content under the address of upload `id`.
+async fn stored(store: &StoreRef, sha: &[u8], id: &str) -> Result<bool> {
+    let sha = <[u8; 32]>::try_from(sha)
+        .map_err(|_| Error::db("an ir_blob_upload digest is not 32 bytes"))?;
+    let key = store.content_key(sha, Some(id))?;
+    match store.store.head(&key).await {
+        Ok(_) => Ok(true),
+        Err(BlobError::NotFound { .. }) => Ok(false),
+        Err(other) => Err(blob_error(other)),
+    }
+}
+
 /// What one reconcile chunk did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReconcileReport {
@@ -555,7 +587,9 @@ pub struct ReconcileReport {
 /// One chunk of the reconcile walk: blobs after `after_id` by id. Triggers do not fire under
 /// `session_replication_role = replica` or `pg_restore --disable-triggers`; this walk is the path
 /// that finds unreferenced blobs then. A referenced `deleting` row (only a raw `blob_id` write
-/// can make one) goes back to `live` after a full read and SHA-256 check under its row lock.
+/// can make one) goes back to `live` after a full read and SHA-256 check under its row lock. One
+/// that a sweep started on keeps that mark: it serves the attachments that name it, and the same
+/// content attached again still gets an object of its own.
 ///
 /// # Errors
 ///
@@ -620,7 +654,7 @@ pub async fn reconcile_chunk(
     if !referenced_deleting.is_empty() {
         let locked = tx
             .query(
-                "SELECT id, sha256, store_id, size FROM ir_blob \
+                "SELECT id, sha256, store_id, size, object_id::text FROM ir_blob \
                  WHERE id = ANY($1::int8[]) AND state = 1 ORDER BY id FOR UPDATE SKIP LOCKED",
                 &[&referenced_deleting],
             )
@@ -633,28 +667,30 @@ pub async fn reconcile_chunk(
                 sha256: <[u8; 32]>::try_from(sha.as_slice())
                     .map_err(|_| Error::db("an ir_blob digest is not 32 bytes"))?,
                 deleting: true,
-                swept: true,
                 store_id: row.try_get(2).map_err(|e| col_error("gc", e))?,
+                object_id: row.try_get(4).map_err(|e| col_error("gc", e))?,
                 size: row.try_get(3).map_err(|e| col_error("gc", e))?,
                 mimetype: None,
             };
-            prove_present(tx, &rt, &candidate).await.map_err(|e| {
-                // a busy node (stream admission full) is not an integrity alarm: pass it through
-                if e.kind() == erp_sdk::ErrorKind::Lock {
-                    return e;
-                }
-                Error::internal(format!(
-                    "Blob {} is referenced by an attachment but marked deleting and its bytes \
+            prove_present(tx, &rt, &candidate, true)
+                .await
+                .map_err(|e| {
+                    // a busy node (stream admission full) is not an integrity alarm: pass it through
+                    if e.kind() == erp_sdk::ErrorKind::Lock {
+                        return e;
+                    }
+                    Error::internal(format!(
+                        "Blob {} is referenced by an attachment but marked deleting and its bytes \
                      cannot be proved present: {e}",
-                    candidate.id
-                ))
-            })?;
+                        candidate.id
+                    ))
+                })?;
             proved.push(candidate.id);
         }
         if !proved.is_empty() {
             report.revived = tx
                 .execute(
-                    "UPDATE ir_blob SET state = 0, deleting_since = NULL, sweep_attempted_at = NULL \
+                    "UPDATE ir_blob SET state = 0, deleting_since = NULL \
                      WHERE id = ANY($1::int8[])",
                     &[&proved],
                 )
@@ -701,7 +737,7 @@ pub async fn verify_chunk(
     let rt = runtime(env)?;
     let rows = tx
         .query(
-            "SELECT id, sha256, store_id, size FROM ir_blob \
+            "SELECT id, sha256, store_id, size, object_id::text FROM ir_blob \
              WHERE id > $1 AND state = 0 AND store_id IS NOT NULL ORDER BY id LIMIT $2",
             &[&after_id, &limit],
         )
@@ -715,12 +751,13 @@ pub async fn verify_chunk(
         let sha: Vec<u8> = row.try_get(1).map_err(|e| col_error("verify", e))?;
         let store_id: i16 = row.try_get(2).map_err(|e| col_error("verify", e))?;
         let size: i64 = row.try_get(3).map_err(|e| col_error("verify", e))?;
+        let object: Option<String> = row.try_get(4).map_err(|e| col_error("verify", e))?;
         let sha = <[u8; 32]>::try_from(sha.as_slice())
             .map_err(|_| Error::db("an ir_blob digest is not 32 bytes"))?;
         report.last_id = id;
         report.checked += 1;
         let store = store_by_id(tx, &rt, store_id).await?;
-        let key = ContentKey::new(store.namespace.clone(), sha);
+        let key = store.content_key(sha, object.as_deref())?;
         match store.store.head(&key).await {
             Err(BlobError::NotFound { .. }) => {
                 report.problems.push(VerifyProblem {

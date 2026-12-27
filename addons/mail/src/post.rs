@@ -482,7 +482,7 @@ fn is_dot_atom(host: &str) -> bool {
         })
 }
 
-fn message_id(uuid: &str, res_id: i64, model: &str, database: &str) -> String {
+pub(crate) fn message_id(uuid: &str, res_id: i64, model: &str, database: &str) -> String {
     let host = if is_dot_atom(database) {
         database
     } else {
@@ -775,7 +775,7 @@ async fn recipients(
         .collect()
 }
 
-fn rec_ids(ids: &[i64], what: &str) -> Result<Vec<RecId>> {
+pub(crate) fn rec_ids(ids: &[i64], what: &str) -> Result<Vec<RecId>> {
     ids.iter()
         .map(|id| {
             RecId::from_real(*id)
@@ -830,17 +830,20 @@ async fn subscribe_author(
     Ok(())
 }
 
-/// A message has an author: a user without a `res.users` row or without a partner cannot post.
-fn missing_author(uid: i64) -> Error {
-    let gap = if uid == erp_sdk::SUPERUSER_ID.get() {
-        " The superuser's partner link comes with a later release."
-    } else {
-        ""
-    };
-    Error::invariant(format!(
-        "User {uid} has no partner (no res.users row, or its partner_id is empty): a message \
-         needs an author partner.{gap}"
-    ))
+/// A message has an author. `base` gives every active user a contact, so a person without one lost
+/// it afterwards, or their database still waits for that upgrade. Posting as the superuser, who has
+/// none, is an error of the program.
+pub(crate) fn missing_author(uid: i64) -> Error {
+    if uid == erp_sdk::SUPERUSER_ID.get() {
+        return Error::invariant(format!(
+            "User {uid} has no partner (no res.users row, or its partner_id is empty): a message \
+             needs an author partner. The superuser's partner link comes with a later release."
+        ));
+    }
+    Error::user(
+        "Your user has no contact, and a message needs the contact of its author. Ask an \
+         administrator to give your user one.",
+    )
 }
 
 fn single_id(record: &Records) -> Result<i64> {
@@ -1096,7 +1099,8 @@ async fn message_post_inner(
 /// # Errors
 /// `Validation` for an unsaved (non-positive) or repeated id in `records`, a body key that is not
 /// a record of `records`, more than [`MAX_IDS_PER_CALL`] records or a body over
-/// [`MAX_BODY_BYTES`]; `Invariant` when `mail.mt_note` is missing or the user has no partner.
+/// [`MAX_BODY_BYTES`]; `UserError` when the user has no contact; `Invariant` when `mail.mt_note` is
+/// missing or the superuser, who has none, is the author.
 pub(crate) async fn message_log_batch(
     tx: &mut Transaction,
     records: &Records,

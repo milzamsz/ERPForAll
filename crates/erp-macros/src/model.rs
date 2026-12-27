@@ -315,6 +315,7 @@ fn parse_field(name: &str, attr: &syn::Attribute) -> syn::Result<FieldOut> {
             | "vault"
             | "search_method"
             | "collation"
+            | "aggregator"
             | "company_default_for") => {
                 let s = lit_str(value(meta)?)?;
                 let m = format_ident!("{}", k);

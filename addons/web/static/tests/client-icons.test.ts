@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { DEFAULT_MENU_ICON, menuIcon, menuIconChoices, menuIconImageUrl } from "../src/client/icons.js";
 import { actionButton, button, isActionLabel } from "../src/client/dom.js";
 import { fieldWidgets } from "../src/client/registry.js";
+import { FormUse } from "../src/client/form-changes.js";
 import { menuIconPicker } from "../src/client/menu-icon-picker.js";
 import type { Field } from "../src/client/metadata.js";
 
@@ -50,6 +51,17 @@ test("the menu icon picker is a registered char widget that stores lucide:<name>
   expect(change).toHaveBeenLastCalledWith("lucide:library");
   node.querySelector<HTMLButtonElement>(".menu-icon-reset")!.click();
   expect(change).toHaveBeenLastCalledWith(false);
+});
+
+test("the form is not drawn again while the menu icon picker is open", () => {
+  const { node } = picker("lucide:settings"), use = new FormUse(() => [node]);
+  const toggle = node.querySelector<HTMLButtonElement>(".menu-icon-toggle")!;
+  expect(use.occupied()).toBe(false);
+  toggle.click();
+  expect(use.occupied()).toBe(true);
+  toggle.click();
+  expect(use.occupied()).toBe(false);
+  use.dispose();
 });
 
 test("the menu icon picker filters by name, reports no match, and shows unknown and empty values honestly", () => {

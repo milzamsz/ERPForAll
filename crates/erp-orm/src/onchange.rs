@@ -1923,7 +1923,9 @@ async fn apply_commands(
             .filter(|l| !lines.contains(*l))
             .collect();
         tx.reset_new(comodel.id, &fresh);
-        seed_lines(tx, record.env(), comodel.id, &named, sub).await?;
+        let names = crate::relational::names_env(record.env(), fs, comodel, sub);
+        let env = names.as_ref().unwrap_or_else(|| record.env());
+        seed_lines(tx, env, comodel.id, &named, sub).await?;
     }
     // a line's own scalar values as raw values; its x2many and delegated values apart
     let line_vals = |vals: &ValueMap| -> Result<(RawVals, ValueMap, ValueMap)> {
@@ -2150,13 +2152,12 @@ fn snap_field<'a>(
             let cell = single_cell(record.cells(tx, name).await?, record, name)?;
             return Ok(Snap::Cell(cell));
         }
-        let item = spec.get(name);
-        let mut lines = record.related(tx, name).await?;
-        if let Some(ctx) = item.and_then(|i| i.context.as_ref()) {
-            lines = lines.with_context(ctx.iter().cloned());
-        }
+        let lines = lines_now(tx, record, spec, field).await?;
         let empty = Spec::new();
-        let sub = item.and_then(|i| i.fields.as_ref()).unwrap_or(&empty);
+        let sub = spec
+            .get(name)
+            .and_then(|i| i.fields.as_ref())
+            .unwrap_or(&empty);
         let below = depth_below(depth, sub)?;
         let mut out = Vec::with_capacity(lines.len());
         for line in lines.iter() {
@@ -2262,11 +2263,30 @@ async fn snap_now(tx: &mut Transaction, record: &Records, spec: &Spec, name: &st
             name,
         )?));
     }
-    let mut lines = record.related(tx, name).await?;
-    if let Some(ctx) = spec.get(name).and_then(|i| i.context.as_ref()) {
+    Ok(Now::Lines(lines_now(tx, record, spec, field).await?))
+}
+
+/// The current lines of x2many `field`, in the environment that reads their specified values.
+async fn lines_now(
+    tx: &mut Transaction,
+    record: &Records,
+    spec: &Spec,
+    field: &erp_registry::FieldSpec,
+) -> Result<Records> {
+    let mut lines = record.related(tx, field.name).await?;
+    let Some(item) = spec.get(field.name) else {
+        return Ok(lines);
+    };
+    let names = match &item.fields {
+        Some(sub) => crate::relational::names_env(lines.env(), field, lines.spec(), sub),
+        None => None,
+    };
+    if let Some(env) = names {
+        lines = lines.with_env(env);
+    } else if let Some(ctx) = &item.context {
         lines = lines.with_context(ctx.iter().cloned());
     }
-    Ok(Now::Lines(lines))
+    Ok(lines)
 }
 
 fn command(code: i64, id: Value, vals: Value) -> Value {
@@ -2766,7 +2786,8 @@ async fn origin_cell(
         tx.reset_new(comodel.id, &lines);
         // no sub-specification: the lines' values are not read, nothing to seed
         let sub = item.and_then(|i| i.fields.clone()).unwrap_or_default();
-        seed_lines(tx, env, comodel.id, &lines, &sub).await?;
+        let names = crate::relational::names_env(env, field, comodel, &sub);
+        seed_lines(tx, names.as_ref().unwrap_or(env), comodel.id, &lines, &sub).await?;
     }
     Ok(Cell::Ids(lines.into()))
 }

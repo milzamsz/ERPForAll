@@ -28,19 +28,20 @@ use erp_sdk::prelude::*;
 use crate::error::StockError;
 use crate::move_counters::{cell_id, lock_move_roots, notify_pickings};
 use crate::picking::StockPicking;
-use crate::reservation::{assign_moves, open_moves, picking_moves};
+use crate::reservation::{assign_in_order, assign_moves, open_moves, picking_moves};
 use crate::stock_move::StockMove;
 
 /// What a new move takes from its transfer when it does not name it.
 const PICKING_DEFAULTS: &str = "SELECT id, company_id, location_id, location_dest_id, \
-       picking_type_id, partner_id FROM stock_picking WHERE id = ANY($1)";
+       picking_type_id, partner_id, scheduled_date FROM stock_picking WHERE id = ANY($1)";
 
-/// Confirm the draft moves of `$1`: `waiting` behind origin moves, else `confirmed`; today's date
+/// Confirm the draft moves of `$1`: `waiting` for the goods of origin moves, else `confirmed`; today's date
 /// `$2` as reservation date where the operation type reserves at confirmation.
 const CONFIRM: &str = concat!(
     "UPDATE stock_move m SET \
-       state = CASE WHEN EXISTS (SELECT 1 FROM stock_move_move_rel o JOIN stock_move origin ON origin.id=o.move_orig_id WHERE o.move_dest_id = m.id AND origin.state NOT IN ('done','cancel')) \
-                    THEN 'waiting' ELSE 'confirmed' END, \
+       state = CASE WHEN ",
+    crate::trade_steps::awaits_goods!(),
+    " THEN 'waiting' ELSE 'confirmed' END, \
        reservation_date = CASE WHEN t.reservation_method = 'at_confirm' \
                                THEN $2::text::date
                                WHEN t.reservation_method = 'by_date' THEN ",
@@ -95,8 +96,9 @@ fn decode(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("A stock move or transfer could not be read for confirmation.").with_source(e)
 }
 
-/// Fill the transfer's company, source, destination, operation type and contact into the values
-/// of each new move that names a transfer (or has one as context default) and not the field.
+/// Fill the transfer's company, source, destination, operation type, contact and scheduled date
+/// into the values of each new move that names a transfer (or has one as context default) and not
+/// the field.
 /// One read for all transfers of the call.
 ///
 /// The staged ORM values are flushed first, so a transfer whose header is changed in the same
@@ -129,17 +131,20 @@ pub(crate) async fn fill_from_pickings(
     }
     // a header change staged in the same save (values before the x2many commands) is read here
     tx.flush().await?;
-    let mut rows: HashMap<i64, [Option<i64>; 5]> = HashMap::new();
+    let mut rows: HashMap<i64, ([Option<i64>; 5], Option<DateTime>)> = HashMap::new();
     for row in tx.query(PICKING_DEFAULTS, &[&pickings]).await? {
         rows.insert(
             row.try_get(0).map_err(decode)?,
-            [
-                row.try_get(1).map_err(decode)?,
-                row.try_get(2).map_err(decode)?,
-                row.try_get(3).map_err(decode)?,
-                row.try_get(4).map_err(decode)?,
-                row.try_get(5).map_err(decode)?,
-            ],
+            (
+                [
+                    row.try_get(1).map_err(decode)?,
+                    row.try_get(2).map_err(decode)?,
+                    row.try_get(3).map_err(decode)?,
+                    row.try_get(4).map_err(decode)?,
+                    row.try_get(5).map_err(decode)?,
+                ],
+                row.try_get(6).map_err(decode)?,
+            ),
         );
     }
     const FIELDS: [&str; 5] = [
@@ -151,9 +156,14 @@ pub(crate) async fn fill_from_pickings(
     ];
     for vals in vals_list.iter_mut() {
         // a missing transfer is left to the foreign key
-        let Some(values) = picking_of(vals).and_then(|id| rows.get(&id)) else {
+        let Some((values, scheduled)) = picking_of(vals).and_then(|id| rows.get(&id)) else {
             continue;
         };
+        if let Some(date) = scheduled
+            && !vals.contains("date")
+        {
+            vals.insert("date".into(), Cell::DateTime(*date));
+        }
         for (field, value) in FIELDS.into_iter().zip(values) {
             if let Some(id) = value
                 && !vals.contains(field)
@@ -251,6 +261,14 @@ async fn confirm_moves_inner(
         .modified_external(tx, &["state", "reservation_date"])
         .await?;
     notify_pickings(records, tx, &roots).await?;
+    if !roots.is_empty() {
+        records
+            .env()
+            .records("stock.picking")?
+            .browse(roots)?
+            .call::<(), ()>(tx, "_after_stock_confirmation", ())
+            .await?;
+    }
     if !assign {
         return Ok(());
     }
@@ -264,7 +282,7 @@ async fn confirm_moves_inner(
         }
     }
     eligible.sort_unstable();
-    assign_moves(records, tx, &eligible).await
+    assign_in_order(records, tx, &eligible).await
 }
 
 /// The moves of `moves` that reserve now under their reservation policy, at their company's day.
@@ -365,6 +383,16 @@ impl StockPicking {
         }
         assign_moves(records, tx, &moves).await?;
         crate::state_history::report(tx, records, before).await
+    }
+
+    /// Runs whenever moves of these transfers were confirmed, also for a backorder and for a
+    /// transfer that a rule created. It can run again for the same transfer.
+    #[method]
+    async fn _after_stock_confirmation(
+        _this: &RecordSet<StockPicking>,
+        _tx: &mut Transaction,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 

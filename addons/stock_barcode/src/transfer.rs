@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use erp_sdk::{Operation, prelude::*};
 
-use crate::{count::CountScope, db_err, scope::require_read};
+use crate::{count::CountScope, db_err, keeps_expiration, scope::require_read};
 
 /// Picking is locked before the session on every operation touching both documents.
 pub(super) async fn lock_for_session(tx: &mut Transaction, session: i64) -> Result<()> {
@@ -60,6 +60,7 @@ pub(super) struct Scan<'a> {
     pub scope: CountScope,
     pub quantity: Decimal,
     pub lot_name: Option<&'a str>,
+    pub expiration: Option<DateTime>,
 }
 
 fn scanned_quantity(
@@ -83,11 +84,49 @@ fn scanned_quantity(
     Ok(next)
 }
 
+/// A lot that arrives gets the expiration date of its label. Goods in stock keep that of their lot.
+async fn note_expiration(tx: &mut Transaction, line: &Records, date: DateTime) -> Result<()> {
+    let env = line.env();
+    if !keeps_expiration(env, "stock.move.line") {
+        return Ok(());
+    }
+    let source = line.related(tx, "location_id").await?;
+    if matches!(source.cell(tx, "usage").await?, Cell::Str(usage) if matches!(usage.as_ref(), "internal" | "transit"))
+    {
+        return Ok(());
+    }
+    let label = Date::context_today_at(env.tz(), date)?;
+    if let Cell::DateTime(known) = line.cell(tx, "expiration_date").await? {
+        let known = Date::context_today_at(env.tz(), known)?;
+        if known == label {
+            return Ok(());
+        }
+        return Err(Error::user(format!(
+            "This label expires on {label}, but the same lot on this transfer expires on {known}. Check the lot number and the date on the goods.",
+        )));
+    }
+    line.write(
+        tx,
+        RawVals::new().set_cell("expiration_date", Cell::DateTime(date)),
+    )
+    .await
+}
+
+/// What a scan did to the transfer.
+pub(super) struct Staged {
+    pub destination: i64,
+    pub progress: String,
+    pub line: i64,
+    /// What an open line held before its first scan replaced it, in the product unit; else zero.
+    pub replaced: Decimal,
+}
+
 pub(super) async fn stage(
     env: &Env,
     tx: &mut Transaction,
+    session: i64,
     scan: &Scan<'_>,
-) -> Result<(i64, String)> {
+) -> Result<Staged> {
     let picking = lock_target(env, tx, scan.picking, scan.company).await?;
     let state = picking.cell(tx, "state").await?;
     if matches!(&state, Cell::Str(s) if matches!(s.as_ref(),"done"|"cancel")) {
@@ -167,13 +206,16 @@ pub(super) async fn stage(
         }
     }
     let line_model = env.records("stock.move.line")?;
-    let effective_dst;
     let move_id: i64;
-    if let Some(line) = lines.first() {
+    let mut replaced = Decimal::ZERO;
+    let staged = if let Some(line) = lines.first() {
         let id: i64 = line.try_get(0).map_err(db_err)?;
         let prev = line.try_get(4).map_err(db_err)?;
-        let picked = line.try_get(5).map_err(db_err)?;
+        let picked: bool = line.try_get(5).map_err(db_err)?;
         move_id = line.try_get(6).map_err(db_err)?;
+        if !picked {
+            replaced = prev;
+        }
         let next = scanned_quantity(prev, picked, scan.quantity, scan.tracking == "serial")?;
         let rec = line_model.browse([id])?;
         let mut values = RawVals::new()
@@ -184,7 +226,7 @@ pub(super) async fn stage(
             values.insert("location_dest_id".into(), Cell::Id(loc));
         }
         rec.write(tx, values).await?;
-        effective_dst = rec.related(tx, "location_dest_id").await?.int()?;
+        rec
     } else {
         if !tx
             .query(
@@ -223,7 +265,8 @@ pub(super) async fn stage(
                             .set_cell("product_uom_qty", Cell::Decimal(scan.quantity))
                             .set_cell("uom_id", Cell::Id(scan.unit))
                             .set_cell("location_id", Cell::Id(source))
-                            .set_cell("location_dest_id", Cell::Id(destination)),
+                            .set_cell("location_dest_id", Cell::Id(destination))
+                            .set_cell("scan_session_id", Cell::Id(session)),
                     ],
                 )
                 .await?
@@ -244,9 +287,12 @@ pub(super) async fn stage(
             values.insert("lot_name".into(), Cell::Str(name.into()));
         }
         scan.scope.add_to(&mut values);
-        let line = line_model.create(tx, vec![values]).await?;
-        effective_dst = line.related(tx, "location_dest_id").await?.int()?;
+        line_model.create(tx, vec![values]).await?
+    };
+    if let Some(date) = scan.expiration {
+        note_expiration(tx, &staged, date).await?;
     }
+    let destination = staged.related(tx, "location_dest_id").await?.int()?;
     tx.flush().await?;
     let rows=tx.query("SELECT m.product_qty, COALESCE(sum(l.quantity_product_uom) FILTER (WHERE l.picked AND l.membership='open' AND l.active),0)
         FROM stock_move m LEFT JOIN stock_move_line l ON l.move_id=m.id WHERE m.id=$1 GROUP BY m.id",&[&move_id]).await?;
@@ -255,13 +301,164 @@ pub(super) async fn stage(
         .ok_or_else(|| Error::invariant("Missing scan progress."))?;
     let required: Decimal = stats.try_get(0).map_err(db_err)?;
     let scanned: Decimal = stats.try_get(1).map_err(db_err)?;
-    Ok((
-        effective_dst,
-        format!(
+    Ok(Staged {
+        destination,
+        progress: format!(
             "Scanned {scanned} of {required} · {} remaining.",
             (required - scanned).max(Decimal::ZERO)
         ),
-    ))
+        line: staged.int()?,
+        replaced,
+    })
+}
+
+/// Mark the moves that a scan added to the transfer, so that a cancelled session takes them back.
+pub(super) async fn mark_added(
+    tx: &mut Transaction,
+    picking: &Records,
+    known: &[i64],
+    session: i64,
+) -> Result<()> {
+    tx.flush().await?;
+    let added = tx
+        .query(
+            "SELECT id FROM stock_move WHERE picking_id=$1 AND id<>ALL($2)",
+            &[&picking.int()?, &known],
+        )
+        .await?;
+    let added = ids(&added)?;
+    if added.is_empty() {
+        return Ok(());
+    }
+    picking
+        .env()
+        .records("stock.move")?
+        .browse(added)?
+        .write(
+            tx,
+            RawVals::new().set_cell("scan_session_id", Cell::Id(session)),
+        )
+        .await
+}
+
+pub(super) fn ids(rows: &[erp_sdk::Row]) -> Result<Vec<i64>> {
+    rows.iter()
+        .map(|row| row.try_get(0))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(db_err)
+}
+
+/// Take the scans of a cancelled session off its transfer. The caller holds the transfer and the
+/// session. A line that a scan created goes; a line that was there before gets its quantity back,
+/// at a stock location as far as the stock is still free. Quantities of other sessions stay.
+/// Returns how many scans are not linked to a line, because they were recorded before the link
+/// existed or because somebody has deleted the line.
+pub(super) async fn undo(
+    env: &Env,
+    tx: &mut Transaction,
+    session: i64,
+    picking: &Records,
+) -> Result<i64> {
+    let picking_id = picking.int()?;
+    let line_model = env.records("stock.move.line")?;
+    // Counted first: deleting a line below removes the link of its scans.
+    let unlinked = tx
+        .query(
+            "SELECT count(*) FROM stock_barcode_scan_line \
+             WHERE session_id=$1 AND product_id IS NOT NULL AND move_line_id IS NULL",
+            &[&session],
+        )
+        .await?;
+    let unlinked = ids(&unlinked)?[0];
+    let packages = tx
+        .query(
+            "SELECT DISTINCT s.package_id FROM stock_barcode_scan_line s \
+             WHERE s.session_id=$1 AND s.product_id IS NULL AND s.package_id IS NOT NULL AND NOT EXISTS ( \
+           SELECT 1 FROM stock_barcode_scan_line o JOIN stock_barcode_session os ON os.id=o.session_id \
+           WHERE o.package_id=s.package_id AND o.product_id IS NULL AND os.id<>$1 \
+             AND os.picking_id=$2 AND os.state='open')",
+            &[&session, &picking_id],
+        )
+        .await?;
+    let packages = ids(&packages)?;
+    let mut reserve = !packages.is_empty();
+    for package in packages {
+        picking
+            .call::<(i64,), ()>(tx, "_release_whole_package", (package,))
+            .await?;
+    }
+    let rows = tx
+        .query(
+            "SELECT l.id, l.quantity_product_uom, s.scanned, s.moved, pt.uom_id, m.location_dest_id, \
+                    src.usage IN ('internal','transit'), \
+                    (SELECT r.replaced_quantity FROM stock_barcode_scan_line r \
+                     WHERE r.move_line_id=l.id AND r.replaced_quantity<>0 ORDER BY r.id DESC LIMIT 1) \
+             FROM (SELECT sl.move_line_id, sum(sl.quantity) AS scanned, bool_or(sl.location_id=bs.scan_destination_id) AS moved \
+                   FROM stock_barcode_scan_line sl JOIN stock_barcode_session bs ON bs.id=sl.session_id \
+                   WHERE sl.session_id=$1 GROUP BY sl.move_line_id) s \
+             JOIN stock_move_line l ON l.id=s.move_line_id AND l.membership='open' AND l.active \
+             JOIN stock_move m ON m.id=l.move_id \
+             JOIN stock_location src ON src.id=l.location_id \
+             JOIN product_product pp ON pp.id=l.product_id \
+             JOIN product_template pt ON pt.id=pp.product_tmpl_id ORDER BY l.id",
+            &[&session],
+        )
+        .await?;
+    let mut created = Vec::new();
+    for row in rows {
+        let line: i64 = row.try_get(0).map_err(db_err)?;
+        let held: Decimal = row.try_get(1).map_err(db_err)?;
+        let scanned: Decimal = row.try_get(2).map_err(db_err)?;
+        let replaced: Option<Decimal> = row.try_get(7).map_err(db_err)?;
+        let mut vals = RawVals::new().set_cell("uom_id", Cell::Id(row.try_get(4).map_err(db_err)?));
+        let left = held - scanned;
+        if left > Decimal::ZERO {
+            vals.insert("quantity".into(), Cell::Decimal(left));
+        } else if let Some(before) = replaced {
+            // Another transfer may have reserved what the scan had released.
+            let stocked: bool = row.try_get(6).map_err(db_err)?;
+            reserve |= stocked;
+            let quantity = if stocked { before.min(held) } else { before };
+            vals.insert("quantity".into(), Cell::Decimal(quantity));
+            vals.insert("picked".into(), Cell::Bool(false));
+            if row.try_get::<_, Option<bool>>(3).map_err(db_err)? == Some(true) {
+                vals.insert(
+                    "location_dest_id".into(),
+                    Cell::Id(row.try_get(5).map_err(db_err)?),
+                );
+            }
+        } else {
+            created.push(line);
+            continue;
+        }
+        line_model.browse([line])?.write(tx, vals).await?;
+    }
+    line_model.browse(created)?.unlink(tx).await?;
+    tx.flush().await?;
+    let added = tx
+        .query(
+            "SELECT id FROM stock_move m \
+             WHERE m.scan_session_id=$1 AND m.state NOT IN ('done','cancel') \
+               AND NOT EXISTS (SELECT 1 FROM stock_move_line l WHERE l.move_id=m.id AND l.active)",
+            &[&session],
+        )
+        .await?;
+    env.records("stock.move")?
+        .browse(ids(&added)?)?
+        .unlink(tx)
+        .await?;
+    tx.flush().await?;
+    let open = tx
+        .query(
+            "SELECT 1 FROM stock_move \
+             WHERE picking_id=$1 AND state NOT IN ('done','cancel') LIMIT 1",
+            &[&picking_id],
+        )
+        .await?;
+    if reserve && !open.is_empty() {
+        picking.call::<(), ()>(tx, "action_assign", ()).await?;
+    }
+    Ok(unlinked)
 }
 
 #[cfg(test)]

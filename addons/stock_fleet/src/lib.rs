@@ -227,6 +227,10 @@ impl StockPickingBatchFleet {
             .iter()
             .filter_map(|id| id.as_real().map(|r| r.get()))
             .collect();
+        if !real_ids.is_empty() {
+            // The load is read from the tables, and the vehicle just chosen may not be there yet.
+            tx.flush().await?;
+        }
         let totals = compute_batch_totals(tx, &real_ids).await?;
         for (idx, rec_id) in rec_ids.iter().enumerate() {
             let (w, v, wp, vp) = rec_id

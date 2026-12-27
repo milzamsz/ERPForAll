@@ -75,6 +75,35 @@ impl StockPicking {
         tx.extension::<StagingPackage>().0 = previous;
         result
     }
+
+    /// Take a staged handling unit off the transfer again: all its lines go together.
+    #[method]
+    async fn _release_whole_package(
+        this: &RecordSet<StockPicking>,
+        tx: &mut Transaction,
+        package_id: i64,
+    ) -> Result<()> {
+        let records = this.as_records();
+        records.check_access(tx, Operation::Write).await?;
+        let id = records.ensure_one()?.int()?;
+        tx.flush().await?;
+        let lines = tx
+            .query(
+                "SELECT id FROM stock_move_line WHERE picking_id=$1 AND whole_package_id=$2 \
+                   AND membership='open' AND active",
+                &[&id, &package_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.try_get::<_, i64>(0))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(decode)?;
+        let lines = records.env().records("stock.move.line")?.browse(lines)?;
+        let previous = std::mem::replace(&mut tx.extension::<StagingPackage>().0, true);
+        let result = lines.unlink(tx).await;
+        tx.extension::<StagingPackage>().0 = previous;
+        result
+    }
 }
 
 async fn stage(records: &Records, tx: &mut Transaction, id: i64, package_id: i64) -> Result<()> {

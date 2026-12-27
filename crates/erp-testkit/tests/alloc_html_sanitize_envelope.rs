@@ -3,10 +3,10 @@
 //! heap peak dhat observed around the call, and the charged peak found by searching for the
 //! smallest working-memory limit under which the call still succeeds (the refusal fires when a
 //! charge would pass the limit, so that limit is the call's highest live charge). Prints one JSON
-//! line per entry with the keys `scripts/html-budget-envelope.sh` summarises: `charged_peak` is 0
+//! line per entry for the envelope log. `charged_peak` is 0
 //! for an entry the sanitiser refused with a typed limit error. An internal fault or a refusal that
 //! is not a limit is a panic, never a row. Run only on the build host
-//! (`scripts/html-budget-envelope.sh --sink erp-html`); product latency is not measured.
+//! (see the reproduction command in the log named in `limits.rs`). This measures memory only.
 
 #![allow(
     clippy::unwrap_used,

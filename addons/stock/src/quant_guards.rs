@@ -13,7 +13,7 @@ use crate::quant_engine::QuantError;
 pub const SHOW_EXPECTED_KEY: &str = "stock.show_expected_quantity_count";
 
 /// Columns of the balance projection (9): only the engine writes them.
-const PROJECTION_FIELDS: [&str; 10] = [
+const PROJECTION_FIELDS: [&str; 11] = [
     "company_id",
     "product_id",
     "location_id",
@@ -24,6 +24,7 @@ const PROJECTION_FIELDS: [&str; 10] = [
     "reserved_quantity",
     "in_date",
     "inventory_quantity_auto_apply",
+    "inventory_quantity_base",
 ];
 
 #[methods(StockQuant, addon = "stock")]
@@ -44,12 +45,13 @@ impl StockQuant {
     }
 
     /// Count state (counted quantity, assigned user) stays writable; the balance columns are refused
-    /// by name.
+    /// by name. A written quantity is a count, zero included; an empty one takes the count back.
+    /// Every written count keeps the on-hand quantity it was compared with.
     #[method(override)]
     async fn write(
         this: &RecordSet<StockQuant>,
         tx: &mut Transaction,
-        vals: RawVals,
+        mut vals: RawVals,
         sup: Super,
     ) -> Result<()> {
         if let Some(field) = PROJECTION_FIELDS.iter().find(|f| vals.contains(f)) {
@@ -62,7 +64,27 @@ impl StockQuant {
                 .ok_or_else(|| Error::internal(format!("stock.quant has no field '{field}'")))?;
             return Err(QuantError::EngineOnly { field: label }.into());
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        if !vals.contains("inventory_quantity_set")
+            && let Some(counted) = vals.get("inventory_quantity")
+        {
+            let set = !matches!(counted, Cell::Null | Cell::Bool(false));
+            vals.insert("inventory_quantity_set".into(), Cell::Bool(set));
+        }
+        let counted = vals.contains("inventory_quantity_set");
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        if counted && !this.is_empty() {
+            tx.flush().await?;
+            tx.execute(
+                "UPDATE stock_quant SET inventory_quantity_base = \
+                 CASE WHEN inventory_quantity_set THEN quantity END WHERE id = ANY($1)",
+                &[&this.ids()],
+            )
+            .await?;
+            this.as_records()
+                .modified_external(tx, &["inventory_quantity_base"])
+                .await?;
+        }
+        Ok(())
     }
 
     /// The generic upsert by the declared key runs no `create` or `write` override, so it is refused

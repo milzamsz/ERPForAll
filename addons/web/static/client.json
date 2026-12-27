@@ -11,6 +11,8 @@
     "src/client/record-workspace.css",
     "src/client/gantt.css",
     "src/client/activity-menu.css",
+    "src/client/personal-dashboard.css",
+    "src/client/personal-chart.css",
     "src/client/code-editor.css"
   ]
 }

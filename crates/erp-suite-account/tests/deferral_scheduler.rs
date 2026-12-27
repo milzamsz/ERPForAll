@@ -288,3 +288,162 @@ async fn batch_body() {
     );
     job.rollback().await.unwrap();
 }
+
+#[test]
+fn a_company_the_scheduler_cannot_serve_does_not_hold_the_others_back() {
+    big_stack(unserved_body);
+}
+
+async fn unserved_body() {
+    let (db, orm) = install().await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let main = xml_id(&mut tx, "base", "main_company").await;
+    let worker = xml_id(&mut tx, "account_deferral_scheduler", "user_scheduler").await;
+    let mut companies = Vec::new();
+    for name in ["First", "Archived", "Not allowed", "Last"] {
+        companies.push(company(&mut tx, main, name).await);
+    }
+    tx.commit().await.unwrap();
+    for company in &companies {
+        periods(&orm, *company).await;
+    }
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let mut schedules = Vec::new();
+    for company in &companies {
+        auto_post(&mut tx, *company, true).await;
+        let b = books(&mut tx, *company).await;
+        let start = Date::from_ymd(2024, 1, 31).unwrap();
+        schedules.push(running(&mut tx, &b, b.journal, start).await);
+    }
+    tx.env()
+        .records("res.company")
+        .unwrap()
+        .browse([companies[1]])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("active", Cell::Bool(false)),
+        )
+        .await
+        .unwrap();
+    // an administrator took the third company off the scheduler's user
+    tx.env()
+        .records("res.users")
+        .unwrap()
+        .browse([worker])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_commands(
+                "company_ids",
+                [erp_sdk::Command::unlink(installed::rec(companies[2]))],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!member(&mut tx, worker, companies[2]).await);
+    tx.install_audit_schema().await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut job = as_worker(&db, &orm, worker).await;
+    let outcome = step(&mut job, None).await;
+    assert!(outcome.finished);
+    assert_eq!(counts(&outcome), (7, Some(6), Some(1)));
+    for served in [0, 3] {
+        assert_eq!(
+            progress(&mut job, &schedules[served]).await,
+            ("done".to_owned(), 3, None)
+        );
+    }
+    assert_eq!(
+        progress(&mut job, &schedules[1]).await,
+        ("running".to_owned(), 0, None)
+    );
+    let (state, posted, reason) = progress(&mut job, &schedules[2]).await;
+    assert_eq!((state.as_str(), posted), ("running", 0));
+    let reason = reason.unwrap();
+    assert!(
+        reason.contains("Not allowed") && reason.contains("Add the company to that user"),
+        "{reason}"
+    );
+    job.rollback().await.unwrap();
+}
+
+#[test]
+fn a_corrected_or_stopped_schedule_no_longer_counts_as_refused() {
+    big_stack(corrected_body);
+}
+
+async fn corrected_body() {
+    let (db, orm) = install().await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let main = xml_id(&mut tx, "base", "main_company").await;
+    let worker = xml_id(&mut tx, "account_deferral_scheduler", "user_scheduler").await;
+    tx.commit().await.unwrap();
+    periods(&orm, main).await;
+
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    auto_post(&mut tx, main, true).await;
+    let b = books(&mut tx, main).await;
+    let old = journal(&mut tx, main, "OLD").await;
+    let start = Date::from_ymd(2024, 1, 31).unwrap();
+    let corrected = running(&mut tx, &b, old, start).await;
+    let stopped = running(&mut tx, &b, old, start).await;
+    stopped
+        .call::<_, ()>(&mut tx, "action_post_next_entry", ())
+        .await
+        .unwrap();
+    set_journal_active(&mut tx, old, false).await;
+    tx.install_audit_schema().await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut job = as_worker(&db, &orm, worker).await;
+    assert_eq!(counts(&step(&mut job, None).await), (2, Some(0), Some(2)));
+    job.commit().await.unwrap();
+
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let refused = erp_sdk::Domain::field("post_error").unwrap().ne(false);
+    let model = tx.env().records("account.recurring.entry").unwrap();
+    assert_eq!(model.search(&mut tx, &refused).await.unwrap().len(), 2);
+    let (corrected, stopped) = (corrected.with_env(tx.env()), stopped.with_env(tx.env()));
+    corrected
+        .call::<_, ()>(&mut tx, "action_reset_draft", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        progress(&mut tx, &corrected).await,
+        ("draft".to_owned(), 0, None)
+    );
+    corrected
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("journal_id", Cell::Id(b.journal))
+                .set_cell(
+                    "start_date",
+                    Cell::Date(Date::from_ymd(2099, 3, 1).unwrap()),
+                ),
+        )
+        .await
+        .unwrap();
+    corrected
+        .call::<_, ()>(&mut tx, "action_start", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        progress(&mut tx, &corrected).await,
+        ("running".to_owned(), 0, None)
+    );
+    stopped
+        .call::<_, ()>(&mut tx, "action_stop", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        progress(&mut tx, &stopped).await,
+        ("running".to_owned(), 1, None)
+    );
+    assert!(model.search(&mut tx, &refused).await.unwrap().is_empty());
+    tx.rollback().await.unwrap();
+}

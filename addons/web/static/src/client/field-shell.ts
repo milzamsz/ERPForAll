@@ -1,11 +1,16 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import type { Field } from "./metadata.js";
+import type { WidgetDraft } from "./registry.js";
 import { el } from "./dom.js";
 /** Tooltip text is derived only from this authorized occurrence; debug adds no field reads. */
 export function fieldTooltip(field: Field, widget: string, debug: boolean): string {
   const normal = field.options?.help ?? "";
   if (!debug) return normal;
   return `${normal}${normal ? "\n\n" : ""}${field.label} (${field.name})\nType: ${field.kind}\nWidget: ${widget}${field.relation ? `\nRelation: ${field.relation}` : ""}\nReadonly: ${field.readonly}\nRequired: ${field.required}`;
+}
+/** The text a control holds and what is wrong with it. That a value is missing is not kept: the next drawing knows whether the field must be filled. */
+export function controlDraft(control: HTMLInputElement | HTMLTextAreaElement): WidgetDraft {
+  return { value: control.value, message: control.validity.valueMissing ? "" : control.validationMessage };
 }
 let identity = 0;
 /** Accessible state wrapper shared by scalar controls; values remain with the record owner. */

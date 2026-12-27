@@ -18,6 +18,7 @@ pub(super) async fn prepare(env: &Env, tx: &mut Transaction, id: i64) -> Result<
     if !profile::is_enabled(env, tx, company, date).await? {
         return Ok(false);
     }
+    super::require_due(tx, company, date).await?;
     if !row.try_get::<_, bool>(4).map_err(db)? {
         return Err(Error::validation(
             "The landed cost currency must match the inventory book.",
@@ -132,18 +133,27 @@ pub(super) async fn withdraw(env: &Env, tx: &mut Transaction, id: i64) -> Result
         .check_access(tx, Operation::Write)
         .await?;
     let rows=tx.query("SELECT state,submitted_by,id FROM stock_cost_adjustment WHERE landed_document_id=$1 ORDER BY id FOR UPDATE",&[&id]).await?;
-    if rows.is_empty() {
+    let manager = crate::reviews::can_withdraw_others(tx, env).await?;
+    let mut posted = false;
+    let mut pending: Vec<i64> = Vec::new();
+    for r in rows {
+        match r.try_get::<_, &str>(0).map_err(db)? {
+            "posted" => posted = true,
+            "submitted" if manager || r.try_get::<_, i64>(1).map_err(db)? == env.uid() => {
+                pending.push(r.try_get(2).map_err(db)?);
+            }
+            "submitted" => {
+                return Err(Error::access(
+                    "Only the preparer or an accounting manager can withdraw the unposted requests for this landed cost.",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if pending.is_empty() {
         return Err(Error::validation("No pending cost requests to withdraw."));
     }
-    for r in rows {
-        if r.try_get::<_, String>(0).map_err(db)? != "submitted"
-            || r.try_get::<_, i64>(1).map_err(db)? != env.uid()
-        {
-            return Err(Error::access(
-                "Only the preparer can withdraw all unposted requests for this landed cost.",
-            ));
-        }
-        let request: i64 = r.try_get(2).map_err(db)?;
+    for &request in &pending {
         crate::reviews::cancel(
             tx,
             &env.sudo(true)
@@ -152,12 +162,46 @@ pub(super) async fn withdraw(env: &Env, tx: &mut Transaction, id: i64) -> Result
         )
         .await?;
     }
+    if posted {
+        // The posted shares stay. Keep the others with the document, ready to be submitted again.
+        let requests = env
+            .records("stock.cost.adjustment")?
+            .browse(pending.clone())?;
+        tx.execute("UPDATE stock_cost_adjustment SET state='draft',submitted_by=NULL,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=ANY($1)",&[&pending,&env.uid()]).await?;
+        return tx.invalidate_records(&requests, None).await;
+    }
     if tx.execute("UPDATE stock_landed_cost SET state='draft',has_cost_requests=false,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1 AND state='awaiting_cost'",&[&id,&env.uid()]).await?!=1{return Err(Error::validation("Only a landed cost awaiting approval can be withdrawn."));}
     tx.execute(
         "DELETE FROM stock_cost_adjustment WHERE landed_document_id=$1",
         &[&id],
     )
     .await?;
+    Ok(())
+}
+
+/// Submit the requests that were withdrawn after a part of the landed cost was posted.
+pub(super) async fn resubmit(env: &Env, tx: &mut Transaction, id: i64) -> Result<()> {
+    env.records("stock.landed.cost")?
+        .browse([id])?
+        .check_access(tx, Operation::Write)
+        .await?;
+    let rows=tx.query("UPDATE stock_cost_adjustment SET state='submitted',submitted_by=$2,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE landed_document_id=$1 AND state='draft' RETURNING id",&[&id,&env.uid()]).await?;
+    if rows.is_empty() {
+        return Err(Error::validation(
+            "No withdrawn cost requests to submit for this landed cost.",
+        ));
+    }
+    let mut requests = rows
+        .iter()
+        .map(|r| r.try_get(0).map_err(db))
+        .collect::<Result<Vec<i64>>>()?;
+    requests.sort_unstable();
+    let ledger = env.sudo(true).records("stock.cost.adjustment")?;
+    tx.invalidate_records(&ledger.browse(requests.clone())?, None)
+        .await?;
+    for request in requests {
+        crate::reviews::submit(tx, &ledger.browse([request])?).await?;
+    }
     Ok(())
 }
 

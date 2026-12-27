@@ -215,7 +215,7 @@ async fn scoped_reviews() {
         .unwrap();
     assert_eq!(
         next.cell(&mut retry, "payroll_revision").await.unwrap(),
-        Cell::Int(2)
+        Cell::Int(3)
     );
     assert!(
         retry

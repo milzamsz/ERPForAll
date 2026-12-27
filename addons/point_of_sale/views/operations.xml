@@ -49,6 +49,7 @@
               <field name="pricelist_id" />
               <field name="membership_program_id" />
               <field name="cash_tolerance" />
+              <field name="cash_rounding_id" groups="account.group_account_readonly" />
             </group>
           </group>
           <notebook>
@@ -110,8 +111,9 @@
     <field name="arch" type="xml">
       <form string="Shifts">
         <header>
-          <button name="action_open_terminal" type="object" string="Open Terminal" invisible="state == 'closed'" class="oe_highlight" />
-          <button name="action_open" type="object" string="Open shift" invisible="state != 'scheduled'" class="oe_highlight" />
+          <button name="action_open_terminal" type="object" string="Open Terminal" invisible="state in ('closed', 'cancelled')" class="oe_highlight" />
+          <button name="action_open_wizard" type="object" string="Open shift" invisible="state != 'scheduled'" class="oe_highlight" />
+          <button name="action_cancel" type="object" string="Cancel shift" invisible="state != 'scheduled'" groups="point_of_sale.group_manager" confirm="Cancel this shift? It cannot be opened afterwards." />
           <button name="action_cash_wizard" type="object" string="Cash movement" invisible="state != 'open'" />
           <button name="action_close_wizard" type="object" string="Close shift" invisible="state != 'open'" />
           <field name="state" widget="statusbar" readonly="1" />
@@ -132,14 +134,23 @@
               <field name="starts_at" />
               <field name="ends_at" />
               <field name="opening_cash" />
+              <field name="expected_opening" invisible="not config_id or (state != 'scheduled' and not opening_difference)" />
+              <field name="opening_difference" readonly="1" invisible="not opening_difference" />
+              <field name="opening_note" readonly="1" invisible="not opening_note" />
             </group>
           </group>
           <notebook>
             <page name="receipts" string="Receipts">
-              <field name="order_ids" readonly="1" nolabel="1" />
+              <field name="settled_order_ids" readonly="1" nolabel="1" />
+            </page>
+            <page name="late_receipts" string="Late receipts" invisible="not review_order_ids">
+              <field name="review_order_ids" readonly="1" nolabel="1" />
             </page>
             <page name="cash_movements" string="Cash movements">
               <field name="cash_events" readonly="1" nolabel="1" />
+            </page>
+            <page name="earlier_entries" string="Entries of earlier days" invisible="not earlier_entry_ids">
+              <field name="earlier_entry_ids" readonly="1" nolabel="1" />
             </page>
             <page name="closing" string="Reconciliation">
               <group>
@@ -149,9 +160,9 @@
                   <field name="currency_id" readonly="1" />
                 </group>
                 <group string="Cash count">
-                  <field name="expected_cash" readonly="1" />
-                  <field name="counted_cash" readonly="1" />
-                  <field name="cash_difference" readonly="1" />
+                  <field name="expected_cash" readonly="1" invisible="state != 'closed'" />
+                  <field name="counted_cash" readonly="1" invisible="state != 'closed'" />
+                  <field name="cash_difference" readonly="1" invisible="state != 'closed'" />
                   <field name="closing_note" readonly="1" />
                   <field name="closing_journal_id" readonly="1" />
                 </group>
@@ -170,6 +181,7 @@
         <field name="name" />
         <field name="business_date" />
         <field name="session_id" />
+        <field name="settlement_session_id" optional="hide" />
         <field name="partner_id" />
         <field name="state" widget="badge" />
         <field name="total" />
@@ -193,6 +205,7 @@
         <header>
           <button name="action_promotion_usage" string="Promotions" type="object" groups="point_of_sale.group_manager" invisible="state != 'paid'"/>
           <button name="action_member_entries" string="Member transactions" type="object" invisible="not member_id"/>
+          <button name="action_invoice_wizard" type="object" string="Create invoice" invisible="state != 'paid' or invoice_id or settlement_state != 'open'" groups="point_of_sale.group_cashier" />
           <button name="action_return_wizard" type="object" string="Return items" invisible="state != 'paid'" groups="point_of_sale.group_returns" />
           <button name="action_review_wizard" type="object" string="Accept late receipt" invisible="state != 'review' or late_review == 'declined'" groups="point_of_sale.group_manager" />
           <button name="action_resubmit_late" type="object" string="Resubmit for review" invisible="late_review != 'declined'" />
@@ -208,6 +221,7 @@
           <group>
             <group string="Receipt">
               <field name="approval_visible" invisible="1" />
+              <field name="settlement_state" invisible="1" />
               <field name="late_review" invisible="not late_review" />
               <field name="business_date" />
               <field name="session_id" />
@@ -218,6 +232,7 @@
               <field name="total" />
               <field name="tax" />
               <field name="discount" />
+              <field name="cash_rounding" invisible="cash_rounding == 0" />
               <field name="change" />
               <field name="currency_id" />
             </group>
@@ -343,6 +358,7 @@
         <field name="order_id" />
         <field name="method_id" />
         <field name="amount" />
+        <field name="net_amount" />
         <field name="voucher_id" />
         <field name="currency_id" invisible="1" />
       </list>
@@ -365,6 +381,7 @@
               <field name="order_id" />
               <field name="method_id" />
               <field name="amount" />
+              <field name="net_amount" />
               <field name="voucher_id" />
               <field name="currency_id" />
             </group>
@@ -581,7 +598,7 @@
       <pivot string="Tender Analysis" display_quantity="1">
         <field name="currency_id" type="row" />
         <field name="method_id" type="row" />
-        <field name="amount" type="measure" />
+        <field name="net_amount" type="measure" />
       </pivot>
     </field>
   </record>
@@ -611,6 +628,7 @@
         <field name="counted_cash" type="measure" />
         <field name="expected_cash" type="measure" />
         <field name="cash_difference" type="measure" />
+        <field name="opening_difference" type="measure" />
       </pivot>
     </field>
   </record>

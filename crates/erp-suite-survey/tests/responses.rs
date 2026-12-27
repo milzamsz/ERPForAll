@@ -67,7 +67,13 @@ async fn install(db: &TestDb) -> (Orm, i64, i64, i64) {
         .canonicalize()
         .unwrap();
     let fixture = tempfile::tempdir().unwrap();
-    let consumer = fixture.path().join("survey_consumer");
+    // On macOS the system temporary directory can sit under the /var symlink.
+    // Resolve its parent before creating the addon. Snapshot checks stay strict.
+    let consumer = fixture
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("survey_consumer");
     fs::create_dir(&consumer).unwrap();
     fs::write(
         consumer.join("manifest.toml"),
@@ -582,6 +588,74 @@ async fn run() {
             .collect::<Vec<_>>(),
         [5, 5, 1]
     );
+    // Responses grouped by survey show the average score.
+    let responses = tx.env().records("survey.input").unwrap();
+    let described = responses
+        .fields_get(&mut tx, Some(&["score"]), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        described["score"].get("aggregator"),
+        Some(&Value::str("avg"))
+    );
+    // A revision starts as a copy: the questions and the answer key, without links or responses.
+    let copy = tx
+        .env()
+        .records("survey.survey")
+        .unwrap()
+        .browse([exam])
+        .unwrap()
+        .copy(&mut tx, None)
+        .await
+        .unwrap();
+    let copy = copy.int().unwrap();
+    let copied = tx
+        .query(
+            "SELECT q.kind, o.title, o.correct FROM survey_question q
+             JOIN survey_option o ON o.question_id = q.id
+             WHERE q.survey_id = $1 ORDER BY q.id, o.id",
+            &[&copy],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect::<Vec<(String, String, bool)>>();
+    let expected = [
+        ("single", "Yes", true),
+        ("single", "No", false),
+        ("multiple", "A", true),
+        ("multiple", "B", true),
+    ]
+    .map(|(kind, title, correct)| (kind.to_owned(), title.to_owned(), correct));
+    assert_eq!(copied, expected);
+    issue(&mut tx, copy).await;
+    // The answer type cannot hide options that still exist.
+    let draft = self::survey(&mut tx, "public", false).await;
+    let department = question(&mut tx, draft, "single").await;
+    let sales = self::option(&mut tx, department, "Sales", false, false).await;
+    let changed = tx
+        .env()
+        .records("survey.question")
+        .unwrap()
+        .browse([department])
+        .unwrap();
+    let as_text = || {
+        RawVals::new()
+            .set_cell("title", Cell::Str("Department?".into()))
+            .set_cell("kind", Cell::Str("text".into()))
+    };
+    let refused = tx
+        .savepoint(async |tx| changed.write(tx, as_text()).await)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("\"Department?\""), "{refused}");
+    let remove = Command::Delete(RecId::from_real(sales).unwrap());
+    changed
+        .write(&mut tx, as_text().set_commands("option_ids", [remove]))
+        .await
+        .unwrap();
+    issue(&mut tx, draft).await;
     tx.env()
         .records("survey.survey")
         .unwrap()

@@ -134,6 +134,9 @@ fn a_document_over_its_deadline_is_stopped_not_retried_and_the_pool_goes_on() {
             .with(Setting::DeadlineMs, 300)
             .unwrap(),
     );
+    // Worker startup has its own timeout. Start the only worker before
+    // measuring the document deadline, including when the host is busy.
+    pool.diag().unwrap();
     let started = Instant::now();
     let error = pool.render(&document("loop", "body")).unwrap_err();
     assert!(started.elapsed() < Duration::from_millis(300 + 500));

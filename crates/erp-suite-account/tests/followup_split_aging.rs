@@ -243,6 +243,10 @@ async fn followup(tx: &mut Transaction, books: &Books, partner: i64) -> Result<(
             .set_cell("company_id", Cell::Id(books.company)),
     )
     .await?;
+    Ok((report, read_followup(tx, report).await?))
+}
+
+async fn read_followup(tx: &mut Transaction, report: i64) -> Result<Followup> {
     tx.flush().await?;
     let rows = tx
         .query(
@@ -262,7 +266,7 @@ async fn followup(tx: &mut Transaction, books: &Books, partner: i64) -> Result<(
         status: row.get(5),
         summary: row.get(6),
     };
-    Ok((report, values))
+    Ok(values)
 }
 
 /// The account-move ids in the drill-down of `action_view_overdue_invoices`, sorted.
@@ -451,6 +455,15 @@ async fn missing_maturity(tx: &mut Transaction) -> Result<()> {
         .write(tx, RawVals::new().set_cell("date_maturity", Cell::Null))
         .await?;
 
+    // Removing the item dates does not turn a term invoice into an immediate one.
+    let moves = books.env.records("account.move")?.browse([late, future])?;
+    assert_eq!(
+        moves.cells(tx, "invoice_date_due").await?,
+        vec![
+            Cell::Date(Date::from_days(books.today.days() - 40)),
+            Cell::Date(Date::from_days(books.today.days() + 50)),
+        ]
+    );
     let (report, f) = followup(tx, &books, pid).await?;
     assert_eq!(f.total_due, dec("200"));
     assert_eq!(f.total_overdue, dec("100"));
@@ -548,6 +561,15 @@ async fn settled_overdue_installment(tx: &mut Transaction) -> Result<()> {
         .call::<_, ()>(tx, "action_post", ())
         .await?;
     tx.flush().await?;
+    // Even before this receipt is matched it offsets the overdue installment. Its
+    // drill-down still shows the open invoice, and the credit is on the statement.
+    let (report, open) = followup(tx, &books, pid).await?;
+    assert_eq!(open.total_due, dec("50"));
+    assert_eq!(open.total_overdue, Decimal::ZERO);
+    assert_eq!(open.overdue_count, 1);
+    assert_eq!(open.status, "no_action_needed");
+    assert!(open.summary.contains("Open Credit -50"));
+    assert_eq!(drill_ids(tx, &books, report).await?, vec![inv]);
     let payment_line: i64 = tx
         .query(
             "SELECT id::int8 FROM account_move_line WHERE move_id=$1 AND account_id=$2",
@@ -562,7 +584,13 @@ async fn settled_overdue_installment(tx: &mut Transaction) -> Result<()> {
         .call::<_, ()>(tx, "reconcile", ())
         .await?;
 
-    let (report, f) = followup(tx, &books, pid).await?;
+    books
+        .env
+        .records("account.followup.report")?
+        .browse([report])?
+        .call::<_, ()>(tx, "action_compute_overdue", ())
+        .await?;
+    let f = read_followup(tx, report).await?;
     assert_eq!(f.total_due, dec("50"));
     assert_eq!(f.total_overdue, dec("0"));
     assert_eq!(f.overdue_count, 0);

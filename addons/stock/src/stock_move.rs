@@ -406,7 +406,8 @@ pub struct StockMove {
     /// Name of the inventory adjustment.
     #[field(char, readonly = true)]
     pub inventory_name: Option<Arc<str>>,
-    /// Initial demand that owns this automatic backorder. Only Stock validation attaches this link.
+    /// The first move of the demand that this move continues: a backorder, a later transfer of the
+    /// same order line, or goods that leave again after they came back. Only Stock sets it.
     #[field(
         many2one,
         comodel = "stock.move",

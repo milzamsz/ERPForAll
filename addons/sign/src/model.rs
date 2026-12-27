@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use erp_sdk::prelude::*;
-use erp_sdk::{BigInt, Operation};
+use erp_sdk::{BigInt, Operation, ValueMap};
 
 #[model(name = "sign.template", description = "Signing Template",
     company_access = direct(field = "company_id", branch = "exact", empty = "deny"))]
@@ -43,6 +43,11 @@ pub struct SignRequest {
     pub validity_days: i32,
     #[field(bigint, readonly)]
     pub expires_epoch: BigInt,
+    #[field(datetime, compute = "_compute_expires_at")]
+    pub expires_at: Option<DateTime>,
+    /// What the recipient who declined wrote.
+    #[field(text, readonly, copy = false)]
+    pub decline_reason: Option<Arc<str>>,
     #[field(char, readonly)]
     pub seal_profile: Option<Arc<str>>,
     #[field(char, readonly)]
@@ -147,8 +152,18 @@ pub struct SignEvidence {
     pub company_id: Option<RecId>,
     #[field(bigint, required)]
     pub occurred_epoch: BigInt,
+    #[field(datetime, compute = "_compute_occurred_at")]
+    pub occurred_at: Option<DateTime>,
     #[field(json)]
     pub details: Option<erp_sdk::serde_json::Value>,
+}
+
+/// The moment of a number of seconds since 1970, or nothing when it is not set.
+fn moment(epoch: BigInt) -> Option<DateTime> {
+    (epoch.get() > 0)
+        .then(|| epoch.get().checked_mul(1_000_000))
+        .flatten()
+        .map(DateTime::from_micros)
 }
 
 fn validate_draft_fields(vals: &RawVals, creating: bool) -> Result<()> {
@@ -170,8 +185,29 @@ fn validate_draft_fields(vals: &RawVals, creating: bool) -> Result<()> {
     Ok(())
 }
 
+#[methods(SignEvidence)]
+impl SignEvidence {
+    #[compute(depends = ["occurred_epoch"])]
+    fn _compute_occurred_at(batch: &mut Batch<'_, SignEvidence>) -> Result<()> {
+        for i in batch.indices() {
+            let at = moment(batch.get(i, Self::OCCURRED_EPOCH)?);
+            batch.set(i, Self::OCCURRED_AT, at)?;
+        }
+        Ok(())
+    }
+}
+
 #[methods(SignRequest)]
 impl SignRequest {
+    #[compute(depends = ["expires_epoch"])]
+    fn _compute_expires_at(batch: &mut Batch<'_, SignRequest>) -> Result<()> {
+        for i in batch.indices() {
+            let at = moment(batch.get(i, Self::EXPIRES_EPOCH)?);
+            batch.set(i, Self::EXPIRES_AT, at)?;
+        }
+        Ok(())
+    }
+
     #[method(override)]
     async fn create(
         this: &RecordSet<SignRequest>,
@@ -203,6 +239,27 @@ impl SignRequest {
             .as_records()
             .with_env(this.env().without_default_overrides());
         sup.call(tx, &records, (values,)).await
+    }
+
+    #[method(override)]
+    async fn copy(
+        this: &RecordSet<SignRequest>,
+        tx: &mut Transaction,
+        default: Option<ValueMap>,
+        _sup: Super,
+    ) -> Result<Records> {
+        if default.is_some_and(|values| !values.is_empty()) {
+            return Err(Error::validation(
+                "Duplicate a signing request without other values, then change the draft.",
+            ));
+        }
+        let records = this.as_records();
+        records.check_access(tx, Operation::Read).await?;
+        let mut copies = Vec::with_capacity(records.len());
+        for id in records.ids() {
+            copies.push(crate::workflow::duplicate(tx, records.env(), id).await?);
+        }
+        records.browse(copies)
     }
 
     #[method(override)]
@@ -249,6 +306,20 @@ impl SignDocument {
 
 #[methods(SignTemplate)]
 impl SignTemplate {
+    #[method(override)]
+    async fn copy(
+        this: &RecordSet<SignTemplate>,
+        tx: &mut Transaction,
+        default: Option<ValueMap>,
+        sup: Super,
+    ) -> Result<Records> {
+        let copies: Records = sup.call(tx, this.as_records(), (default,)).await?;
+        for (source, copy) in this.as_records().ids().into_iter().zip(copies.ids()) {
+            crate::workflow::copy_template_files(tx, source, copy).await?;
+        }
+        Ok(copies)
+    }
+
     #[method(override)]
     async fn write(
         this: &RecordSet<SignTemplate>,

@@ -193,7 +193,8 @@
               <field name="suffix" placeholder="Optional suffix"/>
               <field name="padding"/>
               <field name="number_increment" readonly="implementation == 'standard'"/>
-              <field name="number_next" invisible="implementation == 'standard'"/>
+              <field name="number_next" invisible="implementation == 'standard' or use_date_range"/>
+              <field name="number_next" string="First number of a new period" invisible="implementation == 'standard' or not use_date_range"/>
               <field name="preview" readonly="1"/>
             </group>
           </group>
@@ -976,17 +977,17 @@
   <record id="technical_cron_list" model="ir.ui.view">
     <field name="name">ir.cron.technical.list</field>
     <field name="model">ir.cron</field>
-    <field name="arch" type="xml"><list><field name="cron_name"/><field name="model_id"/><field name="state"/><field name="interval_number"/><field name="interval_type"/><field name="nextcall"/><field name="lastcall"/><field name="failure_count"/><field name="active"/></list></field>
+    <field name="arch" type="xml"><list><field name="cron_name"/><field name="model_id"/><field name="state"/><field name="interval_number"/><field name="interval_type"/><field name="nextcall"/><field name="lastcall"/><field name="failure_count"/><field name="active"/><field name="notice"/></list></field>
   </record>
   <record id="technical_cron_form" model="ir.ui.view">
     <field name="name">ir.cron.technical.form</field>
     <field name="model">ir.cron</field>
-    <field name="arch" type="xml"><form record_mode="record"><header><button name="method_direct_trigger" type="object" string="Run Manually" class="btn-primary"/></header><field name="name"/><field name="model_id"/><field name="state"/><field name="user_id"/><field name="active"/><field name="interval_number"/><field name="interval_type"/><field name="nextcall"/><field name="lastcall"/><field name="priority"/><field name="failure_count"/><field name="code" widget="code" options="{'mode': 'lua'}"/></form></field>
+    <field name="arch" type="xml"><form record_mode="record"><header><button name="method_direct_trigger" type="object" string="Run Manually" class="btn-primary"/></header><field name="notice" invisible="not notice"/><field name="name"/><field name="model_id"/><field name="state"/><field name="user_id"/><field name="active"/><field name="interval_number"/><field name="interval_type"/><field name="nextcall"/><field name="lastcall"/><field name="priority"/><field name="failure_count"/><field name="code" widget="code" options="{'mode': 'lua'}"/></form></field>
   </record>
   <record id="technical_cron_search" model="ir.ui.view">
     <field name="name">ir.cron.technical.search</field>
     <field name="model">ir.cron</field>
-    <field name="arch" type="xml"><search><field name="cron_name"/><field name="model_id"/><separator/><filter name="inactive" string="Inactive" domain="[('active', '=', False)]"/></search></field>
+    <field name="arch" type="xml"><search><field name="cron_name"/><field name="model_id"/><separator/><filter name="inactive" string="Inactive" domain="[('active', '=', False)]"/><filter name="stopped" string="User Archived" domain="[('active', '=', True), ('user_id.active', '=', False)]"/></search></field>
   </record>
   <record id="technical_cron_action" model="ir.actions.act_window">
     <field name="name">Scheduled Actions</field>

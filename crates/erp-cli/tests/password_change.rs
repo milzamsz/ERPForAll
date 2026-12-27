@@ -116,7 +116,7 @@ async fn installed_admin_reset_uses_actor_identity_and_never_target_old_password
                 (&["user_login", "new_passwd"], None)
             }
             "settings_users_form" => (
-                &["name", "login", "email", "password_is_own"],
+                &["name", "login", "email", "tz", "password_is_own"],
                 Some("preference_change_password"),
             ),
             _ => panic!("unknown fixture view"),
@@ -142,6 +142,10 @@ async fn installed_admin_reset_uses_actor_identity_and_never_target_old_password
                 .expect("installed compiled field");
             if ["password", "new_passwd", "new_password", "confirm_password"].contains(field) {
                 assert_eq!(node["widget"], "password");
+            }
+            if *field == "tz" {
+                assert_eq!(node["widget"], "web.preference_choice");
+                assert_eq!(node["label"], "Time Zone");
             }
         }
         if let Some(button) = button {

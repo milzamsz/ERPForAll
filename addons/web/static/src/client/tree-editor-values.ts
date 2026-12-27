@@ -42,7 +42,12 @@ export function createTreeValueEditor(
   const identity = options.operator === "is" || options.operator === "is not";
   const boolean = options.value.kind === "boolean" && !member;
   const text = options.value.kind === "string" && !member;
-  const control = boolean
+  const choices: readonly (readonly [string, string])[] | null = boolean
+    ? [["True", "True"], ["False", "False"]]
+    : text && options.field.kind === "selection"
+    ? options.field.selection
+    : null;
+  const control = choices
     ? el("select")
     : member
     ? el("textarea")
@@ -50,12 +55,10 @@ export function createTreeValueEditor(
   control.dataset["treeValue"] = "";
   control.setAttribute("aria-label", options.label);
   control.setAttribute("aria-invalid", "false");
-  if (boolean) {
-    for (const value of ["True", "False"]) {
-      const option = el("option", value);
-      option.value = value;
-      control.append(option);
-    }
+  for (const [value, label] of choices ?? []) {
+    const option = el("option", label);
+    option.value = value;
+    control.append(option);
   }
   control.value = options.value.kind === "string" && !member
     ? options.value.value

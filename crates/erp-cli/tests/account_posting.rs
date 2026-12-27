@@ -248,13 +248,14 @@ async fn account(tx: &mut Transaction, company: i64, code: &str, kind: &str) -> 
 }
 
 struct Ledger {
+    journal: i64,
     bank: i64,
     income: i64,
 }
 
 async fn ledger(tx: &mut Transaction, company: i64) -> Ledger {
-    journal(tx, company, "MISC", "general", None).await;
     Ledger {
+        journal: journal(tx, company, "MISC", "general", None).await,
         bank: account(tx, company, "1000", "asset_current").await,
         income: account(tx, company, "4000", "asset_current").await,
     }
@@ -738,6 +739,272 @@ async fn reset_and_cancel_body() {
         );
         assert_eq!(cell(&created, &mut tx, "state").await, text("posted"));
     }
+    tx.rollback().await.unwrap();
+    drop(tx);
+    drop(orm);
+    db.cleanup().await.unwrap();
+}
+
+/// The dialog that Reverse Entry opens for `entry`, filled in for `date`.
+async fn reversal_dialog(tx: &mut Transaction, entry: &Records, date: Date) -> Records {
+    let action = entry
+        .call::<(), Value>(tx, "action_open_reversal_wizard", ())
+        .await
+        .unwrap();
+    let Value::Json(action) = action else {
+        panic!("Expected the reversal dialog")
+    };
+    assert_eq!(action["name"], "Reverse Entry");
+    let context = action["context"].as_object().unwrap();
+    entry
+        .env()
+        .records("account.move.reversal")
+        .unwrap()
+        .with_context(context.iter().map(|(key, value)| {
+            let value = match value.as_i64() {
+                Some(id) => Value::Int(id),
+                None => Value::str(value.as_str().unwrap()),
+            };
+            (key.as_str(), value)
+        }))
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("date", Cell::Date(date))
+                    .set_cell("reason", text("accrued twice")),
+            ],
+        )
+        .await
+        .unwrap()
+}
+
+/// The entry that `account.move.reversal` returns.
+async fn reverse(tx: &mut Transaction, dialog: &Records) -> Result<Records> {
+    let action = tx
+        .savepoint(async |tx| dialog.call::<(), Value>(tx, "reverse_moves", ()).await)
+        .await?;
+    let Value::Json(action) = action else {
+        panic!("Expected the reversal")
+    };
+    dialog
+        .env()
+        .records("account.move")?
+        .browse([action["res_id"].as_i64().unwrap()])
+}
+
+async fn reverse_as_draft(tx: &mut Transaction, entry: &Records) -> Result<Records> {
+    let action = tx
+        .savepoint(async |tx| entry.call::<(), Value>(tx, "action_reverse", ()).await)
+        .await?;
+    let Value::Map(action) = action else {
+        panic!("Expected the reversal")
+    };
+    let Some(Value::Int(id)) = action.get("res_id") else {
+        panic!("Expected the reversal id")
+    };
+    entry.browse([*id])
+}
+
+/// Reverse Entry asks for a date, posts the linked reversal and settles the items of every
+/// partner. A second reversal is refused and names the first, until that one is cancelled.
+#[test]
+fn an_entry_is_reversed_once_and_its_open_items_are_settled() {
+    big_stack(reversed_once_body);
+}
+
+async fn reversed_once_body() {
+    let (db, orm) = install().await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let company = main_company(&mut tx).await;
+    tx.rollback().await.unwrap();
+    periods(&orm, company).await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let l = ledger(&mut tx, company).await;
+    let payable = account(&mut tx, company, "2100", "liability_payable").await;
+    sales(&mut tx, company).await; // the country and the group of a tax
+    let tax = plain_tax(&mut tx, company, "VAT in", 11, "purchase").await;
+    let share: i64 = tx
+        .query(
+            "SELECT id::int8 FROM account_tax_repartition_line \
+             WHERE tax_id = $1 AND repartition_type = 'tax' AND document_type = 'invoice'",
+            &[&tax],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let partners = tx
+        .env()
+        .records("res.partner")
+        .unwrap()
+        .create(
+            &mut tx,
+            ["First supplier", "Second supplier"]
+                .map(|name| RawVals::new().set_cell("name", text(name)))
+                .to_vec(),
+        )
+        .await
+        .unwrap()
+        .ids();
+    let owed = |partner: i64, amount: i64| {
+        Command::create(
+            line_vals(payable, 0, amount)
+                .set_cell("partner_id", Cell::Id(partner))
+                .set_cell("date_maturity", Cell::Date(d(2024, 3, 9))),
+        )
+    };
+    let source =
+        moves(&tx, company)
+            .create(
+                &mut tx,
+                vec![entry(
+                    d(2024, 1, 10),
+                    vec![
+                        Command::create(line_vals(l.bank, 90, 0).set_commands(
+                            "tax_ids",
+                            [Command::set([RecId::from_real(tax).unwrap()])],
+                        )),
+                        Command::create(
+                            line_vals(l.bank, 10, 0)
+                                .set_cell("tax_repartition_line_id", Cell::Id(share)),
+                        ),
+                        owed(partners[0], 60),
+                        owed(partners[1], 40),
+                    ],
+                )],
+            )
+            .await
+            .unwrap();
+    try_call(&source, &mut tx, "action_post").await.unwrap();
+    assert_eq!(cell(&source, &mut tx, "reversal_id").await, Cell::Null);
+
+    let dialog = reversal_dialog(&mut tx, &source, d(2024, 1, 31)).await;
+    let repeated = reversal_dialog(&mut tx, &source, d(2024, 1, 31)).await;
+    let reversal = reverse(&mut tx, &dialog).await.unwrap();
+    let first = reversal.ids()[0];
+    assert_eq!(cell(&reversal, &mut tx, "state").await, text("posted"));
+    assert_eq!(
+        cell(&reversal, &mut tx, "date").await,
+        Cell::Date(d(2024, 1, 31))
+    );
+    assert_eq!(
+        cell(&reversal, &mut tx, "full_reversal_of_id").await,
+        Cell::Id(source.ids()[0])
+    );
+    assert_eq!(
+        cell(&source, &mut tx, "reversal_id").await,
+        Cell::Id(first),
+        "the original shows its reversal"
+    );
+    let rows = tx
+        .query(
+            "SELECT account_id::int8, COALESCE(partner_id, 0)::int8, sum(balance), \
+                    count(DISTINCT full_reconcile_id)::int8, count(full_reconcile_id)::int8, \
+                    count(*) FILTER (WHERE date_maturity = '2024-03-09')::int8, \
+                    COALESCE(sum(balance) FILTER (WHERE tax_line_id = $2), 0), \
+                    count(*) FILTER (WHERE tax_line_id = $2)::int8, \
+                    (SELECT count(*) FROM account_move_line_account_tax_rel r \
+                     WHERE r.account_move_line_id = ANY(array_agg(l.id)))::int8 \
+             FROM account_move_line l WHERE move_id = ANY($1) AND parent_state = 'posted' \
+             GROUP BY 1, 2 ORDER BY 1, 2",
+            &[&vec![source.ids()[0], first], &tax],
+        )
+        .await
+        .unwrap();
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let counts = [3, 4, 5, 7, 8].map(|column| row.get::<_, i64>(column));
+            (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, Decimal>(2),
+                row.get::<_, Decimal>(6),
+                counts,
+            )
+        })
+        .collect();
+    let zero = Decimal::ZERO;
+    assert_eq!(
+        found,
+        [
+            (l.bank, 0, zero, zero, [0, 0, 0, 2, 2]),
+            (payable, partners[0], zero, zero, [1, 2, 2, 0, 0]),
+            (payable, partners[1], zero, zero, [1, 2, 2, 0, 0]),
+        ]
+    );
+
+    let Cell::Str(number) = cell(&reversal, &mut tx, "name").await else {
+        panic!("a posted reversal has a number")
+    };
+    for error in [
+        reverse(&mut tx, &repeated).await.unwrap_err(),
+        reverse_as_draft(&mut tx, &source).await.unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::UserError, "{}", error.message());
+        assert!(
+            error.message().contains(&*number) && error.message().contains("already reverses"),
+            "{}",
+            error.message()
+        );
+    }
+
+    // a reversal prepared as a draft counts too, until it is cancelled
+    let other = moves(&tx, company)
+        .create(&mut tx, vec![balanced(&l, d(2024, 1, 12), 5)])
+        .await
+        .unwrap();
+    try_call(&other, &mut tx, "action_post").await.unwrap();
+    let draft = reverse_as_draft(&mut tx, &other).await.unwrap();
+    let dialog = reversal_dialog(&mut tx, &other, d(2024, 1, 31)).await;
+    let error = reverse(&mut tx, &dialog).await.unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains(&format!("The draft entry {}", draft.ids()[0])),
+        "{}",
+        error.message()
+    );
+    try_call(&draft, &mut tx, "button_cancel").await.unwrap();
+    assert_eq!(cell(&other, &mut tx, "reversal_id").await, Cell::Null);
+    let second = reverse(&mut tx, &dialog).await.unwrap();
+    assert_eq!(
+        cell(&other, &mut tx, "reversal_id").await,
+        Cell::Id(second.ids()[0])
+    );
+    let error = try_call(&draft, &mut tx, "button_draft").await.unwrap_err();
+    assert!(
+        error.message().contains("Another entry already reverses"),
+        "{}",
+        error.message()
+    );
+
+    // a reversed entry stays posted, also where posted entries may be reset
+    tx.execute(
+        "UPDATE res_company SET allow_posted_reset = true WHERE id = $1",
+        &[&company],
+    )
+    .await
+    .unwrap();
+    let error = try_call(&other, &mut tx, "button_draft").await.unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("draft or posted credit or reversal"),
+        "{}",
+        error.message()
+    );
+
+    let view = xml_id(&mut tx, "account", "view_move_form").await;
+    let arch: String = tx
+        .query("SELECT arch_db FROM ir_ui_view WHERE id = $1", &[&view])
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert!(
+        arch.contains("action_open_reversal_wizard") && !arch.contains("\"action_reverse\""),
+        "{arch}"
+    );
     tx.rollback().await.unwrap();
     drop(tx);
     drop(orm);
@@ -2045,6 +2312,16 @@ fn named_drafts_unbalanced_invoice_lines_and_a_refused_batch() {
     big_stack(named_draft_body);
 }
 
+async fn write_number(tx: &mut Transaction, entry: &Records, number: &str) {
+    tx.execute(
+        "UPDATE account_move SET name = $2 WHERE id = $1",
+        &[&entry.ids()[0], &number],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_records(entry, Some(&["name"])).await.unwrap();
+}
+
 async fn named_draft_body() {
     let (db, orm) = install().await;
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
@@ -2053,13 +2330,32 @@ async fn named_draft_body() {
     periods(&orm, company).await;
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
     let l = ledger(&mut tx, company).await;
-    let named = moves(&tx, company)
-        .create(
-            &mut tx,
-            vec![balanced(&l, d(2024, 1, 10), 5).set_cell("name", text("MISC/2024/01/0001"))],
-        )
-        .await
-        .unwrap();
+    // only the journal gives a number: not the values, not a default, not a later change
+    let number = "MISC/2024/01/0001";
+    let model = moves(&tx, company);
+    let by_default = model.with_context([("default_name", Value::Str(number.into()))]);
+    let plain = balanced(&l, d(2024, 1, 10), 5);
+    for (model, vals) in [
+        (&model, plain.clone().set_cell("name", text(number))),
+        (&by_default, plain.clone()),
+    ] {
+        let error = tx
+            .savepoint(async |tx| model.create(tx, vec![vals]).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UserError, "{}", error.message());
+        assert!(error.message().contains("name"), "{}", error.message());
+    }
+    let named = model.create(&mut tx, vec![plain]).await.unwrap();
+    let rename = RawVals::new().set_cell("name", text(number));
+    let error = try_write(&named, &mut tx, rename).await.unwrap_err();
+    assert!(
+        error.message().contains("comes from its journal"),
+        "{}",
+        error.message()
+    );
+    // a number that an earlier version let a caller write
+    write_number(&mut tx, &named, number).await;
     let error = try_call(&named, &mut tx, "action_post").await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UserError, "{}", error.message());
     assert!(
@@ -2125,6 +2421,152 @@ async fn named_draft_body() {
     assert_eq!(
         batch.cells(&mut tx, "name").await.unwrap(),
         [Cell::Null, Cell::Null]
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    drop(orm);
+    db.cleanup().await.unwrap();
+}
+
+/// Where posted entries may be reset, a reset entry keeps its number and everything the number
+/// says: journal and month. It is cancelled, not deleted, and its number is posted once.
+#[test]
+fn a_reset_entry_keeps_its_number_and_the_period_of_it() {
+    big_stack(reset_number_body);
+}
+
+async fn reset_number_body() {
+    let (db, orm) = install().await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let company = main_company(&mut tx).await;
+    tx.rollback().await.unwrap();
+    periods(&orm, company).await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let l = ledger(&mut tx, company).await;
+    // ADJ sorts before MISC. Choose the original journal on each draft explicitly.
+    let original =
+        |date, amount| balanced(&l, date, amount).set_cell("journal_id", Cell::Id(l.journal));
+    let other = journal(&mut tx, company, "ADJ", "general", None).await;
+    tx.execute(
+        "UPDATE res_company SET allow_posted_reset = true WHERE id = $1",
+        &[&company],
+    )
+    .await
+    .unwrap();
+    let model = moves(&tx, company);
+    let entries = model
+        .create(
+            &mut tx,
+            vec![original(d(2024, 1, 10), 5), original(d(2024, 1, 20), 6)],
+        )
+        .await
+        .unwrap();
+    try_call(&entries, &mut tx, "action_post").await.unwrap();
+    let first = entries.browse([entries.ids()[0]]).unwrap();
+    try_call(&first, &mut tx, "button_draft").await.unwrap();
+    let number = "MISC/2024/01/0001";
+    assert_eq!(cell(&first, &mut tx, "name").await, text(number));
+    assert_ne!(cell(&first, &mut tx, "journal_id").await, Cell::Id(other));
+    let set = |field: &'static str, value: Cell| RawVals::new().set_cell(field, value);
+    for (vals, reason) in [
+        (set("date", Cell::Date(d(2024, 3, 5))), "period"),
+        (set("journal_id", Cell::Id(other)), "journal"),
+        (set("move_type", text("out_invoice")), "type"),
+        (set("name", Cell::Null), "its number cannot change"),
+        (
+            set("name", text("MISC/2024/01/0009")),
+            "comes from its journal",
+        ),
+    ] {
+        let error = try_write(&first, &mut tx, vals).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UserError, "{}", error.message());
+        assert!(error.message().contains(reason), "{}", error.message());
+    }
+    let error = tx
+        .savepoint(async |tx| {
+            first.unlink(tx).await?;
+            tx.flush().await
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.message().contains(number) && error.message().contains("Cancel it instead"),
+        "{}",
+        error.message()
+    );
+    // another day of the month, and the journal it has already
+    let vals = set("date", Cell::Date(d(2024, 1, 12)));
+    let journal_id = cell(&first, &mut tx, "journal_id").await;
+    try_write(&first, &mut tx, vals.set_cell("journal_id", journal_id))
+        .await
+        .unwrap();
+    // a draft that got the same number by hand under an earlier version
+    let copied = model
+        .create(&mut tx, vec![original(d(2024, 1, 11), 7)])
+        .await
+        .unwrap();
+    write_number(&mut tx, &copied, number).await;
+    try_call(&first, &mut tx, "action_post").await.unwrap();
+    let error = try_call(&copied, &mut tx, "action_post").await.unwrap_err();
+    assert!(
+        error.message().contains(number) && error.message().contains("Another entry"),
+        "{}",
+        error.message()
+    );
+    try_call(&copied, &mut tx, "button_cancel").await.unwrap();
+
+    // A cancelled entry keeps its number. It still blocks posting the duplicate.
+    try_call(&first, &mut tx, "button_draft").await.unwrap();
+    let error = try_call(&first, &mut tx, "action_post").await.unwrap_err();
+    assert!(
+        error.message().contains(number) && error.message().contains("Another entry"),
+        "{}",
+        error.message()
+    );
+    try_call(&first, &mut tx, "button_cancel").await.unwrap();
+
+    // Check the period lock on the other entry, whose number has no duplicate.
+    let second = entries.browse([entries.ids()[1]]).unwrap();
+    try_call(&second, &mut tx, "button_draft").await.unwrap();
+    tx.execute(
+        "UPDATE res_company SET fiscalyear_lock_date = '2024-01-31' WHERE id = $1",
+        &[&company],
+    )
+    .await
+    .unwrap();
+    let error = try_call(&second, &mut tx, "action_post").await.unwrap_err();
+    assert!(
+        error.message().contains("MISC/2024/01/0002") && error.message().contains("locked period"),
+        "{}",
+        error.message()
+    );
+    try_call(&second, &mut tx, "button_cancel").await.unwrap();
+    let next = model
+        .create(&mut tx, vec![original(d(2024, 2, 1), 8)])
+        .await
+        .unwrap();
+    try_call(&next, &mut tx, "action_post").await.unwrap();
+    let rows = tx
+        .query(
+            "SELECT name::text, state::text, date FROM account_move \
+             WHERE company_id = $1 ORDER BY date, id",
+            &[&company],
+        )
+        .await
+        .unwrap();
+    let found: Vec<(String, String, Date)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let row = |name: &str, state: &str, date: Date| (name.to_owned(), state.to_owned(), date);
+    assert_eq!(
+        found,
+        [
+            row(number, "cancel", d(2024, 1, 11)),
+            row(number, "cancel", d(2024, 1, 12)),
+            row("MISC/2024/01/0002", "cancel", d(2024, 1, 20)),
+            row("MISC/2024/02/0001", "posted", d(2024, 2, 1)),
+        ]
     );
     tx.rollback().await.unwrap();
     drop(tx);

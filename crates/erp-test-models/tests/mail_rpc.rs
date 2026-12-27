@@ -3437,6 +3437,61 @@ async fn the_message_and_thread_entries_are_dispatched() {
 }
 
 #[tokio::test]
+async fn only_the_sender_reads_what_became_of_an_email() {
+    let w = world().await;
+    let mut sent = Vec::new();
+    for subject in ["offer", "invoice"] {
+        let id = message(
+            &w,
+            DOC_A,
+            w.doc_shared,
+            "email_outgoing",
+            subject,
+            Some(w.comment),
+            false,
+            Some(w.ivy.partner),
+        )
+        .await;
+        w.client
+            .execute(
+                "UPDATE mail_message SET create_uid=$2 WHERE id=$1",
+                &[&id, &w.ivy.uid],
+            )
+            .await
+            .unwrap();
+        for (address, state, reason) in [
+            ("b@example.test", "failed", Some("SMTP 550")),
+            ("a@example.test", "accepted", None),
+        ] {
+            w.client
+                .execute(
+                    "INSERT INTO mail_outgoing (message_id, company_id, recipient, subject, state, \
+                     attempts, smtp_message_id, last_error) SELECT $1, id, $2, $3, $4, 1, $2, $5 \
+                     FROM res_company ORDER BY id LIMIT 1",
+                    &[&id, &address, &subject, &state, &reason],
+                )
+                .await
+                .unwrap();
+        }
+        sent.push(id);
+    }
+    let topics = thread_messages(DOC_A, w.doc_shared, json!({}));
+    let page = fetch_ok(&w, w.ivy, topics.clone()).await.to_string();
+    assert_eq!(page.matches("a@example.test").count(), 2, "{page}");
+    assert_eq!(page.matches("SMTP 550").count(), 2, "{page}");
+    let page = fetch_ok(&w, w.otto, topics.clone()).await;
+    assert_eq!(message_ids(slot_data(&page, 0)), vec![sent[1], sent[0]]);
+    assert!(!page.to_string().contains("example.test"), "{page}");
+    // one statement for all outgoing emails of the page
+    let used = whole_call(
+        &statements(&w, w.ivy, &topics).await,
+        7,
+        "thread.messages with outgoing emails",
+    );
+    assert!(used <= 7);
+}
+
+#[tokio::test]
 async fn the_budgets_hold_and_one_generation_is_shared() {
     let w = world().await;
     let doc = w.doc_shared;
@@ -3451,12 +3506,13 @@ async fn the_budgets_hold_and_one_generation_is_shared() {
     for partner in partners {
         add_follower(&w, DOC_A, doc, partner, &[w.comment]).await;
     }
-    // one statement each above the pages measured here (no history messages): the stored history
-    // values of a page that has them are read on their own (`mail.message.tracking` is closed)
-    assert_eq!(erp_addon_mail::thread_load::THREAD_TOPIC.budget(), 12);
+    // two statements above the pages measured here: the stored history values of a page that has
+    // history messages (`mail.message.tracking` is closed) and the deliveries of a page that has
+    // outgoing emails are read on their own
+    assert_eq!(erp_addon_mail::thread_load::THREAD_TOPIC.budget(), 13);
     assert_eq!(
         erp_addon_mail::thread_load::THREAD_MESSAGES_TOPIC.budget(),
-        7
+        8
     );
     let mut seen = Vec::new();
     for who in [w.ivy, w.pat] {

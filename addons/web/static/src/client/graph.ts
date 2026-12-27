@@ -4,7 +4,7 @@
 // The read is the pivot's (`formatted_read_grouping_sets`, decoded by `decodePivotAnswer`): each grouping alone and both crossed.
 import { ClientError } from "./transport.js";
 import type { GraphFieldNode, View } from "./metadata.js";
-import { COUNT, decodePivotAnswer, groupingKey, PIVOT_INTERVALS, resolveSpec, specOf, type PivotCall, type PivotField, type PivotInterval, type PivotKind, type PivotMeasure } from "./pivot.js";
+import { COUNT, decodePivotAnswer, groupingKey, PIVOT_INTERVALS, resolveSpec, specOf, type AggregateObserver, type PivotCall, type PivotField, type PivotInterval, type PivotKind, type PivotMeasure } from "./pivot.js";
 
 export type GraphMode = "bar" | "line" | "pie";
 export type GraphOrder = "asc" | "desc";
@@ -90,7 +90,7 @@ export class GraphModel {
   private failed = false;
   private tail: Promise<unknown> = Promise.resolve();
 
-  constructor(readonly config: GraphConfig, private readonly call: PivotCall, private readonly currentDomain: () => unknown[], private readonly maxGroups: number, initial: GraphState = archState(config)) {
+  constructor(readonly config: GraphConfig, private readonly call: PivotCall, private readonly currentDomain: () => unknown[], private readonly maxGroups: number, initial: GraphState = archState(config), private readonly observe?: AggregateObserver) {
     this.state = check(initial, config);
   }
 
@@ -99,6 +99,7 @@ export class GraphModel {
   /** Read the chart for the search on screen. The state changes only when the read succeeds; reads run one after the other. */
   load(next: GraphState = this.state): Promise<void> {
     const job = this.tail.then(async () => {
+      this.observe?.();
       const state = check(next, this.config);
       const domain = this.currentDomain();
       const measure = this.config.measures.find(item => item.id === state.measure)!;
@@ -107,8 +108,10 @@ export class GraphModel {
       const plans = second ? [{ r: 1, c: 0 }, { r: 0, c: 1 }, { r: 1, c: 1 }] : first ? [{ r: 1, c: 0 }] : [{ r: 0, c: 0 }];
       const axes: [PivotField[], PivotField[]] = [first ? [first] : [], second ? [second] : []];
       const groupingSets = plans.map(plan => [...axes[0].slice(0, plan.r), ...axes[1].slice(0, plan.c)].map(specOf));
+      const request = { groupingSets, aggregates, domain };
+      let raw: unknown;
       try {
-        const raw = await this.call({ groupingSets, aggregates, domain });
+        raw = await this.call(request);
         if (Array.isArray(raw)) raw.forEach((rows, index) => {
           if (!Array.isArray(rows) || rows.length <= this.maxGroups) return;
           const names = [...axes[0].slice(0, plans[index]!.r), ...axes[1].slice(0, plans[index]!.c)].map(field => field.label).join(" and ");
@@ -117,13 +120,18 @@ export class GraphModel {
         this.part = decodePivotAnswer(raw, plans, axes, aggregates, { maxGroups: this.maxGroups, maxCells: this.maxGroups, maxOpen: 0 });
       } catch (error) { this.failed = true; throw error; }
       this.heldDomain = domain; this.heldMeasure = measure.id; this.state = state; this.failed = false;
+      // The RPC contains period values, not running totals.
+      if (!(state.cumulated && state.mode === "line")) this.observe?.({ request, result: raw });
     });
     this.tail = job.catch(() => undefined);
     return job;
   }
 
   /** Changes that need no read: the chart type, stacking, cumulation and order. */
-  setLocal(change: Partial<Pick<GraphState, "mode" | "stacked" | "cumulated" | "order">>): void { this.state = check({ ...this.state, ...change }, this.config); }
+  setLocal(change: Partial<Pick<GraphState, "mode" | "stacked" | "cumulated" | "order">>): void {
+    this.state = check({ ...this.state, ...change }, this.config);
+    if (this.state.cumulated && this.state.mode === "line") this.observe?.();
+  }
   setMeasure(id: string): Promise<void> { return this.load({ ...this.state, measure: id }); }
   /** The search's Group By, or `null` for the arch's groupings. */
   setGroupBy(fields: readonly PivotField[] | null): Promise<void> { return this.load({ ...this.state, groupBy: fields ?? this.config.groupBy }); }

@@ -32,7 +32,7 @@ spec_ids: []
 2. Check **Company** and **Budget Date**. **Requested By** identifies the creator. With the Purchase and HR integration, **Department** defaults from the creator’s employee record in that company. You can change the department in draft. A later employee transfer leaves earlier requests unchanged.
 3. Choose **Procurement Type** for an asset, goods for resale or raw materials, or a service. Add the product, quantity and estimated unit cost to each item.
    * **Vendor** defaults to the supplier on the latest confirmed purchase of that product in the same company. You can change it or leave it empty.
-   * With budget controls enabled, select a **Budget Line** to require a reservation against it. Check the budget period, cost center or analytic distribution and, for construction in progress, the CIP asset. Approval fails if the selected line receives no reservation. Other applicable budget controls still apply.
+   * With budget controls enabled, select a **Budget Line** to require a reservation against it. Check the budget period, cost center or analytic distribution and, for construction in progress, the CIP asset. Approval fails if the selected line receives no reservation, and the message names the account or the setting that does not fit. Other applicable budget controls still apply.
 4. Submit the request for approval. While in **Draft**, no budget funds are consumed.
 5. Once an authorized approver approves the request, ERPForAll automatically checks the matching budget line and creates a **Budget Reservation** for the approved estimated amount:
    * **Informational mode**: Records the reserved balance without blocking.
@@ -60,6 +60,9 @@ When a buyer converts approved request quantities into a confirmed **Purchase Or
 | Reset that Vendor Bill to draft | 60,000 | 48,000 | 0 | 12,000 |
 
 * **Partial Conversion & Price Variance**: Confirming a PO releases only the original estimate for the converted quantity and records the accepted PO commitment. Only a net price increase consumes additional available budget.
+* **Budget Account**: Requests and orders use the account that the vendor bill will use: from the product, its category, the company's default expense account, then the purchase journal. Set the expense account on the product or category so that budget lines with an account or account group count the purchase.
+* **Orders After Year End**: An order from a request that selected a budget line keeps the request's **Budget Date**. Its commitment goes to the line the reservation was carried forward to, or stays on the original line.
+* **Billed Below the Order Price**: When posted bills cover the whole ordered quantity, the commitment closes and the unused difference is available again.
 * **Cancellations & Closing**: Cancelling an unbilled PO reopens the converted quantity on an eligible open request. Closing a Purchase Request releases any remaining unused reservation immediately while preserving existing PO commitments and posted bills.
 * **Bill Posting & Reversals**: Posting or reversing a linked Vendor Bill shifts amounts cleanly between **Committed (PO)** and **Actual** without creating duplicate reservations.
 
@@ -79,5 +82,7 @@ Remaining budget availability is always calculated as **Released Funds − Reser
 ## Troubleshooting Purchase Requests
 
 * **Approval Blocked by Budget Control**: Check **Accounting → Reporting → Budget Availability Control** for the request's **Budget Date** and cost center. Reduce the estimated amount, request a budget amendment, or involve an authorized budget override holder.
+* **"The selected budget line did not reserve funds"**: Follow the reason in the message. Usually the product's expense account is not the account of the budget line or not in its account group.
+* **"The order cannot use the budget line of its purchase request"**: The cost center or product account changed after the approval, or the budget was closed before the order was confirmed. Correct the item or ask Accounting to check the budget. Otherwise close the request and approve a new one on an active budget line.
 * **Reserved Balance Still Appears After Procurement Finished**: Open the **Purchase Request** and close it to release any unconverted estimated quantity back to available budget.
 * **Budget Line Does Not Match Request**: Confirm the request's **Budget Date** falls within the released budget's date window and that the line account/analytic dimensions match the budget configuration.

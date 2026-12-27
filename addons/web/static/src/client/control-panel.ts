@@ -83,7 +83,7 @@ export async function mountControlPanel(
     }
 
     // The list header sticks under the menu bar and this panel, so it needs the panel's height (client.css).
-    const publishHeight = (): void => document.documentElement.style.setProperty("--control-panel-height", `${root.offsetHeight}px`);
+    const publishHeight = (): void => (options?.scrollingElement ?? document.documentElement).style.setProperty("--control-panel-height", `${root.offsetHeight}px`);
     const sizeWatch = typeof ResizeObserver === "function" ? new ResizeObserver(publishHeight) : undefined;
     sizeWatch?.observe(root);
     publishHeight();

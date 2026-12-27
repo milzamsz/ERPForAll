@@ -21,6 +21,8 @@ use erp_testkit::TestDb;
 
 #[path = "support/accounting.rs"]
 mod accounting;
+#[path = "document_chatter/vendor_mail.rs"]
+mod vendor_mail;
 
 const BRIDGES: [&str; 3] = ["account_mail", "purchase_mail", "stock_mail"];
 

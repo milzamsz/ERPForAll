@@ -140,14 +140,41 @@ async fn workforce(env: &Env, tx: &mut Transaction, company: i64) -> Result<Json
         ]),
     )
     .await?;
+    // Contract History decides when there is a contract in it; a renewal that is already there
+    // needs no attention.
+    let counts = json!(["state", "in", ["running", "expired"]]);
     let contracts = metric(
         &employees,
         tx,
         json!([
             ["company_id", "=", company],
             ["active", "=", true],
+            "|",
+            "&",
+            "&",
+            ["version_ids", "not any", [counts]],
             ["contract_date_end", ">=", today.to_string()],
-            ["contract_date_end", "<=", until.to_string()]
+            ["contract_date_end", "<=", until.to_string()],
+            "&",
+            [
+                "version_ids",
+                "any",
+                [
+                    counts,
+                    ["date_end", ">=", today.to_string()],
+                    ["date_end", "<=", until.to_string()]
+                ]
+            ],
+            [
+                "version_ids",
+                "not any",
+                [
+                    counts,
+                    "|",
+                    ["date_end", "=", false],
+                    ["date_end", ">", until.to_string()]
+                ]
+            ]
         ]),
     )
     .await?;

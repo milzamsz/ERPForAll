@@ -64,11 +64,14 @@ text with an exponent, whitespace, `+`, more than 64 bytes or more than 28 decim
 per unit of the company currency (`numeric`, exact, strictly positive). Rules of `RateBook`:
 
 1. Rates belong to the **root company** of the company you pass; a root company rate wins over a shared one.
-2. The candidate is the latest rate **on or before** the date with `RateDateRule::OnOrBefore`, the rule of every
-   transaction, or strictly before it with `RateDateRule::StrictlyBefore`.
+2. The candidate is the latest rate **strictly before** the date (Odoo 20; `SPEC-BASE-061`), or on or before it
+   with `RateDateRule::OnOrBefore`.
 3. With no earlier rate, the earliest later one is used and marked `RateOrigin::LaterFallback`.
 4. The company's own currency needs no row (rate one, `RateOrigin::ReferenceCurrency`).
 5. Any other currency without a rate is a `UserError` naming currency, company and date. There is no rate of one.
+
+`inverse_rate` is the same rate entered and shown as company currency per unit (16,300 rupiah for a dollar). It is not
+stored: writing it writes `rate`, with 15 significant digits, so that the entered value reads back the same.
 
 ```rust
 use erp_addon_base::money::{self, RateBook, RoundingTable};
@@ -81,7 +84,7 @@ use erp_sdk::prelude::*;
 let eur_amount = money::convert(env, tx, Decimal::from(100), usd, eur, company, day).await?;
 
 // Many pairs: one book (two statements), then pure lookups. The snapshot names the rates used.
-let book = RateBook::load(env, tx, company, day, RateDateRule::OnOrBefore, &[usd, eur]).await?;
+let book = RateBook::load(env, tx, company, day, RateDateRule::StrictlyBefore, &[usd, eur]).await?;
 let snapshot = book.snapshot(usd, eur)?;
 let exact = snapshot.convert_exact(Decimal::from(100))?;
 
@@ -105,7 +108,10 @@ companies; the rate statement itself reads the root company's rows directly, as 
 Every rate belongs to a **rate type** (`res.currency.rate.type`, ADR 0140 D2): `spot`, `monthly_average`, `closing`,
 `historical`, `budget` and `tax` are seeded, with a stable unique `code`. A rate is unique per currency, company, type
 and day; a rate created without a type is a `spot` rate, and a type that still has rates cannot be deleted. Each type
-carries its date rule (`on_or_before` for every seeded type) and a `later_fallback` flag (only `spot`).
+carries its date rule (`strictly_before` for spot, historical and budget; `on_or_before` for tax, monthly_average and
+closing) and a `later_fallback` flag (only `spot`). `validity_days` says for how many days, from its date on, a rate of
+the type is valid; empty means until the next rate. It is 7 for `tax`: a rate of 5 January serves 5 to 11 January, and a
+rate that is extended is entered again with its new first day.
 
 The default `spot` type cannot be deleted, assigned a different code (or cleared), or archived, even before it has rates. These operations return a `UserError` naming `spot`; a mixed-recordset operation is refused as a whole. Its label and sequence remain editable, and writing the same code or setting it active is allowed. Other types retain their ordinary lifecycle rules.
 
@@ -120,17 +126,13 @@ use erp_sdk::prelude::*;
 #     -> Result<()> {
 let book = RateBook::load_typed(env, tx, company, day, "tax", &[usd, idr]).await?;
 assert_eq!(book.rate_type().code(), "tax");
-let snapshot = book.snapshot(usd, idr)?; // a missing tax rate is a UserError naming "Rate type: tax."
+let snapshot = book.snapshot(usd, idr)?; // a missing or expired tax rate is a UserError
 # let _ = snapshot;
 # Ok(())
 # }
 ```
 
-A rate of type `tax` is valid for a time: `validity_days` of its type (7 for `tax`, zero for the others) or `valid_until`
-of the rate. `RateBook` does not check it, because the caller decides what an expired rate means; the taxes of an invoice
-refuse it. `inverse_rate` shows and takes the same rate as company currency per unit, as official rates are published.
-
-Lookups never leave their type: a missing `tax` rate is an error, never a `spot` rate. An unknown type code is `Missing`; an archived type is
+Lookups never leave their type: a missing or expired `tax` rate is an error, never a `spot` rate. An unknown type code is `Missing`; an archived type is
 still read. `FxSnapshot` does not carry the type; the booking that freezes evidence records
 `book.rate_type().id()` itself. Upgrading a database that predates rate types gives every
 existing rate the `spot` type (base 1.6 pre-migration). A forced re-initialisation (`reinit`) of a populated rate table skips that migration and is refused by the schema step,

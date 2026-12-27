@@ -40,6 +40,10 @@ pub struct AccountRecurringPeriod {
     pub currency_id: Option<RecId>,
     #[field(monetary, currency_field = "currency_id", required = true)]
     pub amount: Decimal,
+    /// `amount` as the analysis adds it up: negative on the schedule of a credit note, which takes
+    /// back what the schedule of its original recognizes.
+    #[field(monetary, currency_field = "currency_id", string = "Net Amount")]
+    pub net_amount: Decimal,
     /// The period's journal entry: reserved from the start on an adopted schedule, written when
     /// the period is posted on any other.
     #[field(many2one, comodel = "account.move", ondelete = "restrict")]
@@ -128,6 +132,40 @@ pub(super) async fn protect_schedules(tx: &mut Transaction, ids: &[i64]) -> Resu
     Ok(())
 }
 
+/// SQL: the sign of a period of the schedule `entry` in the analysis. Revenue is recognized in
+/// credit and expense in debit; the other side takes it back.
+fn direction(entry: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN (e.entry_kind = 'deferred_revenue' AND debit.own AND NOT credit.own) \
+                        OR (e.entry_kind = 'deferred_expense' AND credit.own AND NOT debit.own) \
+                      THEN -1 ELSE 1 END \
+          FROM account_recurring_entry e \
+          CROSS JOIN LATERAL (SELECT COALESCE(a.internal_group, '') IN ('income', 'expense') AS own \
+                              FROM account_account a WHERE a.id = e.debit_account_id) debit \
+          CROSS JOIN LATERAL (SELECT COALESCE(a.internal_group, '') IN ('income', 'expense') AS own \
+                              FROM account_account a WHERE a.id = e.credit_account_id) credit \
+          WHERE e.id = {entry})"
+    )
+}
+
+/// The periods written before 1.51 have no net amount.
+#[erp_sdk::migration(addon = "account", version = "1.51", stage = post)]
+pub async fn sign_recognition_periods(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE account_recurring_period p SET net_amount = p.amount * {}",
+            direction("p.entry_id")
+        ),
+        &[],
+    )
+    .await?;
+    tx.invalidate_model("account.recurring.period", Some(&["net_amount"]))
+        .await
+}
+
 /// Writes `plan` as the schedule's planned periods, numbered from `first`.
 pub(super) async fn plan_periods(
     tx: &mut Transaction,
@@ -140,9 +178,9 @@ pub(super) async fn plan_periods(
 ) -> Result<()> {
     let dates: Vec<Date> = plan.iter().map(|p| p.date).collect();
     let amounts: Vec<Decimal> = plan.iter().map(|p| p.amount).collect();
-    tx.execute("INSERT INTO account_recurring_period(entry_id,sequence,date,amount,currency_id,original_posted,state,entry_kind,create_uid,write_uid,create_date,write_date)
-                SELECT $1,($2::int8+e.seq-1)::int4,e.dt,e.amount,$3,false,'planned',$4,$5,$5,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
-                FROM unnest($6::date[],$7::numeric[]) WITH ORDINALITY e(dt,amount,seq)",
+    tx.execute(&format!("INSERT INTO account_recurring_period(entry_id,sequence,date,amount,net_amount,currency_id,original_posted,state,entry_kind,create_uid,write_uid,create_date,write_date)
+                SELECT $1,($2::int8+e.seq-1)::int4,e.dt,e.amount,e.amount*{},$3,false,'planned',$4,$5,$5,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
+                FROM unnest($6::date[],$7::numeric[]) WITH ORDINALITY e(dt,amount,seq)", direction("$1")),
                 &[&entry,&i64::from(first),&currency,&kind,&uid,&dates,&amounts]).await?;
     Ok(())
 }
@@ -442,9 +480,9 @@ async fn adopt(tx: &mut Transaction, rec: &Records, board: IssuedBoard) -> Resul
         tx.execute("INSERT INTO account_recurring_origin_rel(entry_id,line_id) SELECT $1,unnest($2::bigint[])",&[&id,&origins]).await?;
     }
     let uid = env.uid();
-    tx.execute("INSERT INTO account_recurring_period(entry_id,sequence,date,amount,move_id,currency_id,original_posted,state,entry_kind,create_uid,write_uid,create_date,write_date)
-                SELECT $1,e.seq,e.dt,e.amount,e.mid,$2,e.seq<=$3,CASE WHEN e.seq<=$3 THEN 'posted' ELSE 'planned' END,$8,$4,$4,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
-                FROM unnest($5::date[],$6::numeric[],$7::bigint[]) WITH ORDINALITY e(dt,amount,mid,seq)",
+    tx.execute(&format!("INSERT INTO account_recurring_period(entry_id,sequence,date,amount,net_amount,move_id,currency_id,original_posted,state,entry_kind,create_uid,write_uid,create_date,write_date)
+                SELECT $1,e.seq,e.dt,e.amount,e.amount*{},e.mid,$2,e.seq<=$3,CASE WHEN e.seq<=$3 THEN 'posted' ELSE 'planned' END,$8,$4,$4,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC'
+                FROM unnest($5::date[],$6::numeric[],$7::bigint[]) WITH ORDINALITY e(dt,amount,mid,seq)", direction("$1")),
                 &[&id,&currency,&posted_count,&uid,&dates,&amounts,&move_ids,&kind]).await?;
     let operational = if original_state == "disabled" {
         "disabled"

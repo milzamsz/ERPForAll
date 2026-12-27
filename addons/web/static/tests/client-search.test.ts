@@ -7,7 +7,7 @@ import { createSearchMenuPanel } from "../src/client/search/search-menu-panel.js
 import type { Field } from "../src/client/metadata.js";
 import { parseRoute, routeUrl } from "../src/client/route.js";
 
-function setupModel(): SearchModel {
+function setupModel(tz?: string): SearchModel {
   const fields = new Map<string, Field>([
     ["name", { name: "name", kind: "char", label: "Title", required: true, readonly: false, relation: null, relationField: null, selection: null }],
     ["body", { name: "body", kind: "text", label: "Body", required: false, readonly: false, relation: null, relationField: null, selection: null }],
@@ -19,6 +19,7 @@ function setupModel(): SearchModel {
   ]);
 
   return new SearchModel({
+    ...(tz ? { editorLocale: { lang: "en_US", tz, date_format: "%m/%d/%Y", time_format: "%H:%M:%S" } } : {}),
     model: "test.record",
     fields,
     userId: 2,
@@ -440,13 +441,29 @@ describe("search revision regressions", () => {
     expect(model.getDomain()).toEqual([["name", "ilike", "Needle"], "|", ["active", "=", true], ["active", "=", false]]);
   });
 
+  // Plain days: the server turns them into midnight in the user's time zone, a time would be read as UTC.
   test("date option OR preserves each two-term range as a conjunction", () => {
     const model = setupModel();
     model.toggleDateOption("filter_date_create_date", "date_create_date_month");
     model.toggleDateOption("filter_date_create_date", "date_create_date_year");
-    expect(model.getDomain()).toEqual(["|", "&", ["create_date", ">=", "2026-10-01 00:00:00"], ["create_date", "<", "2026-11-01 00:00:00"], "&", ["create_date", ">=", "2026-01-01 00:00:00"], ["create_date", "<", "2027-01-01 00:00:00"]]);
+    expect(model.getDomain()).toEqual(["|", "&", ["create_date", ">=", "2026-10-01"], ["create_date", "<", "2026-11-01"], "&", ["create_date", ">=", "2026-01-01"], ["create_date", "<", "2027-01-01"]]);
     vi.setSystemTime(new Date(2026, 10, 1, 12));
-    expect(model.getDomain()).toContainEqual(["create_date", ">=", "2026-11-01 00:00:00"]);
+    expect(model.getDomain()).toContainEqual(["create_date", ">=", "2026-11-01"]);
+  });
+
+  test("the current month changes at midnight in the user's time zone, including on URL reload", () => {
+    vi.setSystemTime(new Date("2026-12-31T17:00:00Z"));
+    const model = setupModel("Asia/Jakarta");
+    model.toggleDateOption("filter_date_create_date", "date_create_date_month");
+    expect(model.getDomain()).toEqual([["create_date", ">=", "2027-01-01"], ["create_date", "<", "2027-02-01"]]);
+    const params = new URLSearchParams();
+    model.serializeToUrlParams(params);
+    const utc = setupModel("UTC");
+    utc.loadFromUrlParams(params);
+    expect(utc.getDomain()).toEqual([["create_date", ">=", "2026-12-01"], ["create_date", "<", "2027-01-01"]]);
+    const restored = setupModel("Asia/Jakarta");
+    restored.loadFromUrlParams(params);
+    expect(restored.getDomain()).toEqual(model.getDomain());
   });
 
   test("different operators retain their own values through editing and URL reload", () => {

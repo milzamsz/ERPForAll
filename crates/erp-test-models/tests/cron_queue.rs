@@ -9,6 +9,7 @@
 )]
 
 mod support;
+mod users_support;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -678,6 +679,68 @@ async fn another_user_for_a_cron_needs_the_elevation_that_m3_audit_provides() {
     assert_eq!(job(&h, own, "run_as_user").await, "7");
 }
 
+/// A monthly action of the first of the month at 01:00 in Jakarta is on the last day of the month
+/// before in UTC. It stays on the first: by the user's zone, else by the zone of their company.
+#[tokio::test]
+async fn a_monthly_cron_keeps_its_day_in_the_time_zone_of_its_user() {
+    let _serial = SERIAL.lock().await;
+    let h = harness().await;
+    let a = action(&h).await;
+    let mut tx = h.begin().await.unwrap();
+    let currency = erp_testkit::fixtures::seed_currency_in(&mut tx)
+        .await
+        .unwrap();
+    let company = RawVals::new()
+        .set_cell("name", Cell::Str("Jakarta".into()))
+        .set_cell("currency_id", Cell::Id(currency))
+        .set_cell("tz", Cell::Str("Asia/Jakarta".into()));
+    let companies = tx.env().records("res.company").unwrap();
+    let company = companies
+        .create(&mut tx, vec![company])
+        .await
+        .unwrap()
+        .ids()[0];
+    tx.commit().await.unwrap();
+    exec(
+        &h,
+        &format!(
+            "INSERT INTO res_users (id, name, login, active, share, tz, company_id) \
+             OVERRIDING SYSTEM VALUE VALUES (7, 'u7', 'u7', true, false, 'Asia/Jakarta', {company}), \
+             (9, 'u9', 'u9', true, false, NULL, {company}), (11, 'u11', 'u11', true, false, 'UTC', {company}); \
+             INSERT INTO res_company_users_rel (user_id, cid) \
+             SELECT id, {company} FROM res_users WHERE id IN (7, 9, 11) ON CONFLICT DO NOTHING"
+        ),
+    )
+    .await;
+    for (user, day) in [(7, "1"), (9, "1"), (11, "29")] {
+        script(&[Step::default()]);
+        let extra = [("interval_type", Cell::Str("months".into()))];
+        let id = cron(&h, a, user, &extra).await.unwrap();
+        exec(
+            &h,
+            &format!(
+                "UPDATE ir_cron SET nextcall = '2026-02-28 18:00:00' WHERE id = {id}; \
+                 UPDATE erp_job SET run_after = clock_timestamp() - interval '1 minute' \
+                 WHERE dedup_key = 'base.cron:{id}'"
+            ),
+        )
+        .await;
+        assert_eq!(run_due(&h).await, 1);
+        assert_eq!(
+            cell(
+                &h,
+                &format!(
+                    "SELECT to_char(nextcall + interval '7 hours', 'FMDD HH24:MI') FROM ir_cron \
+                     WHERE id = {id} AND nextcall > clock_timestamp() AT TIME ZONE 'UTC'"
+                )
+            )
+            .await,
+            format!("{day} 01:00"),
+            "user {user}"
+        );
+    }
+}
+
 const REFUSED: &str = "choosing another user than your own for a scheduled action needs the \
     'jobs.enqueue_as' elevation, which is recorded by the audit trail of a later release; that hook is \
     not available yet, so the change is refused";
@@ -780,6 +843,203 @@ async fn changing_a_cron_that_belongs_to_another_user_is_refused_for_a_non_syste
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(job(&h, theirs, "run_as_user").await, "9");
+}
+
+/// Refuses the jobs of an archived user, as the resolver of a server does.
+struct ActiveUsers;
+
+impl erp_orm::jobs::JobPrincipalResolver for ActiveUsers {
+    fn admit<'a>(
+        &'a self,
+        tx: &'a mut erp_orm::Transaction,
+        stored: &'a erp_orm::jobs::StoredPrincipal,
+    ) -> BoxFuture<'a, Result<erp_orm::Principal, erp_orm::jobs::PrincipalRefusal>> {
+        Box::pin(async move {
+            let refused = || erp_orm::jobs::PrincipalRefusal::new("subject_unavailable");
+            let rows = tx
+                .query(
+                    "SELECT 1 FROM res_users WHERE id = $1 AND active",
+                    &[&stored.subject.get()],
+                )
+                .await
+                .map_err(|_| refused())?;
+            if rows.is_empty() {
+                return Err(refused());
+            }
+            Ok(tx.env().principal().clone())
+        })
+    }
+}
+
+/// The administrator who made a scheduled action left. Another one sees that it stands still and
+/// takes it over, before or after its job was refused.
+#[tokio::test]
+async fn the_schedule_of_an_archived_user_says_so_and_can_be_taken_over() {
+    let _serial = SERIAL.lock().await;
+    let h = harness().await;
+    exec(
+        &h,
+        "INSERT INTO res_users (id, name, login, active, share) OVERRIDING SYSTEM VALUE VALUES \
+         (7, 'u7', 'u7', true, false), (9, 'u9', 'u9', true, false)",
+    )
+    .await;
+    let a = action(&h).await;
+    let mut crons = Vec::new();
+    for _ in 0..3 {
+        crons.push(cron(&h, a, 7, &[]).await.unwrap());
+    }
+    let [waiting, refused, off] = crons[..] else {
+        unreachable!()
+    };
+    let as_nine = async |id: i64, vals: RawVals| {
+        let mut tx = h.orm().begin(UserId::new(9).unwrap()).await.unwrap();
+        let cron = tx.env().records("ir.cron").unwrap().browse([id]).unwrap();
+        let result = cron.write(&mut tx, vals).await;
+        if result.is_ok() {
+            tx.commit().await.unwrap();
+        }
+        result
+    };
+    let take = || RawVals::new().set_cell("user_id", Cell::Id(9));
+    let notices = async || {
+        let mut tx = h.orm().begin(UserId::new(9).unwrap()).await.unwrap();
+        let model = tx.env().records("ir.cron").unwrap();
+        let said = model
+            .browse(crons.clone())
+            .unwrap()
+            .cells(&mut tx, "notice")
+            .await
+            .unwrap();
+        let filter = erp_sdk::Domain::field("active").unwrap().eq(true)
+            & erp_sdk::Domain::field("user_id.active").unwrap().eq(false);
+        let found = model.search(&mut tx, &filter).await.unwrap().ids();
+        for (id, notice) in crons.iter().zip(&said) {
+            assert_eq!(found.contains(id), *notice != Cell::Null, "{id} {notice:?}");
+        }
+        said.iter().map(|n| *n != Cell::Null).collect::<Vec<_>>()
+    };
+    // the schedule of a colleague who is there is not taken over
+    let error = as_nine(waiting, take()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Access);
+    assert_eq!(notices().await, [false, false, false]);
+
+    exec(
+        &h,
+        &format!(
+            "UPDATE res_users SET active = false WHERE id = 7; \
+             UPDATE ir_cron SET active = false WHERE id = {off}"
+        ),
+    )
+    .await;
+    assert_eq!(notices().await, [true, true, false]);
+    script(&[]);
+    let runner = || {
+        erp_orm::jobs::JobRunner::builder(h.orm().clone(), ActiveUsers)
+            .build()
+            .unwrap()
+    };
+    exec(
+        &h,
+        "UPDATE erp_job SET run_after = clock_timestamp() + interval '1 day'",
+    )
+    .await;
+    make_due(&h, refused).await;
+    runner().tick().await.unwrap();
+    assert_eq!(job(&h, refused, "state").await, "dead");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+    for id in [waiting, refused] {
+        as_nine(id, take()).await.unwrap();
+        let live = "SELECT string_agg(run_as_user::text || state, ',') FROM erp_job \
+                    WHERE state <> 'dead' AND dedup_key = 'base.cron:";
+        assert_eq!(cell(&h, &format!("{live}{id}'")).await, "9ready");
+        make_due(&h, id).await;
+    }
+    assert_eq!(notices().await, [false, false, false]);
+    runner().tick().await.unwrap();
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+}
+
+/// The server log alone told nobody that a schedule was about to stop.
+#[tokio::test]
+async fn administrators_are_notified_of_a_cron_that_keeps_failing() {
+    let _serial = SERIAL.lock().await;
+    let h = Harness::builder([
+        &erp_addon_base::ADDON,
+        &erp_data::model_data::ADDON,
+        &PROBE_ADDON,
+        &erp_addon_mail::ADDON,
+    ])
+    .with_decls([
+        erp_data::ir_model_data_decl(),
+        ModelDecl::extension("test_ext_cron", "ir.actions.server", &["ir.actions.server"])
+            .fields(STATE),
+    ])
+    .policy(StaticPolicy::AllowAll)
+    .precommit_hook(erp_addon_mail::notification::DELIVERY_HOOK)
+    .build()
+    .await
+    .expect("harness");
+    let mut tx = h.begin_audited().await.unwrap();
+    tx.install_event_schema().await.unwrap();
+    let groups = users_support::user_types_and_admin(&mut tx).await;
+    let both = [groups.internal, groups.system];
+    let owner = users_support::user(&mut tx, "owner", &both).await;
+    let left = users_support::user(&mut tx, "left", &both).await;
+    users_support::user(&mut tx, "clerk", &[groups.internal]).await;
+    tx.commit().await.unwrap();
+    exec(
+        &h,
+        &format!("UPDATE res_users SET active = false WHERE id = {left}"),
+    )
+    .await;
+    let a = action(&h).await;
+    let id = cron(&h, a, owner, &[]).await.unwrap();
+    // failing at the sixth time after four days, then once more after a week
+    for (count, days, said) in [
+        (
+            5,
+            4,
+            "The scheduled action 'Probe' keeps failing and will be switched off",
+        ),
+        (4, 8, "The scheduled action 'Probe' was switched off"),
+    ] {
+        script(&[Step {
+            fail: true,
+            ..Step::default()
+        }]);
+        make_due(&h, id).await;
+        exec(
+            &h,
+            &format!(
+                "DELETE FROM mail_delivery_request; DELETE FROM mail_message; \
+                 UPDATE ir_cron SET failure_count = {count}, first_failure_date = \
+                 (clock_timestamp() AT TIME ZONE 'UTC') - interval '{days} days' WHERE id = {id}"
+            ),
+        )
+        .await;
+        assert_eq!(run_due(&h).await, 1);
+        let message = cell(
+            &h,
+            &format!(
+                "SELECT string_agg(concat_ws('|', m.message_type, author_id IS NULL, \
+                 m.model = 'ir.cron' AND m.res_id = {id}, message_id LIKE '<%>', \
+                 (SELECT count(*) FROM mail_delivery_request r WHERE r.message_id = m.id), \
+                 (SELECT string_agg(u.login, ',' ORDER BY u.login) FROM mail_message_notified_rel n \
+                    JOIN res_users u ON u.partner_id = n.partner_id WHERE n.message_id = m.id), \
+                 subject), ';') FROM mail_message m"
+            ),
+        )
+        .await;
+        let expected = format!("user_notification|t|t|t|1|admin,owner|{said}");
+        assert!(
+            message.starts_with(&expected),
+            "failure count {count}, job state {}, result {}, message {message}",
+            job(&h, id, "state").await,
+            job(&h, id, "coalesce(last_error_code,'')").await
+        );
+    }
+    assert_eq!(job(&h, id, "state").await, "held");
 }
 
 /// A4 and.2: a user keeps the job row of its own cron without switching to

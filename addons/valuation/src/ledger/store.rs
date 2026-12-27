@@ -20,6 +20,64 @@ pub(super) struct Balance {
     pub asset: Option<i64>,
 }
 
+const KEEP: &str = "Restore its category, or ask an accounting manager for a posting rule of the product that keeps the present account and method.";
+
+/// The stock on hand has another cost method than the configuration of its product.
+pub(crate) async fn changed_method(
+    tx: &mut Transaction,
+    product: i64,
+    held: &str,
+    now: &str,
+) -> Result<Error> {
+    let rows = tx.query("SELECT t.name->>'en_US' FROM product_product p JOIN product_template t ON t.id=p.product_tmpl_id WHERE p.id=$1",&[&product]).await?;
+    let name: &str = rows
+        .first()
+        .ok_or_else(|| Error::missing("This product no longer exists."))?
+        .try_get(0)
+        .map_err(decode)?;
+    let next = if crate::profile::supported_pair(held, now) {
+        "Carry its balance over in Cost Method Transitions first."
+    } else {
+        KEEP
+    };
+    let [held, now] = [held, now].map(|method| method.replace('_', " "));
+    Ok(Error::validation(format!(
+        "The stock on hand of {name} is valued with the {held} method, but its category or posting rule now sets the {now} method. {next}"
+    )))
+}
+
+/// The stock on hand is kept on another account than the configuration of its product names.
+pub(crate) async fn changed_account(
+    tx: &mut Transaction,
+    product: i64,
+    held: Option<i64>,
+    now: i64,
+) -> Result<Error> {
+    let rows = tx.query("SELECT t.name->>'en_US',held.name->>'en_US',present.name->>'en_US' FROM product_product p JOIN product_template t ON t.id=p.product_tmpl_id JOIN account_account held ON held.id=$2 JOIN account_account present ON present.id=$3 WHERE p.id=$1",&[&product,&held,&now]).await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::missing("The product or its stock account no longer exists."))?;
+    let name = |index: usize| row.try_get::<_, &str>(index).map_err(decode);
+    Ok(Error::validation(format!(
+        "The stock on hand of {} is kept on account {}, but its category or posting rule now sets account {}. {KEEP}",
+        name(0)?,
+        name(1)?,
+        name(2)?
+    )))
+}
+
+impl Balance {
+    /// What the units on hand cost. A late period close can leave a negative difference with a
+    /// periodic average until the next close takes it up; the goods leave at no cost until then.
+    pub fn cost(self) -> Decimal {
+        self.value.max(Decimal::ZERO)
+    }
+
+    fn is_empty(self) -> bool {
+        self.qty.is_zero() && self.value.is_zero()
+    }
+}
+
 impl Unit {
     pub fn new(company: i64, product: i64, site: Option<i64>, p: &PostingProfile) -> Result<Self> {
         if p.per_site && site.is_none() {
@@ -34,29 +92,34 @@ impl Unit {
             site: if p.per_site { site } else { None },
         })
     }
-    pub async fn balance(self, tx: &mut Transaction, date: Date, method: &str) -> Result<Balance> {
+    /// The present balance for an entry on `date`, or for one that belongs before later entries.
+    pub async fn balance(
+        self,
+        tx: &mut Transaction,
+        date: Option<Date>,
+        method: &str,
+    ) -> Result<Balance> {
         let rows=tx.query("SELECT quantity,value,last_date,method,asset_account_id FROM stock_cost_pool WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 FOR UPDATE",&[&self.company,&self.book,&self.product,&self.site]).await?;
         let Some(r) = rows.first() else {
             return Ok(Balance::default());
         };
         let qty: Decimal = r.try_get(0).map_err(decode)?;
         let previous: Date = r.try_get(2).map_err(decode)?;
-        if previous > date {
+        if date.is_some_and(|date| previous > date) {
             return Err(Error::validation(
                 "This valuation unit already has later postings. Use an adjustment in an open period.",
             ));
         }
         let old: String = r.try_get(3).map_err(decode)?;
-        if old != method && !qty.is_zero() {
-            return Err(Error::validation(
-                "A valuation unit with opening stock must be reconciled before changing its cost method.",
-            ));
-        }
-        Ok(Balance {
+        let balance = Balance {
             qty,
             value: r.try_get(1).map_err(decode)?,
             asset: r.try_get(4).map_err(decode)?,
-        })
+        };
+        if old != method && !balance.is_empty() {
+            return Err(changed_method(tx, self.product, &old, method).await?);
+        }
+        Ok(balance)
     }
     /// Page through live receipts only until the requested quantity can be priced.
     pub async fn layers(
@@ -191,17 +254,18 @@ impl Posting<'_> {
     pub async fn append(&self, tx: &mut Transaction, prior: Balance) -> Result<i64> {
         let u = self.unit;
         let s = self.source;
-        if prior.qty > Decimal::ZERO && prior.asset != Some(self.asset) {
-            return Err(Error::validation(
-                "This valuation unit already holds stock in a different control account. Reclassify or clear its balance before changing the mapping.",
-            ));
+        if !prior.is_empty() && prior.asset != Some(self.asset) {
+            return Err(changed_account(tx, u.product, prior.asset, self.asset).await?);
         }
         let qty = prior
             .qty
             .checked_add(self.quantity)
             .ok_or_else(arithmetic)?;
         let value = prior.value.checked_add(self.value).ok_or_else(arithmetic)?;
-        if qty < Decimal::ZERO || value < Decimal::ZERO || (qty.is_zero() && !value.is_zero()) {
+        // The difference of a late close waits in a periodic average for the next close.
+        let covered = self.method == "periodic_average"
+            || (value >= Decimal::ZERO && (!qty.is_zero() || value.is_zero()));
+        if qty < Decimal::ZERO || !covered {
             return Err(Error::validation(
                 "The valuation would leave a negative or unallocated stock balance. Reconcile the opening stock and cost layers.",
             ));
@@ -241,7 +305,7 @@ impl Posting<'_> {
                 ],
             )
             .await?;
-        tx.execute("INSERT INTO stock_cost_pool(company_id,book_id,product_id,cost_site_id,quantity,value,last_date,method,asset_account_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (company_id,book_id,product_id,cost_site_id) DO UPDATE SET quantity=excluded.quantity,value=excluded.value,last_date=excluded.last_date,method=excluded.method,asset_account_id=excluded.asset_account_id",
+        tx.execute("INSERT INTO stock_cost_pool(company_id,book_id,product_id,cost_site_id,quantity,value,last_date,method,asset_account_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (company_id,book_id,product_id,cost_site_id) DO UPDATE SET quantity=excluded.quantity,value=excluded.value,last_date=greatest(stock_cost_pool.last_date,excluded.last_date),method=excluded.method,asset_account_id=excluded.asset_account_id",
            &[&u.company,&u.book,&u.product,&u.site,&qty,&value,&self.date,&self.method,&self.asset]).await?;
         // The pool is maintained in SQL, outside the catalog's computed dependencies.
         tx.invalidate_model("product.product", Some(&["inventory_cost"]))

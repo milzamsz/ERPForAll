@@ -55,13 +55,17 @@
     <field name="inherit_id" ref="mrp.workorder_form" />
     <field name="arch" type="xml">
       <xpath expr="//header" position="inside">
-        <button type="object" name="action_vendor_po" string="Service purchase order" invisible="not mrp_vendor_id" groups="purchase.group_purchase_user" />
-        <button type="object" name="action_vendor_transfer" string="Vendor movement" invisible="not mrp_vendor_id" groups="stock.group_stock_user" />
+        <button type="object" name="action_vendor_po" string="Service purchase order" invisible="not mrp_vendor_id or (state == 'cancel' and not mrp_service_line_id)" groups="purchase.group_purchase_user" />
+        <button type="object" name="action_vendor_transfer" string="Vendor movement" invisible="not mrp_vendor_id or state == 'cancel'" groups="stock.group_stock_user" />
+        <button type="object" name="action_accept_vendor_shortage" string="Accept Vendor Shortage" invisible="not mrp_service_line_id or mrp_order_state not in ['released','progress','produced']" groups="mrp.group_mrp_manager" prompt="text" prompt-label="Reason why the missing quantity will not come" prompt-required="1" prompt-max="2000" />
       </xpath>
       <xpath expr="//sheet" position="inside">
         <field name="mrp_vendor_id" invisible="1" />
+        <field name="mrp_order_state" invisible="1" />
         <group string="Outside processing">
           <field name="mrp_service_line_id" invisible="not mrp_vendor_id" readonly="1" />
+          <field name="mrp_vendor_short_qty" invisible="not mrp_vendor_short_qty" readonly="1" />
+          <field name="mrp_vendor_short_reason" invisible="not mrp_vendor_short_qty" readonly="1" />
           <field name="mrp_vendor_transfer_ids" invisible="not mrp_vendor_id" readonly="1" />
         </group>
       </xpath>

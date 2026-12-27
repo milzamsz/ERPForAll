@@ -8,7 +8,7 @@ kind: "reference"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "2f6ca5ccd8b3c868e5d37ac906506e4f0cef283ab8ffe120930aa3e7d102882d"
+source_hash: "55a0600244a6c6749e8ae12c7679b08e6d0787b6a1fb025c4c5fd166f61eb795"
 models: []
 rpc: []
 spec_ids: []
@@ -73,10 +73,12 @@ Referensi ini mendokumentasikan **seluruh menu, perangkat buku besar, tabel konf
 | **General Ledger (Buku Besar)** | Rincian transaksi per akun lengkap dengan saldo berjalan dan drill-down `Records behind` | Saldo awal tahun fiskal, Unfold, Show more, PDF/XLSX |
 | **Cash Flow Statement (Arus Kas)** | Arus kas Operasi, Investasi, dan Pendanaan yang cocok dari kas awal hingga kas akhir | Satu perusahaan, Periode, PDF/XLSX |
 | **Partner Ledger** | Mutasi piutang/utang dan saldo bersih dikelompokkan per Pelanggan dan Pemasok | Periode, Buka mitra, Drill-down, PDF/XLSX |
-| **Aged Receivable** | Piutang pelanggan terbuka berdasarkan umur keterlambatan (`Current`, `1–30`, `31–60`, `61–90`, `>90` hari) | Tanggal acuan, Drill-down, PDF/XLSX |
+| **Aged Receivable** | Piutang pelanggan terbuka berdasarkan umur keterlambatan (kelompok bawaan `At Date`, `1–30`, `31–60`, `61–90`, `91–120`, `Older`) | Tanggal acuan, Drill-down, PDF/XLSX |
 | **Aged Payable** | Utang pemasok terbuka berdasarkan umur jatuh tempo untuk penjadwalan pembayaran AP | Tanggal acuan, Drill-down, PDF/XLSX |
 | **Tax Report** | Pajak keluaran penjualan, pajak masukan pembelian, dan pajak neto terutang per kode pajak | Periode, Rincian grid pajak, PDF/XLSX |
 | **Invoice Analysis** | Tampilan interaktif **List**, **Pivot**, dan **Graph** serta ringkasan Faktur Pelanggan, Nota Kredit, Tagihan Pemasok, dan Retur (`Untaxed`, `Tax`, `Total`) | Pengalih Pivot/Graph, Periode, Cakupan perusahaan, PDF/XLSX |
+
+Pada **Aged Receivable** dan **Aged Payable**, pilih tanggal acuan di masa lalu lalu buka rincian mitra untuk melihat saldo terbuka setelah pembayaran yang sudah dicocokkan hingga tanggal tersebut. Saat dibuka, baris jurnal sumber menampilkan saldo terkini. Laporan historis memerlukan catatan pencocokan bertanggal yang andal dalam mata uang perusahaan. Sistem menolak tanggal sebelum awal cakupan data, baris mata uang asing yang belum didukung, dan pencocokan ambigu.
 
 ![Trial Balance memastikan keseimbangan total Debit dan Kredit pada seluruh akun statutori.](../../../assets/user-manual/accounting/trial-balance.webp)
 
@@ -91,8 +93,8 @@ Referensi ini mendokumentasikan **seluruh menu, perangkat buku besar, tabel konf
 
 | Laporan | Sakelar Fitur | Isi Utama |
 | --- | --- | --- |
-| **Analytic Report** | Controlling | Pendapatan dan biaya dikelompokkan berdasarkan Analytic Plan dan Cost/Profit Center |
-| **Cost Center Performance** | Controlling + Budgets | Membandingkan **Primary/Total Actual**, **Committed**, **Budget Released**, dan **Available** per Cost Center |
+| **Primary Assignment Report** | Controlling | Pendapatan dan biaya per dimensi analitik dan pusat biaya atau laba |
+| **Cost Center Performance** | Controlling + Budgets | Membandingkan biaya aktual dan komitmen dengan seluruh anggaran yang dirilis untuk setiap periode anggaran yang beririsan. Penjualan tidak menambah **Available**. Pilih seluruh periode anggaran untuk memeriksa sisa saldo. |
 | **Asset & CIP History Sheet** | Fixed Assets & CIP | Daftar mutasi nilai perolehan, penambahan/kapitalisasi CIP, akumulasi penyusutan, dan nilai buku bersih lengkap dengan unfold dan ekspor |
 | **Budget Availability Control** | Budgeting & AVC | Tabel anggaran langsung seluruh perusahaan menampilkan **Original**, **Revisions**, **Released**, **Committed**, **Actual**, **Available**, dan **Util %** |
 
@@ -120,19 +122,21 @@ Tersedia saat **Group Consolidation** aktif pada Pengaturan Akuntansi:
 | **Chart of Accounts** | Mengatur kode akun buku besar, tipe akun, mata uang, dan tanda rekonsiliasi |
 | **Account Tags** | Memberi tag akun untuk klasifikasi Arus Kas, grid pajak, atau rumus laporan dinamis |
 | **Journals** | Mengatur jurnal Sales, Purchase, Bank, Cash, dan Miscellaneous beserta akun bawaan dan nomor urut |
-| **Fiscal Periods** | Membuka, meninjau, dan menutup periode akuntansi per tahun buku |
-| **Ledgers** | Mengatur buku besar statutori dan buku besar pelaporan manajemen paralel (misalnya `Management Reporting`) |
+| **Fiscal Periods** | Meninjau periode akuntansi per tahun buku dan apakah sudah ditutup oleh tanggal kunci |
+| **Ledgers** | Mengatur buku besar wajib dan buku pelaporan manajemen paralel, misalnya `Management Reporting`. Pilih buku besar jurnal sebelum entri pertama. Jurnal yang memiliki entri terposting tetap di buku besarnya |
 | **Taxes** & **Tax groups** | Mengelola aturan PPN/PPh persentase atau nominal tetap beserta pengelompokannya di faktur |
+| **Exchange Rates** | Memasukkan kurs biasa (spot) perusahaan untuk dokumen, pembayaran dan pengeluaran bermata uang asing. Menu ini hanya terlihat oleh manajer akuntansi |
+| **Tax Exchange Rates** | Memasukkan kurs yang diterbitkan otoritas pajak, untuk pajak yang dihitung dengan kurs pajak |
 | **Fiscal Positions** | Memetakan pajak dan akun domestik ke ekspor, bebas pajak, atau aturan regional |
 | **Payment Terms** | Mengatur ketentuan jatuh tempo dan jadwal cicilan bertahap |
 | **Follow-up Levels** | Mengatur tahapan pengingat keterlambatan (misalnya `First Reminder` 15h, `Second Reminder` 30h, `Final Notice` 60h) |
 | **Cash Roundings** | Mengatur presisi pembulatan tunai/faktur, strategi, serta akun selisih pembulatan |
 | **Incoterms** | Syarat penyerahan perdagangan internasional standar (`EXW`, `FCA`, `FOB`, `CIF`, `DDP`, dsb.) |
 | **Asset Classes** | Mendefinisikan kelas Aset Tetap / CIP beserta akun aset, akumulasi penyusutan, beban penyusutan, dan metode default |
-| **Analytic Plans** | Mendefinisikan dimensi analitik multi-sumbu (misalnya `Departments`, `Projects`) |
+| **Analytic Dimensions** | Mendefinisikan dimensi analitik multi-sumbu (misalnya `Departments`, `Projects`) |
 | **Budget Control Profiles** | Mengatur ambang peringatan dan blokir AVC (misalnya `80% Warn / 100% Block`) |
 | **Cost & Profit Centers** | Mengelola pusat biaya departemen dan pusat laba komersial |
-| **Default Cost Center Rules** | Menentukan alokasi cost center otomatis berdasarkan awalan akun, mitra, atau produk |
+| **Analytic Assignment Rules** | Menentukan pembagian analitik atau pusat biaya secara otomatis berdasarkan awalan kode akun, mitra atau produk |
 | **Statistical Key Figures** | Mengelola pemicu alokasi non-keuangan (misalnya `Employee Headcount (FTE)` atau luas area) |
 | **Cost Allocation Cycles** | Mendefinisikan siklus alokasi overhead berulang dari pusat biaya pengirim ke penerima lewat SKF atau persentase tetap |
 

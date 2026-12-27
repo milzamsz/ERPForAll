@@ -16,23 +16,21 @@ async fn admit(cx: &mut ReportCx<'_>, options: &Options) -> Result<()> {
     let items = cx.env().records("account.move.line")?;
     for period in &options.column_groups {
         let (y, m, d) = period.to.ymd();
-        let source = json!([
+        let source = Domain::from_json(&json!([
             ["company_id", "in", options.companies],
             ["parent_state", "=", "posted"],
-            ["journal_id.journal_group_id", "=", false],
             ["date", "<=", format!("{y:04}-{m:02}-{d:02}")],
             ["account_id", "!=", false]
-        ]);
-        let off = Domain::from_json(&source)?
-            & Domain::field("account_id.account_type")?.eq("off_balance");
+        ]))? & super::financial_options::ledger_domain(options)?;
+        let off = source.clone() & Domain::field("account_id.account_type")?.eq("off_balance");
         if items.search_count(cx.tx(), &off, Some(1)).await? == 0 {
             continue;
         }
-        let ordinary = Domain::from_json(&source)?
+        let ordinary = source.clone()
             & Domain::from_json(&json!([["account_id.account_type", "!=", "off_balance"]]))?;
         // Start with the off-balance leg. Ordinary entries then need no counterpart lookup.
         // Both legs and their common move remain subject to the reader's record rules.
-        let mixed = Domain::from_json(&source)?
+        let mixed = source
             & Domain::from_json(&json!([
                 ["account_id.account_type", "=", "off_balance"],
                 ["move_id", "any", [["line_ids", "any", ordinary.to_json()?]]]
@@ -68,6 +66,24 @@ impl ReportProvider for BalanceSheet {
                 return Err(Error::validation(
                     "Balance Sheet definition columns must be numeric.",
                 ));
+            }
+            // Keep the displayed date a single cutoff. Only the earned amounts use the
+            // fiscal start of each column. Assets, debt and capital remain cumulative.
+            let [company] = options.companies.as_slice() else {
+                return Err(Error::validation(
+                    "Select one company for the Balance Sheet.",
+                ));
+            };
+            let company = cx.env().records("res.company")?.browse([*company])?;
+            let Cell::Id(root) = company.cell(cx.tx(), "root_id").await? else {
+                return Err(Error::validation(
+                    "The company has no fiscal calendar root.",
+                ));
+            };
+            let calendar =
+                erp_addon_account::fiscal::settings::FiscalCalendar::read(cx.tx(), root).await?;
+            for column in &mut options.column_groups {
+                column.from = Some(calendar.year_end().fiscal_year_of(column.to)?.date_from());
             }
             let mut stale = Vec::new();
             for key in options.loaded_pages.keys() {

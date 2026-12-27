@@ -314,7 +314,7 @@ fn taxes_line_amounts_and_order_totals() {
         assert_eq!(ids_of(&mut tx, &mapped, "tax_ids").await, vec![export]);
         assert_eq!(amount(&mut tx, &mapped, "price_tax").await, dec("0"));
 
-        // 037: the company default reaches only a productless ordinary line
+        // An explicitly untaxed product stays untaxed even with a default.
         tx.env()
             .records("res.company")
             .unwrap()
@@ -357,6 +357,30 @@ fn taxes_line_amounts_and_order_totals() {
         assert!(ids_of(&mut tx, &note, "tax_ids").await.is_empty());
         assert_eq!(amount(&mut tx, &mixed, "amount_untaxed").await, dec("70"));
         assert_eq!(amount(&mut tx, &mixed, "amount_tax").await, dec("2"));
+
+        // The product still links to a retired rate. Only a new line uses the default.
+        tx.env()
+            .records("account.tax")
+            .unwrap()
+            .browse([fifteen])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("active", Cell::Bool(false)),
+            )
+            .await
+            .unwrap();
+        let replacement = add_line(
+            &mut tx,
+            &mixed,
+            RawVals::new().set_cell("product_id", Cell::Id(lamp)),
+        )
+        .await;
+        assert_eq!(
+            ids_of(&mut tx, &replacement, "tax_ids").await,
+            vec![default]
+        );
+        assert_eq!(ids_of(&mut tx, &mapped, "tax_ids").await, vec![export]);
     });
 }
 
@@ -819,6 +843,222 @@ fn a_quantity_in_dozens_crosses_a_pricelist_minimum_in_units() {
     });
 }
 
+/// A box of 1,000 cheap pieces costs what the pieces cost: the price is converted exactly and
+/// rounded once, for the box.
+#[test]
+fn a_box_of_cheap_pieces_is_priced_in_another_currency_without_a_rounding_per_piece() {
+    run(async {
+        let (_db, orm) = cloned_sale().await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let world = world(&mut tx).await;
+        let (_, foreign) = foreign_rates(
+            &mut tx,
+            &world,
+            Date::from_ymd(2026, 1, 1).unwrap(),
+            "0.0001",
+        )
+        .await;
+        let piece = xmlid(&mut tx, "uom", "product_uom_unit").await;
+        let thousand = create(
+            &mut tx,
+            "uom.uom",
+            RawVals::new()
+                .set_cell("name", Cell::Str("Box of 1,000".into()))
+                .set_cell("relative_uom_id", Cell::Id(piece))
+                .set_cell("relative_factor", Cell::Decimal(dec("1000"))),
+        )
+        .await;
+        let clip = product(&mut tx, "Clip", "150", &[]).await;
+        allow_packaging(&mut tx, clip, thousand).await;
+        let pricelist = create(
+            &mut tx,
+            "product.pricelist",
+            RawVals::new()
+                .set_cell("name", Cell::Str("Abroad".into()))
+                .set_cell("currency_id", Cell::Id(foreign)),
+        )
+        .await;
+        let abroad = order(
+            &mut tx,
+            &world,
+            RawVals::new().set_cell("pricelist_id", Cell::Id(pricelist)),
+        )
+        .await;
+        let list = tx
+            .env()
+            .with_company(world.company)
+            .unwrap()
+            .records("product.pricelist")
+            .unwrap()
+            .browse([pricelist])
+            .unwrap();
+        // 150 at 0.0001 is 0.015 a piece, 15.00 a box; 10% less is 0.0135 a piece, 13.50 a box
+        for (discount, box_price, piece_price) in
+            [(None, "15", "0.02"), (Some("10"), "13.5", "0.01")]
+        {
+            if let Some(discount) = discount {
+                create(
+                    &mut tx,
+                    "product.pricelist.item",
+                    RawVals::new()
+                        .set_cell("pricelist_id", Cell::Id(pricelist))
+                        .set_cell("compute_price", Cell::Str("discount".into()))
+                        .set_cell("price_discount", Cell::Decimal(dec(discount))),
+                )
+                .await;
+            }
+            for (unit, expected) in [(thousand, box_price), (piece, piece_price)] {
+                let line = add_line(
+                    &mut tx,
+                    &abroad,
+                    RawVals::new()
+                        .set_cell("product_id", Cell::Id(clip))
+                        .set_cell("product_uom_id", Cell::Id(unit)),
+                )
+                .await;
+                assert_eq!(amount(&mut tx, &line, "price_unit").await, dec(expected));
+            }
+            // an addon that sells pieces, such as a till, gets a price in payable digits
+            let sold: Decimal = list
+                .call(
+                    &mut tx,
+                    "_unit_price_at",
+                    (clip, Decimal::ONE, DateTime::now()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sold, dec(piece_price));
+            assert!(sold.scale() <= 2, "{sold}");
+        }
+        // a package adds its pieces up before it rounds: 1,000 at 0.0135 and one at 0.09
+        let tin = product(&mut tx, "Tin", "1000", &[]).await;
+        let package = create(
+            &mut tx,
+            "product.product",
+            RawVals::new()
+                .set_cell("name", Cell::Str("Clips in a tin".into()))
+                .set_cell("type", Cell::Str("combo".into()))
+                .set_cell("bundle_pricing", Cell::Str("components".into())),
+        )
+        .await;
+        let packages = tx.env().records("product.product").unwrap();
+        let packages = packages.browse([package]).unwrap();
+        let template = packages.related(&mut tx, "product_tmpl_id").await.unwrap();
+        for (name, part, quantity) in [("Clips", clip, "1000"), ("Tin", tin, "1")] {
+            create(
+                &mut tx,
+                "product.bundle.slot",
+                RawVals::new()
+                    .set_cell("name", Cell::Str(name.into()))
+                    .set_cell("product_tmpl_id", Cell::Id(template.ids()[0]))
+                    .set_cell("default_product_id", Cell::Id(part))
+                    .set_cell("quantity", Cell::Decimal(dec(quantity))),
+            )
+            .await;
+        }
+        let line = add_line(
+            &mut tx,
+            &abroad,
+            RawVals::new().set_cell("product_id", Cell::Id(package)),
+        )
+        .await;
+        assert_eq!(amount(&mut tx, &line, "price_unit").await, dec("13.59"));
+        let Cell::Json(kept) = line.cell(&mut tx, "bundle_snapshot").await.unwrap() else {
+            panic!("the package keeps its parts");
+        };
+        let shares: Vec<_> = kept["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| dec(part["weight"].as_str().unwrap()))
+            .collect();
+        assert_eq!(shares, [dec("13.5"), dec("0.09")]);
+        tx.rollback().await.unwrap();
+    });
+}
+
+/// A currency with three decimals: the cost, the proposed price and a converted discount are
+/// rounded to the digits of unit prices, so the lines are saved.
+#[test]
+fn an_order_in_a_currency_with_three_decimals_is_saved() {
+    run(async {
+        let (_db, orm) = cloned_sale().await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let world = world(&mut tx).await;
+        let dinar = xmlid(&mut tx, "base", "KWD").await;
+        tx.env()
+            .records("res.currency")
+            .unwrap()
+            .browse([dinar])
+            .unwrap()
+            .write(&mut tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+            .await
+            .unwrap();
+        create(
+            &mut tx,
+            "res.currency.rate",
+            RawVals::new()
+                .set_cell("name", Cell::Date(Date::from_ymd(2026, 1, 1).unwrap()))
+                .set_cell("rate", Cell::Decimal(dec("1.168")))
+                .set_cell("currency_id", Cell::Id(dinar))
+                .set_cell("company_id", Cell::Id(world.company)),
+        )
+        .await;
+        let pricelist = create(
+            &mut tx,
+            "product.pricelist",
+            RawVals::new()
+                .set_cell("name", Cell::Str("Gulf".into()))
+                .set_cell("currency_id", Cell::Id(dinar)),
+        )
+        .await;
+        let clip = product(&mut tx, "Clip", "3", &[]).await;
+        tx.env()
+            .with_company(world.company)
+            .unwrap()
+            .records("product.product")
+            .unwrap()
+            .browse([clip])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("standard_price", Cell::Decimal(Decimal::ONE)),
+            )
+            .await
+            .unwrap();
+        let quotation = new_order(&mut tx, &world).await;
+        let piece = xmlid(&mut tx, "uom", "product_uom_unit").await;
+        let discount = add_line(
+            &mut tx,
+            &quotation,
+            RawVals::new()
+                .set_cell("name", Cell::Str("Goodwill".into()))
+                .set_cell("product_uom_id", Cell::Id(piece))
+                .set_cell("price_unit", Cell::Decimal(dec("-1"))),
+        )
+        .await;
+        write(
+            &mut tx,
+            &quotation,
+            RawVals::new().set_cell("pricelist_id", Cell::Id(pricelist)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(amount(&mut tx, &discount, "price_unit").await, dec("-1.17"));
+        for (typed, price) in [(Some("2.5"), "2.5"), (None, "3.5")] {
+            let mut vals = RawVals::new().set_cell("product_id", Cell::Id(clip));
+            if let Some(typed) = typed {
+                vals = vals.set_cell("price_unit", Cell::Decimal(dec(typed)));
+            }
+            let line = add_line(&mut tx, &quotation, vals).await;
+            // 3 at 1.168 is 3.504, 1 at 1.168 is 1.168
+            assert_eq!(amount(&mut tx, &line, "price_unit").await, dec(price));
+            assert_eq!(amount(&mut tx, &line, "purchase_price").await, dec("1.17"));
+        }
+        tx.rollback().await.unwrap();
+    });
+}
+
 /// the prices and the amounts)
 #[test]
 fn an_order_created_with_lines_and_its_copy_keep_prices_and_amounts() {
@@ -913,7 +1153,7 @@ fn the_read_only_rules_of_the_form_are_server_rules() {
 
 /// lines; one in the same currency is taken)
 #[test]
-fn a_pricelist_in_another_currency_is_refused_on_a_quotation_with_lines() {
+fn a_pricelist_in_another_currency_prices_the_lines_of_a_quotation_again() {
     run(async {
         let (_db, orm) = cloned_sale().await;
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();

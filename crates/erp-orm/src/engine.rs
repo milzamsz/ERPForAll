@@ -375,11 +375,15 @@ fn cache_key(tx: &Transaction, env: &Env, keys: &[&str], sudo: bool) -> Result<V
                 "company_bound" => crate::related_company::cache_key_part(tx, env)?,
                 "label_reader" => {
                     let reader = env.label_reader();
-                    let binding = tx.binding(reader)?;
                     let mut bytes = reader.principal().binding_bytes();
                     bytes.extend_from_slice(&tx.policy().snapshot().id().get().to_be_bytes());
-                    bytes.extend_from_slice(&binding.groups().get().to_be_bytes());
-                    bytes.extend_from_slice(&binding.resolution().epoch().get().to_be_bytes());
+                    // A system read has no user groups to resolve. The principal key
+                    // distinguishes it from the original user of an elevated link read.
+                    if !reader.su() || reader.principal().kind() != crate::PrincipalKind::System {
+                        let binding = tx.binding(reader)?;
+                        bytes.extend_from_slice(&binding.groups().get().to_be_bytes());
+                        bytes.extend_from_slice(&binding.resolution().epoch().get().to_be_bytes());
+                    }
                     let companies = tx.companies_now(reader)?;
                     bytes.extend_from_slice(&(companies.len() as u64).to_be_bytes());
                     for company in companies {

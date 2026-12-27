@@ -43,12 +43,18 @@ pub(super) struct Bill {
 }
 
 impl Bill {
+    pub(super) fn matched(&self) -> bool {
+        !self.cancelled
+            && !self.items.is_empty()
+            && self.items.values().all(|s| *s == Advice::Matched)
+    }
+
     pub(super) fn summary(&self) -> &'static str {
         if self.cancelled {
             "Cancelled bill"
         } else if self.items.is_empty() {
             "No bill items"
-        } else if self.items.values().all(|s| *s == Advice::Matched) {
+        } else if self.matched() {
             "Matched"
         } else {
             "Review purchase items"
@@ -260,10 +266,12 @@ async fn inspect(
         l.product_uom_id=p.uom_id AND l.currency_id=o.currency_id AND m.currency_id=o.currency_id AND
         l.company_id=s.company_id AND m.company_id=s.company_id AND o.company_id=s.company_id AND
         p.order_id=s.order_id AND l.display_type='product',
-        m.move_type
+        m.move_type,
+        t.type='service' AND p.qty_received_method<>'stock_moves' AND COALESCE(p.qty_received,0)=0
         FROM purchase_direct_bill_line s JOIN account_move_line l ON l.id=s.bill_line_id
         JOIN account_move m ON m.id=s.bill_id JOIN purchase_order_line p ON p.id=s.purchase_line_id
-        JOIN purchase_order o ON o.id=s.order_id WHERE s.bill_line_id=ANY($1)", &[&peers]).await?;
+        JOIN purchase_order o ON o.id=s.order_id LEFT JOIN product_product v ON v.id=p.product_id
+        LEFT JOIN product_template t ON t.id=v.product_tmpl_id WHERE s.bill_line_id=ANY($1)", &[&peers]).await?;
     let mut totals = BTreeMap::<i64, Decimal>::new();
     let mut incompatible = BTreeSet::new();
     let mut negative = BTreeSet::new();
@@ -278,7 +286,10 @@ async fn inspect(
         let price: bool = row.try_get(5).map_err(sql_error)?;
         let compatible = row.try_get::<_, Option<bool>>(6).map_err(sql_error)? == Some(true);
         let kind: &str = row.try_get(7).map_err(sql_error)?;
-        terms.insert(item, (ordered, price));
+        // An ordinary service is never received: it is billed on its ordered quantity. One that a
+        // delivery or an import counts as received is held to that quantity.
+        let unreceived = row.try_get::<_, Option<bool>>(8).map_err(sql_error)? == Some(true);
+        terms.insert(item, (ordered, price, unreceived));
         match state {
             "cancel" => continue,
             "draft" | "posted" => (),
@@ -318,7 +329,7 @@ async fn inspect(
             Some(s) if incompatible.contains(&s) => Advice::UnitCurrency,
             Some(s) if negative.contains(&s) => Advice::Negative,
             Some(s) => {
-                let (ordered, price) = terms.get(&item).ok_or_else(|| {
+                let (ordered, price, unreceived) = terms.get(&item).ok_or_else(|| {
                     Error::invariant("A linked billing item lost its purchase terms.")
                 })?;
                 let ordered_qty = *ordered;
@@ -330,7 +341,7 @@ async fn inspect(
                     .ok_or_else(|| Error::invariant("Missing active billed quantity."))?;
                 if *billed < Decimal::ZERO {
                     Advice::Negative
-                } else if *billed > *receipt {
+                } else if !unreceived && *billed > *receipt {
                     Advice::Received
                 } else if *billed > ordered_qty {
                     Advice::Ordered

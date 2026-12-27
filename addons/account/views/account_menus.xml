@@ -22,6 +22,8 @@
       <menuitem id="menu_action_account_journal_form" name="Journals" action="action_account_journal_form" groups="account.group_account_manager" sequence="30"/>
       <menuitem id="menu_action_account_journal_group_list" name="Ledgers" action="action_account_journal_group_list" sequence="40"/>
       <menuitem id="menu_taxes" name="Taxes" action="action_taxes" sequence="50"/>
+      <menuitem id="menu_exchange_rates" name="Exchange Rates" action="action_exchange_rates" groups="account.group_account_manager" sequence="54"/>
+      <menuitem id="menu_tax_exchange_rates" name="Tax Exchange Rates" action="action_tax_exchange_rates" sequence="55"/>
       <menuitem id="menu_tax_groups" name="Tax groups" action="action_tax_groups" sequence="60"/>
       <menuitem id="menu_action_payment_term" name="Payment Terms" action="action_payment_term" sequence="70"/>
     </menuitem>
@@ -35,6 +37,8 @@
   <record id="menu_action_account_journal_form" model="ir.ui.menu"><field name="web_icon">lucide:notebook-pen</field></record>
   <record id="menu_action_account_journal_group_list" model="ir.ui.menu"><field name="web_icon">lucide:book-open</field></record>
   <record id="menu_taxes" model="ir.ui.menu"><field name="web_icon">lucide:tag</field></record>
+  <record id="menu_exchange_rates" model="ir.ui.menu"><field name="web_icon">lucide:coins</field></record>
+  <record id="menu_tax_exchange_rates" model="ir.ui.menu"><field name="web_icon">lucide:coins</field></record>
   <record id="menu_tax_groups" model="ir.ui.menu"><field name="web_icon">lucide:tags</field></record>
   <record id="menu_action_payment_term" model="ir.ui.menu"><field name="web_icon">lucide:calendar-days</field></record>
   <record id="menu_account_fiscal_period" model="ir.ui.menu"><field name="web_icon">lucide:calendar-days</field></record>

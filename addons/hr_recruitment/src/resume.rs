@@ -6,6 +6,33 @@ use super::{applicant::Applicant, *};
 #[linkme(crate = erp_sdk::__private::linkme)]
 static PRIVATE_CV: (&str, &str) = ("hr.applicant", "cv_attachment_id");
 
+// Interviewers read the applications assigned to them. What HR writes, plans and attaches there
+// is for the people who may change the application.
+#[erp_sdk::__private::linkme::distributed_slice(erp_sdk::attachments::PRIVATE_FILES)]
+#[linkme(crate = erp_sdk::__private::linkme)]
+static PRIVATE_APPLICATION_FILES: &str = "hr.applicant";
+
+erp_sdk::rule_operator!(
+    /// The message is on an application that the user may change.
+    APPLICANT_MESSAGE_ACCESS = "applicant_message_access" {
+        addon: "hr_recruitment",
+        model: "mail.message",
+        field: "res_id",
+        inherits: "hr.applicant",
+        operations: [Write],
+    }
+);
+erp_sdk::rule_operator!(
+    /// The activity is on an application that the user may change.
+    APPLICANT_ACTIVITY_ACCESS = "applicant_activity_access" {
+        addon: "hr_recruitment",
+        model: "mail.activity",
+        field: "res_id",
+        inherits: "hr.applicant",
+        operations: [Write],
+    }
+);
+
 const MAX_CV_BYTES: usize = 1024 * 1024;
 
 pub(super) fn take_upload(vals: &mut RawVals) -> Result<Option<Blob>> {

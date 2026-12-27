@@ -33,6 +33,11 @@ fn changed() -> Error {
         "The document, workflow or reviewer authority changed. Withdraw the request and submit the current version.",
     )
 }
+fn other_requester() -> Error {
+    Error::validation(
+        "Another user submitted this review. That user confirms the document after the last signature. If they are away, a manager can withdraw the review, and you can then submit it again.",
+    )
+}
 fn route(model: &str, method: &str) -> Result<&'static str> {
     match (model, method) {
         ("account.move", "action_post") => Ok("account_approvals"),
@@ -47,8 +52,7 @@ fn route(model: &str, method: &str) -> Result<&'static str> {
 pub(crate) async fn validate_policies(tx: &mut Transaction, records: &Records) -> Result<()> {
     tx.flush_model(records.model_id()).await?;
     let rows=tx.query("SELECT p.id,p.active,p.review_mode,p.model,p.method,p.company_id,p.applies_when,p.review_steps,
-        p.principal_kind='user' AND p.effect='write' AND p.outcome='approve',
-        EXISTS(SELECT FROM ir_approval_request r WHERE r.document_policy_id=p.id AND r.state IN ('pending','approved'))
+        p.principal_kind='user' AND p.effect='write' AND p.outcome='approve'
         FROM ir_approval_policy p WHERE p.id=ANY($1::bigint[])",&[&records.ids()]).await?;
     for row in rows {
         let id: i64 = row.try_get(0).map_err(db)?;
@@ -61,11 +65,6 @@ pub(crate) async fn validate_policies(tx: &mut Transaction, records: &Records) -
         let method = row.try_get::<_, Option<&str>>(4).map_err(db)?.unwrap_or("");
         let company: Option<i64> = row.try_get(5).map_err(db)?;
         let when = row.try_get::<_, Option<&str>>(6).map_err(db)?.unwrap_or("");
-        if !active && row.try_get::<_, bool>(9).map_err(db)? {
-            return Err(Error::validation(
-                "Finish or withdraw outstanding document reviews before archiving their workflow.",
-            ));
-        }
         if mode == "native" {
             if active {
                 crate::native::check_operation_policy(tx, records.env(), id).await?;
@@ -120,6 +119,21 @@ pub(crate) async fn validate_policies(tx: &mut Transaction, records: &Records) -
     Ok(())
 }
 
+/// Close the open document reviews of workflows that are being archived or replaced. Their
+/// documents stay drafts and can be submitted again; signatures stay in the history. The caller
+/// locks the requests before the policy, the order in which a confirmation takes them.
+pub(crate) async fn close_reviews(tx: &mut Transaction, policies: &Records) -> Result<()> {
+    policies.check_access(tx, Operation::Write).await?;
+    tx.execute(
+        "UPDATE ir_approval_request SET state='cancelled',automatic_action=NULL,decider_id=$2,
+           cancellation_reason='Workflow replaced or archived'
+         WHERE document_policy_id=ANY($1::bigint[]) AND state IN ('pending','approved')",
+        &[&policies.ids(), &policies.env().uid()],
+    )
+    .await?;
+    documents::invalidate(tx).await
+}
+
 pub async fn enabled(
     tx: &mut Transaction,
     source: &Records,
@@ -132,6 +146,80 @@ pub async fn enabled(
         UNION ALL SELECT FROM ir_approval_request WHERE target_model=$1 AND target_method=$2 AND document_id=ANY($4::bigint[])
         AND document_policy_id IS NOT NULL AND state IN ('pending','approved') LIMIT 1",
         &[&source.model_name(),&method,&company,&source.ids()]).await?.is_empty())
+}
+
+/// Whether a workflow or one of its steps uses an optional, expensive document fact.
+///
+/// # Errors
+/// A database error, or an invalid condition of a workflow.
+pub async fn uses_fact(
+    tx: &mut Transaction,
+    source: &Records,
+    method: &str,
+    company: i64,
+    field: &str,
+) -> Result<bool> {
+    let rows = tx
+        .query(
+            "SELECT applies_when,review_steps FROM ir_approval_policy
+         WHERE active AND model=$1 AND method=$2 AND company_id=$3
+           AND review_mode IN ('workflow','additional') FOR SHARE",
+            &[&source.model_name(), &method, &company],
+        )
+        .await?;
+    let mentions = |domain: &Json| {
+        domain.as_array().is_some_and(|terms| {
+            terms
+                .iter()
+                .any(|term| term.get(0).and_then(Json::as_str) == Some(field))
+        })
+    };
+    for row in rows {
+        let domain =
+            conditions::parse(row.try_get::<_, Option<&str>>(0).map_err(db)?.unwrap_or(""))?;
+        let steps: Json = row.try_get(1).map_err(db)?;
+        if mentions(&domain)
+            || steps.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|step| step.get("include_when").is_some_and(mentions))
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an active workflow of the company would review a document with these facts now.
+///
+/// # Errors
+/// A database error, or an invalid condition of a workflow.
+pub async fn reviews(
+    tx: &mut Transaction,
+    source: &Records,
+    method: &str,
+    company: i64,
+    facts: &Json,
+) -> Result<bool> {
+    let model = source.model_name();
+    let rows = tx
+        .query(
+            "SELECT applies_when FROM ir_approval_policy
+             WHERE active AND model=$1 AND method=$2 AND company_id=$3
+               AND EXISTS(SELECT FROM res_company WHERE id=$3 AND active)
+               AND review_mode IN ('workflow','additional')",
+            &[&model, &method, &company],
+        )
+        .await?;
+    for row in rows {
+        let domain =
+            conditions::parse(row.try_get::<_, Option<&str>>(0).map_err(db)?.unwrap_or(""))?;
+        if conditions::matches(model, &domain, Some(facts))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // Report exclusion categories, without disclosing membership or identities.
@@ -223,7 +311,7 @@ impl Plan {
             && actor.scope().is_none();
         if (!direct || source.env().su()) && policy.try_get::<_, bool>(5).map_err(db)? {
             return Err(Error::access(
-                "Submit this automated workflow as an individual user.",
+                "Submit this document as an individual user, because its workflow runs automatically. If another operation created the document, ask an administrator to exclude it in the workflow's conditions.",
             ));
         }
         let authority = policy
@@ -468,6 +556,11 @@ async fn check_locked(
             &[&model, &document, &review.method, &review.fingerprint],
         )
         .await?;
+    if let Some(row) = rows.first()
+        && row.try_get::<_, i64>(3).map_err(db)? != user
+    {
+        return Err(other_requester());
+    }
     let policy=tx.query("SELECT id,review_mode,applies_when,review_steps,requester_authority,coalesce(auto_execute OR auto_cancel,false) FROM ir_approval_policy
         WHERE active AND company_id=$1 AND EXISTS(SELECT FROM res_company WHERE id=$1 AND active)
            AND model=$2 AND method=$3 AND review_mode IN ('workflow','additional') FOR SHARE",
@@ -489,7 +582,6 @@ async fn check_locked(
     let stages = Json::Array(plan.stages.clone());
     let id = if let Some(row) = rows.first() {
         if row.try_get::<_, i64>(1).map_err(db)? != plan.revision
-            || row.try_get::<_, i64>(3).map_err(db)? != user
             || row.try_get::<_, Json>(4).map_err(db)? != stages
             || row.try_get::<_, Json>(5).map_err(db)? != plan.skipped
             || !row.try_get::<_, bool>(6).map_err(db)?
@@ -520,11 +612,29 @@ async fn check_locked(
             &[&model, &document, &review.method],
         )
         .await?;
+        // The receipt names its submitter. Show the reviewer who else created the document.
+        let title = match source.cell(tx, "create_uid").await? {
+            Cell::Id(author) if author != user && author != SUPERUSER_ID.get() => {
+                let names = tx
+                    .query("SELECT name FROM res_users WHERE id=$1", &[&author])
+                    .await?;
+                let name: Option<&str> = match names.first() {
+                    Some(row) => row.try_get(0).map_err(db)?,
+                    None => None,
+                };
+                format!(
+                    "{} · created by {}",
+                    review.title,
+                    name.unwrap_or("another user")
+                )
+            }
+            _ => review.title.to_owned(),
+        };
         let created=tx.query("INSERT INTO ir_approval_request(requester_id,document_owner_id,document_submitter_id,document_id,document_company_id,
             document_title,document_stages,payload,target_model,target_method,companies,excluded,current_step,state,document_policy_id,skipped_steps,skipped_at)
             VALUES($1,$1,$1,$2,$3,$4,$5,encode(sha256(convert_to($6::text,'UTF8')),'hex'),$7,$8,jsonb_build_array($3::bigint),
              jsonb_build_array($1::bigint),$9,$10,$11,$12,CASE WHEN $12::jsonb<>'{}' THEN clock_timestamp() END) RETURNING id",
-            &[&user,&document,&review.company,&review.title,&stages,&review.fingerprint,&model,&review.method,&position,&state,&plan.revision,&plan.skipped]).await?;
+            &[&user,&document,&review.company,&title,&stages,&review.fingerprint,&model,&review.method,&position,&state,&plan.revision,&plan.skipped]).await?;
         documents::invalidate(tx).await?;
         if current.is_some() {
             return Ok(Outcome::Pending);
@@ -545,20 +655,51 @@ async fn check_locked(
     })
 }
 
-pub async fn withdraw(tx: &mut Transaction, source: &Records) -> Result<()> {
+/// Return an open review to the draft. A member of `manager_group` can do it for a requester who
+/// is away: only the requester can use the signatures. The history then names that manager.
+pub async fn withdraw(tx: &mut Transaction, source: &Records, manager_group: &str) -> Result<()> {
     let id = source.ensure_one()?.int()?;
     source.check_access(tx, Operation::Write).await?;
     source.lock_for_update(tx, true).await?;
-    if tx.execute("UPDATE ir_approval_request SET state='cancelled',automatic_action=NULL,cancellation_reason='Withdrawn by requester'
+    let user = source.env().principal().subject().get();
+    let manager = tx.has_group(source.env(), manager_group).await?;
+    if tx.execute("UPDATE ir_approval_request SET state='cancelled',automatic_action=NULL,
+           decider_id=CASE WHEN requester_id=$3 THEN decider_id ELSE $3 END,
+           cancellation_reason=CASE WHEN requester_id=$3 THEN 'Withdrawn by requester' ELSE 'Withdrawn by a manager' END
         WHERE target_model=$1 AND document_id=$2 AND document_policy_id IS NOT NULL
-        AND requester_id=$3 AND state IN ('pending','approved')",&[&source.model_name(),&id,&source.env().principal().subject().get()]).await?!=1{
-        return Err(Error::access("Only the requester may withdraw an open document review."));
+        AND (requester_id=$3 OR $4) AND state IN ('pending','approved')",&[&source.model_name(),&id,&user,&manager]).await?!=1{
+        return Err(Error::access("Only the requester or a manager may withdraw an open document review."));
     }
     documents::invalidate(tx).await
 }
 
+/// The documents whose open review this reader may [`withdraw`].
+pub async fn withdrawable(
+    tx: &mut Transaction,
+    sources: &Records,
+    manager_group: &str,
+) -> Result<std::collections::BTreeSet<i64>> {
+    let ids = sources.ids();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    sources.check_access(tx, Operation::Read).await?;
+    let user = sources.env().principal().subject().get();
+    let manager = tx.has_group(sources.env(), manager_group).await?;
+    tx.query(
+        "SELECT document_id FROM ir_approval_request WHERE target_model=$1
+           AND document_id=ANY($2::bigint[]) AND document_policy_id IS NOT NULL
+           AND (requester_id=$3 OR $4) AND state IN ('pending','approved')",
+        &[&sources.model_name(), &ids, &user, &manager],
+    )
+    .await?
+    .iter()
+    .map(|row| row.try_get(0).map_err(db))
+    .collect()
+}
+
 // At most 16 stages. Find an assignment without imposing an arbitrary order on groups.
-fn independent_reviewers(groups: &[&[i64]]) -> bool {
+pub(crate) fn independent_reviewers(groups: &[&[i64]]) -> bool {
     use std::collections::{BTreeMap, BTreeSet};
     fn assign(
         stage: usize,

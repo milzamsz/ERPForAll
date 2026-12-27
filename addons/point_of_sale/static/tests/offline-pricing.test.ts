@@ -1,11 +1,41 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { describe, expect, test } from "vitest";
 import { Decimal } from "../src/decimal.js";
-import { applyCatalogDelta, computeLineTaxes, quoteOffline } from "../src/offline-pricing.js";
+import { applyCatalogDelta, computeLineTaxes, paymentTotal, quoteOffline } from "../src/offline-pricing.js";
 import type { CatalogResponse, CatalogTaxDef } from "../src/wire.js";
 import { JAKARTA_CATALOG_FIXTURE } from "./fixtures.js";
 
 describe("Stage 3 · Offline pricing parity with Rust engine", () => {
+  test("cash rounding follows the issued catalog without changing tax or mixed payments", () => {
+    const product = JAKARTA_CATALOG_FIXTURE.products[1]!;
+    const stored = applyCatalogDelta(null, {
+      ...JAKARTA_CATALOG_FIXTURE,
+      rounding: "0.01",
+      cash_rule: { step: "100", method: "HALF-UP" },
+      products: [{ ...product, prices: [{ min: "0", unit: "12345" }], taxes: [{ ...product.taxes[0]!, rate: "11" }] }],
+    });
+    const cart = { key: "coin", lines: [{ key: "1", product_id: 48, qty: "1" }], payments: [{ method_id: 8, amount: "14000" }] };
+    const { quote, offlineEligible } = quoteOffline(stored, cart);
+    expect(offlineEligible).toBe(true);
+    expect(quote).toMatchObject({ total: "13702.95", tax: "1357.95", cash_rounding: "-2.95" });
+    const methods = stored.payment_methods;
+    expect(paymentTotal(quote, methods, [], 8).toString()).toBe("13700");
+    expect(paymentTotal(quote, methods, [], 9).toString()).toBe("13702.95");
+    const part = { method_id: 8, amount: "10000" };
+    expect(paymentTotal(quote, methods, [part], 9).toString()).toBe("13702.95");
+    const mixed = [part, { method_id: 9, amount: "3702.95" }];
+    expect(quoteOffline(stored, { ...cart, payments: mixed }).quote.cash_rounding).toBeUndefined();
+    expect(paymentTotal(quote, methods, mixed, 8).toString()).toBe("13702.95");
+    for (const [method, adjustment] of [["UP", "97.05"], ["DOWN", "-2.95"]] as const) {
+      expect(quoteOffline({ ...stored, cash_rule: { method, step: "100" } }, cart).quote.cash_rounding).toBe(adjustment);
+    }
+    const updated = applyCatalogDelta(stored, {
+      ...JAKARTA_CATALOG_FIXTURE, previous_id: stored.catalog_id, catalog_id: 502, rounding: "0.01", products: [],
+    });
+    expect(quoteOffline(updated, cart).quote.cash_rounding).toBeUndefined();
+    expect(quoteOffline(stored, { ...cart, payments: [{ method_id: 8, amount: "13702.95" }] }).offlineEligible).toBe(false);
+  });
+
   test("Jakarta demo: 2 × Kelas Seduh Kopi @ Rp50.000 + DEMO10 -> gross 100.000, disc 10.000, total 90.000", () => {
     const stored = applyCatalogDelta(null, JAKARTA_CATALOG_FIXTURE, 1000);
     const result = quoteOffline(stored, {
@@ -22,6 +52,21 @@ describe("Stage 3 · Offline pricing parity with Rust engine", () => {
     expect(result.quote.tax).toBe("0");
     expect(result.quote.lines[0]?.net).toBe("90000");
     expect(result.quote.promotion.applications).toHaveLength(1);
+  });
+
+  test("a quantity with more decimals than its unit keeps is refused before the payment", () => {
+    const [first, ...others] = JAKARTA_CATALOG_FIXTURE.products;
+    const blockers = (qty: string, digits?: number) => quoteOffline(
+      applyCatalogDelta(null, {
+        ...JAKARTA_CATALOG_FIXTURE,
+        products: [{ ...first!, ...(digits === undefined ? {} : { qty_decimals: digits }) }, ...others],
+      }, 1000),
+      { key: "weight", lines: [{ key: "l1", product_id: 47, qty }], payments: [] },
+    ).blockers;
+    expect(blockers("0.255")).toEqual(["Enter the quantity of Kelas Seduh Kopi with at most 2 decimals."]);
+    expect(blockers("0.250")).toEqual([]);
+    expect(blockers("0.255", 3)).toEqual([]);
+    expect(blockers("1.5", 0)).toEqual(["Enter the quantity of Kelas Seduh Kopi with at most 0 decimals."]);
   });
 
   test("applies quantity price tiers and catalog delta updates atomically", () => {

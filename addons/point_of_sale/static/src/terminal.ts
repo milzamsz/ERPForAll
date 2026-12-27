@@ -48,6 +48,7 @@ import {
   defaultSelection,
   displayLines,
   frozenUnitPrice,
+  paymentTotal,
   quoteOffline,
   resolveBundle,
   type StoredCatalog,
@@ -59,6 +60,7 @@ import { createPosStandaloneController } from "./pwa.js";
 import {
   buildReceiptDocument,
   buildTestReceiptDocument,
+  printedAt,
   maskMemberCard,
   renderReceiptElement,
   returnItems,
@@ -84,10 +86,13 @@ import {
 } from "./storage.js";
 import {
   encodeCartPayload,
+  encodeRefundPayload,
   type CartPayloadInput,
   type BundleSelection,
   type CatalogProduct,
   type QuoteResponse,
+  type RefundLineInput,
+  type RefundPayloadInput,
   type RegisterEventItem,
   type TenderInput,
 } from "./wire.js";
@@ -108,6 +113,37 @@ function cashRetryExpired(movement: CashMovementIntent): boolean {
   const age = Date.now() - movement.startedAt;
   return age < 0 || age >= CASH_MOVEMENT_RETRY_MS;
 }
+
+interface RefundIntent {
+  readonly orderId: number;
+  readonly receipt: string;
+  readonly key: string;
+  readonly payload: RefundPayloadInput;
+}
+
+/** The server answered and changed nothing, so the request may be forgotten. */
+function isRefusal(err: unknown): boolean {
+  // 409 is not final. 429 stops the request before the server looks for an earlier result.
+  return err instanceof ClientError && err.status >= 400 && err.status !== 409 && err.status !== 429 &&
+    (err.kind === "validation" || err.kind === "permission");
+}
+
+function rewardRequest(card: MemberCardRecord, reward: MembershipRewardRecord): string {
+  return `redeem:${card.id}:reward:${reward.id}`;
+}
+
+/** A paid receipt of this device that the ERP has not accepted or refused yet. */
+function isWaiting(item: QueuedTransaction): boolean {
+  return item.status === "queued" || item.status === "sending" || item.status === "unknown";
+}
+
+/** A receipt that ERP refused after the customer had paid it, so its sale is not recorded anywhere yet. */
+function isUnrecorded(item: QueuedTransaction): boolean {
+  return item.status === "rejected" && !item.cartKept && !item.closedReason;
+}
+
+const PROBE_MIN_MS = 3_000;
+const PROBE_MAX_MS = 60_000;
 
 interface ActiveTender extends TenderInput {
   readonly methodName: string;
@@ -208,6 +244,8 @@ export async function terminal(
 
   let disposed = false;
   let online = overrides.initialOnline ?? (typeof navigator !== "undefined" ? navigator.onLine : true);
+  let probeTimer: ReturnType<typeof setTimeout> | null = null;
+  let probeWait = PROBE_MIN_MS;
   let drainModePaused = false;
   let tab: ScreenTab = "registers";
   let extrasOpen = -1;
@@ -233,6 +271,8 @@ export async function terminal(
   const sessionsByRegister = new Map<number, PosSessionRecord[]>();
   const selectedShift = new Map<number, number>();
   let openingShift = false;
+  /** The count and reason typed on a register card, kept while the screen is drawn again. */
+  const openingInputs = new Map<number, { counted: string; reason: string }>();
   const pendingCountsByRegister = new Map<number, number>();
   let activeRegister: PosRegisterRecord | null = null;
   let activeSession: PosSessionRecord | null = null;
@@ -278,6 +318,7 @@ export async function terminal(
   let activeReceiptQueueId: string | null = null;
   let recentOrders: PosOrderSummary[] = [];
   let returnOrder: PosOrderSummary | null = null;
+  let cashReturnOnly = false;
   let returnLines: ReturnItem[] = [];
   let returnRequest = 0;
   let returnQtys = new Map<number, string>();
@@ -285,6 +326,11 @@ export async function terminal(
   let returnMode: "method" | "voucher" = "method";
   let returnMethodId: number | null = null;
   let returnLookupQuery = "";
+  let pendingRefund: RefundIntent | null = null;
+  let refunding = false;
+  let redeeming = false;
+  /** The requests of `sendOnce` that ERP has not answered yet, by name. */
+  const unanswered = new Set<string>();
 
   // Cash & Close state
   let cashEvents: PosCashEventRecord[] = [];
@@ -295,7 +341,10 @@ export async function terminal(
   let pendingMovement: CashMovementIntent | null = null;
   let recordingMovement = false;
   let closeCountedInput = "";
+  /** Only for a manager: a cashier counts the drawer without this figure. */
+  let expectedCash: string | null = null;
   let closeNoteInput = "";
+  let closingShift = false;
   let lateReviewOrders: PosOrderSummary[] = [];
   let lateReviewTargetSessionId: number | null = null;
 
@@ -468,6 +517,7 @@ export async function terminal(
         const quoted = await api.quote(activeSession.id, activeRegister.company_id[0], cartInput, ac.signal);
         if (disposed || seq !== quoteSequence) return null;
         activeQuote = quoted;
+        probeWait = PROBE_MIN_MS;
         offlineBlockers = [];
         offlineCodeNeedsOnline = false;
         quoteUpdating = false;
@@ -483,6 +533,7 @@ export async function terminal(
           return null;
         }
         online = false;
+        watchServer();
       }
     }
 
@@ -508,6 +559,153 @@ export async function terminal(
     quoteUpdating = false;
     render();
     return null;
+  }
+
+  function stopWatching(): void {
+    if (probeTimer !== null) clearTimeout(probeTimer);
+    probeTimer = null;
+  }
+
+  /** The browser reports only its own network. After a failed request the terminal asks the server itself. */
+  function watchServer(): void {
+    stopWatching();
+    probeTimer = setTimeout(() => { void probeServer(); }, probeWait);
+    probeWait = Math.min(probeWait * 2, PROBE_MAX_MS);
+  }
+
+  async function probeServer(): Promise<void> {
+    stopWatching();
+    const reached = await api.listRegisters(currentCompanyId).then(
+      () => true,
+      err => !(err instanceof ClientError && (err.kind === "network" || err.kind === "server")),
+    );
+    if (disposed || online) return;
+    // A payment in progress has decided how to send its receipt; do not change the connection under it.
+    if (reached && !submittingPayment) onOnline();
+    else watchServer();
+  }
+
+  /** Tenders belong to the cart on screen, so that cart stays until they are used or removed. */
+  function tendersBlock(): boolean {
+    if (tenders.length === 0) return false;
+    setError(new Error(t("Finish the payment or remove its tenders first.")));
+    return true;
+  }
+
+  async function holdActive(): Promise<void> {
+    if (!activeDraft) return;
+    const held: StoredDraft = {
+      ...activeDraft,
+      id: `held:${newRequestId().slice(0, 8)}`,
+      label: activeDraft.partnerName ?? activeDraft.lines[0]?.name ?? activeDraft.cartKey,
+      updatedAtMs: Date.now(),
+    };
+    // Change the screen before waiting for the storage: a second tap must not hold the cart twice.
+    heldDrafts = [held, ...heldDrafts];
+    activeDraft = newEmptyDraft(held.partition);
+    activeQuote = null;
+    activeMemberCard = null;
+    pendingOwnerSwap = null;
+    await storage.putDraft(held);
+  }
+
+  /** Bring a cart to the screen and hold the one that is there. */
+  async function switchCart(draft: StoredDraft): Promise<void> {
+    const held = activeDraft?.lines.length ? holdActive() : null;
+    activeMemberCard = null;
+    pendingOwnerSwap = null;
+    activeDraft = { ...draft, id: "active", updatedAtMs: Date.now() };
+    scheduleQuote(true);
+    await held;
+    await storage.putDraft(activeDraft);
+  }
+
+  /** Show a refused receipt as a cart. It keeps its key: paying it again replaces the refused receipt. */
+  async function reopenAsCart(item: QueuedTransaction): Promise<void> {
+    const onScreen = activeDraft?.cartKey === item.cartKey && activeDraft.lines.length > 0;
+    if (!onScreen && tendersBlock()) return;
+    const cart = JSON.parse(item.payloadJson) as CartPayloadInput;
+    if (tenders.length === 0) {
+      // A reload keeps the cart on screen but not its payments, so read them from the receipt in both cases.
+      tenders = cart.payments.map((p): ActiveTender => {
+        const method = activeCatalog?.payment_methods.find(m => m.id === p.method_id);
+        return { ...p, methodName: method?.name ?? `#${p.method_id}`, kind: method?.kind ?? "bank" };
+      });
+    }
+    if (!onScreen) {
+      const partnerId = cart.partner_id ?? null;
+      const partnerName = item.partnerName ?? (partnerId === null ? null : `#${partnerId}`);
+      const memberId = cart.member_id ?? null;
+      await switchCart({
+        ...newEmptyDraft(item.partition),
+        cartKey: item.cartKey,
+        lines: cart.lines.map(l => {
+          const prod = activeCatalog?.products.find(p => p.product_id === l.product_id);
+          return {
+            key: l.key,
+            productId: l.product_id,
+            name: prod?.name ?? `#${l.product_id}`,
+            qty: l.qty,
+            unitPrice: prod ? unitPriceOf(prod, Decimal.parse(l.qty), l.key, l.bundle) : "0",
+            barcode: prod?.barcode ?? null,
+            ...(l.lot_name ? { lotName: l.lot_name } : {}),
+            ...(l.bundle ? { bundle: l.bundle } : {}),
+          };
+        }),
+        partnerId,
+        partnerName,
+        memberId,
+        memberMaskedCard: memberId === null ? null : item.memberMaskedCard ?? `#${memberId}`,
+        memberOwnerId: memberId === null ? null : partnerId,
+        memberOwnerName: memberId === null ? null : partnerName,
+        promoCode: cart.code ?? "",
+        invoice: cart.invoice === true,
+      });
+    }
+    tab = "sell";
+    alertMessage = {
+      kind: "warn",
+      text: t("The customer paid {amount} for this receipt. Correct the cart, then receive it again.", { amount: money(item.expectedTotal) }),
+    };
+    render();
+  }
+
+  async function closeRefused(id: string, reason: string): Promise<void> {
+    if (!reason.trim()) {
+      setError(new Error(t("Enter why this receipt will not be recorded.")));
+      return;
+    }
+    const item = await storage.getQueueItem(id);
+    if (item?.status === "rejected") {
+      await storage.putQueueItem({ ...item, closedReason: reason.trim(), updatedAtMs: Date.now() });
+    }
+    await queueCoordinator?.recoverOnBoot();
+  }
+
+  /**
+   * Send a request that changes money or points. When its answer is lost it may have been saved, so it stays
+   * on the device and the next attempt repeats it unchanged: the server then answers with the first result.
+   */
+  async function sendOnce<T, R>(name: string, proposed: T, send: (request: T) => Promise<R>): Promise<R> {
+    const partition = currentPartitionKey()!;
+    const request = await storage.updateMeta<T>(partition, name, current => current ?? proposed) ?? proposed;
+    unanswered.add(name);
+    const forget = async () => {
+      await storage.updateMeta<T>(partition, name, () => null);
+      unanswered.delete(name);
+    };
+    try {
+      const answer = await send(request);
+      await forget();
+      return answer;
+    } catch (err) {
+      if (isRefusal(err)) await forget();
+      throw err;
+    }
+  }
+
+  function unitPriceOf(product: CatalogProduct, qty: Decimal, key: string, bundle?: BundleSelection): string {
+    return (resolveBundle(product, qty, key, bundle)?.unit ?? frozenUnitPrice(product, qty)).toString();
   }
 
   function mutateDraft(updater: (draft: StoredDraft) => StoredDraft, requote = true): void {
@@ -592,6 +790,7 @@ export async function terminal(
     if (!activeDraft || submittingPayment) return;
     latestLine = lineKey;
     if (!nextQty.isPositive()) {
+      if (activeDraft.lines.length === 1 && tendersBlock()) return;
       mutateDraft(d => ({ ...d, lines: d.lines.filter(l => l.key !== lineKey) }));
       return;
     }
@@ -601,9 +800,7 @@ export async function terminal(
         const prod = activeCatalog?.products.find(p => p.product_id === l.productId);
         if (prod?.tracking === "serial" && !nextQty.eq(Decimal.ONE))
           throw new Error(t("Scan a different serial number for each unit."));
-        const unitPrice = prod
-          ? (resolveBundle(prod, nextQty, lineKey, l.bundle)?.unit ?? frozenUnitPrice(prod, nextQty)).toString()
-          : l.unitPrice;
+        const unitPrice = prod ? unitPriceOf(prod, nextQty, lineKey, l.bundle) : l.unitPrice;
         return { ...l, qty: nextQty.normalize().toString(), unitPrice };
       });
       mutateDraft(d => ({ ...d, lines: nextLines }));
@@ -723,6 +920,18 @@ export async function terminal(
       partnerName: card.partner_id[1],
     }));
     announce(`Member attached: ${card.partner_id[1]}`);
+    void findUnansweredRewards(card);
+  }
+
+  /** A reload keeps the requests whose answer was lost, but not the list that marks their buttons. */
+  async function findUnansweredRewards(card: MemberCardRecord): Promise<void> {
+    const partition = currentPartitionKey()!;
+    for (const reward of programRewards) {
+      const name = rewardRequest(card, reward);
+      if (await storage.getMeta(partition, name) === null || disposed) continue;
+      unanswered.add(name);
+      render();
+    }
   }
 
   async function loadRegistersScreen(): Promise<void> {
@@ -746,7 +955,7 @@ export async function terminal(
             sessionId: s.id,
           });
           const q = await storage.getQueue(pk);
-          pending += q.filter(i => i.status === "queued" || i.status === "sending" || i.status === "unknown").length;
+          pending += q.filter(isWaiting).length;
         }
         pendingCountsByRegister.set(reg.id, pending);
       }
@@ -788,6 +997,8 @@ export async function terminal(
     cashMoveAmount = "";
     cashMoveReason = "";
     pendingMovement = null;
+    unanswered.clear();
+    pendingRefund = await storage.getMeta<RefundIntent>(pk, "refund");
 
     const sym = online ? await api.readCurrencySymbol(reg.currency_id[0], reg.company_id[0])
       : { symbol: reg.currency_id[1], position: "before" as const };
@@ -893,6 +1104,7 @@ export async function terminal(
     render();
 
     try {
+      const displayedAdjustment = Decimal.parse(activeQuote?.cash_rounding ?? "0");
       const latestQuote = await refreshQuoteNow();
       if (!latestQuote) throw new Error("Unable to price this receipt before payment.");
 
@@ -904,7 +1116,9 @@ export async function terminal(
         }
       }
 
-      const totalDec = Decimal.parse(latestQuote.total);
+      const adjustment = Decimal.parse(latestQuote.cash_rounding ?? "0");
+      if (!displayedAdjustment.eq(adjustment)) throw new Error(t("Cash rounding changed. Review the new total."));
+      const totalDec = Decimal.parse(latestQuote.total).add(adjustment);
       let paid = Decimal.ZERO;
       let cashPaid = Decimal.ZERO;
       for (const item of tenders) {
@@ -924,6 +1138,7 @@ export async function terminal(
       const withExpected: CartPayloadInput = {
         ...finalInput,
         expected_total: latestQuote.total,
+        ...(latestQuote.cash_rule ? { expected_cash_rounding: adjustment.toString() } : {}),
         ...(!online && activeCatalog ? { catalog_id: activeCatalog.catalog_id } : {}),
       };
       const payloadJson = encodeCartPayload(withExpected);
@@ -932,17 +1147,20 @@ export async function terminal(
       const submittedDraft = activeDraft;
       const draftId = activeDraft.id;
       const partKey = currentPartitionKey()!;
+      const earlier = await storage.getQueueItem(`${partKey}|${cartKey}`);
 
       // Freeze draft and insert into persistent queue atomically BEFORE network call
       const queued = await queueCoordinator.enqueueFromDraft({
         draftId,
         cartKey,
         payloadJson,
-        expectedTotal: latestQuote.total,
+        expectedTotal: latestQuote.cash_rule ? totalDec.toString() : latestQuote.total,
         cashReceived: cashPaid.toString(),
         businessDate: latestQuote.business_date,
         catalogId: !online && activeCatalog ? activeCatalog.catalog_id : null,
         offline: !online,
+        partnerName: submittedDraft.partnerName,
+        memberMaskedCard: submittedDraft.memberMaskedCard,
       });
 
       const savedTenders = [...tenders];
@@ -954,6 +1172,8 @@ export async function terminal(
         activeReceiptQueueId = null;
         tab = "pay";
         await storage.putDraft(submittedDraft);
+        // Correcting a receipt that was paid before does not make it unpaid.
+        if (!earlier || !isUnrecorded(earlier)) await storage.putQueueItem({ ...settled, cartKept: true });
         throw new Error(settled.lastError ?? t("Payment refused by ERP."));
       }
 
@@ -1037,6 +1257,7 @@ export async function terminal(
       discount: quote.discount,
       tax: quote.tax,
       total: quote.total,
+      ...(quote.cash_rounding !== undefined ? { cashRounding: quote.cash_rounding } : {}),
       change,
       payments: usedTenders.map(tnd => ({ label: tnd.methodName, amount: tnd.amount })),
     };
@@ -1049,7 +1270,7 @@ export async function terminal(
           ...activeReceiptDoc,
           duplicate: true,
           duplicateReason: "Cashier reprint",
-          duplicateAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+          duplicateAt: printedAt(env.editorLocale.tz),
         }
       : activeReceiptDoc;
     const printer = bridgeCaps?.printers.find(p => p.role === "receipt")?.id ?? "browser-default";
@@ -1082,6 +1303,8 @@ export async function terminal(
     tab = "returns";
     clearAlert();
     try {
+      const partition = currentPartitionKey();
+      if (partition && !refunding) pendingRefund = await storage.getMeta<RefundIntent>(partition, "refund");
       recentOrders = await api.listOrders(activeRegister.company_id[0], { state: "paid", query: returnLookupQuery, limit: 25 });
       if (returnMethodId === null) {
         returnMethodId = activeCatalog?.payment_methods.find(m => m.kind === "cash")?.id ?? null;
@@ -1090,6 +1313,217 @@ export async function terminal(
       setError(err);
     }
     render();
+  }
+
+  /** `keep` loads the receipt again after an error, with the quantities that the cashier entered. */
+  async function loadReturn(ord: PosOrderSummary, keep = false): Promise<void> {
+    if (!activeRegister) return;
+    const request = ++returnRequest;
+    const company = activeRegister.company_id[0];
+    const [records, receipt] = await Promise.all([
+      api.listOrderLines(ord.id, company),
+      api.readReceipt(ord.id, company),
+    ]);
+    if (disposed || request !== returnRequest || activeRegister?.company_id[0] !== company) return;
+    returnLines = returnItems(records, receipt.lines);
+    returnOrder = ord;
+    cashReturnOnly = receipt.cash_rounding !== undefined;
+    if (cashReturnOnly) {
+      returnMode = "method";
+      returnMethodId = activeCatalog?.payment_methods.find(m => m.kind === "cash")?.id ?? null;
+    }
+    const entered = keep ? returnQtys : null;
+    returnQtys = new Map(returnLines.map(l => {
+      const qty = entered?.get(l.id) ?? l.remaining.toString();
+      return [l.id, parseUserDecimal(qty, locale)?.gt(l.remaining) ? l.remaining.toString() : qty];
+    }));
+    render();
+  }
+
+  function newRefund(order: PosOrderSummary, register: PosRegisterRecord, session: PosSessionRecord): RefundIntent {
+    const lines: RefundLineInput[] = [];
+    for (const l of returnLines) {
+      const val = parseUserDecimal(returnQtys.get(l.id) ?? "0", locale);
+      if (!val || val.isNegative() || val.gt(l.remaining)) throw new Error(t("Enter a return quantity within the remaining balance."));
+      if (l.wholeSets && val.normalize().scale !== 0) throw new Error(t("Return this bundle in complete sets."));
+      if (val.isPositive()) {
+        for (const line of l.lines) lines.push({ line_id: line.id, qty: val.mul(line.units).normalize().toString() });
+      }
+    }
+    if (lines.length === 0) throw new Error("Select at least one line with positive return quantity.");
+    const payload: RefundPayloadInput = {
+      key: `ret-${generateCartKey(register.code)}`,
+      session_id: session.id,
+      reason: returnReason.trim(),
+      lines,
+      payments: [],
+      ...(returnMode === "voucher" ? { issue_voucher: true } : { refund_method_id: returnMethodId }),
+    };
+    // Check the form before the request is kept on the device: only the server can release it from there.
+    encodeRefundPayload(payload);
+    return { orderId: order.id, receipt: order.name, key: newRequestId(), payload };
+  }
+
+  async function processRefund(): Promise<void> {
+    const partition = currentPartitionKey();
+    if (refunding || !partition || !activeRegister || !activeSession) return;
+    const register = activeRegister;
+    const session = activeSession;
+    const company = register.company_id[0];
+    let refund: RefundIntent;
+    try {
+      if (!pendingRefund && !returnOrder) return;
+      refund = pendingRefund ?? newRefund(returnOrder!, register, session);
+    } catch (err) {
+      setError(err);
+      return;
+    }
+    refunding = true;
+    clearAlert();
+    render();
+    try {
+      const { res, official } = await sendOnce("refund", refund, async request => {
+        refund = request;
+        const res = await api.submitRefund(request.orderId, company, request.payload, request.key).catch(async err => {
+          // The saved answer or the approval of this request key has expired. The key of the receipt still finds the
+          // first refund. Keep the new request key: a new approval belongs to it.
+          if (!(err instanceof ClientError && err.status === 409)) throw err;
+          const key = newRequestId();
+          await storage.updateMeta<RefundIntent>(partition, "refund", current => current && { ...current, key });
+          return api.submitRefund(request.orderId, company, request.payload, key);
+        });
+        return { res, official: await api.readReceipt(res.order_id, company) };
+      });
+      pendingRefund = null;
+      activeReceiptOrderId = res.order_id;
+      activeReceiptQueueId = null;
+      activeReceiptDoc = buildReceiptDocument({
+        decorate,
+        storeName: register.name,
+        registerCode: register.code,
+        cashierName: session.cashier_id[1],
+        referenceKey: res.receipt,
+        receipt: official,
+        paymentMethods: activeCatalog?.payment_methods ?? [],
+        currencySymbol,
+        currencyPosition,
+        locale,
+        originalReceipt: refund.receipt,
+        ...(res.issued_voucher ? { issuedVoucherCode: res.issued_voucher.code } : {}),
+      });
+      returnReason = "";
+      returnOrder = null;
+      tab = "receipt";
+    } catch (err) {
+      setError(err);
+      pendingRefund = await storage.getMeta<RefundIntent>(partition, "refund");
+      // Show what is left to return now; without it the cashier has to pick the receipt again.
+      if (returnOrder) await loadReturn(returnOrder, true).catch(() => { returnOrder = null; });
+    } finally {
+      refunding = false;
+      render();
+    }
+  }
+
+  /** Exchange points for a voucher and show its code on the receipt screen, ready to print. */
+  async function redeemVoucher(card: MemberCardRecord, points: number): Promise<void> {
+    if (redeeming || !activeRegister || !activeSession) return;
+    const register = activeRegister;
+    const cashier = activeSession.cashier_id[1];
+    const company = register.company_id[0];
+    redeeming = true;
+    try {
+      const { reference, voucher } = await sendOnce(
+        `redeem:${card.id}:points:${points}`, `POS-RED-${newRequestId().slice(0, 8)}`,
+        async reference => {
+          const entry = await api.redeemVoucherPoints(card.id, company, reference, points);
+          return { reference, voucher: await api.readIssuedVoucher(entry, company) };
+        });
+      activeReceiptOrderId = null;
+      activeReceiptQueueId = null;
+      activeReceiptDoc = {
+        storeName: register.name,
+        registerCode: register.code,
+        receiptNumber: voucher.name,
+        referenceKey: reference,
+        cashierName: cashier,
+        timestamp: activeCatalog?.business_date ?? "",
+        state: "paid",
+        duplicate: false,
+        maskedMemberCard: maskMemberCard(card.name),
+        rounding: activeCatalog?.rounding ?? "1",
+        currencySymbol,
+        currencyPosition,
+        locale,
+        lines: [],
+        subtotal: "0",
+        discount: "0",
+        tax: "0",
+        total: "0",
+        change: "0",
+        payments: [],
+        issuedVoucherCode: voucher.code,
+        issuedVoucher: { value: voucher.value, expires: voucher.expires },
+      };
+      tab = "receipt";
+      announce(t("Voucher issued from member points."));
+      await refreshCardBalance(card, company);
+    } finally {
+      redeeming = false;
+      render();
+    }
+  }
+
+  async function redeemReward(card: MemberCardRecord, reward: MembershipRewardRecord): Promise<void> {
+    if (redeeming || !activeRegister) return;
+    const company = activeRegister.company_id[0];
+    redeeming = true;
+    try {
+      await sendOnce(rewardRequest(card, reward), `POS-RWD-${newRequestId().slice(0, 8)}`,
+        reference => api.redeemReward(card.id, company, reference, reward.id, 1));
+      env.notice(`Redeemed ${reward.name}.`);
+      await refreshCardBalance(card, company);
+    } finally {
+      redeeming = false;
+      render();
+    }
+  }
+
+  async function refreshCardBalance(card: MemberCardRecord, company: number): Promise<void> {
+    const balance = await api.refreshMemberBalance(card.id, company);
+    if (activeMemberCard?.id === card.id) activeMemberCard = { ...activeMemberCard, balance };
+  }
+
+  async function closeShift(counted: string, note: string): Promise<void> {
+    const partition = currentPartitionKey();
+    if (closingShift || !partition || !activeSession || !activeRegister) return;
+    closingShift = true;
+    clearAlert();
+    try {
+      const parsed = parseUserDecimal(counted, locale);
+      if (!parsed || parsed.isNegative()) throw new Error("Enter a nonnegative counted cash amount.");
+      if (pendingRefund) {
+        throw new Error(t("Open Returns and send the refund of {receipt} again before you close the shift.", { receipt: pendingRefund.receipt }));
+      }
+      // After closing, the server refuses a receipt that is still on its way.
+      await queueCoordinator?.drainOnce(true);
+      const queue = await storage.getQueue(partition);
+      const waiting = queue.filter(isWaiting).length;
+      if (waiting > 0) {
+        throw new Error(t("{count} paid receipt(s) of this shift are not in ERP yet. Open Sync Queue and press Check Status, then close the shift.", { count: waiting }));
+      }
+      const refused = queue.filter(isUnrecorded).length;
+      if (refused > 0) {
+        throw new Error(t("ERP refused {count} receipt(s) that customers already paid. Open Sync Queue and use Reopen as Cart, or let a Retail Manager use Close with Reason, then close the shift.", { count: refused }));
+      }
+      activeSession = await api.closeSession(activeSession.id, activeRegister.company_id[0], parsed.normalize().toString(), note.trim());
+      announce(t("Shift closed."));
+    } catch (err) {
+      setError(err);
+    } finally {
+      closingShift = false;
+      render();
+    }
   }
 
   async function restorePendingMovement(partition: string): Promise<void> {
@@ -1168,6 +1602,8 @@ export async function terminal(
       await restorePendingMovement(currentPartitionKey()!);
       activeSession = await api.readSession(activeSession.id, activeRegister.company_id[0]);
       cashEvents = await api.listCashEvents(activeSession.id, activeRegister.company_id[0]);
+      expectedCash = canManager && activeSession.state === "open"
+        ? await api.expectedCash(activeSession.id, activeRegister.company_id[0]) : null;
       if (restaurantInstalled) {
         openRestaurantChecks = await api.countOpenRestaurantChecks(activeSession.id, activeRegister.company_id[0]);
       }
@@ -1225,7 +1661,7 @@ export async function terminal(
 
   async function leaveRegister(destination: "registers" | "overview"): Promise<void> {
     if (leavingRegister) return;
-    if (submittingPayment || recordingMovement || tenders.length > 0) {
+    if (submittingPayment || recordingMovement || refunding || redeeming || closingShift || tenders.length > 0) {
       setError(new Error(t("Finish the payment or cash movement, or remove its tenders before leaving.")));
       return;
     }
@@ -1396,6 +1832,8 @@ export async function terminal(
 
       const dl = el("dl", undefined, "pos-card-meta");
       const actions = el("div", undefined, "pos-card-actions");
+      const drawer = el("div", undefined, "pos-form-grid");
+      drawer.hidden = true;
       const details = (shift?: PosSessionRecord) => {
         const add = (k: string, v: string) => dl.append(el("dt", k), el("dd", v));
         dl.replaceChildren();
@@ -1404,6 +1842,7 @@ export async function terminal(
           add(t("Schedule"), shiftTime(shift));
           add(t("Cashier"), shift.cashier_id[1]);
           add(t("Opening cash"), `${shift.currency_id[1]} ${shift.opening_cash}`);
+          if (shift.state === "scheduled") add(t("Expected in drawer"), `${shift.currency_id[1]} ${shift.expected_opening}`);
         }
         if (pendingLocal > 0) add(t("Sync Queue"), t("Local queue pending: {count}", { count: pendingLocal }));
         dl.hidden = !dl.childElementCount;
@@ -1416,14 +1855,40 @@ export async function terminal(
       } else if (hasSchedule) {
         // Several shifts may be planned on the same register. Never open one by RPC row order.
         let selected = scheduled.length === 1 ? scheduled[0] : scheduled.find(s => s.id === selectedShift.get(reg.id));
+        const input = (label: string, key: "counted" | "reason") => {
+          const field = el("label", undefined, "pos-field");
+          const box = el("input", undefined, key === "counted" ? "pos-input pos-num" : "pos-input");
+          box.addEventListener("input", () => {
+            if (selected) openingInputs.get(selected.id)![key] = box.value;
+            showReason();
+          });
+          field.append(el("span", label), box);
+          return { field, box };
+        };
+        const counted = input(t("Counted cash"), "counted");
+        counted.box.inputMode = "decimal";
+        const reason = input(t("Reason for the difference"), "reason");
+        reason.box.maxLength = 500;
+        const showReason = () => {
+          reason.field.hidden = parseUserDecimal(counted.box.value, locale)?.eq(Decimal.parse(selected?.expected_opening ?? "0")) ?? true;
+        };
+        drawer.append(counted.field, reason.field);
         const openBtn = button(t("Open Shift"), () => env.run(async () => {
           if (!selected || !online || openingShift) return;
           const id = selected.id;
+          const cash = parseUserDecimal(counted.box.value, locale);
+          if (!cash || cash.isNegative()) throw new Error(t("Enter the cash that you counted in the drawer."));
           openingShift = true;
           openBtn.disabled = true;
           try {
-            const opened = await api.openSession(id, reg.company_id[0]);
+            const opened = await api.openSession(id, reg.company_id[0], cash.normalize().toString(),
+              reason.field.hidden ? "" : reason.box.value.trim());
+            openingInputs.delete(id);
             await enterSession(reg, opened);
+          } catch (err) {
+            // Another shift may have closed with a new count since this card was drawn.
+            await loadRegistersScreen();
+            throw err;
           } finally {
             openingShift = false;
             if (!disposed && tab === "registers") render();
@@ -1432,6 +1897,15 @@ export async function terminal(
         openBtn.prepend(icon("store"));
         const update = () => {
           details(selected);
+          drawer.hidden = !selected;
+          if (selected) {
+            const typed = openingInputs.get(selected.id)
+              ?? { counted: Decimal.parse(selected.opening_cash).normalize().toString(), reason: "" };
+            openingInputs.set(selected.id, typed);
+            counted.box.value = typed.counted;
+            reason.box.value = typed.reason;
+            showReason();
+          }
           openBtn.disabled = !selected || !online || openingShift;
         };
         if (scheduled.length > 1) {
@@ -1456,7 +1930,7 @@ export async function terminal(
         details();
         card.append(el("p", occupied ? t("Another cashier is operating this register.") : t("No shifts assigned to your account for this register."), "pos-subtitle"));
       }
-      card.append(dl);
+      card.append(dl, drawer);
       if (env.openAction) {
         const register = { domain: [["config_id", "=", reg.id]], context: { default_config_id: reg.id } };
         if (canManager) {
@@ -1719,17 +2193,8 @@ export async function terminal(
     cartPane.setAttribute("aria-busy", String(quoteUpdating));
     const cartHeadActions = el("div", undefined, "pos-pane-head-actions");
     const holdBtn = button(t("Hold Draft"), () => env.run(async () => {
-      if (!activeDraft || activeDraft.lines.length === 0) return;
-      const pk = currentPartitionKey()!;
-      const held: StoredDraft = {
-        ...activeDraft,
-        id: `held:${newRequestId().slice(0, 8)}`,
-        label: activeDraft.partnerName ?? activeDraft.lines[0]?.name ?? activeDraft.cartKey,
-        updatedAtMs: Date.now(),
-      };
-      await storage.putDraft(held);
-      heldDrafts = [held, ...heldDrafts];
-      activeDraft = newEmptyDraft(pk);
+      if (!activeDraft || activeDraft.lines.length === 0 || tendersBlock()) return;
+      await holdActive();
       await storage.putDraft(activeDraft);
       scheduleQuote();
     }), "pos-btn pos-btn-sm");
@@ -1738,8 +2203,9 @@ export async function terminal(
     if (confirmClearCart && itemCount > 0) {
       const yesClear = button(t("Confirm Clear?"), () => {
         confirmClearCart = false;
-        if (!activeDraft) return;
-        mutateDraft(d => ({ ...d, lines: [], promoCode: "", invoice: false }));
+        if (!activeDraft || tendersBlock()) return;
+        // A new key: the old one can still name a refused receipt in the queue.
+        mutateDraft(d => ({ ...d, cartKey: generateCartKey(activeRegister?.code ?? "pos"), lines: [], promoCode: "", invoice: false }));
       }, "pos-btn pos-btn-sm pos-btn-danger");
       const noClear = button(t("Cancel"), () => {
         confirmClearCart = false;
@@ -1748,7 +2214,7 @@ export async function terminal(
       cartHeadActions.append(yesClear, noClear);
     } else {
       const clearBtn = button(t("Clear Cart"), () => {
-        if (!activeDraft || itemCount === 0) return;
+        if (!activeDraft || itemCount === 0 || tendersBlock()) return;
         confirmClearCart = true;
         render();
       }, "pos-btn pos-btn-sm pos-btn-ghost");
@@ -1769,12 +2235,10 @@ export async function terminal(
         const actGrp = el("div", undefined, "pos-row");
         actGrp.append(
           button(t("Resume"), () => env.run(async () => {
-            const pk = currentPartitionKey()!;
-            await storage.deleteDraft(pk, hd.id);
+            if (!heldDrafts.includes(hd) || tendersBlock()) return;
             heldDrafts = heldDrafts.filter(x => x.id !== hd.id);
-            activeDraft = { ...hd, id: "active", updatedAtMs: Date.now() };
-            await storage.putDraft(activeDraft);
-            scheduleQuote(true);
+            await switchCart(hd);
+            await storage.deleteDraft(hd.partition, hd.id);
           }), "pos-btn pos-btn-sm"),
           button(t("Discard"), () => env.run(async () => {
             const pk = currentPartitionKey()!;
@@ -1988,26 +2452,15 @@ export async function terminal(
       ptsRow.append(ptsInput, button(t("Redeem Voucher"), () => env.run(async () => {
         const pts = Number(ptsInput.value);
         if (!Number.isSafeInteger(pts) || pts <= 0) throw new Error("Enter positive points.");
-        const ref = `POS-RED-${newRequestId().slice(0, 8)}`;
-        await api.redeemVoucherPoints(activeMemberCard!.id, activeRegister!.company_id[0], ref, pts);
-        const bal = await api.refreshMemberBalance(activeMemberCard!.id, activeRegister!.company_id[0]);
-        activeMemberCard = { ...activeMemberCard!, balance: bal };
-        env.notice(t("Voucher issued from member points."));
-        render();
+        await redeemVoucher(activeMemberCard!, pts);
       }), "pos-btn pos-btn-sm"));
       redeemDetails.append(ptsRow);
       for (const rew of programRewards) {
         const rr = el("div", undefined, "pos-row-between");
         rr.append(
           el("span", `${rew.name} (${rew.points_cost} pts)`),
-          button(t("Redeem"), () => env.run(async () => {
-            const ref = `POS-RWD-${newRequestId().slice(0, 8)}`;
-            await api.redeemReward(activeMemberCard!.id, activeRegister!.company_id[0], ref, rew.id, 1);
-            const bal = await api.refreshMemberBalance(activeMemberCard!.id, activeRegister!.company_id[0]);
-            activeMemberCard = { ...activeMemberCard!, balance: bal };
-            env.notice(`Redeemed ${rew.name}.`);
-            render();
-          }), "pos-btn pos-btn-sm"),
+          button(unanswered.has(rewardRequest(activeMemberCard, rew)) ? t("Send Redemption Again") : t("Redeem"),
+            () => env.run(() => redeemReward(activeMemberCard!, rew)), "pos-btn pos-btn-sm"),
         );
         redeemDetails.append(rr);
       }
@@ -2085,7 +2538,9 @@ export async function terminal(
     const payBtn = button("", () => {
       if (!activeDraft || activeDraft.lines.length === 0) return;
       tab = "pay";
-      tenderAmountInput = totalVal;
+      const received = tenders.reduce((sum, item) => sum.add(Decimal.parse(item.amount)), Decimal.ZERO);
+      const due = activeQuote ? paymentTotal(activeQuote, activeCatalog?.payment_methods ?? [], tenders, selectedMethodId) : Decimal.parse(totalVal);
+      tenderAmountInput = due.sub(received).max(Decimal.ZERO).toString();
       void refreshQuoteNow();
     }, "pos-btn pos-btn-primary pos-btn-lg pos-btn-block");
     payBtn.disabled = itemCount === 0 || drainModePaused;
@@ -2104,7 +2559,9 @@ export async function terminal(
     const body = el("div", undefined, "pos-body");
     const split = el("div", undefined, "pos-split-screen");
 
-    const totalDec = Decimal.parse(activeQuote?.total ?? "0");
+    const methods = activeCatalog?.payment_methods ?? [];
+    const totalDec = paymentTotal(activeQuote, methods, tenders, selectedMethodId);
+    const adjustment = totalDec.sub(Decimal.parse(activeQuote?.total ?? "0"));
     let paidDec = Decimal.ZERO;
     for (const item of tenders) paidDec = paidDec.add(Decimal.parse(item.amount));
     const remaining = totalDec.sub(paidDec).max(Decimal.ZERO);
@@ -2131,13 +2588,13 @@ export async function terminal(
       leftCard.append(offNote);
     }
 
-    const methods = activeCatalog?.payment_methods ?? [];
     const methodRow = el("div", undefined, "pos-row");
     for (const m of methods) {
       const disabledOffline = !online && m.kind !== "cash";
       const btn = button(m.name, () => {
         selectedMethodId = m.id;
-        tenderAmountInput = remaining.isPositive() ? remaining.toString() : totalDec.toString();
+        const due = paymentTotal(activeQuote, methods, tenders, selectedMethodId);
+        tenderAmountInput = (due.gt(paidDec) ? due.sub(paidDec) : due).toString();
         render();
       }, selectedMethodId === m.id ? "pos-btn pos-btn-active" : "pos-btn");
       btn.disabled = disabledOffline || submittingPayment;
@@ -2281,6 +2738,7 @@ export async function terminal(
 
     const kpiBox = el("div", undefined, "pos-kpi-box");
     const sum = el("div", undefined, "pos-summary-grid");
+    if (!adjustment.isZero()) sum.append(el("span", t("Cash rounding")), el("span", money(adjustment), "pos-num"));
     sum.append(
       el("span", t("Total")), el("strong", money(totalDec), "pos-num"),
       el("span", t("Total paid")), el("span", money(paidDec), "pos-num"),
@@ -2330,6 +2788,7 @@ export async function terminal(
     const canConfirm =
       !submittingPayment &&
       !quoteUpdating &&
+      activeQuote !== null &&
       !drainModePaused &&
       paidDec.gte(totalDec) &&
       (!activeDraft?.invoice || activeDraft.partnerId !== null) &&
@@ -2371,6 +2830,7 @@ export async function terminal(
       const pending = activeReceiptDoc.state === "offline_pending" || activeReceiptDoc.state === "review";
       const label = activeReceiptDoc.state === "offline_pending" ? t("Pending sync")
         : activeReceiptDoc.state === "review" ? t("Awaiting manager review")
+        : activeReceiptDoc.issuedVoucher ? t("Voucher issued from member points.")
         : t("Payment recorded — ready for receipt print or next customer.");
       const banner = el("div", undefined, pending ? "pos-alert pos-alert-warn" : "pos-success-banner");
       banner.append(icon(pending ? "clock" : "badge-check"), el("span", label));
@@ -2439,20 +2899,7 @@ export async function terminal(
 
     const ordList = el("div", undefined, "pos-tender-list");
     for (const ord of recentOrders) {
-      const pick = button(`${ord.name} · ${money(ord.total)}`, () => env.run(async () => {
-        if (!activeRegister) return;
-        const request = ++returnRequest;
-        const company = activeRegister.company_id[0];
-        const [records, receipt] = await Promise.all([
-          api.listOrderLines(ord.id, company),
-          api.readReceipt(ord.id, company),
-        ]);
-        if (disposed || request !== returnRequest || activeRegister?.company_id[0] !== company) return;
-        returnLines = returnItems(records, receipt.lines);
-        returnOrder = ord;
-        returnQtys = new Map(returnLines.map(l => [l.id, l.remaining.toString()]));
-        render();
-      }), returnOrder?.id === ord.id ? "pos-btn pos-btn-active pos-btn-block" : "pos-btn pos-btn-block");
+      const pick = button(`${ord.name} · ${money(ord.total)}`, () => env.run(() => loadReturn(ord)), returnOrder?.id === ord.id ? "pos-btn pos-btn-active pos-btn-block" : "pos-btn pos-btn-block");
       ordList.append(pick);
     }
     lookupCard.append(ordList);
@@ -2462,7 +2909,14 @@ export async function terminal(
     const retHead = el("div", undefined, "pos-card-header");
     retHead.append(el("h2", t("Return Items"), "pos-title"));
     retCard.append(retHead);
-    if (!returnOrder) {
+    if (pendingRefund) {
+      const again = button(t("Send Refund Again"), () => env.run(processRefund), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block");
+      again.disabled = !online || refunding;
+      retCard.append(
+        el("div", t("The refund of {receipt} is not confirmed yet. Send it again to finish it. ERP records it only once.", { receipt: pendingRefund.receipt }), "pos-alert pos-alert-warn"),
+        again,
+      );
+    } else if (!returnOrder) {
       const empty = el("div", undefined, "pos-empty-state");
       empty.append(icon("undo-2"), el("p", t("Select a paid receipt to return items."), "pos-subtitle"));
       retCard.append(empty);
@@ -2510,12 +2964,13 @@ export async function terminal(
         button(t("Refund method"), () => { returnMode = "method"; render(); }, returnMode === "method" ? "pos-btn pos-btn-active" : "pos-btn"),
         button(t("Issue refund voucher"), () => { returnMode = "voucher"; render(); }, returnMode === "voucher" ? "pos-btn pos-btn-active" : "pos-btn"),
       );
-      retCard.append(modeSeg);
+      if (cashReturnOnly) retCard.append(el("p", t("Refund this receipt in cash.")));
+      else retCard.append(modeSeg);
 
       if (returnMode === "method") {
         const sel = document.createElement("select");
         sel.className = "pos-select";
-        for (const m of (activeCatalog?.payment_methods ?? []).filter(m => m.kind !== "voucher")) {
+        for (const m of (activeCatalog?.payment_methods ?? []).filter(m => cashReturnOnly ? m.kind === "cash" : m.kind !== "voucher")) {
           const opt = document.createElement("option");
           opt.value = String(m.id);
           opt.textContent = m.name;
@@ -2526,49 +2981,8 @@ export async function terminal(
         retCard.append(sel);
       }
 
-      const procBtn = button(t("Process Refund"), () => env.run(async () => {
-        if (!activeRegister || !activeSession || !returnOrder) return;
-        const lines: { line_id: number; qty: string }[] = [];
-        for (const l of returnLines) {
-          const val = parseUserDecimal(returnQtys.get(l.id) ?? "0", locale);
-          if (!val || val.isNegative() || val.gt(l.remaining)) throw new Error(t("Enter a return quantity within the remaining balance."));
-          if (l.wholeSets && val.normalize().scale !== 0) throw new Error(t("Return this bundle in complete sets."));
-          if (val.isPositive()) {
-            for (const line of l.lines) lines.push({ line_id: line.id, qty: val.mul(line.units).normalize().toString() });
-          }
-        }
-        if (lines.length === 0) throw new Error("Select at least one line with positive return quantity.");
-        const res = await api.submitRefund(returnOrder.id, activeRegister.company_id[0], {
-          key: `ret-${generateCartKey(activeRegister.code)}`,
-          session_id: activeSession.id,
-          reason: returnReason.trim(),
-          lines,
-          payments: [],
-          ...(returnMode === "voucher" ? { issue_voucher: true } : { refund_method_id: returnMethodId }),
-        });
-        const official = await api.readReceipt(res.order_id, activeRegister.company_id[0]);
-        activeReceiptOrderId = res.order_id;
-        activeReceiptQueueId = null;
-        activeReceiptDoc = buildReceiptDocument({
-          decorate,
-          storeName: activeRegister.name,
-          registerCode: activeRegister.code,
-          cashierName: activeSession.cashier_id[1],
-          referenceKey: res.receipt,
-          receipt: official,
-          paymentMethods: activeCatalog?.payment_methods ?? [],
-          currencySymbol,
-          currencyPosition,
-          locale,
-          originalReceipt: returnOrder.name,
-          ...(res.issued_voucher ? { issuedVoucherCode: res.issued_voucher.code } : {}),
-        });
-        returnReason = "";
-        returnOrder = null;
-        tab = "receipt";
-        render();
-      }), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block");
-      procBtn.disabled = !online;
+      const procBtn = button(t("Process Refund"), () => env.run(processRefund), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block");
+      procBtn.disabled = !online || refunding || (cashReturnOnly && returnMethodId === null);
       retCard.append(procBtn);
     }
 
@@ -2659,8 +3073,10 @@ export async function terminal(
       const stats = el("div", undefined, "pos-stat-tiles");
       const addTile = (k: string, v: string) => {
         const tile = el("div", undefined, "pos-stat-tile");
-        tile.append(el("span", k, "pos-stat-tile-label"), el("span", v, "pos-stat-tile-value"));
+        const value = el("span", v, "pos-stat-tile-value");
+        tile.append(el("span", k, "pos-stat-tile-label"), value);
         stats.append(tile);
+        return value;
       };
       addTile(t("Opening cash"), money(activeSession.opening_cash));
       addTile(t("Sales"), money(activeSession.sales));
@@ -2677,7 +3093,7 @@ export async function terminal(
         closeCard.append(el("div", t("Local queue pending: {count}", { count: queueDiag.pendingCount }), "pos-alert pos-alert-warn"));
       }
       if (openRestaurantChecks > 0) {
-        closeCard.append(el("div", t("{count} open/unserved restaurant check(s) must be settled or served before closing.", { count: openRestaurantChecks }), "pos-alert pos-alert-warn"));
+        closeCard.append(el("div", t("{count} restaurant checks are open or not served yet. Finish them, or hand them over to the next shift in Floor & Kitchen.", { count: openRestaurantChecks }), "pos-alert pos-alert-warn"));
       }
 
       if (activeSession.state === "open") {
@@ -2687,7 +3103,15 @@ export async function terminal(
         cntIn.className = "pos-input pos-input-amount pos-num";
         cntIn.placeholder = t("Counted cash");
         cntIn.value = closeCountedInput;
-        cntIn.addEventListener("input", () => { closeCountedInput = cntIn.value; });
+        cntIn.addEventListener("input", () => { closeCountedInput = cntIn.value; showVariance(); });
+        const expected = expectedCash === null ? null : Decimal.parse(expectedCash);
+        if (expected) addTile(t("Expected cash"), money(expected));
+        const variance = expected && addTile(t("Variance"), "");
+        const showVariance = () => {
+          const entered = parseUserDecimal(cntIn.value, locale);
+          if (expected && variance) variance.textContent = entered ? money(entered.sub(expected)) : "–";
+        };
+        showVariance();
         cntField.append(cntIn);
 
         const noteField = el("div", undefined, "pos-field");
@@ -2699,27 +3123,18 @@ export async function terminal(
         noteIn.addEventListener("input", () => { closeNoteInput = noteIn.value; });
         noteField.append(noteIn);
 
-        const closeBtn = button(t("Close Shift"), () => env.run(async () => {
-          const parsed = parseUserDecimal(cntIn.value, locale);
-          if (!parsed || parsed.isNegative()) throw new Error("Enter a nonnegative counted cash amount.");
-          activeSession = await api.closeSession(
-            activeSession!.id,
-            activeRegister!.company_id[0],
-            parsed.normalize().toString(),
-            noteIn.value.trim(),
-          );
-          announce(t("Shift closed."));
-          render();
-        }), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block");
-        closeBtn.disabled = !online || recordingMovement || pendingMovement !== null;
+        const closeBtn = button(t("Close Shift"), () => env.run(() => closeShift(cntIn.value, noteIn.value)), "pos-btn pos-btn-primary pos-btn-lg pos-btn-block");
+        closeBtn.disabled = !online || closingShift || recordingMovement || pendingMovement !== null;
         closeCard.append(cntField, noteField, closeBtn);
       } else if (activeSession.closing_journal_id) {
+        const entries = [...activeSession.earlier_entry_ids, activeSession.closing_journal_id[0]];
         const journalBtn = button(t("View Closing Journal"), () => env.run(() => env.open({
           type: "ir.actions.act_window",
           name: "Closing Journal Entry",
           res_model: "account.move",
-          res_id: activeSession!.closing_journal_id![0],
-          views: [[false, "form"]],
+          ...(entries.length === 1
+            ? { res_id: entries[0], views: [[false, "form"]] }
+            : { domain: [["id", "in", entries]], views: [[false, "list"], [false, "form"]] }),
           target: "current",
         })), "pos-btn pos-btn-primary pos-btn-lg");
         journalBtn.prepend(icon("external-link"));
@@ -2741,6 +3156,7 @@ export async function terminal(
       el("h2", t("Sync Queue"), "pos-title"),
       button(t("Check Status"), () => env.run(async () => {
         await queueCoordinator?.drainOnce(true);
+        if (!online) await probeServer();
         render();
       }), "pos-btn"),
     );
@@ -2770,19 +3186,43 @@ export async function terminal(
           el("div", new Date(item.createdAtMs).toLocaleTimeString(locale), "pos-subtitle"),
         );
         if (item.lastError) refCell.append(el("div", item.lastError, "pos-subtitle"));
+        if (item.status === "rejected") {
+          const cart = JSON.parse(item.payloadJson) as CartPayloadInput;
+          for (const l of cart.lines) {
+            const name = activeCatalog?.products.find(p => p.product_id === l.product_id)?.name ?? `#${l.product_id}`;
+            refCell.append(el("div", `${l.qty} × ${name}${l.lot_name ? ` (${l.lot_name})` : ""}`));
+          }
+          for (const p of cart.payments) {
+            const name = activeCatalog?.payment_methods.find(m => m.id === p.method_id)?.name ?? `#${p.method_id}`;
+            refCell.append(el("div", `${name}: ${money(p.amount)}`));
+          }
+          if (item.closedReason) refCell.append(el("div", `${t("Closed")}: ${item.closedReason}`, "pos-subtitle"));
+        }
         const badgeCls = item.status === "acknowledged"
           ? "pos-badge pos-badge-ok"
           : item.status === "rejected"
             ? "pos-badge pos-badge-err"
             : "pos-badge pos-badge-warn";
         const stCell = el("td");
-        stCell.append(el("span", statusLabel(item.status), badgeCls));
+        stCell.append(el("span", item.closedReason ? t("Closed") : statusLabel(item.status), badgeCls));
         const actCell = el("td");
         if (item.status === "queued" || item.status === "unknown" || item.status === "sending") {
           actCell.append(button(t("Check Status"), () => env.run(async () => {
             await queueCoordinator?.checkStatus(item.id);
+            if (!online) await probeServer();
             render();
           }), "pos-btn pos-btn-sm"));
+        } else if (item.status === "rejected" && !item.closedReason) {
+          const reopen = button(t("Reopen as Cart"), () => env.run(() => reopenAsCart(item)), "pos-btn pos-btn-sm");
+          reopen.disabled = activeSession?.state !== "open";
+          actCell.append(reopen);
+          if (canManager) {
+            const why = document.createElement("input");
+            why.className = "pos-input";
+            why.placeholder = t("Why it will not be recorded");
+            why.setAttribute("aria-label", why.placeholder);
+            actCell.append(why, button(t("Close with Reason"), () => env.run(() => closeRefused(item.id, why.value)), "pos-btn pos-btn-sm"));
+          }
         } else if (item.orderId !== null) {
           actCell.append(button(t("Receipt"), () => env.run(async () => {
             if (!activeRegister || !activeSession) return;
@@ -2882,7 +3322,7 @@ export async function terminal(
     const testRow = el("div", undefined, "pos-row");
     const testPrintBtn = button(t("Test Print"), () => env.run(async () => {
       if (!activeRegister || !activeSession) return;
-      const doc = buildTestReceiptDocument(activeRegister.name, activeRegister.code, activeSession.cashier_id[1], decorate);
+      const doc = buildTestReceiptDocument(activeRegister.name, activeRegister.code, activeSession.cashier_id[1], env.editorLocale.tz, decorate);
       const printer = bridgeCaps?.printers.find(p => p.role === "receipt")?.id ?? "browser-default";
       const job = buildReceiptPrintJob({
         registerId: activeRegister.id,
@@ -3049,6 +3489,7 @@ export async function terminal(
 
   // Connectivity & hardware listeners (all cleaned up in dispose)
   const onOnline = () => {
+    stopWatching();
     online = true;
     announce(t("Online"));
     void queueCoordinator?.drainOnce(true);
@@ -3056,6 +3497,7 @@ export async function terminal(
     render();
   };
   const onOffline = () => {
+    stopWatching();
     online = false;
     announce(t("Offline"));
     if (tab === "sell" || tab === "pay") scheduleQuote(true);
@@ -3103,6 +3545,7 @@ export async function terminal(
       if (disposed) return;
       disposed = true;
       if (quoteTimer !== null) clearTimeout(quoteTimer);
+      stopWatching();
       quoteAbort?.abort();
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);

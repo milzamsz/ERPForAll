@@ -20,7 +20,7 @@ SELECT jsonb_build_object(
              ELSE NULL END,
          'start',to_char(h.day::timestamp AT TIME ZONE c.tz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
          'end',to_char((h.day+1)::timestamp AT TIME ZONE c.tz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-         'all_day',true
+         'all_day',true,'zone',c.tz
        )
   FROM hr_leave_holiday h JOIN res_company c ON c.id=h.company_id
  WHERE h.company_id=$1 AND h.day BETWEEN $2 AND $3

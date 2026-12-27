@@ -543,26 +543,17 @@ impl<'a> MultiuserFixture<'a> {
         );
         rows[0]["res_id"].as_i64().expect("XML record identity")
     }
-    /// Provision and verify an additional ordinary subject using supported administrator calls.
+    /// Provision and verify an additional ordinary subject using supported administrator calls,
+    /// as Settings does: without naming a contact.
     pub fn provision(&self, spec: UserSpec<'_>) -> User {
         assert!(!spec.companies.is_empty() && spec.companies.contains(&spec.company));
-        let partner = success(&self.rpc(
-            Subject::Admin,
-            "res.partner",
-            "create",
-            json!({
-                "vals_list":[{"name":spec.login,"company_id":spec.company}]
-            }),
-        ))[0]
-            .as_i64()
-            .expect("subject partner identity");
         let password = format!("{} & = boundary £ password", self.native.db.name());
         let reply = self.rpc(
             Subject::Admin,
             "res.users",
             "create",
             json!({"vals_list":[{
-                "name":spec.login,"login":spec.login,"password":password,"partner_id":partner,
+                "name":spec.login,"login":spec.login,"password":password,
                 "company_id":spec.company,"company_ids":[[6,0,spec.companies]],
                 "group_ids":[[6,0,spec.groups]],"lang":"en_US","tz":"UTC"
             }]}),

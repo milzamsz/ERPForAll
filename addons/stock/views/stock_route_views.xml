@@ -106,9 +106,7 @@
               <group>
                 <group>
                   <field name="procure_method"/>
-                  <field name="auto" invisible="action != 'push'"/>
-                  <field name="push_domain" invisible="action != 'push'"/>
-                  <field name="delay"/>
+                  <field name="delay" invisible="action != 'push'"/>
                 </group>
                 <group>
                   <field name="partner_address_id"/>

@@ -38,11 +38,14 @@ export function billDimensions(env: WidgetEnvironment) {
     close();
   }
   env.signal?.addEventListener("abort", dispose, { once: true, signal });
-  const draft = allocationDraft(
-    env.value,
-    env.values?.["analytic_distribution"],
-    env.values?.["analytic_account_id"],
-  );
+  // The form may change while this is shown: an editor opens on what it holds then.
+  const stored = () =>
+    allocationDraft(
+      env.value,
+      env.values?.["analytic_distribution"],
+      env.values?.["analytic_account_id"],
+    );
+  const draft = stored();
   const locked =
     env.field.readonly ||
     env.mode === "read" ||
@@ -56,19 +59,20 @@ export function billDimensions(env: WidgetEnvironment) {
       : draft.rows.length === 1
         ? t("1 assignment")
         : draft.rows.length + " " + t("assignments");
-  const subtotalValue = env.values?.["price_subtotal"];
-  const subtotal =
-    typeof subtotalValue === "string" || typeof subtotalValue === "number"
-      ? String(subtotalValue)
+  const lineSubtotal = () => {
+    const value = env.values?.["price_subtotal"];
+    return typeof value === "string" || typeof value === "number"
+      ? String(value)
       : "";
-  const currency =
+  };
+  const currency = () =>
     relationLabel(env.values?.["currency_id"]) ||
     relationLabel(env.parentValues?.["currency_id"]);
   const decimalText = decimalFormatter(env.editorLocale?.lang);
   const formatValue = (value: string, percent: boolean) =>
     percent
       ? decimalText(value) + "%"
-      : [decimalText(value), currency].filter(Boolean).join(" ");
+      : [decimalText(value), currency()].filter(Boolean).join(" ");
   let load: ReturnType<typeof dimensionControls> | undefined;
   function catalog() {
     if (!load)
@@ -104,12 +108,12 @@ export function billDimensions(env: WidgetEnvironment) {
               }
             }
           });
-      } else env.run(() => open(draft, chip));
+      } else env.run(() => open(stored(), chip));
     },
   );
   chip.className = "bill-assignment-trigger";
+  chip.setAttribute("aria-haspopup", "dialog");
   if (single) chip.setAttribute("aria-expanded", "false");
-  else chip.setAttribute("aria-haspopup", "dialog");
   const collapse = () => {
     inline.hidden = true;
     inline.replaceChildren();
@@ -117,6 +121,8 @@ export function billDimensions(env: WidgetEnvironment) {
     chip.focus();
   };
   async function showSingle(inCell: boolean) {
+    const draft = stored();
+    if (draft.rows.length > 1) return inCell ? open(draft, chip) : undefined;
     if (inCell) {
       inline.hidden = false;
       chip.setAttribute("aria-expanded", "true");
@@ -128,7 +134,7 @@ export function billDimensions(env: WidgetEnvironment) {
       accounts: [...(draft.rows[0]?.accounts ?? [])],
       value:
         draft.rows[0]?.value ??
-        (draft.mode === "percent" ? "100" : subtotal.replace(/^-/, "")),
+        (draft.mode === "percent" ? "100" : lineSubtotal().replace(/^-/, "")),
     };
     const current = (): BillAllocation => ({
       mode: draft.mode,
@@ -182,6 +188,8 @@ export function billDimensions(env: WidgetEnvironment) {
       node.append(chip);
       if (single) {
         inline.hidden = true;
+        inline.setAttribute("role", "dialog");
+        inline.setAttribute("aria-label", t("Assign dimensions"));
         node.append(inline);
         inline.addEventListener("keydown", (event) => {
           if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -235,6 +243,7 @@ export function billDimensions(env: WidgetEnvironment) {
           if (draft.rows.length > shown.length)
             chip.append(tag("small", "+" + (draft.rows.length - shown.length)));
           let status = "";
+          const subtotal = lineSubtotal();
           if (draft.mode === "percent" || subtotal) {
             const { remaining } = allocationTotals(draft, subtotal);
             if (remaining !== "0") {
@@ -278,10 +287,11 @@ export function billDimensions(env: WidgetEnvironment) {
   }
 
   async function open(
-    initial: BillAllocation = draft,
+    initial: BillAllocation = stored(),
     origin: HTMLElement = split,
   ) {
     if (modal || signal.aborted) return;
+    const subtotal = lineSubtotal();
     const dialog = (modal = tag("dialog"));
     dialog.className = "analytic-allocation-dialog bill-split-dialog";
     const title = readonly ? t("Bill Dimensions") : t("Split Dimensions");

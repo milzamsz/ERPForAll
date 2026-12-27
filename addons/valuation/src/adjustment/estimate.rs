@@ -43,7 +43,7 @@ pub(super) async fn request(tx: &mut Transaction, id: i64) -> Result<Option<Stri
     let rows=tx.query("SELECT a.receipt_id,a.amount,c.rounding FROM stock_cost_adjustment a
         JOIN stock_cost_distribution d ON d.id=a.receipt_id AND d.company_id=a.company_id AND d.product_id=a.product_id
         JOIN res_currency c ON c.id=d.currency_id
-        WHERE a.id=$1 AND a.kind='landed_cost' AND a.state='submitted' AND d.event='receipt'", &[&id]).await?;
+        WHERE a.id=$1 AND a.kind='landed_cost' AND a.state='submitted' AND (d.event='receipt' OR (d.event='opening' AND d.method IN ('fifo','average')))", &[&id]).await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };

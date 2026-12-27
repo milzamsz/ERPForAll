@@ -1315,8 +1315,7 @@ async fn aged_partners() {
 
     let context = Context::new().with("tz", Value::str(w.tz));
     let mut tx = w.orm.begin_with(w.reader, context).await.unwrap();
-    // The report is current-only: the as-of date is today, passed explicitly, and a past date is
-    // refused by name rather than answered with today's residuals.
+    // The as-of date is today, passed explicitly.
     let as_of = json!({"date": {"mode": "single", "preset": "today", "to": iso(w.today)}});
     let mut opts = options_for(&mut tx, w.ar_report, w.company, as_of.clone()).await;
     assert_eq!(
@@ -1332,18 +1331,6 @@ async fn aged_partners() {
     assert_eq!(amount(&invoice_row, total), dec("350000"), "aged invoice");
     assert_eq!(amount(&payment_row, total), Decimal::ZERO, "aged payment");
 
-    // Keep the accepted Today preset and change only the cutoff.
-    opts["date"]["to"] = json!(iso(day(w.today, -1)));
-    let env = tx.env();
-    let past = runtime::report_lines(&env, &mut tx, &opts)
-        .await
-        .unwrap_err();
-    assert_eq!(past.kind(), ErrorKind::Validation, "{past:?}");
-    assert!(
-        past.message().contains("reads current stock or balances"),
-        "{}",
-        past.message()
-    );
     for (report, account, expected) in [
         (w.ar_report, w.books.receivable, "350000"),
         (w.ap_report, w.books.payable, "800000"),
@@ -1527,7 +1514,7 @@ async fn statements() {
     assert_eq!(equity, -(tb("equity") + tb("income") + tb("expense")));
     assert_eq!(assets, liabilities + equity, "the balance sheet balances");
     assert_eq!(
-        amount(&named(&position, "Unallocated Earnings"), 0),
+        amount(&named(&position, "Current Year Earnings"), 0),
         dec("300000")
     );
 
@@ -1586,7 +1573,7 @@ async fn statements() {
     assert_eq!(amount(&named(&position, "Assets"), 0), dec("1199000"));
     assert_eq!(amount(&named(&position, "Liabilities"), 0), dec("200000"));
     assert_eq!(
-        amount(&named(&position, "Unallocated Earnings"), 0),
+        amount(&named(&position, "Current Year Earnings"), 0),
         dec("999000")
     );
     let opts = options_for(

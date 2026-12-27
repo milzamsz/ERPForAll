@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Plan incoming ownership crossings before stock takes its first physical lock.
-use erp_addon_stock::{StockMoveLine, StockPicking};
+use erp_addon_stock::{StockMoveLine, StockPicking, StockPickingBatch};
 use erp_sdk::{Operation, prelude::*};
 use std::collections::BTreeSet;
 
@@ -221,6 +221,39 @@ impl ReceiptPicking {
             tx.require_transaction_retry(error);
         }
         result
+    }
+}
+
+#[extend(StockPickingBatch, addon = "valuation")]
+struct ReceiptBatch {}
+
+#[methods(StockPickingBatch, addon = "valuation")]
+impl ReceiptBatch {
+    /// Each planned receipt needs a transaction of its own: a transaction plans its product locks
+    /// once, before the first physical stock lock.
+    #[method(override)]
+    async fn _validate_chunk(
+        this: &RecordSet<StockPickingBatch>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<i64> {
+        let records = this.as_records();
+        let open = tx
+            .query(
+                "SELECT id FROM public.stock_picking WHERE batch_id=ANY($1) AND state NOT IN ('done','cancel')",
+                &[&records.ids()],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                row.try_get(0)
+                    .map_err(|e| Error::db("Invalid batch transfer.").with_source(e))
+            })
+            .collect::<Result<Vec<i64>>>()?;
+        if tx.query(PLAN, &[&open, &1_i64]).await?.is_empty() {
+            return sup.call(tx, records, ()).await;
+        }
+        Ok(1)
     }
 }
 

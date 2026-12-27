@@ -42,7 +42,7 @@ async function start(target: unknown, options: { existingOnly?: boolean; deny?: 
       : method === "get_views" ? recordViews
       : method === "erp_describe" ? { wire_major: 1, registry_version: "r1", scope: body["scope"], declarations: options.dirty ? [{ key: "base.flag", label: "Enabled", app: "base", block: "Users", sequence: 1, kind: "boolean", choices: null, writable: true }] : [], items: [{ kind: "link", key: "base.go", label: "Update Info", app: "base", block: "Companies", sequence: 20, target }] }
       : method === "erp_read_values" || method === "erp_write_values" ? { wire_major: 1, scope: body["scope"], revision: "r1", values: options.dirty ? [{ key: "base.flag", value: false, source: "stored" }] : [] }
-      : method === "web_read" ? [{ id: 9, name: "One", display_name: "One" }]
+      : method === "web_read" || method === "web_save" ? [{ id: 9, name: "One", display_name: "One" }]
       : method === "default_get" ? {}
       : method === "onchange" ? { value: {} } : [];
     return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
@@ -79,6 +79,21 @@ test("a form-only Settings link returns to Settings without starting a new compa
   expect(entryUrl().pathname).toBe("/erp/action-21");
   expect(log.filter(call => ["default_get", "web_save", "create", "write", "erp_write_values"].includes(call.method))).toEqual([]);
   expect(document.querySelector("dialog[open]")).toBeNull();
+});
+
+test("saving a company from its form refreshes the menus", async () => {
+  const { root, link, log } = await start({ kind: "action", id: 7, res_id: 9 });
+  link().click();
+  await vi.waitFor(() => expect(entryUrl().searchParams.get("id")).toBe("9"));
+  const name = root.querySelector<HTMLInputElement>('input[name="name"]')!;
+  name.value = "Renamed";
+  name.dispatchEvent(new Event("change"));
+  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="name"]')?.disabled).toBe(false));
+  const menus = () => log.filter(call => call.method === "erp_load_web_menus").length, before = menus();
+  root.querySelector<HTMLButtonElement>(".status-btn-save")!.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Record saved."));
+  await vi.waitFor(() => expect(menus()).toBe(before + 1));
+  expect(document.body.textContent).not.toContain("Wait for the current operation to finish.");
 });
 
 test("discarding a new form-only Settings target returns to the caller without requesting a list", async () => {

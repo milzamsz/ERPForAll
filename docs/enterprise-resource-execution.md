@@ -27,7 +27,7 @@ ERP ranks visible, nonempty groups starting at 1. Due work comes first, then wor
 | Accounting | Posted customer invoices and vendor bills with outstanding balances, draft depreciation runs, recurring entries | |
 | Projects and support | Unfinished tasks and tickets due for an update | Submitted timesheet weeks |
 | People | Applicant follow-ups and my onboarding tasks | Leave requests, expense submissions and computed payroll runs |
-| Sales channels and marketing | Open point-of-sale sessions past their end time, scheduled mailings | |
+| Sales channels and marketing | Open point-of-sale sessions past their end time, campaigns still scheduled at or after their send time, or queued without one | |
 | Documents and signatures | My open file requests | Signature requests I sent that were declined |
 
 Only nonempty groups from installed, readable models appear. Most groups cover all matching documents you can read in the active company. Personal groups are marked above. Dates use the local work day and timestamps use the current instant. Other apps can still contribute assigned activities and approval requests.

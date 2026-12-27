@@ -135,7 +135,6 @@ async fn check_point_reads() {
     // A single entry needs no self-join for locking or for its debit total.
     for prefix in [
         "UPDATE account_move m SET write_date = m.write_date WHERE m.id = $1",
-        "UPDATE account_move m SET amount_total = t.total FROM (SELECT COALESCE",
         "UPDATE account_move SET name = $1 WHERE id = $2 AND date = $3",
     ] {
         assert!(
@@ -143,6 +142,17 @@ async fn check_point_reads() {
             "{prefix}"
         );
     }
+    // The currency expression can change. The scalar aggregate must still
+    // limit both the items and the update to this ID without rereading the header.
+    let total_update = "UPDATE account_move m SET amount_total = ";
+    assert!(tx.captured().iter().any(|sql| {
+        sql.starts_with(total_update)
+            && sql.contains("SUM(l.balance)")
+            && sql.contains("FROM account_move_line l WHERE l.move_id = $1)")
+            && sql.contains("AND m.id = $1 ")
+            && sql.matches("account_move ").count() == 1
+            && !sql.contains("GROUP BY")
+    }));
     assert!(!tx.captured().iter().any(|s| {
         s.contains("COALESCE(l.name,m.name,'Journal Item')") || s.contains("'CIP Cost'")
     }));
@@ -190,16 +200,17 @@ async fn check_point_reads() {
         .call::<(), ()>(&mut tx, "action_post", ())
         .await
         .unwrap();
-    for prefix in [
-        "WITH held AS (SELECT id FROM account_move WHERE",
-        "UPDATE account_move m SET amount_total = t.total",
-    ] {
-        assert!(
-            tx.captured()
-                .iter()
-                .any(|s| s.starts_with(prefix) && s.contains("AND m.id = ANY($1::int8[])"))
-        );
-    }
+    assert!(tx.captured().iter().any(|sql| {
+        sql.starts_with("WITH held AS (SELECT id FROM account_move WHERE id = ANY($1::int8[])")
+            && sql.contains("ORDER BY id FOR NO KEY UPDATE")
+            && sql.contains("AND m.id = ANY($1::int8[])")
+    }));
+    assert!(tx.captured().iter().any(|sql| {
+        sql.starts_with(total_update)
+            && sql.contains("AND l.move_id = ANY($1::int8[])")
+            && sql.contains("AND e.id = ANY($1::int8[]) GROUP BY e.id")
+            && sql.contains("AND m.id = ANY($1::int8[])")
+    }));
     tx.capture_statements(false);
     tx.commit().await.unwrap();
     let client = db.client().await.unwrap();

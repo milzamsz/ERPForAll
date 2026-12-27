@@ -8,7 +8,7 @@ kind: "task"
 module: "purchase"
 version: "next"
 lang: "id"
-source_hash: "dc028b0677633db428469cab4fac9aa7d53965a01030b3ec28b767156d7f147f"
+source_hash: "20b41a8a9ec08822643bd371f33a3dc79db14eeffa10548fe28e36342ae5424a"
 models: []
 rpc: []
 spec_ids: []
@@ -33,7 +33,7 @@ Fitur **Purchase Requests** (`purchase` terintegrasi dengan `account` dan `accou
 2. Periksa **Company** dan **Budget Date**. **Requested By** menunjukkan siapa yang membuat permintaan. Jika Purchase terintegrasi dengan HR, **Department** otomatis terisi sesuai data karyawan pembuat permintaan di perusahaan tersebut. Anda dapat mengubah departemen selama permintaan masih berupa draf. Jika karyawan kemudian pindah departemen, permintaan sebelumnya tetap mencantumkan departemen semula.
 3. Pilih jenis pengadaan pada **Procurement Type**. Pilihannya mencakup aset, barang dagang atau bahan baku, dan jasa. Isi produk, jumlah, dan estimasi harga satuan pada setiap baris.
    * **Vendor** otomatis terisi dengan pemasok dari pembelian terakhir produk tersebut yang sudah dikonfirmasi di perusahaan yang sama. Anda dapat mengganti atau mengosongkannya.
-   * Jika kontrol anggaran aktif, pilih **Budget Line** agar dana wajib dicadangkan pada pos tersebut. Periksa periode anggaran, pusat biaya atau distribusi analitik, serta aset CIP untuk konstruksi dalam pengerjaan. Persetujuan gagal jika sistem tidak dapat mencadangkan dana pada pos yang dipilih. Kontrol anggaran lain yang relevan tetap berlaku.
+   * Jika kontrol anggaran aktif, pilih **Budget Line** untuk mewajibkan pencadangan dana pada baris itu. Periksa periode anggaran, pusat biaya atau distribusi analitik, dan aset CIP jika proyek masih dalam pembangunan. Jika tidak ada dana yang dicadangkan pada baris pilihan, persetujuan gagal dan pesan menjelaskan akun atau pengaturan yang tidak sesuai. Kontrol anggaran lain tetap berlaku.
 4. Ajukan permintaan untuk persetujuan. Selama masih berstatus **Draft**, belum ada dana anggaran yang terpakai.
 5. Begitu penyetuju berwenang menyetujui permintaan tersebut, ERPForAll otomatis memeriksa baris anggaran yang cocok dan membuat **Budget Reservation** sebesar estimasi yang disetujui:
    * **Mode Informasi**: Mencatat saldo tercadang tanpa memblokir transaksi.
@@ -61,6 +61,9 @@ Saat tim pembelian mengonversi jumlah permintaan yang disetujui menjadi **Purcha
 | Kembalikan Tagihan Pemasok ke draf | 60.000 | 48.000 | 0 | 12.000 |
 
 * **Konversi Parsial & Selisih Harga**: Mengonfirmasi PO hanya melepaskan estimasi awal sesuai jumlah yang dikonversi dan mencatat nilai pesanan sebagai komitmen PO. Hanya kenaikan harga bersih yang mengurangi sisa anggaran tersedia.
+* **Akun anggaran** mengikuti akun tagihan pemasok. Sistem memeriksa akun produk, kategori produk, akun beban bawaan perusahaan, lalu jurnal pembelian. Atur akun beban produk atau kategorinya agar baris anggaran dengan akun atau kelompok akun tertentu mencakup pembelian ini.
+* **Pesanan setelah akhir tahun** tetap memakai **Budget Date** permintaan jika permintaan tersebut menetapkan baris anggaran. Nilai komitmen mengikuti baris tujuan pemindahan cadangan atau tetap pada baris semula jika cadangan tidak dipindahkan.
+* **Tagihan di bawah harga pesanan**. Setelah tagihan yang diposting mencakup seluruh kuantitas pesanan, komitmen ditutup dan selisihnya tersedia kembali.
 * **Pembatalan & Penutupan**: Membatalkan PO yang belum ditagih akan membuka kembali jumlah terkonversi pada permintaan yang masih terbuka. Menutup Permintaan Pembelian langsung melepaskan sisa cadangan yang belum terpakai tanpa mengubah komitmen PO dan tagihan yang sudah terposting.
 * **Posting & Pembalikan Tagihan**: Memposting atau membalik Tagihan Pemasok terkait memindahkan saldo secara tepat antara **Committed (PO)** dan **Actual** tanpa menciptakan pencadangan ganda.
 
@@ -80,5 +83,7 @@ Sisa ketersediaan anggaran selalu dihitung sebagai **Dana Dirilis − Reserved (
 ## Mengatasi Kendala Permintaan Pembelian
 
 * **Persetujuan Diblokir Kontrol Anggaran**: Periksa **Accounting → Reporting → Budget Availability Control** pada **Budget Date** dan pusat biaya permintaan. Kurangi estimasi biaya, ajukan amandemen anggaran, atau libatkan pemegang wewenang pengecualian anggaran.
+* **"The selected budget line did not reserve funds"**. Ikuti penjelasan pada pesan. Biasanya akun beban produk berbeda dari akun baris anggaran atau berada di luar kelompok akunnya.
+* **"The order cannot use the budget line of its purchase request"**. Pusat biaya atau akun produk berubah setelah persetujuan, atau anggaran ditutup sebelum konfirmasi pesanan. Koreksi baris terkait atau minta tim akuntansi memeriksa anggaran. Jika perlu, tutup permintaan dan setujui permintaan baru dengan baris anggaran aktif.
 * **Saldo Reserved Masih Tampil Setelah Pengadaan Selesai**: Buka **Purchase Request** terkait lalu tutup permintaan agar sisa estimasi yang tidak dikonversi dikembalikan ke saldo tersedia.
 * **Baris Anggaran Tidak Cocok dengan Permintaan**: Pastikan **Budget Date** permintaan berada dalam rentang tanggal anggaran yang sudah dirilis serta akun dan dimensi analitik baris cocok dengan pengaturan anggaran.

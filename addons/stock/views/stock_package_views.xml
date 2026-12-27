@@ -10,6 +10,7 @@
         <field name="package_type_id"/>
         <field name="parent_package_id"/>
         <field name="pack_date"/>
+        <field name="company_id"/>
       </list>
     </field>
   </record>
@@ -34,6 +35,7 @@
             <group>
               <field name="pack_date"/>
               <field name="shipping_weight"/>
+              <field name="company_id"/>
             </group>
           </group>
           <notebook>

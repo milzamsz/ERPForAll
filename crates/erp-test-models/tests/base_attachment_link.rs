@@ -13,7 +13,6 @@ use attachment_support::*;
 use erp_addon_base::attachments::{
     self, AttachmentContent, NewAttachment, StageRequest, UploadId, Uploader,
 };
-use erp_blob::AttachmentStore;
 use erp_sdk::{Cell, ErrorKind, RawVals};
 
 const UPLOAD_NOT_USABLE: &str = "The upload is not usable: it does not exist, has expired, was \
@@ -315,14 +314,7 @@ async fn missing_content_is_an_error_never_an_empty_body() {
     .unwrap();
     tx.commit().await.unwrap();
     drop(tx);
-    for key in f.store.content_keys() {
-        // remove the object behind the database's back
-        let ns = key.split('/').next().unwrap().to_owned();
-        let hex = key.rsplit('/').next().unwrap().to_owned();
-        let sha = erp_blob::from_hex::<32>(&hex).unwrap();
-        let ck = erp_blob::ContentKey::new(erp_blob::Namespace::parse(&ns).unwrap(), sha);
-        f.store.delete_many(&[ck]).await.unwrap();
-    }
+    f.store.lose_content();
     let mut tx = f.h.begin().await.unwrap();
     let handle = attachments::open(&mut tx, ids[0].get()).await.unwrap();
     let err = handle.read_to_vec(100).await.unwrap_err();

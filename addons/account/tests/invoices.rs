@@ -16,6 +16,8 @@ use erp_testkit::Harness;
 
 #[path = "support/external_ids.rs"]
 mod external_ids;
+#[path = "support/onchange.rs"]
+mod onchange;
 #[path = "support/posting_groups.rs"]
 mod posting_groups;
 
@@ -1896,6 +1898,106 @@ async fn syncing_an_unchanged_invoice_does_not_write_its_header() {
 }
 
 #[tokio::test]
+async fn a_partner_rule_assigns_the_income_or_expense_in_its_company_only() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    posting_groups::seed(&mut tx, true).await;
+    let b = books(&mut tx, "Support services").await;
+    let env = tx.env().with_company(b.company).unwrap();
+    let named = || RawVals::new().set_cell("name", text("Service desk"));
+    let plan = env
+        .records("account.analytic.plan")
+        .unwrap()
+        .create(&mut tx, vec![named()])
+        .await
+        .unwrap()
+        .int()
+        .unwrap();
+    let company = || named().set_cell("company_id", Cell::Id(b.company));
+    let center = env
+        .records("account.analytic.account")
+        .unwrap()
+        .create(&mut tx, vec![company().set_cell("plan_id", Cell::Id(plan))])
+        .await
+        .unwrap()
+        .int()
+        .unwrap();
+    let rule = company()
+        .set_cell("partner_id", Cell::Id(b.customer))
+        .set_cell("analytic_account_id", Cell::Id(center));
+    let rules = env.records("account.analytic.distribution.model").unwrap();
+    let err = try_create(
+        &rules,
+        &mut tx,
+        rule.clone().set_cell("percentage", Cell::Decimal(d("50"))),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Use Analytic Distribution"),
+        "{err}"
+    );
+    rules.create(&mut tx, vec![rule]).await.unwrap();
+
+    for (kind, tax, qty, expected, units) in [
+        ("out_invoice", b.sale_tax, "2", "1000", "2"),
+        ("in_invoice", b.purchase_tax, "2", "-1000", "2"),
+        ("out_refund", b.sale_tax, "1", "-500", "-1"),
+        ("in_refund", b.purchase_tax, "1", "500", "-1"),
+    ] {
+        let line = product_line(qty, "500", "0", &[tax]);
+        let entry = moves(&tx, b.company)
+            .create(&mut tx, vec![invoice(kind, b.customer, vec![line])])
+            .await
+            .unwrap();
+        entry
+            .call::<(), ()>(&mut tx, "action_post", ())
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
+        let facts = tx
+            .query(
+                "SELECT l.display_type::text, l.analytic_account_id, f.amount, f.unit_amount
+             FROM account_move_line l LEFT JOIN account_analytic_line f ON f.move_line_id=l.id
+             WHERE l.move_id=$1 AND (l.analytic_account_id IS NOT NULL OR f.id IS NOT NULL)",
+                &[&entry.int().unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), 1, "{kind}");
+        assert_eq!(facts[0].get::<_, String>(0), "product");
+        assert_eq!(facts[0].get::<_, i64>(1), center);
+        assert_eq!(facts[0].get::<_, Decimal>(2), d(expected));
+        assert_eq!(facts[0].get::<_, Decimal>(3), d(units));
+    }
+
+    let child = branch(&mut tx, "Service branch", b.company).await;
+    journal(&mut tx, child, "BR", "sale", Some(b.income)).await;
+    let vals = invoice(
+        "out_invoice",
+        b.customer,
+        vec![product_line("1", "10", "0", &[])],
+    );
+    let entry = moves(&tx, child).create(&mut tx, vec![vals]).await.unwrap();
+    entry
+        .call::<(), ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+    assert!(
+        tx.query(
+            "SELECT FROM account_move_line WHERE move_id=$1 AND analytic_account_id IS NOT NULL",
+            &[&entry.int().unwrap()],
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_branch_uses_the_receivable_account_of_its_parent_company() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();
@@ -2044,6 +2146,55 @@ async fn live_onchange_computes_draft_invoice_line_and_header_totals_before_save
         Value::Decimal(d("200"))
     );
     assert_eq!(lmap.get("price_total").unwrap(), Value::Decimal(d("230")));
+
+    // A currency with three decimals: 100 at 0.01168 is proposed with the digits of a unit price,
+    // which is what the line can store.
+    let foreign = foreign_currency(&mut tx, b.company, &[("2026-01-01", "0.01168")]).await;
+    env.records("res.currency")
+        .unwrap()
+        .browse([foreign])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("rounding", Cell::Decimal(d("0.001"))),
+        )
+        .await
+        .unwrap();
+    let abroad = obj(vec![
+        ("id", Value::False),
+        ("move_type", Value::str("out_invoice")),
+        ("company_id", Value::Int(b.company)),
+        ("currency_id", Value::Int(foreign)),
+        ("journal_id", Value::Int(b.sale)),
+        ("partner_id", Value::Int(b.customer)),
+    ]);
+    let res = env
+        .records("account.move.line")
+        .unwrap()
+        .web_call(
+            &mut tx,
+            "onchange",
+            &obj(vec![
+                (
+                    "values",
+                    obj(vec![
+                        ("move_id", abroad),
+                        ("display_type", Value::str("product")),
+                        ("product_id", Value::Int(prod)),
+                        ("quantity", Value::Decimal(d("2"))),
+                    ]),
+                ),
+                ("field_names", Value::list([Value::str("product_id")])),
+                ("fields_spec", line_spec.clone()),
+            ]),
+        )
+        .await
+        .unwrap();
+    let lval = res.dict().unwrap().get("value").unwrap();
+    assert_eq!(
+        lval.dict().unwrap().get("price_unit").unwrap(),
+        Value::Decimal(d("1.17"))
+    );
 
     // Selecting a product uses its company-scoped posting account on a virtual bill.
     let product_expense = account(&mut tx, b.company, "529072", "expense_direct_cost").await;
@@ -2349,6 +2500,69 @@ async fn live_onchange_computes_draft_invoice_line_and_header_totals_before_save
     h.cleanup().await.unwrap();
 }
 
+/// A journal without a currency of its own keeps the one that the user chose for the document: no
+/// price is converted, so another currency would change what the customer owes.
+#[tokio::test]
+async fn another_journal_keeps_the_chosen_currency() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Exporter").await;
+    let sister = books(&mut tx, "Exporter Branch").await;
+    let foreign = foreign_currency(&mut tx, b.company, &[("2026-01-01", "0.5")]).await;
+    let env = tx.env().with_company(b.company).unwrap();
+    let home = match env
+        .records("res.company")
+        .unwrap()
+        .browse([b.company])
+        .unwrap()
+        .cell(&mut tx, "currency_id")
+        .await
+        .unwrap()
+    {
+        Cell::Id(id) => Value::Int(id),
+        other => panic!("company currency is {other:?}"),
+    };
+    let export = journal(&mut tx, b.company, "EXP", "sale", Some(b.income)).await;
+    let priced = journal(&mut tx, b.company, "XEU", "sale", Some(b.income)).await;
+    env.records("account.journal")
+        .unwrap()
+        .browse([priced])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("currency_id", Cell::Id(foreign)),
+        )
+        .await
+        .unwrap();
+    let chosen = Value::Int(foreign);
+    let model = moves(&tx, b.company);
+    for (company, journal, currency, changed, expected) in [
+        (b.company, export, &chosen, "journal_id", None),
+        (b.company, priced, &home, "journal_id", Some(&chosen)),
+        (b.company, export, &Value::False, "journal_id", Some(&home)),
+        // the journal is still the one of the former company
+        (sister.company, export, &chosen, "company_id", Some(&home)),
+    ] {
+        let [shown] = onchange::onchange(
+            &model,
+            &mut tx,
+            vec![
+                ("move_type", Value::str("out_invoice")),
+                ("state", Value::str("draft")),
+                ("company_id", Value::Int(company)),
+                ("journal_id", Value::Int(journal)),
+                ("currency_id", currency.clone()),
+            ],
+            changed,
+            ["currency_id"],
+        )
+        .await;
+        assert_eq!(shown.as_ref(), expected, "{changed} {journal} {currency:?}");
+    }
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 #[path = "invoices/receipts.rs"]
 mod receipts;
 
@@ -2365,3 +2579,12 @@ mod issued_commercial_parent;
 
 #[path = "invoices/analytic_tax.rs"]
 mod analytic_tax;
+
+#[path = "invoices/tax_rate.rs"]
+mod tax_rate;
+
+#[path = "invoices/credits.rs"]
+mod credits;
+
+#[path = "invoices/vendor_numbers.rs"]
+mod vendor_numbers;

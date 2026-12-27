@@ -30,6 +30,10 @@ pub(crate) async fn lookup(
 }
 async fn receipt_result(r: &Records, tx: &mut Transaction) -> Result<J> {
     let mut result = json!({"order_id":r.int()?,"state":text(r.cell(tx,"state").await?)?,"receipt":text(r.cell(tx,"name").await?)?,"total":amount(r.cell(tx,"total").await?)?.to_string(),"change":amount(r.cell(tx,"change").await?)?.to_string()});
+    let adjustment = amount(r.cell(tx, "cash_rounding").await?)?;
+    if !adjustment.is_zero() {
+        result["cash_rounding"] = json!(adjustment.to_string());
+    }
     if let Cell::Id(id) = r.cell(tx, "voucher_id").await? {
         let name = text(r.cell(tx, "name").await?)?;
         let voucher = r.env().records("membership.voucher")?.browse([id])?;
@@ -53,12 +57,19 @@ async fn payments(
     tx: &mut Transaction,
     cfg: &Records,
     cart: &J,
-    total: Decimal,
+    quote: &J,
     refund: bool,
 ) -> Result<(Vec<RawVals>, Decimal)> {
+    let total = crate::rounding::payable(quote)?;
+    let cash_step = if quote.get("cash_rounding").is_some() {
+        Some(Increment::new(decimal(&quote["cash_rule"]["step"])?)?)
+    } else {
+        None
+    };
     let mut vals = Vec::new();
     let mut paid = Decimal::ZERO;
     let mut cash = Decimal::ZERO;
+    let mut cash_rows = Vec::new();
     let inc = Increment::new(amount(
         cfg.related(tx, "currency_id")
             .await?
@@ -80,14 +91,27 @@ async fn payments(
         if inc.quantize(n, erp_sdk::money::RoundingMode::HalfAwayFromZero)? != n {
             return Err(invalid("Tender must be rounded to the currency increment."));
         }
+        if let Some(step) = &cash_step {
+            if method.cell(tx, "kind").await? != Cell::Str("cash".into()) {
+                return Err(invalid("Refund a cash-rounded receipt in cash."));
+            }
+            if step.quantize(n, erp_sdk::money::RoundingMode::HalfAwayFromZero)? != n {
+                return Err(invalid(
+                    "Use cash amounts that are multiples of the cash rounding step.",
+                ));
+            }
+        }
         paid = add(paid, n)?;
         if method.cell(tx, "kind").await? == Cell::Str("cash".into()) {
             cash = add(cash, n)?;
+            cash_rows.push((vals.len(), n));
         }
+        let signed = if refund { -n } else { n };
         vals.push(
             RawVals::new()
                 .set_cell("method_id", Cell::Id(method.int()?))
-                .set_cell("amount", Cell::Decimal(if refund { -n } else { n }))
+                .set_cell("amount", Cell::Decimal(signed))
+                .set_cell("net_amount", Cell::Decimal(signed))
                 .set_cell(
                     "voucher_id",
                     optional_id(&p["voucher_id"])?.map_or(Cell::Null, Cell::Id),
@@ -99,6 +123,15 @@ async fn payments(
         return Err(invalid(
             "Payment must cover the receipt. Only cash can produce change; refunds must match exactly.",
         ));
+    }
+    let mut left = change;
+    for (row, n) in cash_rows.into_iter().rev() {
+        let back = left.min(n);
+        if back.is_zero() {
+            break;
+        }
+        vals[row].insert("net_amount".into(), Cell::Decimal(n - back));
+        left -= back;
     }
     Ok((vals, change))
 }
@@ -195,6 +228,13 @@ async fn record(
         )
         .set_cell("change", Cell::Decimal(change))
         .set_cell("state", Cell::Str(status.into()));
+    if let Some(value) = q.get("cash_rounding") {
+        let n = decimal(value)?;
+        v.insert(
+            "cash_rounding".into(),
+            Cell::Decimal(if status == "refund" { -n } else { n }),
+        );
+    }
     for f in ["total", "tax", "discount"] {
         let n = decimal(&q[f])?;
         v.insert(
@@ -316,7 +356,7 @@ pub(crate) async fn submit(s: &Records, tx: &mut Transaction, j: &J) -> Result<J
     );
     let q = pricing::quote(&s, tx, j, (!late).then_some(name.as_str())).await?;
     let cfg = s.related(tx, "config_id").await?;
-    let (pay, change) = payments(tx, &cfg, j, decimal(&q["total"])?, false).await?;
+    let (pay, change) = payments(tx, &cfg, j, &q, false).await?;
     let r = record(
         tx,
         &s,
@@ -349,13 +389,16 @@ pub(crate) async fn settle_late(tx: &mut Transaction, r: &Records, to: &Records)
     let q = pricing::quote(&from, tx, &cart, Some(&name)).await?;
     let stored: J = erp_sdk::serde_json::from_str(&text(r.sudo(true).cell(tx, "pricing").await?)?)
         .map_err(|_| invalid("Invalid stored receipt."))?;
-    if q["lines"] != stored["lines"] {
+    if q["lines"] != stored["lines"]
+        || q["cash_rounding"] != stored["cash_rounding"]
+        || q["cash_rule"] != stored["cash_rule"]
+    {
         return Err(invalid(
             "Offline receipt allocations differ from its original quote.",
         ));
     }
     let cfg = to.related(tx, "config_id").await?;
-    let (pay, _) = payments(tx, &cfg, &cart, decimal(&q["total"])?, false).await?;
+    let (pay, _) = payments(tx, &cfg, &cart, &q, false).await?;
     settle(tx, to, r, &cart, &q, pay, false).await?;
     r.sudo(true)
         .write(
@@ -367,8 +410,74 @@ pub(crate) async fn settle_late(tx: &mut Transaction, r: &Records, to: &Records)
     Ok(())
 }
 
+/// Issue the invoice of a receipt that was paid without one. The shift books its revenue when it
+/// closes, so it has to be open: the closing entry then settles this invoice instead.
+async fn invoice_receipt(r: &Records, tx: &mut Transaction, partner: i64) -> Result<Records> {
+    let env = scope(r, tx, false).await?;
+    let r = r.with_env(env.clone());
+    let customer = env.records("res.partner")?.browse([partner])?;
+    customer.check_access(tx, Operation::Read).await?;
+    if customer.cell(tx, "active").await? != Cell::Bool(true) {
+        return Err(invalid("Choose a customer that is not archived."));
+    }
+    if state(&r, tx).await? != "paid" {
+        return Err(invalid("Choose a paid receipt to invoice."));
+    }
+    let s = r.related(tx, "settlement_session_id").await?;
+    session_env(&s, tx, false).await?;
+    advance(&s, tx).await?;
+    advance(&r, tx).await?;
+    if !r.cell(tx, "invoice_id").await?.is_null() {
+        return Err(invalid("This receipt already has a customer invoice."));
+    }
+    if state(&s, tx).await? != "open" {
+        return Err(invalid(
+            "The shift of this receipt is closed and its revenue is booked. Return the items and sell them again with an invoice.",
+        ));
+    }
+    for line in r.related(tx, "line_ids").await?.iter() {
+        if !amount(line.cell(tx, "returned_qty").await?)?.is_zero() {
+            return Err(invalid(
+                "Items of this receipt were returned without a credit note. Return the other items and sell them again with an invoice.",
+            ));
+        }
+    }
+    let customer = r.cell(tx, "partner_id").await?;
+    if !r.cell(tx, "member_id").await?.is_null() && customer != Cell::Id(partner) {
+        return Err(invalid("The member card belongs to another customer."));
+    }
+    let service = r.sudo(true);
+    let q: J = erp_sdk::serde_json::from_str(&text(service.cell(tx, "pricing").await?)?)
+        .map_err(|_| invalid("Invalid stored receipt."))?;
+    service
+        .write(tx, RawVals::new().set_cell("partner_id", Cell::Id(partner)))
+        .await?;
+    let cfg = s.related(tx, "config_id").await?;
+    let invoice = finance::invoice(tx, &cfg, &r, &q, false).await?;
+    service
+        .write(tx, RawVals::new().set_cell("invoice_id", Cell::Id(invoice)))
+        .await?;
+    service.related(tx, "invoice_id").await
+}
+
 #[methods(PosOrder, addon = "point_of_sale")]
 impl PosOrder {
+    #[method]
+    #[rpc(effect=write)]
+    async fn create_invoice_v1(
+        this: &RecordSet<PosOrder>,
+        tx: &mut Transaction,
+        partner_id: i64,
+    ) -> Result<Value> {
+        tx.savepoint(async |tx| {
+            let r = this.ensure_one()?.as_records();
+            let invoice = invoice_receipt(r, tx, partner_id).await?;
+            Ok(response(
+                json!({"order_id":r.int()?,"invoice_id":invoice.int()?,"invoice":text(invoice.cell(tx,"name").await?)?}),
+            ))
+        })
+        .await
+    }
     /// Resolve a reprint from the accepted allocations even after a campaign or product changes.
     #[method]
     #[rpc(effect=read)]
@@ -380,6 +489,10 @@ impl PosOrder {
             erp_sdk::serde_json::from_str(&text(r.sudo(true).cell(tx, "pricing").await?)?)
                 .map_err(|_| invalid("Invalid stored receipt."))?;
         let mut display = pricing::public_quote(data)?;
+        if display.get("cash_rounding").is_some() {
+            display["cash_rounding"] =
+                json!(amount(r.cell(tx, "cash_rounding").await?)?.to_string());
+        }
         display["order_id"] = json!(r.int()?);
         display["receipt"] = json!(text(r.cell(tx, "name").await?)?);
         display["state"] = json!(state(&r, tx).await?);
@@ -510,7 +623,8 @@ async fn refund(orig: &Records, tx: &mut Transaction, mut cart: J) -> Result<J> 
     if let Cell::Id(m) = member {
         cart["member_id"] = json!(m);
     }
-    cart["invoice"] = json!(!orig.cell(tx, "invoice_id").await?.is_null());
+    let invoiced = !orig.cell(tx, "invoice_id").await?.is_null();
+    cart["invoice"] = json!(invoiced);
     cart["original_id"] = json!(orig.int()?);
     advance(&s, tx).await?;
     let found = lookup(&env, tx, s.int()?, key(&cart["key"])?).await?;
@@ -524,6 +638,7 @@ async fn refund(orig: &Records, tx: &mut Transaction, mut cart: J) -> Result<J> 
     let old: J = erp_sdk::serde_json::from_str(&text(orig.sudo(true).cell(tx, "pricing").await?)?)
         .map_err(|_| invalid("Invalid stored receipt."))?;
     let inc = Increment::new(decimal(&old["rounding"])?)?;
+    let digits = crate::operations::decimals(&env, tx, "Product Unit").await?;
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
     let mut total = Decimal::ZERO;
@@ -544,28 +659,26 @@ async fn refund(orig: &Records, tx: &mut Transaction, mut cart: J) -> Result<J> 
         let prev = amount(line.cell(tx, "returned_qty").await?)?;
         let qty = positive(&req["qty"])?;
         let ordered = amount(line.cell(tx, "qty").await?)?;
+        if qty.normalize().scale() > digits && add(prev, qty)? != ordered {
+            return Err(invalid(format!(
+                "Enter a return quantity with at most {digits} decimals."
+            )));
+        }
         let k = text(line.cell(tx, "key").await?)?;
         let mut l = array(&old["lines"], 512)?
             .iter()
             .find(|l| l["key"] == k)
             .ok_or_else(|| invalid("Missing original receipt allocation."))?
             .clone();
-        let share = |v: &J| portion(decimal(v)?, ordered, prev, qty, &inc);
-        let mut each_tax = Decimal::ZERO;
-        for entry in l["entries"]
-            .as_array_mut()
-            .ok_or_else(|| invalid("Missing original tax entries."))?
-        {
-            let n = share(&entry["amount"])?;
-            entry["amount"] = json!(n.to_string());
-            each_tax = add(each_tax, n)?;
+        let d = portion(decimal(&l["discount"])?, ordered, prev, qty, &inc)?;
+        if l["is_gift"] != true {
+            let part = pricing::returned(&env, tx, &l, prev, qty, &inc, invoiced).await?;
+            for f in ["net", "tax", "total", "entries", "taxable_unit"] {
+                l[f] = part[f].clone();
+            }
         }
-        let n = share(&l["net"])?;
-        let d = share(&l["discount"])?;
-        let sum = add(n, each_tax)?;
-        l["net"] = json!(n.to_string());
-        l["tax"] = json!(each_tax.to_string());
-        l["total"] = json!(sum.to_string());
+        let each_tax = decimal(&l["tax"])?;
+        let sum = decimal(&l["total"])?;
         l["discount"] = json!(d.to_string());
         l["qty"] = json!(qty.to_string());
         l["original_line_id"] = json!(lid);
@@ -598,6 +711,33 @@ async fn refund(orig: &Records, tx: &mut Transaction, mut cart: J) -> Result<J> 
     }
     let cfg = s.related(tx, "config_id").await?;
     let issue = cart["issue_voucher"] == true;
+    let day = crate::operations::business_date(&s, tx).await?;
+    // The receipt names the customer: an invoice issued after the sale can have added one.
+    let partner = match orig.cell(tx, "partner_id").await? {
+        Cell::Null => None,
+        customer => Some(relation(customer)?),
+    };
+    let mut q = json!({"business_date":day.to_string(),"partner_id":partner,"lines":rows,"total":total.to_string(),"discount":disc.to_string(),"tax":tax.to_string(),"rounding":inc.as_decimal().to_string()});
+    if old.get("cash_rounding").is_some() {
+        if issue {
+            return Err(invalid("Refund a cash-rounded receipt in cash."));
+        }
+        let refunds = env
+            .sudo(true)
+            .records("pos.order")?
+            .search(
+                tx,
+                &Domain::condition("original_id", Operator::Eq, orig.int()?)?,
+            )
+            .await?;
+        let mut prior = Decimal::ZERO;
+        for previous in refunds.iter() {
+            prior = add(prior, -amount(previous.cell(tx, "total").await?)?)?;
+        }
+        let adjustment = crate::rounding::adjustment(&old["cash_rule"], total, Some(prior))?;
+        q["cash_rounding"] = json!(adjustment.to_string());
+        q["cash_rule"] = old["cash_rule"].clone();
+    }
     let request = cart.clone();
     if let Some(method_id) = optional_id(&cart["refund_method_id"])? {
         if issue || !array(&cart["payments"], 16)?.is_empty() {
@@ -609,19 +749,18 @@ async fn refund(orig: &Records, tx: &mut Transaction, mut cart: J) -> Result<J> 
         if method.cell(tx, "kind").await? == Cell::Str("voucher".into()) {
             return Err(invalid("Choose cash or bank for an automatic refund."));
         }
-        if !total.is_zero() {
-            cart["payments"] = json!([{"method_id":method_id,"amount":total.to_string()}]);
+        let due = crate::rounding::payable(&q)?;
+        if !due.is_zero() {
+            cart["payments"] = json!([{"method_id":method_id,"amount":due.to_string()}]);
         }
     }
-    let day = crate::operations::business_date(&s, tx).await?;
-    let q = json!({"business_date":day.to_string(),"partner_id":old["partner_id"],"lines":rows,"total":total.to_string(),"discount":disc.to_string(),"tax":tax.to_string(),"rounding":inc.as_decimal().to_string()});
     let (pay, change) = if issue {
         if !array(&cart["payments"], 16)?.is_empty() {
             return Err(invalid("Select voucher issuance or a refund tender."));
         }
         (vec![], Decimal::ZERO)
     } else {
-        payments(tx, &cfg, &cart, total, true).await?
+        payments(tx, &cfg, &cart, &q, true).await?
     };
     let r = record(tx, &s, &request, &q, "refund", Some(orig.int()?), change).await?;
     if issue {

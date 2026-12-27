@@ -1030,7 +1030,8 @@ impl Transaction {
                 }
             }
         }
-        if !env.su() && !added.0.is_empty() {
+        // a `bypass_search_access` field links what the caller may not read
+        if !env.su() && !fs.bypass_search_access && !added.0.is_empty() {
             let co_env = co.env().clone();
             let lines =
                 Records::empty(co_env.clone(), comodel.id).browse_ids(added.0.iter().copied());

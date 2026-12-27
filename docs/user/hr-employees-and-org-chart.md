@@ -48,6 +48,18 @@ The **Employees** application centralizes your company's workforce directory, or
 
 ![An Employee Profile combines Work details, smart buttons for History and Team, and an Interactive Organization Chart showing managers and direct reports.](../assets/user-manual/hr/employee-org-chart.webp)
 
+<a id="registering-a-departure"></a>
+## Registering a Departure
+
+1. Open the employee under **Employees → Management** and click **End of Collaboration**.
+2. Choose the **Departure Reason** and the **Departure Date**. **Set Contract End Date** and **Archive Employee** are on by default. **Set Contract End Date** ends the running contracts in **Contract History** on the departure date and cancels the ones that start later, so payroll pays up to the last day. With the option off, the contracts stay as they are.
+3. When the employee has an active linked user, the dialog also covers that account:
+   * Administrators see **Archive linked user**, on by default. Archiving ends the user's sessions, and the user can no longer sign in. The option does not depend on **Archive Employee**; turn it off to keep the account. The signing links of requests that this user sent stop working; hand them to a colleague with **Change Sender** ([Documents and Sign](https://github.com/IndoERP/ERPForAll/blob/main/docs/documents-and-sign.md)). When the same user has an active employee record in another company, the dialog says so and the option is off.
+   * Everyone else sees a note that the linked user stays active. Ask an administrator to archive it under **Settings → Users & Companies → Users**. Nobody can archive their own account.
+4. Click **Confirm Departure**. The message says whether the employee and the linked user are archived and which contracts changed. To correct the date, click **Restore Collaboration** and register the departure again. With Timesheets installed, the message also names the weeks of this employee that are not approved yet; the reviewer approves them ([Timesheets](https://github.com/IndoERP/ERPForAll/blob/main/docs/timesheets.md)). When active employees still have this person as their **Manager**, the message gives their number. Choose a new manager for them. Until then, leave requests that waited for this manager go to HR.
+
+**Restore Collaboration** makes an archived employee active again, clears the departure and reopens the contracts that it closed, but not the linked user. For an employee without a contract in Contract History it empties the **Contract End Date** that the departure wrote; enter the date again if one was agreed. It is also there for an employee who still works until the departure date, for example when a resignation is withdrawn; clearing the **Departure Date** does the same. An administrator reactivates the user separately.
+
 <a id="departments-and-configuration"></a>
 ## Configuring Departments, Job Positions, and Work Locations
 
@@ -60,5 +72,5 @@ The **Employees** application centralizes your company's workforce directory, or
 <a id="troubleshooting"></a>
 ## Troubleshooting Employee Records
 
-* **Private Tabs Not Visible**: Only users in the **HR Officer** or **HR Administrator** group can view **Personal**, **Payroll**, and **End of Collaboration** tabs; standard employees use **Directory** for public work information.
+* **Private Tabs Not Visible**: Only users in the **HR Officer** or **HR Administrator** group can view **Personal**, **Payroll**, and **End of Collaboration** tabs; standard employees use **Directory** for public work information. The history, notes, activities and files of an employee are also shown to HR only. A colleague who is named in a message, or gets an activity, still receives it.
 * **Manager Did Not Populate Automatically**: Check that the selected **Department** has a **Manager** assigned under **Employees → Departments**, or pick the **Manager** manually on the **Work** tab.

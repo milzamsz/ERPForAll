@@ -6,6 +6,10 @@ use erp_addon_account::fiscal::{
 use erp_fields::Decimal;
 use erp_orm::{BeginOptions, Context};
 
+fn text(value: &str) -> Cell {
+    Cell::Str(value.into())
+}
+
 async fn product(tx: &mut Transaction, name: &str, stock: bool) -> i64 {
     create(
         tx,
@@ -172,6 +176,15 @@ fn method_change_keeps_the_opening_balance_and_requires_a_fresh_decision_after_d
                 .await
                 .is_err()
         );
+        source
+            .call::<_, ()>(&mut tx, "action_withdraw", ())
+            .await
+            .unwrap();
+        assert_eq!(source.cell(&mut tx, "state").await.unwrap(), text("draft"));
+        assert_eq!(
+            source.cell(&mut tx, "submitted_by").await.unwrap(),
+            Cell::Null
+        );
         tx.commit().await.unwrap();
         drop(tx);
 
@@ -181,10 +194,6 @@ fn method_change_keeps_the_opening_balance_and_requires_a_fresh_decision_after_d
             .records("stock.posting.transition")
             .unwrap()
             .browse([id])
-            .unwrap();
-        source
-            .call::<_, ()>(&mut tx, "action_withdraw", ())
-            .await
             .unwrap();
         source
             .call::<_, ()>(&mut tx, "action_submit", ())
@@ -268,6 +277,17 @@ async fn priced_receipt(
     currency: Option<i64>,
     unit_price: i64,
 ) -> Records {
+    priced_quantity(tx, company, item, currency, unit_price, 4).await
+}
+
+async fn priced_quantity(
+    tx: &mut Transaction,
+    company: i64,
+    item: i64,
+    currency: Option<i64>,
+    unit_price: i64,
+    quantity: i64,
+) -> Records {
     let vendor = create(
         tx,
         "res.partner",
@@ -282,7 +302,7 @@ async fn priced_receipt(
             [Command::Create(
                 RawVals::new()
                     .set_cell("product_id", Cell::Id(item))
-                    .set_cell("product_qty", Cell::Decimal(4.into()))
+                    .set_cell("product_qty", Cell::Decimal(quantity.into()))
                     .set_cell("price_unit", Cell::Decimal(unit_price.into())),
             )],
         );
@@ -293,6 +313,115 @@ async fn priced_receipt(
     let order = order.with_env(tx.env().with_company(company).unwrap());
     order.call::<_, ()>(tx, "button_confirm", ()).await.unwrap();
     order.related(tx, "direct_receipt_id").await.unwrap()
+}
+
+/// A receipt books its value at once. When a posting workflow covers that entry, the refusal names
+/// the workflow and not the accounting period.
+#[test]
+fn a_posting_workflow_that_covers_stock_entries_is_named_when_it_stops_a_receipt() {
+    run(|| async {
+        let (db, initial) =
+            installed(&["valuation", "purchase_stock", "account_approvals"], false).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xid(&mut tx, "base", "main_company").await;
+        ensure_admin(&mut tx, company).await;
+        let system = xid(&mut tx, "base", "group_system").await;
+        let receiver = staff(&mut tx, company, system, "goods-receiver").await;
+        let managers = xid(&mut tx, "account", "group_account_manager").await;
+        let reviewer = staff(&mut tx, company, managers, "posting-reviewer").await;
+        let item = product(&mut tx, "Incoming component", true).await;
+        let today = erp_addon_base::company_calendar::business_date(&mut tx, company)
+            .await
+            .unwrap();
+        book(&mut tx, company, today, "average").await;
+        create(
+            &mut tx,
+            "ir.approval.policy",
+            RawVals::new()
+                .set_cell("name", text("Large amounts"))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("principal_kind", text("user"))
+                .set_cell("effect", text("write"))
+                .set_cell("model", text("account.move"))
+                .set_cell("method", text("action_post"))
+                .set_cell("outcome", text("approve"))
+                .set_cell("review_mode", text("workflow"))
+                .set_cell("applies_when", text(r#"[["company_amount",">=",100]]"#))
+                .set_cell(
+                    "review_steps",
+                    Cell::Json(std::sync::Arc::new(
+                        json!([{"name":"Accounting","user_ids":[reviewer]}]),
+                    )),
+                ),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        drop(tx);
+        let orm = policy_orm(&db, &initial).await;
+        let start = async || {
+            orm.begin_with(
+                UserId::new(receiver).unwrap(),
+                Context::new().with_company_id(company),
+            )
+            .await
+            .unwrap()
+        };
+        let mut tx = start().await;
+        let transfer = purchase_receipt(&mut tx, company, item).await;
+        let receipt = transfer.int().unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = start().await;
+        let transfer = tx
+            .env()
+            .records("stock.picking")
+            .unwrap()
+            .browse([receipt])
+            .unwrap();
+        let refused = tx
+            .savepoint(async |tx| transfer.call::<_, ()>(tx, "button_validate", ()).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("approval workflow")
+                && !refused.message().contains("accounting date"),
+            "{refused}"
+        );
+        assert_ne!(transfer.cell(&mut tx, "state").await.unwrap(), text("done"));
+        tx.rollback().await.unwrap();
+        drop(tx);
+        // The administrator limits the workflow by document type, as the message says.
+        let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
+        tx.execute(
+            "UPDATE ir_approval_policy SET applies_when=$2 WHERE company_id=$1",
+            &[
+                &company,
+                &r#"[["move_type","=","in_invoice"],["company_amount",">=",100]]"#,
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = start().await;
+        let transfer = tx
+            .env()
+            .records("stock.picking")
+            .unwrap()
+            .browse([receipt])
+            .unwrap();
+        transfer
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        assert_eq!(transfer.cell(&mut tx, "state").await.unwrap(), text("done"));
+        tx.commit().await.unwrap();
+    });
 }
 
 #[test]
@@ -607,7 +736,7 @@ fn landed_charges_close_only_after_shared_approval_and_withdrawal_retires_the_ol
         tx.env()
             .records("res.users")
             .unwrap()
-            .browse([preparer])
+            .browse([preparer, manager])
             .unwrap()
             .write(
                 &mut tx,
@@ -719,6 +848,15 @@ fn landed_charges_close_only_after_shared_approval_and_withdrawal_retires_the_ol
             .await
             .int()
             .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = orm.begin(UserId::new(manager).unwrap()).await.unwrap();
+        let doc = tx
+            .env()
+            .records("stock.landed.cost")
+            .unwrap()
+            .browse([id])
+            .unwrap();
         doc.call::<_, ()>(&mut tx, "action_withdraw_costs", ())
             .await
             .unwrap();
@@ -726,13 +864,22 @@ fn landed_charges_close_only_after_shared_approval_and_withdrawal_retires_the_ol
             doc.cell(&mut tx, "state").await.unwrap(),
             Cell::Str("draft".into())
         );
+        tx.commit().await.unwrap();
+        drop(tx);
+        let mut tx = orm.begin(UserId::new(preparer).unwrap()).await.unwrap();
+        let doc = tx
+            .env()
+            .records("stock.landed.cost")
+            .unwrap()
+            .browse([id])
+            .unwrap();
         doc.call::<_, ()>(&mut tx, "button_validate", ())
             .await
             .unwrap();
         assert_eq!(
             tx.query(
-                "SELECT FROM ir_approval_request WHERE id=$1 AND state='cancelled'",
-                &[&retired]
+                "SELECT FROM ir_approval_request WHERE id=$1 AND state='cancelled' AND decider_id=$2",
+                &[&retired,&manager]
             )
             .await
             .unwrap()
@@ -975,6 +1122,397 @@ fn landed_charges_close_only_after_shared_approval_and_withdrawal_retires_the_ol
     });
 }
 
+async fn relocate(orm: &erp_orm::Orm, company: i64, zone: &str) -> Date {
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    tx.env()
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+        .write(&mut tx, RawVals::new().set_cell("tz", text(zone)))
+        .await
+        .unwrap();
+    tx.flush().await.unwrap();
+    let day = erp_addon_base::company_calendar::business_date(&mut tx, company)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    day
+}
+
+#[test]
+fn a_partly_approved_landed_cost_can_be_withdrawn_resubmitted_and_completed_later() {
+    run(|| async {
+        let (db, initial) =
+            installed(&["valuation", "stock_landed_costs", "approvals"], false).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xid(&mut tx, "base", "main_company").await;
+        ensure_admin(&mut tx, company).await;
+        let managers = xid(&mut tx, "account", "group_account_manager").await;
+        let system = xid(&mut tx, "base", "group_system").await;
+        let warehouse = xid(&mut tx, "stock", "group_stock_manager").await;
+        let receiver = staff(&mut tx, company, system, "container-receiver").await;
+        let clerk = staff(&mut tx, company, warehouse, "container-clerk").await;
+        let manager = staff(&mut tx, company, managers, "container-reviewer").await;
+        let first = product(&mut tx, "First component", true).await;
+        let second = product(&mut tx, "Second component", true).await;
+        let wrapping = create(
+            &mut tx,
+            "product.product",
+            RawVals::new()
+                .set_cell("name", text("Wrapping"))
+                .set_cell("type", text("consu"))
+                .set_cell("is_storable", Cell::Bool(false)),
+        )
+        .await
+        .int()
+        .unwrap();
+        let freight = product(&mut tx, "Container freight", false).await;
+        tx.commit().await.unwrap();
+        drop(tx);
+        let today = relocate(&initial, company, "Pacific/Pago_Pago").await;
+        let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
+            .await
+            .unwrap();
+        book(&mut tx, company, today, "average").await;
+        enable(&mut tx, company, "approvals.cost_adjustments").await;
+        let offset: i64 = tx
+            .query(
+                "SELECT adjustment_id FROM stock_posting_book WHERE company_id=$1 AND published",
+                &[&company],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        tx.commit().await.unwrap();
+        drop(tx);
+        let orm = policy_orm(&db, &initial).await;
+        let at_receiver = || Context::new().with_company_id(company);
+        let mut tx = orm
+            .begin_with(UserId::new(receiver).unwrap(), at_receiver())
+            .await
+            .unwrap();
+        let vendor = create(
+            &mut tx,
+            "res.partner",
+            RawVals::new().set_cell("name", text("Container supplier")),
+        )
+        .await;
+        let mut receipts = Vec::new();
+        for goods in [&[first, second, wrapping][..], &[wrapping]] {
+            let order = create(
+                &mut tx,
+                "purchase.order",
+                RawVals::new()
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_cell("partner_id", Cell::Id(vendor.int().unwrap()))
+                    .set_commands(
+                        "order_line",
+                        goods.iter().map(|&item| {
+                            Command::Create(
+                                RawVals::new()
+                                    .set_cell("product_id", Cell::Id(item))
+                                    .set_cell("product_qty", Cell::Decimal(4.into()))
+                                    .set_cell("price_unit", Cell::Decimal(25.into())),
+                            )
+                        }),
+                    ),
+            )
+            .await;
+            order
+                .call::<_, ()>(&mut tx, "button_confirm", ())
+                .await
+                .unwrap();
+            let receipt = order.related(&mut tx, "direct_receipt_id").await.unwrap();
+            receipt
+                .call::<_, ()>(&mut tx, "button_validate", ())
+                .await
+                .unwrap();
+            receipts.push(receipt);
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let charge = |receipt: &Records| {
+            RawVals::new()
+                .set_cell("name", text("Container"))
+                .set_cell("company_id", Cell::Id(company))
+                .set_commands(
+                    "picking_ids",
+                    [Command::link(
+                        RecId::from_real(receipt.int().unwrap()).unwrap(),
+                    )],
+                )
+                .set_commands(
+                    "cost_lines",
+                    [Command::Create(
+                        RawVals::new()
+                            .set_cell("name", text("Freight"))
+                            .set_cell("product_id", Cell::Id(freight))
+                            .set_cell("account_id", Cell::Id(offset))
+                            .set_cell("split_method", text("by_quantity"))
+                            .set_cell("price_unit", Cell::Decimal(12.into())),
+                    )],
+                )
+        };
+        let mut tx = orm.begin(UserId::new(clerk).unwrap()).await.unwrap();
+        let untracked = create(&mut tx, "stock.landed.cost", charge(&receipts[1])).await;
+        let refused = tx
+            .savepoint(async |tx| untracked.call::<_, ()>(tx, "compute_landed_cost", ()).await)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("track inventory"), "{refused}");
+        let costs = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("stock.landed.cost")
+            .unwrap()
+            .with_context([("tz", Value::str("Pacific/Kiritimati"))]);
+        let defaults: erp_sdk::ValueMap = costs
+            .call(&mut tx, "default_get", (vec!["date".to_owned()],))
+            .await
+            .unwrap();
+        assert_eq!(defaults.get("date"), Some(&Value::Date(today)));
+        let doc = costs
+            .create(&mut tx, vec![charge(&receipts[0])])
+            .await
+            .unwrap();
+        assert_eq!(doc.cell(&mut tx, "date").await.unwrap(), Cell::Date(today));
+        let id = doc.int().unwrap();
+        let ahead = Date::from_days(today.days() + 1);
+        doc.write(&mut tx, RawVals::new().set_cell("date", Cell::Date(ahead)))
+            .await
+            .unwrap();
+        let refused = tx
+            .savepoint(async |tx| doc.call::<_, ()>(tx, "button_validate", ()).await)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("still ahead"), "{refused}");
+        doc.write(&mut tx, RawVals::new().set_cell("date", Cell::Date(today)))
+            .await
+            .unwrap();
+        doc.call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        // The wrapping carries nothing, so the tracked goods share the whole charge.
+        let mut requests = Vec::new();
+        for item in [first, second] {
+            let rows = tx
+                .query(
+                    "SELECT id,amount FROM stock_cost_adjustment
+                     WHERE landed_document_id=$1 AND product_id=$2 AND state='submitted'",
+                    &[&id, &item],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get::<_, Decimal>(1), Decimal::from(6));
+            requests.push(rows[0].get::<_, i64>(0));
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm.begin(UserId::new(manager).unwrap()).await.unwrap();
+        inbox(&mut tx, "stock.cost.adjustment", requests[0])
+            .await
+            .call::<_, ()>(&mut tx, "action_approve", ())
+            .await
+            .unwrap();
+        inbox(&mut tx, "stock.cost.adjustment", requests[1])
+            .await
+            .call::<_, ()>(
+                &mut tx,
+                "action_deny_document",
+                ("Check the freight invoice".to_owned(),),
+            )
+            .await
+            .unwrap();
+        let adjustments = tx
+            .env()
+            .records("stock.cost.adjustment")
+            .unwrap()
+            .browse(requests.clone())
+            .unwrap();
+        for state in ["posted", "submitted"].iter().zip(&requests) {
+            assert_eq!(
+                adjustments
+                    .browse([*state.1])
+                    .unwrap()
+                    .cell(&mut tx, "state")
+                    .await
+                    .unwrap(),
+                text(state.0)
+            );
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm.begin(UserId::new(clerk).unwrap()).await.unwrap();
+        let doc = tx
+            .env()
+            .records("stock.landed.cost")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        let nothing = tx
+            .savepoint(async |tx| doc.call::<_, ()>(tx, "action_submit_costs", ()).await)
+            .await
+            .unwrap_err();
+        assert!(nothing.to_string().contains("No withdrawn"), "{nothing}");
+        doc.call::<_, ()>(&mut tx, "action_withdraw_costs", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            doc.cell(&mut tx, "state").await.unwrap(),
+            text("awaiting_cost")
+        );
+        assert_eq!(
+            doc.cell(&mut tx, "withdrawn_costs").await.unwrap(),
+            Cell::Bool(true)
+        );
+        let again = tx
+            .savepoint(async |tx| doc.call::<_, ()>(tx, "action_withdraw_costs", ()).await)
+            .await
+            .unwrap_err();
+        assert!(again.to_string().contains("No pending"), "{again}");
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        // The share stays with its document: a manager cannot change or submit it alone.
+        let mut tx = orm.begin(UserId::new(manager).unwrap()).await.unwrap();
+        let share = tx
+            .env()
+            .records("stock.cost.adjustment")
+            .unwrap()
+            .browse([requests[1]])
+            .unwrap();
+        assert_eq!(share.cell(&mut tx, "state").await.unwrap(), text("draft"));
+        assert_eq!(
+            share.cell(&mut tx, "from_landed_cost").await.unwrap(),
+            Cell::Bool(true)
+        );
+        for refused in [
+            tx.savepoint(async |tx| {
+                share
+                    .write(
+                        tx,
+                        RawVals::new().set_cell("amount", Cell::Decimal(60.into())),
+                    )
+                    .await
+            })
+            .await,
+            tx.savepoint(async |tx| share.call::<_, ()>(tx, "action_submit", ()).await)
+                .await,
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(
+                refused.to_string().contains("Submit Cost Requests"),
+                "{refused}"
+            );
+        }
+        drop(tx);
+
+        let mut tx = orm.begin(UserId::new(clerk).unwrap()).await.unwrap();
+        let doc = tx
+            .env()
+            .records("stock.landed.cost")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        doc.call::<_, ()>(&mut tx, "action_submit_costs", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            doc.cell(&mut tx, "withdrawn_costs").await.unwrap(),
+            Cell::Bool(false)
+        );
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        // Half of the second component leaves on a later day, before the new decision.
+        let later = relocate(&initial, company, "Pacific/Kiritimati").await;
+        assert!(later > today);
+        let mut tx = orm
+            .begin_with(UserId::new(receiver).unwrap(), at_receiver())
+            .await
+            .unwrap();
+        let receipt = tx
+            .env()
+            .records("stock.picking")
+            .unwrap()
+            .browse(receipts[0].ids())
+            .unwrap();
+        let source = receipt.related(&mut tx, "location_dest_id").await.unwrap();
+        let delivery_type = source
+            .related(&mut tx, "warehouse_id")
+            .await
+            .unwrap()
+            .cell(&mut tx, "out_type_id")
+            .await
+            .unwrap();
+        let customer = xid(&mut tx, "stock", "stock_location_customers").await;
+        let delivery = create(
+            &mut tx,
+            "stock.picking",
+            RawVals::new()
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("picking_type_id", delivery_type)
+                .set_cell("location_id", Cell::Id(source.int().unwrap()))
+                .set_cell("location_dest_id", Cell::Id(customer))
+                .set_commands(
+                    "move_ids",
+                    [Command::Create(
+                        RawVals::new()
+                            .set_cell("product_id", Cell::Id(second))
+                            .set_cell("product_uom_qty", Cell::Decimal(Decimal::TWO)),
+                    )],
+                ),
+        )
+        .await;
+        delivery
+            .call::<_, ()>(&mut tx, "action_assign", ())
+            .await
+            .unwrap();
+        delivery
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm.begin(UserId::new(manager).unwrap()).await.unwrap();
+        inbox(&mut tx, "stock.cost.adjustment", requests[1])
+            .await
+            .call::<_, ()>(&mut tx, "action_approve", ())
+            .await
+            .unwrap();
+        let posted = tx
+            .query(
+                "SELECT m.date,a.date,a.submitted_by,a.approved_by,l.state,p.value
+                 FROM stock_cost_adjustment a JOIN account_move m ON m.id=a.account_move_id
+                 JOIN stock_landed_cost l ON l.id=a.landed_document_id
+                 JOIN stock_cost_pool p ON p.book_id=a.book_id AND p.product_id=a.product_id
+                 WHERE l.id=$1 AND a.state='posted' AND m.state='posted' ORDER BY a.id",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted.len(), 2);
+        // Four units at 25 with 6 of freight; two of the second component left with their share.
+        for (row, (day, value)) in posted.iter().zip([(today, 106), (later, 53)]) {
+            assert_eq!(row.get::<_, Date>(0), day);
+            assert_eq!(row.get::<_, Date>(1), day);
+            assert_eq!(row.get::<_, i64>(2), clerk);
+            assert_eq!(row.get::<_, i64>(3), manager);
+            assert_eq!(row.get::<_, String>(4), "done");
+            assert_eq!(row.get::<_, Decimal>(5), Decimal::from(value));
+        }
+    });
+}
+
 #[test]
 fn unvalued_transfer_with_no_move_price_uses_the_company_product_cost() {
     run(|| async {
@@ -1057,6 +1595,105 @@ fn unvalued_transfer_with_no_move_price_uses_the_company_product_cost() {
         assert_eq!(
             variant.cell(&mut tx, "standard_price").await.unwrap(),
             Cell::Decimal(19.into())
+        );
+    });
+}
+
+#[test]
+fn whole_currency_freight_can_add_a_fraction_to_the_unit_price() {
+    run(|| async {
+        let (_db, orm) = installed(&["stock_landed_costs"], false).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xid(&mut tx, "base", "main_company").await;
+        ensure_admin(&mut tx, company).await;
+        let env = tx.env().with_company(company).unwrap();
+        env.records("res.company")
+            .unwrap()
+            .browse([company])
+            .unwrap()
+            .related(&mut tx, "currency_id")
+            .await
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("rounding", Cell::Decimal(Decimal::ONE)),
+            )
+            .await
+            .unwrap();
+        let item = product(&mut tx, "Fasteners", true).await;
+        let freight = product(&mut tx, "Freight", false).await;
+        let transfer = priced_quantity(&mut tx, company, item, None, 45, 1_000_000).await;
+        transfer
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let variant = env
+            .records("product.product")
+            .unwrap()
+            .browse([item])
+            .unwrap();
+        variant
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("standard_price", Cell::Decimal(45.into())),
+            )
+            .await
+            .unwrap();
+        let document = create(
+            &mut tx,
+            "stock.landed.cost",
+            RawVals::new()
+                .set_cell("company_id", Cell::Id(company))
+                .set_commands(
+                    "picking_ids",
+                    [Command::link(
+                        RecId::from_real(transfer.int().unwrap()).unwrap(),
+                    )],
+                )
+                .set_commands(
+                    "cost_lines",
+                    [Command::Create(
+                        RawVals::new()
+                            .set_cell("name", text("Freight"))
+                            .set_cell("product_id", Cell::Id(freight))
+                            .set_cell("price_unit", Cell::Decimal(Decimal::ONE)),
+                    )],
+                ),
+        )
+        .await;
+        let error = document
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("Product Price"), "{error}");
+        assert_eq!(
+            document.cell(&mut tx, "state").await.unwrap(),
+            text("draft")
+        );
+        assert_eq!(
+            variant.cell(&mut tx, "standard_price").await.unwrap(),
+            Cell::Decimal(45.into())
+        );
+        document
+            .related(&mut tx, "cost_lines")
+            .await
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("price_unit", Cell::Decimal(400_000.into())),
+            )
+            .await
+            .unwrap();
+        document
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        assert_eq!(document.cell(&mut tx, "state").await.unwrap(), text("done"));
+        assert_eq!(
+            variant.cell(&mut tx, "standard_price").await.unwrap(),
+            Cell::Decimal(Decimal::new(454, 1))
         );
     });
 }

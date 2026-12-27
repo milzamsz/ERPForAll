@@ -45,7 +45,7 @@ test("CRM counts, pipeline stages, and follow-ups open their exact scoped record
   expect(s.host.textContent).toContain("Direct");
   await s.click("Open leads");
   expect(s.openAction).toHaveBeenLastCalledWith({ xmlId: "crm.lead_window", viewMode: "list", context: {},
-    domain: [["company_id", "=", 5]] });
+    domain: [["company_id", "=", 5], ["state", "=", "open"]] });
   await s.click("Negotiation");
   expect(s.openAction).toHaveBeenLastCalledWith({ xmlId: "crm.pipeline_window", viewMode: "list", context: {},
     domain: [["company_id", "=", 5], ["stage_id", "=", 11]] });

@@ -142,7 +142,7 @@ async fn purchase_quantities(
             .ok_or_else(|| Error::validation("A purchase item has no original quantity."))?;
         let received: Option<Decimal> = r.get(2);
         match (r.get::<_, String>(1).as_str(), received) {
-            ("goods", Some(actual)) if actual == *expected => goods.push(id),
+            ("goods", actual) if actual.unwrap_or_default() == *expected => goods.push(id),
             ("layout", None) if expected.is_zero() => (),
             ("service", None) => {
                 if *expected > Decimal::ZERO {
@@ -223,10 +223,14 @@ pub(super) async fn adopt(
     let replay = !prior.is_empty();
     if replay {
         let links: BTreeMap<i64, i64> = stored.iter().map(|r| (r.get(0), r.get(1))).collect();
-        if headers.len() != 1
-            || (headers[0].get(0), headers[0].get(1), headers[0].get(2))
-                != (company, order_id, picking_id)
-            || links != proof.pairs
+        // Goods that arrived or were awaited after the restore have receipts of their own.
+        if !headers
+            .iter()
+            .any(|r| (r.get(0), r.get(1), r.get(2)) == (company, order_id, picking_id))
+            || proof
+                .pairs
+                .iter()
+                .any(|(movement, line)| links.get(movement) != Some(line))
             || prior.cell(tx, "source_digest").await? != Cell::Str(digest.into())
             || prior.cell(tx, "order_record_id").await? != Cell::Id(order_id)
             || prior.cell(tx, "source_state").await? != Cell::Str(text(data, "state")?.into())
@@ -299,7 +303,7 @@ pub(super) async fn adopt(
         tx.invalidate_records(order, Some(&["direct_receipt_id", "receipt_count"]))
             .await?;
         lines
-            .browse(goods)?
+            .browse(goods.iter().copied())?
             .call::<_, ()>(tx, "_refresh_linked_receipt_quantities", ())
             .await?;
         for (q, ids) in manual {
@@ -320,13 +324,21 @@ pub(super) async fn adopt(
                     .set_cell("date_approve", Cell::DateTime(approval)),
             )
             .await?;
+        if !locked {
+            order
+                .call::<_, ()>(tx, "_record_restored_commitment", ())
+                .await?;
+            if order.cell(tx, "receipt_missing").await? == Cell::Bool(true) {
+                order.call::<_, ()>(tx, "action_create_receipt", ()).await?;
+            }
+        }
     }
     for (id, qty) in lines
         .ids()
         .into_iter()
         .zip(lines.cells(tx, "qty_received").await?)
     {
-        if qty != Cell::Decimal(proof.amounts[&id]) {
+        if qty != Cell::Decimal(proof.amounts[&id]) && !(replay && goods.contains(&id)) {
             return Err(Error::validation(
                 "Native received quantities differ from the original order.",
             ));

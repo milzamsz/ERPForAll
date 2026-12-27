@@ -131,9 +131,11 @@ async fn installed_shell_keyboard_access_and_request_timings() {
     );
     fixture.client.batch_execute(&format!("CREATE FUNCTION shell_test_refuse_logout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture revocation failure'; END $$;
         CREATE TRIGGER shell_test_refuse_logout BEFORE DELETE ON erp_session FOR EACH ROW WHEN (OLD.user_id = {reader}) EXECUTE FUNCTION shell_test_refuse_logout()")).await.unwrap();
+    let dashboard = xid(&fixture, "web", "personal_dashboard").await;
     let status = run_browser(
         &fixture,
         json!({
+            "dashboard":dashboard,
             "scenario":"shell","arabic":arabic,"contacts":contacts,"sales":sales,"map":map,"activity":activity,"partner":partners[0],
             "order":order,"order_name":order_name,"lines":MANY,"list_records":partners.len(),
         }),

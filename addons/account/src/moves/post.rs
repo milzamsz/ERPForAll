@@ -14,14 +14,15 @@
 //! batched update for the company-specific customer and vendor ranks of their partners
 //! (`crate::partner_rank`).
 //!
-//! The company posting policy is `reversal_only` for every company until the opt-in policy column
-//! exists, so a posted entry never returns to draft or to cancelled: it is reversed.
+//! A posted entry is corrected by a reversal, unless the company allows resetting posted entries
+//! (`allow_posted_reset`, off by default). A reset entry keeps its number, and with it its journal
+//! and numbering period.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
-use erp_sdk::sequence::{FiscalYear, SequencePattern, SequenceReset};
+use erp_sdk::sequence::{FiscalYear, SequencePattern, SequenceReset, resolve_period_key};
 
 use super::{AccountMove, TEXT_LINE_TYPES};
 use crate::fiscal::PeriodVerdict;
@@ -68,6 +69,10 @@ pub const POSTED_MOVE_WRITABLE: [&str; 1] = ["ref"];
 /// price, discount, product, subtotals, taxes, amounts, accounts) is refused by the ORM.
 pub const POSTED_LINE_WRITABLE: [&str; 2] = ["name", "date_maturity"];
 
+/// An operation that creates and posts an entry in one step leaves no draft that somebody could
+/// submit for approval.
+const REVIEWED_ENTRY: &str = "An approval workflow for journal entries also covers the entry that this operation creates and posts at once, so nobody can review it. Ask an administrator to limit the workflow by Document type or Journal in its conditions.";
+
 #[methods(AccountMove, addon = "account")]
 impl AccountMove {
     /// Posts the draft entries: every check is collected and refused together, an entry dated in
@@ -78,10 +83,6 @@ impl AccountMove {
     #[method]
     #[rpc(effect = write, assistant = offer)]
     pub async fn action_post(this: &RecordSet<AccountMove>, tx: &mut Transaction) -> Result<()> {
-        // the draft of a payment request is booked together with its payment
-        if crate::invoice::payment_request::confirm(tx, this.as_records()).await? {
-            return Ok(());
-        }
         post_or_submit(tx, this.as_records(), true).await
     }
 
@@ -99,15 +100,17 @@ impl AccountMove {
         }
         tx.savepoint(async |tx| {
             moves.call::<_, ()>(tx, "action_post", ()).await?;
-            if moves.cells(tx, "state").await?.iter().any(|state| {
-                !matches!(state, Cell::Str(value) if value.as_ref() == "posted")
-            }) {
-                return Err(Error::user(
-                    "This operation requires an immediately posted journal entry. Review the accounting workflow for this source.",
-                ));
+            if moves
+                .cells(tx, "state")
+                .await?
+                .iter()
+                .any(|state| !matches!(state, Cell::Str(value) if value.as_ref() == "posted"))
+            {
+                return Err(Error::user(REVIEWED_ENTRY));
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 
     /// [`_post_required`](Self::_post_required) for an entry that takes its date from a source
@@ -163,7 +166,12 @@ impl AccountMove {
                 .call(tx, "_prepare_order_advances", (true,))
                 .await?;
         }
-        crate::asset::history::protect_original_moves(tx, &this.ids()).await
+        crate::reconcile::refuse_exchange_entries(tx, &this.ids()).await?;
+        crate::asset::history::protect_original_moves(tx, &this.ids()).await?;
+        if reverse {
+            crate::asset::undo::refuse_asset_entries(tx, &this.ids()).await?;
+        }
+        Ok(())
     }
 
     /// Returns cancelled entries (or, when allowed by company policy, unlocked un-reconciled
@@ -356,6 +364,8 @@ struct Header {
     historical_depreciation: bool,
     issued_recognition: bool,
     full_reversal_of: Option<i64>,
+    tax_rate_note: Option<String>,
+    closing: bool,
 }
 
 impl Header {
@@ -413,7 +423,8 @@ struct LineFacts {
 }
 
 // Do not silently drop a supplied accounting dimension when posting an existing draft or import.
-// Native bill allocations and exact historical analytic / trading-partner reversals are exempt.
+// Native bill allocations, the journals of schedules ([`AllocatedEntry`]) and exact historical
+// analytic / trading-partner reversals are exempt.
 fn require_posting_features(
     lines: &LineFacts,
     controlling: bool,
@@ -462,19 +473,19 @@ fn mark_generated(tx: &mut Transaction, moves: &Records) {
     }
 }
 
+/// Marks the entry of a schedule with analytic values. They come from a posted document, or were
+/// checked when the schedule started, and nobody can take them off a running schedule. So the entry
+/// posts them also when cost centers are turned off, like the vendor bill that posts its dimensions.
+struct AllocatedEntry;
+
+pub(crate) fn mark_allocated(tx: &mut Transaction, id: i64) {
+    tx.mark_scoped_id::<AllocatedEntry>(id);
+}
+
 /// [`post_moves`] for generated entries: a hard lock re-dates them.
 pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     mark_generated(tx, moves);
     post_moves(tx, moves).await
-}
-
-/// Posts one draft as [`AccountMove::action_post`] does: it can stay a draft that waits for approval.
-/// The date of a `generated` one comes from another entry, so a hard lock moves it.
-pub(crate) async fn submit(tx: &mut Transaction, draft: &Records, generated: bool) -> Result<()> {
-    if generated {
-        mark_generated(tx, draft);
-    }
-    post_or_submit(tx, draft, true).await
 }
 
 // Only interactive confirmation and the full-refund wizard can leave a durable draft.
@@ -493,6 +504,55 @@ async fn post_or_submit(tx: &mut Transaction, moves: &Records, allow_pending: bo
     .await
 }
 
+/// Only a verified year-end transfer (or its exact reversal) can leave the operating results.
+async fn check_closing_entry(
+    tx: &mut Transaction,
+    env: &Env,
+    entry: &Header,
+    date: Date,
+    taxed: bool,
+) -> Result<()> {
+    if !env.su() && !tx.has_group(env, "account.group_account_manager").await? {
+        return Err(Error::access(
+            "Only an accounting manager may post a closing entry.",
+        ));
+    }
+    if entry.move_type != "entry" || entry.journal_type != "general" || entry.payment || taxed {
+        return Err(Error::validation(
+            "Use an untaxed miscellaneous journal entry to close earnings.",
+        ));
+    }
+    let year = FiscalCalendar::read(tx, entry.root_company)
+        .await?
+        .year_end()
+        .fiscal_year_of(date)?;
+    // Concurrent closing attempts must retry against the newly posted balances.
+    tx.execute(
+        "UPDATE res_company SET write_date=write_date WHERE id=$1",
+        &[&entry.company],
+    )
+    .await?;
+    let result = tx
+        .query(
+            include_str!("closing_entry.sql"),
+            &[&entry.id, &entry.company, &year.date_from(), &date],
+        )
+        .await?;
+    let [row] = result.as_slice() else {
+        return Err(Error::validation(
+            "Closing entries require a statutory journal.",
+        ));
+    };
+    let reversal: bool = row.try_get(0).map_err(db)?;
+    let transfer: bool = row.try_get(1).map_err(db)?;
+    if !reversal && (date != entry.date || date != year.date_to() || !transfer) {
+        return Err(Error::validation(
+            "On the fiscal year end date, transfer the full balance of each selected income or expense account to equity. A reversal must offset the original closing entry exactly.",
+        ));
+    }
+    Ok(())
+}
+
 async fn post_authorized(
     tx: &mut Transaction,
     moves: &Records,
@@ -501,7 +561,6 @@ async fn post_authorized(
 ) -> Result<()> {
     tx.savepoint(async |tx| {
         tx.flush().await?;
-        crate::invoice::payment_request::check_posting(tx, ids).await?;
         // The draft invoices of the batch are rebuilt from their product lines first: a price,
         // quantity, discount or tax written on an invoice line directly did not run the sync, and
         // the checks below read the stored totals. Then the invoice checks and the invoice date
@@ -513,16 +572,7 @@ async fn post_authorized(
         crate::invoice::post::check_and_snapshot(tx, moves.env(), ids).await?;
         crate::invoice::post::before_post(tx, moves.env(), ids).await?;
         tx.flush().await?;
-        crate::invoice::tax_rate::before_post(tx, moves.env(), ids).await?;
-        tx.flush().await?;
-        let mut headers = read_headers(tx, ids).await?;
-        let drafted: Vec<Date> = headers.iter().map(|h| h.date).collect();
-        let undo = crate::invoice::payment_request::undo_dates(tx, ids).await?;
-        for header in &mut headers {
-            if let Some(date) = undo.get(&header.id) {
-                header.date = *date;
-            }
-        }
+        let headers = read_headers(tx, ids).await?;
         let facts = line_facts(tx, &headers).await?;
         let mut messages = Vec::new();
         let mut account_ids = BTreeSet::new();
@@ -533,11 +583,12 @@ async fn post_authorized(
             }
         }
         let account_names = account_names(tx, moves.env(), &account_ids).await?;
+        let repeated = repeated_numbers(tx, &headers).await?;
         for header in &headers {
             let facts = facts.get(&header.id).ok_or_else(|| {
                 Error::invariant(format!("entry {} has no line aggregate", header.id))
             })?;
-            for message in validate(header, facts, &account_names) {
+            for message in validate(header, facts, &account_names, repeated.contains(&header.id)) {
                 let message = if headers.len() > 1 {
                     format!("{}: {message}", header.label())
                 } else {
@@ -557,15 +608,31 @@ async fn post_authorized(
             .map(|(id, _)| *id)
             .collect();
         let dates = accounting_dates(tx, moves.env(), &headers, &taxed).await?;
+        for (header, date) in headers.iter().zip(&dates) {
+            if let Some(name) = &header.name
+                && leaves_period(tx, header.root_company, &header.journal_reset, header.date, *date)
+                    .await?
+            {
+                return Err(Error::user(format!(
+                    "{name} is dated {} in a locked period and would move to {date}, but it keeps \
+                     its number. Ask for that period to be reopened, or cancel this entry and enter \
+                     a new one.",
+                    header.date
+                )));
+            }
+        }
+        if let Some(header) = headers.iter().find(|h| h.closing) {
+            if headers.len() != 1 {
+                return Err(Error::validation("Post each closing entry separately."));
+            }
+            check_closing_entry(tx, moves.env(), header, dates[0], taxed.contains(&header.id)).await?;
+        }
         let locked = lock_headers(tx, ids).await?;
         let unchanged = headers.len() == locked.len()
             && headers
                 .iter()
-                .zip(&drafted)
                 .zip(&locked)
-                .all(|((h, drafted), (id, state, date))| {
-                    h.id == *id && h.state == *state && drafted == date
-                });
+                .all(|(h, (id, state, date))| h.id == *id && h.state == *state && h.date == *date);
         if !unchanged {
             return Err(Error::conflict(
                 "A journal entry changed while it was being posted; post it again.",
@@ -576,17 +643,38 @@ async fn post_authorized(
             .map(|h| h.id)
             .zip(dates.iter().copied())
             .collect();
-        // Review the recomputed, locked document at its final accounting date, before
-        // numbering, budget consumption, reconciliation or any other posting effects.
+        // Review the recomputed, locked document before numbering, budget consumption,
+        // reconciliation or any other posting effects.
         if tx.exposure().get(moves.model_id(), "_review_posting").is_some() {
-            let posting_dates: erp_sdk::ValueMap = pairs.iter()
-                .map(|(id,date)| (id.to_string(), Value::Date(*date)))
-                .collect();
-            let ready: bool = moves.call(tx, "_review_posting", (posting_dates,)).await?;
+            let ready: bool = moves.call(tx, "_review_posting", ()).await?;
             if !ready {
-                if !allow_pending || pairs.len() != 1 {
+                let generated = tx.scoped_ids::<GeneratedEntry>();
+                // the original journals of an adopted schedule or asset have a draft to submit; the
+                // draft of any other generated entry goes with the refused step
+                if let Some(entry) = headers.iter().find(|h| {
+                    !h.issued_recognition
+                        && !h.historical_depreciation
+                        && generated.binary_search(&h.id).is_ok()
+                }) {
+                    let named = entry.reference.as_deref().unwrap_or("this step");
+                    return Err(Error::user(format!(
+                        "The approval workflow for journal entries covers the entry that is generated for \
+                         {named:?}. Ask an administrator to leave out journal {} in the conditions of the \
+                         workflow, then try again.",
+                        entry.journal_code
+                    )));
+                }
+                if !allow_pending {
+                    if headers.iter().any(|h| h.issued_recognition || h.historical_depreciation) {
+                        return Err(Error::user(
+                            "This original entry requires approval. Submit it separately from its draft before posting.",
+                        ));
+                    }
+                    return Err(Error::user(REVIEWED_ENTRY));
+                }
+                if pairs.len() != 1 {
                     return Err(Error::user(
-                        "This entry requires approval. Submit it separately from its draft before posting.",
+                        "At least one of these entries requires approval. Post the entries one at a time: Post on its form submits an entry for approval.",
                     ));
                 }
                 return Ok(());
@@ -594,7 +682,7 @@ async fn post_authorized(
         }
         if headers.iter().any(|h| crate::invoice::is_invoice(&h.move_type)) {
             let () = moves.call(tx, "_prepare_order_advances", (false,)).await?;
-            super::credit::check_posting(tx, ids).await?;
+            super::credit::check_posting(tx, moves, ids).await?;
         }
         let mut vendor_dates = BTreeMap::<Date, Vec<i64>>::new();
         let mut customer_dates = BTreeMap::<Date, Vec<i64>>::new();
@@ -637,8 +725,10 @@ async fn post_authorized(
         let budgeting = !disabled.contains(&Feature::Group(crate::BUDGET_AVC_GROUP));
         let assets = !disabled.contains(&Feature::Group(crate::ASSET_CIP_GROUP));
         let consolidation = !disabled.contains(&Feature::Group(crate::CONSOLIDATION_GROUP));
-        for lines in facts.values() {
-            require_posting_features(lines, controlling, assets, consolidation)?;
+        let allocated = tx.scoped_ids::<AllocatedEntry>();
+        let carries = |id: &i64| controlling || allocated.binary_search(id).is_ok();
+        for (id, lines) in &facts {
+            require_posting_features(lines, carries(id), assets, consolidation)?;
         }
         if controlling {
             crate::controlling::apply_default_cost_centers(tx, ids).await?;
@@ -661,7 +751,6 @@ async fn post_authorized(
             crate::budget::avc::apply_move_avc(tx, moves.env(), &pairs, budgeting).await?;
 
         let inputs = set_state(tx, &pairs, "posted").await?;
-        crate::invoice::payment_request::undone(tx, &undo.into_keys().collect::<Vec<_>>()).await?;
         let recognition: Vec<i64> = headers
             .iter()
             .filter(|h| h.issued_recognition)
@@ -701,7 +790,8 @@ async fn post_authorized(
         )?;
         number(tx, moves, &headers, &dates).await?;
         if inputs.analytic {
-            create_analytic_lines_for_moves(tx, moves.env(), ids, controlling).await?;
+            // schedules post their entries one by one
+            create_analytic_lines_for_moves(tx, moves.env(), ids, ids.iter().all(carries)).await?;
         }
         if assets && inputs.asset {
             crate::asset::cip::record_cip_lines_for_moves(tx, moves.env(), ids).await?;
@@ -722,6 +812,24 @@ async fn post_authorized(
         crate::partner_rank::increase_ranks(tx, &documents).await?;
         crate::recurring::origin::generate_for_moves(tx, moves.env(), &documents).await?;
         invalidate(tx, moves).await?;
+        if !documents.is_empty() {
+            // A document without a total has nothing to match, so no settlement sets its status.
+            let settled = tx
+                .query(
+                    "SELECT id::int8 FROM account_move \
+                     WHERE id = ANY($1::int8[]) AND amount_total = 0 ORDER BY id",
+                    &[&documents],
+                )
+                .await?
+                .iter()
+                .map(|row| row.try_get(0).map_err(db))
+                .collect::<Result<Vec<i64>>>()?;
+            if !settled.is_empty() {
+                crate::reconcile::refresh_moves(tx, &settled).await?;
+                tx.invalidate_model("account.move", Some(&["amount_residual", "payment_state"]))
+                    .await?;
+            }
+        }
         for header in &headers {
             if let Some(original) = header.full_reversal_of {
                 super::reversal::reconcile_full(tx, moves.env(), original, header.id).await?;
@@ -738,17 +846,18 @@ async fn stamp_trading_partners_for_moves(tx: &mut Transaction, move_ids: &[i64]
     }
     let updated = tx
         .execute(
-            "UPDATE account_move_line l \
-             SET trading_partner_company_id = COALESCE(p.trading_partner_company_id, c.id) \
-             FROM res_partner p \
-             LEFT JOIN LATERAL ( \
-                 SELECT rc.id FROM res_company rc WHERE rc.partner_id = p.id ORDER BY rc.id LIMIT 1 \
-             ) c ON TRUE \
-             WHERE l.move_id = ANY($1::int8[]) \
-               AND l.partner_id = p.id \
-               AND l.trading_partner_company_id IS NULL \
-               AND COALESCE(p.trading_partner_company_id, c.id) IS NOT NULL \
-               AND COALESCE(p.trading_partner_company_id, c.id) <> l.company_id",
+            &format!(
+                "UPDATE account_move_line l SET trading_partner_company_id = t.company_id \
+                 FROM (SELECT x.move_id, x.partner_id, {} AS company_id \
+                       FROM (SELECT DISTINCT l.move_id, l.partner_id, {} AS contact_id \
+                             FROM account_move_line l JOIN account_move m ON m.id = l.move_id \
+                             LEFT JOIN res_partner h ON h.id = m.partner_id \
+                             WHERE l.move_id = ANY($1::int8[]) AND l.partner_id IS NOT NULL) x) t \
+                 WHERE l.move_id = t.move_id AND l.partner_id = t.partner_id \
+                   AND l.trading_partner_company_id IS NULL AND t.company_id <> l.company_id",
+                crate::consolidation::partner_company_sql("x.contact_id"),
+                crate::consolidation::ITEM_CONTACT
+            ),
             &[&move_ids],
         )
         .await?;
@@ -772,7 +881,8 @@ async fn create_analytic_lines_for_moves(
         parse_distribution, snapshot, split_amount, split_currency,
     };
     let clean = strip_default_context(env);
-    let rows=tx.query(&format!("SELECT l.id,l.account_id,COALESCE(l.name,m.name,'Journal Item'),l.date,l.partner_id,-l.balance,COALESCE(l.quantity,0),m.name,
+    let rows=tx.query(&format!("SELECT l.id,l.account_id,COALESCE(l.name,m.name,'Journal Item'),l.date,l.partner_id,-l.balance,
+       CASE WHEN m.move_type IN ('in_refund','out_refund') THEN -COALESCE(l.quantity,0) ELSE COALESCE(l.quantity,0) END,m.name,
        l.analytic_distribution,l.analytic_account_id,cur.rounding,original.id
        FROM account_move_line l JOIN account_move m ON m.id=l.move_id JOIN res_company c ON c.id=l.company_id JOIN res_currency cur ON cur.id=c.currency_id {exact}
        WHERE l.move_id=ANY($1::int8[])
@@ -917,7 +1027,6 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
             }
             let closed = read_closed(tx, &posted).await?;
             refuse_locked(tx, &closed, "reset to draft", LockScope::Tax, None).await?;
-            crate::invoice::tax_rate::before_reset(tx, moves.env(), &posted).await?;
             refuse_consequences(tx, &posted, "reset to draft").await?;
             crate::asset::cip::remove_cip_lines_for_moves(tx, &posted).await?;
             crate::recurring::origin::remove_drafts_for_moves(tx, moves.env(), &posted).await?;
@@ -954,6 +1063,14 @@ pub async fn reset_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
         let pairs: Vec<(i64, Date)> = states.iter().map(|(id, _, date)| (*id, *date)).collect();
         set_state(tx, &pairs, "draft").await?;
         if !posted.is_empty() {
+            // Posting set a document without a total to paid; a draft is never paid.
+            tx.execute(
+                "UPDATE account_move SET payment_state = 'not_paid' \
+                 WHERE id = ANY($1::int8[]) AND payment_state = 'paid'",
+                &[&posted],
+            )
+            .await?;
+            tx.invalidate_model("account.move", Some(&["payment_state"])).await?;
             crate::budget::avc::restore_commitments_and_refresh_for_reset_moves(tx, &posted)
                 .await?;
             crate::budget::refresh_matching_budget_lines_for_moves(tx, &posted).await?;
@@ -1010,8 +1127,7 @@ pub async fn cancel_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
         refuse_consequences(tx, &ids, "cancel").await?;
         let pairs: Vec<(i64, Date)> = states.iter().map(|(id, _, date)| (*id, *date)).collect();
         set_state(tx, &pairs, "cancel").await?;
-        crate::invoice::payment_request::refresh_moves(tx, &ids).await?;
-        tx.invalidate_model("account.move", Some(&["reset_blocked"])).await?;
+        tx.invalidate_model("account.move", Some(&["reset_blocked", "reversal_id"])).await?;
         tx.track_external(
             moves,
             "state",
@@ -1244,10 +1360,9 @@ async fn consequences(
                         EXISTS (SELECT 1 FROM account_move_line o \
                                 JOIN account_move_line r ON r.analytic_reversal_line_id=o.id \
                                 JOIN account_move c ON c.id=r.move_id \
-                                WHERE o.move_id=m.id AND o.display_type='product' AND r.display_type='product' \
-                                  AND m.move_type<>'entry' AND c.state IN ('posted','draft')), \
-                        EXISTS (SELECT 1 FROM account_currency_revaluation rv \
-                                WHERE m.id IN (rv.move_id, rv.reversal_move_id, rv.cancel_move_id, rv.cancel_reversal_move_id)) \
+                                WHERE o.move_id=m.id AND c.state IN ('posted','draft') \
+                                  AND (m.move_type='entry' OR (o.display_type='product' AND r.display_type='product'))), \
+                        m.state='posted' AND m.payment_state='blocked', m.undone_asset_id IS NOT NULL \
                  FROM account_move m LEFT JOIN account_payment p ON p.id = m.origin_payment_id \
                  WHERE m.id = ANY($1::int8[]) \
                  ORDER BY m.id"
@@ -1272,8 +1387,11 @@ async fn consequences(
         if row.try_get::<_, bool>(11).map_err(db)? {
             reasons.push("it has a draft or posted credit or reversal".to_owned());
         }
-        if row.try_get::<_, bool>(12).map_err(db)? {
-            reasons.push("it belongs to a currency revaluation".to_owned());
+        if row.try_get(12).map_err(db)? {
+            reasons.push("it is blocked for payment (use Release Payment first)".to_owned());
+        }
+        if row.try_get::<_, bool>(13).map_err(db)? {
+            reasons.push("it records an asset operation that was undone".to_owned());
         }
         if has_recognition {
             reasons.push("it belongs to a recognition schedule".to_owned());
@@ -1285,10 +1403,15 @@ async fn consequences(
             );
         }
         if let Some(payment) = payment {
-            reasons.push(format!("it is the journal entry of payment {payment}"));
+            reasons.push(format!(
+                "it is the journal entry of payment {payment} (use Undo Payment on the payment)"
+            ));
         }
         if has_depreciation {
-            reasons.push("it is linked to a posted asset depreciation line".to_owned());
+            reasons.push(
+                "it is linked to a posted asset depreciation line (use Undo Last Depreciation on the asset)"
+                    .to_owned(),
+            );
         }
         if has_settlement {
             reasons.push(
@@ -1296,10 +1419,16 @@ async fn consequences(
             );
         }
         if has_disposal {
-            reasons.push("it is the disposal entry of a fixed asset".to_owned());
+            reasons.push(
+                "it is the disposal entry of a fixed asset (use Undo Disposal on the asset)"
+                    .to_owned(),
+            );
         }
         if has_bank_stmt {
-            reasons.push("it is linked to a bank statement line".to_owned());
+            reasons.push(
+                "it is linked to a bank statement line (use Undo Reconciliation on the bank transaction)"
+                    .to_owned(),
+            );
         }
         if has_settled_cip {
             reasons.push(
@@ -1339,6 +1468,122 @@ pub(crate) async fn refuse_consequences(
         Some((id, reasons)) => Err(Error::user(format!(
             "You cannot {what} the entry {id}: {}.",
             reasons.join("; ")
+        ))),
+    }
+}
+
+/// Whether an entry dated `old` belongs to another numbering period of its journal on `new`.
+async fn leaves_period(
+    tx: &mut Transaction,
+    root_company: i64,
+    reset: &str,
+    old: Date,
+    new: Date,
+) -> Result<bool> {
+    if old == new {
+        return Ok(false);
+    }
+    let reset = SequenceReset::parse(reset)?;
+    let year_end = FiscalCalendar::read(tx, root_company).await?.year_end();
+    let key = |date: Date| resolve_period_key(reset, date, Some(&year_end.fiscal_year_of(date)?));
+    Ok(key(old)? != key(new)?)
+}
+
+/// A draft with a number from its journal: it was posted and reset.
+struct IssuedNumber {
+    name: String,
+    date: Date,
+    journal: i64,
+    reset: String,
+    move_type: String,
+    root_company: i64,
+}
+
+/// The drafts of `move_ids` that carry an issued number. Posted entries return to draft only where
+/// the company allows it; a number on a draft of another company was written by hand under an
+/// earlier version, and posting refuses it ([`validate`]).
+async fn issued_numbers(tx: &mut Transaction, move_ids: &[i64]) -> Result<Vec<IssuedNumber>> {
+    tx.query(
+        "SELECT m.name::text, m.date, m.journal_id::int8, j.sequence_reset::text, \
+                m.move_type::text, split_part(c.parent_path, '/', 1)::int8 \
+         FROM account_move m JOIN account_journal j ON j.id = m.journal_id \
+         JOIN res_company c ON c.id = m.company_id \
+         WHERE m.id = ANY($1::int8[]) AND m.state = 'draft' AND m.name IS NOT NULL \
+           AND COALESCE(c.allow_posted_reset, false) ORDER BY m.id",
+        &[&move_ids],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(IssuedNumber {
+            name: row.try_get(0).map_err(db)?,
+            date: row.try_get(1).map_err(db)?,
+            journal: row.try_get(2).map_err(db)?,
+            reset: row.try_get(3).map_err(db)?,
+            move_type: row.try_get(4).map_err(db)?,
+            root_company: row.try_get(5).map_err(db)?,
+        })
+    })
+    .collect()
+}
+
+/// Refuses the change `vals` of a draft that keeps an issued number when the number would no
+/// longer fit: another journal, type or numbering period, or no number at all. `renumbered` says
+/// that only the journal in `vals` clears the number. Returns whether a draft keeps its number.
+///
+/// # Errors
+///
+/// `UserError` naming the first such entry; database errors.
+pub(super) async fn keep_issued_numbers(
+    tx: &mut Transaction,
+    move_ids: &[i64],
+    vals: &RawVals,
+    renumbered: bool,
+) -> Result<bool> {
+    if !["name", "journal_id", "move_type", "date"]
+        .iter()
+        .any(|field| vals.contains(field))
+    {
+        return Ok(false);
+    }
+    let issued = issued_numbers(tx, move_ids).await?;
+    let journal = super::id_cell(vals.get("journal_id"), "journal_id")?;
+    for entry in &issued {
+        let lost = if journal.is_some_and(|new| new != entry.journal) {
+            "journal"
+        } else if matches!(vals.get("move_type"), Some(Cell::Str(new)) if **new != *entry.move_type)
+        {
+            "type"
+        } else if let Some(Cell::Date(new)) = vals.get("date")
+            && leaves_period(tx, entry.root_company, &entry.reset, entry.date, *new).await?
+        {
+            "numbering period (the month or year in its number)"
+        } else if vals.contains("name") && !renumbered {
+            "number"
+        } else {
+            continue;
+        };
+        return Err(Error::user(format!(
+            "{} was posted before and keeps its number, so its {lost} cannot change. Cancel this \
+             entry and enter a new one, or post it again and reverse it.",
+            entry.name
+        )));
+    }
+    Ok(!issued.is_empty())
+}
+
+/// Refuses to delete a draft that keeps an issued number: the journal would miss that number.
+///
+/// # Errors
+///
+/// `UserError` naming the first such entry; database errors.
+pub(super) async fn refuse_issued_numbers(tx: &mut Transaction, move_ids: &[i64]) -> Result<()> {
+    match issued_numbers(tx, move_ids).await?.first() {
+        None => Ok(()),
+        Some(entry) => Err(Error::user(format!(
+            "{} was posted before and its number stays in the journal, so it cannot be deleted. \
+             Cancel it instead.",
+            entry.name
         ))),
     }
 }
@@ -1619,7 +1864,22 @@ pub async fn reverse_move_with_options(
     override_journal: Option<i64>,
     reason: Option<&str>,
 ) -> Result<i64> {
-    reverse_with_method(tx, moves, override_date, override_journal, reason, "refund").await
+    reverse_with_method(
+        tx,
+        moves,
+        override_date,
+        override_journal,
+        reason,
+        Reversal::Manual("refund"),
+    )
+    .await
+}
+
+/// Taking back a payment or bank transaction authorizes exactly one reversal.
+/// A transaction-wide marker would also authorize a later manual reversal.
+pub(super) enum Reversal<'a> {
+    Manual(&'a str),
+    TakeBack,
 }
 
 pub(super) async fn reverse_with_method(
@@ -1628,40 +1888,18 @@ pub(super) async fn reverse_with_method(
     override_date: Option<Date>,
     override_journal: Option<i64>,
     reason: Option<&str>,
-    method: &str,
+    reversal: Reversal<'_>,
 ) -> Result<i64> {
     authorize(tx, moves, "reverse").await?;
+    let method = match reversal {
+        Reversal::Manual(method) => {
+            super::reversal::refuse_owned_entries(tx, &moves.ids()).await?;
+            method
+        }
+        Reversal::TakeBack => "refund",
+    };
     let (): () = moves.call(tx, "_check_subledger_change", (true,)).await?;
     let source_id = moves.ensure_one()?.int()?;
-    if !tx
-        .query(
-            "SELECT 1 FROM account_partial_reconcile WHERE exchange_move_id = $1 LIMIT 1",
-            &[&source_id],
-        )
-        .await?
-        .is_empty()
-    {
-        return Err(Error::user(
-            "This entry posts the exchange difference of a match. Remove the match to reverse it.",
-        ));
-    }
-    if !tx
-        .query(
-            // while a run is being cancelled its reversals are not linked yet
-            "SELECT 1 FROM account_currency_revaluation \
-             WHERE (state = 'posted' OR cancel_move_id IS NOT NULL) \
-               AND (move_id = $1 OR reversal_move_id = $1 \
-                    OR cancel_move_id = $1 OR cancel_reversal_move_id = $1) LIMIT 1",
-            &[&source_id],
-        )
-        .await?
-        .is_empty()
-    {
-        return Err(Error::user(
-            "This entry belongs to a currency revaluation. Cancel a posted revaluation to reverse \
-             its entries.",
-        ));
-    }
     let env = moves.env().clone();
     let reason_owned = reason
         .map(str::trim)
@@ -1674,7 +1912,7 @@ pub(super) async fn reverse_with_method(
                 "SELECT m.state::text, m.name::text, m.move_type::text, m.journal_id::int8, \
                         m.company_id::int8, m.currency_id::int8, m.partner_id::int8, m.date, \
                         COALESCE(c.account_storno, false), m.invoice_user_id::int8, \
-                        m.invoice_origin::text, m.price_only_credit \
+                        m.invoice_origin::text, m.price_only_credit, COALESCE(m.is_closing_entry, false) \
                  FROM account_move m \
                  JOIN res_company c ON c.id = m.company_id \
                  WHERE m.id = $1",
@@ -1707,15 +1945,22 @@ pub(super) async fn reverse_with_method(
             "in_refund" => "in_invoice",
             _ => "entry",
         };
+        if rev_type == "entry" && matches!(reversal, Reversal::Manual(_)) {
+            super::reversal::refuse_second(tx, source_id).await?;
+        }
         let correction = method == "price";
         if correction && !crate::invoice::is_refund(rev_type) {
             return Err(Error::user("A price-only credit requires an invoice, bill or receipt."));
         }
         let price_only = correction || hrow.try_get::<_, bool>(11).map_err(db)?;
-        let mut remaining = if crate::invoice::is_invoice(rev_type) {
-            super::credit::remaining(tx, source_id, method).await?
+        let digits =
+            erp_addon_base::decimal_precision::precision_get(&env, tx, "Product Price").await?;
+        let (mut remaining, advances) = if crate::invoice::is_invoice(rev_type) {
+            let advances = super::credit::advances(tx, moves).await?;
+            let lines = super::credit::remaining(tx, source_id, method, &advances, digits).await?;
+            (lines, advances)
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         };
         let base_label = format!("Reversal of {}", orig_name.as_deref().unwrap_or("Entry"));
         let ref_label = match &reason_owned {
@@ -1730,6 +1975,7 @@ pub(super) async fn reverse_with_method(
         // Inventory may cap quantities to those returned from a billed delivery or still
         // awaiting dispatch. Price adjustments never return units. Check again at posting.
         let mut delivery_return = None;
+        let mut discounts = BTreeMap::new();
         if rev_type == "out_refund" && !price_only
             && tx.exposure().get(moves.model_id(), "_creditable_sales_items").is_some()
         {
@@ -1738,17 +1984,24 @@ pub(super) async fn reverse_with_method(
                 delivery_return = Some(*id);
             }
             let mut partial = false;
-            remaining.retain(|id, (qty, _)| {
-                if let Some(Value::Decimal(ceiling)) = limits.get(id.to_string().as_str()) {
+            remaining.retain(|id, (qty, price)| {
+                if advances.contains_key(id) {
+                    true
+                } else if let Some(Value::Decimal(ceiling)) = limits.get(id.to_string().as_str()) {
                     partial |= *ceiling < *qty;
                     *qty = (*qty).min(*ceiling);
                     *qty > Decimal::ZERO
                 } else {
+                    if delivery_return.is_some() && *price < Decimal::ZERO && *qty > Decimal::ZERO {
+                        discounts.insert(*id, (*qty, *price));
+                        return false;
+                    }
                     partial |= delivery_return.is_some();
                     delivery_return.is_none()
                 }
             });
-            if (remaining.is_empty() || (method == "cancel" && partial))
+            let settled = super::credit::settled(&remaining, &advances);
+            if (settled || (method == "cancel" && partial))
                 && let Some(Value::Int(root)) = limits.get("blocked_delivery")
             {
                 return Err(Error::user(format!(
@@ -1758,12 +2011,17 @@ pub(super) async fn reverse_with_method(
             if method == "cancel" && partial {
                 return Err(Error::user("A full cancellation requires all billed goods to be returned."));
             }
-            if remaining.is_empty() {
+            if settled {
                 return Err(Error::user("No returned goods remain to credit on this document."));
             }
+            super::credit::share_discounts(tx, &env, source_id, &advances, &discounts, &mut remaining)
+                .await?;
+            super::credit::share_deductions(tx, source_id, &advances, &mut remaining, digits)
+                .await?;
         }
         let mut mvals = RawVals::new();
         mvals.insert("move_type".into(), Cell::Str(rev_type.into()));
+        mvals.insert("is_closing_entry".into(), Cell::Bool(hrow.try_get(12).map_err(db)?));
         mvals.insert("journal_id".into(), Cell::Id(journal_id));
         mvals.insert("company_id".into(), Cell::Id(company_id));
         mvals.insert("currency_id".into(), Cell::Id(currency_id));
@@ -1812,8 +2070,9 @@ pub(super) async fn reverse_with_method(
                         COALESCE(ARRAY(SELECT r.account_tax_id::int8 FROM account_move_line_account_tax_rel r \
                                        WHERE r.account_move_line_id = l.id ORDER BY r.account_tax_id), '{}'), \
                         l.analytic_account_id::int8, l.trading_partner_company_id::int8, \
-                        CASE WHEN a.asset_type = 'cip' AND a.state IN ('draft', 'cip') THEN l.asset_id::int8 ELSE NULL END, l.analytic_distribution, l.bill_dimension_allocation, l.sequence, \
-                        l.service_start_date, l.service_end_date \
+                        CASE WHEN a.asset_type = 'cip' THEN l.asset_id::int8 ELSE NULL END, l.analytic_distribution, l.bill_dimension_allocation, l.sequence, \
+                        l.service_start_date, l.service_end_date, \
+                        l.tax_repartition_line_id::int8, l.date_maturity \
                  FROM account_move_line l \
                  LEFT JOIN account_asset a ON a.id = l.asset_id \
                  WHERE l.move_id = $1 ORDER BY l.sequence, l.id",
@@ -1875,6 +2134,8 @@ pub(super) async fn reverse_with_method(
             lvals.insert("move_id".into(), Cell::Id(rev_id));
             if let Some(transfer) = delivery_return
                 && display_type == "product"
+                && !advances.contains_key(&src_line_id)
+                && !discounts.contains_key(&src_line_id)
             {
                 lvals.insert("delivery_return_id".into(), Cell::BigInt(erp_sdk::BigInt::from_i64(transfer)));
             }
@@ -1907,6 +2168,13 @@ pub(super) async fn reverse_with_method(
                 if storno {
                     lvals.insert("is_storno".into(), Cell::Bool(true));
                 }
+                // no sync builds the tax and due items of an entry: keep what they report
+                if let Some(share) = lrow.try_get::<_, Option<i64>>(22).map_err(db)? {
+                    lvals.insert("tax_repartition_line_id".into(), Cell::Id(share));
+                }
+                if let Some(day) = lrow.try_get::<_, Option<Date>>(23).map_err(db)? {
+                    lvals.insert("date_maturity".into(), Cell::Date(day));
+                }
             } else {
                 if let Some(pid) = product_id {
                     lvals.insert("product_id".into(), Cell::Id(pid));
@@ -1923,14 +2191,11 @@ pub(super) async fn reverse_with_method(
                         lvals.insert(field.into(), Cell::Date(day));
                     }
                 }
-                if !tax_ids.is_empty() {
-                    let rec_ids: Vec<RecId> =
-                        tax_ids.into_iter().filter_map(RecId::from_real).collect();
-                    lvals.insert_commands(
-                        "tax_ids".into(),
-                        vec![erp_sdk::Command::Set(rec_ids)],
-                    );
-                }
+            }
+            if !tax_ids.is_empty() {
+                let rec_ids: Vec<RecId> =
+                    tax_ids.into_iter().filter_map(RecId::from_real).collect();
+                lvals.insert_commands("tax_ids".into(), vec![erp_sdk::Command::Set(rec_ids)]);
             }
             src_line_ids.push(src_line_id);
             new_lines.push(lvals);
@@ -1939,17 +2204,7 @@ pub(super) async fn reverse_with_method(
         if !new_lines.is_empty() {
             let created_lines = unchecked_lines.create(tx, new_lines).await?;
             tx.flush().await?;
-            // an item that gives back a part of an order advance shows which one
-            tx.execute(
-                "UPDATE account_move_line l SET analytic_reversal_line_id=o.id, advance_move_id=CASE \
-                     WHEN o.order_advance THEN COALESCE(o.advance_move_id, CASE \
-                         WHEN o.price_total>0 AND o.analytic_reversal_line_id IS NULL \
-                         THEN o.move_id END) END \
-                 FROM unnest($1::int8[],$2::int8[]) p(id,src) \
-                 JOIN account_move_line o ON o.id=p.src WHERE l.id=p.id",
-                &[&created_lines.ids(), &src_line_ids],
-            )
-            .await?;
+            tx.execute("UPDATE account_move_line l SET analytic_reversal_line_id=p.src FROM unnest($1::int8[],$2::int8[]) p(id,src) WHERE l.id=p.id",&[&created_lines.ids(),&src_line_ids]).await?;
             for (src_id, rev_line_id) in src_line_ids.into_iter().zip(created_lines.ids()) {
                 line_pairs.push(Value::list([Value::Int(src_id), Value::Int(rev_line_id)]));
             }
@@ -1960,6 +2215,7 @@ pub(super) async fn reverse_with_method(
         } else {
             super::refresh_entry_totals(tx, &[rev_id]).await?;
             super::check_balanced(tx, &[rev_id]).await?;
+            tx.invalidate_records(moves, Some(&["reset_blocked", "reversal_id"])).await?;
         }
         let rev_move = env.records("account.move")?.browse([rev_id])?;
         let _: () = rev_move
@@ -1970,7 +2226,7 @@ pub(super) async fn reverse_with_method(
     .await
 }
 
-async fn authorize(tx: &mut Transaction, moves: &Records, what: &str) -> Result<()> {
+pub(super) async fn authorize(tx: &mut Transaction, moves: &Records, what: &str) -> Result<()> {
     let env = moves.env().clone();
     if !env.su() && !tx.has_group(&env, POSTER_GROUP).await? {
         return Err(Error::access(format!(
@@ -1980,7 +2236,7 @@ async fn authorize(tx: &mut Transaction, moves: &Records, what: &str) -> Result<
     moves.check_access(tx, Operation::Write).await
 }
 
-fn db(error: impl std::fmt::Display) -> Error {
+pub(super) fn db(error: impl std::fmt::Display) -> Error {
     Error::db(format!(
         "A journal entry could not be read for posting: {error}"
     ))
@@ -1996,7 +2252,8 @@ async fn read_headers(tx: &mut Transaction, ids: &[i64]) -> Result<Vec<Header>> 
              cur.active, cur.name::text, m.ref::text, m.move_type::text, \
              m.origin_payment_id IS NOT NULL, COALESCE(co.allow_posted_reset, false), \
              EXISTS (SELECT 1 FROM account_asset_depreciation_line dl WHERE dl.move_id=m.id AND dl.history_ref IS NOT NULL), \
-             EXISTS (SELECT 1 FROM account_recurring_period rp WHERE rp.move_id=m.id), m.full_reversal_of_id::int8 \
+             EXISTS (SELECT 1 FROM account_recurring_period rp WHERE rp.move_id=m.id), m.full_reversal_of_id::int8, \
+             m.tax_rate_note::text, COALESCE(m.is_closing_entry, false) \
              FROM account_move m \
              JOIN res_company co ON co.id = m.company_id \
              JOIN account_journal j ON j.id = m.journal_id \
@@ -2038,6 +2295,8 @@ async fn read_headers(tx: &mut Transaction, ids: &[i64]) -> Result<Vec<Header>> 
             historical_depreciation: row.try_get(18).map_err(db)?,
             issued_recognition: row.try_get(19).map_err(db)?,
             full_reversal_of: row.try_get(20).map_err(db)?,
+            tax_rate_note: row.try_get(21).map_err(db)?,
+            closing: row.try_get(22).map_err(db)?,
         });
     }
     Ok(headers)
@@ -2111,8 +2370,32 @@ async fn line_facts(tx: &mut Transaction, headers: &[Header]) -> Result<BTreeMap
     Ok(facts)
 }
 
+/// The numbered drafts among `headers` whose number another entry of the journal has, posted or in
+/// the same batch: a number that an earlier version let a caller write. Reads nothing for a batch
+/// without a number.
+async fn repeated_numbers(tx: &mut Transaction, headers: &[Header]) -> Result<BTreeSet<i64>> {
+    let named: Vec<i64> = headers
+        .iter()
+        .filter(|h| h.name.is_some())
+        .map(|h| h.id)
+        .collect();
+    if named.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    tx.query(
+        "SELECT m.id::int8 FROM account_move m WHERE m.id = ANY($1::int8[]) AND EXISTS \
+         (SELECT FROM account_move o WHERE o.journal_id = m.journal_id AND o.name = m.name \
+          AND o.id <> m.id AND (o.state <> 'draft' OR o.id = ANY($1::int8[])))",
+        &[&named],
+    )
+    .await?
+    .iter()
+    .map(|row| row.try_get(0).map_err(db))
+    .collect()
+}
+
 /// The names of the accounts a refusal lists, in one read.
-pub(crate) async fn account_names(
+async fn account_names(
     tx: &mut Transaction,
     env: &Env,
     ids: &BTreeSet<i64>,
@@ -2145,6 +2428,7 @@ fn validate(
     header: &Header,
     facts: &LineFacts,
     account_names: &BTreeMap<i64, String>,
+    repeated: bool,
 ) -> Vec<String> {
     let mut messages = Vec::new();
     if header.state != "draft" {
@@ -2158,12 +2442,18 @@ fn validate(
         && !header.allow_posted_reset
         && let Some(name) = &header.name
     {
-        // Under reversal-only policy, a posted entry never returns to draft, so a draft with a
-        // name was named by hand. Such a name is not posted: it could repeat a posted number or
-        // take one the journal's chain gives out later.
+        // Where a posted entry never returns to draft, a draft with a number was named by hand
+        // under an earlier version. Such a number is not posted: it could repeat a posted number
+        // or take one the journal's chain gives out later.
         messages.push(format!(
             "The draft carries the number {name:?}, written by hand: clear it, an entry takes \
              its number from its journal when it is posted."
+        ));
+    } else if repeated && let Some(name) = &header.name {
+        messages.push(format!(
+            "Another entry of the journal {} has the number {name}. Cancel this draft and enter it \
+             again; it takes a new number when it is posted.",
+            header.journal_code
         ));
     }
     if facts.accountable == 0 {
@@ -2205,6 +2495,7 @@ fn validate(
             "Debits and credits differ by {difference}; balance the entry before posting."
         ));
     }
+    messages.extend(header.tax_rate_note.clone());
     messages
 }
 
@@ -2369,101 +2660,6 @@ async fn accounting_dates(
     Ok(dates)
 }
 
-/// Refuses a tax date of a period that is locked for tax or for good: the return of that period
-/// is filed, and only an accountant can decide how to correct it. A closed fiscal period does not
-/// matter, because the tax date is not the accounting date.
-pub(crate) async fn refuse_locked_tax_dates(
-    tx: &mut Transaction,
-    env: &Env,
-    dates: &[(i64, Date)],
-) -> Result<()> {
-    let checks: Vec<LockCheck> = dates
-        .iter()
-        .map(|(company, date)| {
-            LockCheck::new(*company, *date, JournalClass::Other, TaxImpact::Report)
-        })
-        .collect::<Result<_>>()?;
-    ensure_periods_for(tx, env, &checks).await?;
-    for ((_, date), verdict) in dates.iter().zip(check_lock_dates(tx, &checks).await?) {
-        let through = match verdict {
-            LockVerdict::Refused(LockRefusal::Dates { violations, .. }) => violations
-                .iter()
-                .filter(|v| matches!(v.field(), LockField::Tax | LockField::Hard))
-                .map(|v| v.through())
-                .max(),
-            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. })) => {
-                Some(*date)
-            }
-            _ => None,
-        };
-        if let Some(through) = through {
-            return Err(Error::user(format!(
-                "The tax date {date} is in a period that is locked for tax up to {through}. \
-                 Correct the tax return of that period first."
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The first day from `date` on that takes an entry of a general journal of `company`.
-///
-/// # Errors
-///
-/// The refusal of a date that no later one can replace, such as one beyond the fiscal horizon.
-pub(crate) async fn first_open_date(
-    tx: &mut Transaction,
-    env: &Env,
-    company: i64,
-    mut date: Date,
-) -> Result<Date> {
-    loop {
-        let check = [LockCheck::new(
-            company,
-            date,
-            JournalClass::Other,
-            TaxImpact::None,
-        )?];
-        ensure_periods_for(tx, env, &check).await?;
-        let verdict = check_lock_dates(tx, &check)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::invariant("A lock check returned no verdict."))?;
-        let through = match verdict {
-            LockVerdict::Allowed => return Ok(date),
-            LockVerdict::Refused(LockRefusal::Dates { ref violations, .. }) => {
-                violations.iter().map(|v| v.through()).max()
-            }
-            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::FiscalLock {
-                date_to,
-                ..
-            })) => Some(date_to),
-            // a period that is locked without the company date, such as one being locked now
-            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock {
-                period_id,
-                ..
-            })) => tx
-                .query(
-                    "SELECT date_to FROM account_fiscal_period WHERE id = $1",
-                    &[&period_id],
-                )
-                .await?
-                .first()
-                .map(|row| row.try_get(0).map_err(db))
-                .transpose()?,
-            LockVerdict::Refused(_) => None,
-        };
-        match through {
-            Some(through) if through >= date => date = next_day(through),
-            _ => {
-                verdict.into_result()?;
-                return Err(Error::invariant("A lock date refuses a later day."));
-            }
-        }
-    }
-}
-
 /// Posting creates the fiscal periods it needs (a system step, R2): the first entry of
 /// a month must not be refused because nobody generated its period. Locks and a date beyond the
 /// horizon setting still refuse.
@@ -2546,7 +2742,7 @@ async fn lock_headers(tx: &mut Transaction, ids: &[i64]) -> Result<Vec<(i64, Str
         .collect()
 }
 
-fn text_cell(text: &str) -> Cell {
+pub(super) fn text_cell(text: &str) -> Cell {
     Cell::Str(text.into())
 }
 
@@ -2556,7 +2752,8 @@ struct PostedInputs {
 }
 
 /// One statement flips the headers of `pairs` (entry, accounting date) and their lines to `state`
-/// and writes the accounting date on both (3 step 5).
+/// and writes the accounting date on both (3 step 5). Posting stores the tax date that was used, and
+/// a reset empties it again when it was the invoice date, so that it follows a new one.
 /// Check the actual items after default allocations and bill splits. This avoids
 /// scanning the partitioned journal again under the number lock for empty inputs.
 async fn set_state(
@@ -2570,6 +2767,10 @@ async fn set_state(
         .query(
             "WITH v AS (SELECT * FROM unnest($1::int8[], $2::date[]) AS v(id, date)), \
              m AS (UPDATE account_move SET state = $3, date = v.date, write_uid = $4, \
+                   tax_date = CASE WHEN $3::varchar = 'posted' AND own_tax_rate \
+                                   THEN COALESCE(tax_date, invoice_date) \
+                                   WHEN $3::varchar = 'draft' THEN NULLIF(tax_date, invoice_date) \
+                                   ELSE tax_date END, \
                    write_date = (now() AT TIME ZONE 'UTC') \
                    FROM v WHERE account_move.id = v.id AND account_move.id = ANY($1::int8[]) RETURNING account_move.id), \
              l AS (UPDATE account_move_line SET parent_state = $3, date = v.date, write_uid = $4, \
@@ -2600,8 +2801,8 @@ async fn set_state(
 
 /// Number the entries, last in the posting (3 step 7): one declaration read per
 /// journal, one calendar read per root company, one allocation for the batch and one statement
-/// writing the names. Every entry is unnamed here: a named draft was refused with the
-/// validations. Credit notes are numbered in the refund chain of a journal that keeps one.
+/// writing the names. An entry that was posted before and reset has a number and keeps it.
+/// Credit notes are numbered in the refund chain of a journal that keeps one.
 /// `dates` is in `headers` order.
 async fn number(
     tx: &mut Transaction,
@@ -2698,7 +2899,7 @@ async fn number(
             requests.len()
         )));
     }
-    // the number in the entry's history; every entry was unnamed before (checked above)
+    // the number in the entry's history; only entries without one are numbered here
     tx.track_external(
         moves,
         "name",
@@ -2711,13 +2912,13 @@ async fn number(
 async fn invalidate(tx: &mut Transaction, moves: &Records) -> Result<()> {
     moves.modified_external(tx, &["state"]).await?;
     // the display name is computed from the state and the number, which change here by SQL
-    tx.invalidate_records(moves, Some(&["state", "date", "name", "display_name"]))
-        .await?;
-    tx.invalidate_model(
-        "account.move.line",
-        Some(&["parent_state", "date", "move_name", "display_name"]),
+    tx.invalidate_records(
+        moves,
+        Some(&["state", "date", "name", "display_name", "tax_date"]),
     )
-    .await
+    .await?;
+    tx.invalidate_model("account.move.line", Some(&["parent_state", "date"]))
+        .await
 }
 
 #[cfg(test)]

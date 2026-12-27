@@ -100,8 +100,12 @@ function dateChip(ctx: FilterContext): Chip {
   const date = obj(options["date"], "the date option"), mode = filters.dateMode, preset = textOf(date["preset"]) ?? "custom";
   const from = textOf(date["from"]), to = textOf(date["to"]);
   const period = periodText(options, lang);
-  return chip("date", preset === "custom" && period ? period : label(PRESETS, preset), "calendar", (panel, close) => {
-    const presets = PRESETS.filter(([key]) => key !== "today" || mode === "single");
+  const presets = PRESETS.filter(([key]) => key !== "today" || mode === "single").map(([key, name]) => {
+    if (filters.fiscalYear && key === "this_year") return [key, "This fiscal year"] as const;
+    if (filters.fiscalYear && key === "last_year") return [key, "Last fiscal year"] as const;
+    return [key, name] as const;
+  });
+  return chip("date", preset === "custom" && period ? period : label(presets, preset), "calendar", (panel, close) => {
     const picker = select("preset", presets, preset); const custom = document.createElement("div"); custom.className = "report-custom";
     custom.hidden = preset !== "custom";
     panel.append(field("Period", picker), custom);
@@ -165,6 +169,21 @@ function companiesChip(ctx: FilterContext, companies: ClientActionEnvironment["c
   });
 }
 
+function ledgerChip(ctx: FilterContext, provider: Options, ledgers: NonNullable<Filters["ledgers"]>): Chip {
+  const choices: [string, string][] = [["", "Statutory"]];
+  for (const ledger of ledgers) choices.push([String(ledger.id), `Statutory + ${ledger.name}`]);
+  const selected = String(provider["ledger_id"] ?? "");
+  return chip("ledger", label(choices, selected), null, (panel, close) => {
+    const picker = select("ledger_id", choices, selected);
+    panel.append(field("Ledger", picker));
+    picker.addEventListener("change", () => {
+      close();
+      ctx.apply({ provider: { ...provider, ledger_id: picker.value ? Number(picker.value) : null }, unfolded: [], loaded_pages: {} });
+    });
+    return [];
+  });
+}
+
 function optionsChip(ctx: FilterContext, provider: Options): Chip {
   const { options, filters } = ctx;
   return chip("options", "Options", "sliders-horizontal", (panel, close) => {
@@ -216,7 +235,9 @@ export function buildFilters(ctx: FilterContext): { node: HTMLElement; dispose()
   if (ctx.filters.comparison) chips.push(comparisonChip(ctx));
   const companies = ctx.env.companies.filter(company => !ctx.env.activeCompanyIds || ctx.env.activeCompanyIds.includes(company.id));
   if (ctx.filters.multiCompany && companies.length > 1) chips.push(companiesChip(ctx, companies));
-  const provider = ctx.filters.partnerLedger || ctx.filters.generalLedger ? obj(ctx.options["provider"], "the report provider options") : {};
+  const provider = ctx.filters.partnerLedger || ctx.filters.generalLedger || ctx.filters.ledgers?.length
+    ? obj(ctx.options["provider"], "the report provider options") : {};
+  if (ctx.filters.ledgers?.length) chips.push(ledgerChip(ctx, provider, ctx.filters.ledgers));
   if (ctx.filters.unfoldAll || ctx.filters.hideZero !== "never" || ctx.filters.partnerLedger || (ctx.filters.generalLedger && "fiscal_opening" in provider)) {
     chips.push(optionsChip(ctx, provider));
   }

@@ -558,3 +558,42 @@ async fn query_rejects_invalid_identities_and_order_expressions() {
         "Seller ordering must name one scalar supplier field."
     );
 }
+
+/// The price agreed for one variant goes with it: it never becomes the price of the others.
+#[tokio::test]
+async fn the_price_of_a_deleted_variant_does_not_count_for_the_others() {
+    let h = support::base_harness().await;
+    let company = support::seed_company(&h, "Variant prices").await;
+    let mut tx = h.begin().await.unwrap();
+    let env = tx.env().with_company(company).unwrap();
+    let (vendor, small) = catalog(&mut tx, &env).await;
+    let template = small.cell(&mut tx, "product_tmpl_id").await.unwrap();
+    let large = env
+        .records("product.product")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![RawVals::new().set_cell("product_tmpl_id", template)],
+        )
+        .await
+        .unwrap();
+    let price =
+        |amount: i64| RawVals::new().set_cell("price", Cell::Decimal(Decimal::from(amount)));
+    let cheap = agreement(&mut tx, &small, vendor, price(20_000)).await;
+    let dear = agreement(&mut tx, &large, vendor, price(32_000)).await;
+    small.unlink(&mut tx).await.unwrap();
+    tx.invalidate_all().await.unwrap();
+    let left = env
+        .records("product.supplierinfo")
+        .unwrap()
+        .browse([cheap, dear])
+        .unwrap()
+        .exists(&mut tx)
+        .await
+        .unwrap();
+    assert_eq!(left.ids(), [dear]);
+    assert_eq!(
+        filtered(&mut tx, &large, SellerQuery::default().with_quantity(None)).await,
+        [dear]
+    );
+}

@@ -26,7 +26,8 @@
           <button groups="mrp.group_mrp_planner" name="action_release" type="object" string="Release" invisible="state != 'draft'" class="btn-primary" />
           <button name="action_close_short" type="object" string="Accept Actual Yield" groups="mrp.group_mrp_manager" invisible="state != 'progress' or not produced_qty" prompt="text" prompt-label="Reason for accepting reduced output" prompt-required="1" prompt-max="2000" />
           <button groups="mrp.group_mrp_manager" name="action_close" type="object" string="Close Order" invisible="state != 'produced'" />
-          <field name="state" widget="statusbar" />
+          <button groups="mrp.group_mrp_manager" name="action_cancel" type="object" string="Cancel Order" invisible="state not in ['released','progress']" prompt="text" prompt-label="Reason for cancelling the order" prompt-required="1" prompt-max="2000" />
+          <field name="state" widget="statusbar" statusbar_visible="draft,released,progress,produced,closed" />
         </header>
         <sheet>
           <field name="id" invisible="1" />
@@ -47,6 +48,7 @@
               <field name="company_id" readonly="1" />
               <field name="availability" readonly="1" />
               <field name="short_close_reason" readonly="1" invisible="not short_close_reason" />
+              <field name="cancel_reason" readonly="1" invisible="not cancel_reason" />
             </group>
           </group>
           <notebook>
@@ -195,7 +197,7 @@
           <button name="action_start" type="object" string="Start / Resume" invisible="state not in ['ready','paused']" class="btn-primary" />
           <button name="action_pause" type="object" string="Pause" invisible="state != 'running'" />
           <button name="action_finish" type="object" string="Finish" invisible="state not in ['running','paused']" class="btn-primary" />
-          <field name="state" widget="statusbar" />
+          <field name="state" widget="statusbar" statusbar_visible="ready,running,paused,done" />
         </header>
         <sheet>
           <group>

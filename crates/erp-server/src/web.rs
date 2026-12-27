@@ -2262,12 +2262,37 @@ impl WebApp {
         }
         result
     }
-    async fn rpc_error(&self, error: erp_fields::Error) -> Response {
+    /// A session transaction in the browser's call context, once its companies are the caller's
+    /// and its language is installed.
+    async fn begin_in_context(
+        &self,
+        auth: &Auth,
+        secret: &SessionSecret,
+        context: erp_orm::Context,
+    ) -> HttpResult<erp_security::auth::SessionBegin> {
+        let mut begun = auth
+            .begin_session(secret, CredentialOptions::new().context(context))
+            .await
+            .map_err(auth_error)?;
+        let env = begun.tx.env();
+        if let Err(error) = env.companies() {
+            return Err(self.rpc_error(error).await);
+        }
+        if let Some(lang) = env.lang().filter(|code| *code != "en_US")
+            && let Err(error) = begun.tx.validate_lang_code(lang).await
+        {
+            return Err(self.rpc_error(error).await);
+        }
+        Ok(begun)
+    }
+
+    async fn rpc_error(&self, error: impl Into<erp_rpc::RpcFailure>) -> Response {
+        let error = error.into();
         let services = self.services.read().await;
         let Some(rpc) = services.rpc.as_ref() else {
             return internal();
         };
-        rpc_response(rpc.reject(error.into()))
+        rpc_response(rpc.reject(error))
     }
 
     async fn document(&self, id: &str, value: &impl serde::Serialize) -> HttpResult<Response> {

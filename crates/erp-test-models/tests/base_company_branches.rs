@@ -1276,6 +1276,58 @@ async fn ordinary_write_on_more_companies_than_the_lifecycle_bound_succeeds() {
 }
 
 #[tokio::test]
+async fn a_renamed_company_renames_its_contact() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let usd = currency(&mut tx, "CBR").await;
+    let shop = company(&mut tx, "Shop", Some(usd), None).await;
+    let other = company(&mut tx, "Shop", Some(usd), None).await;
+    let rename = |name: &str| RawVals::new().set_cell("name", Cell::Str(name.into()));
+    async fn names(tx: &mut Transaction, company: &Records) -> (Cell, Cell) {
+        let contact = company.related(tx, "partner_id").await.unwrap();
+        (
+            contact.cell(tx, "name").await.unwrap(),
+            contact.cell(tx, "display_name").await.unwrap(),
+        )
+    }
+    let text = |name: &str| (Cell::Str(name.into()), Cell::Str(name.into()));
+    // from the form: the address of the same save goes to the same contact
+    shop.write(
+        &mut tx,
+        rename("PT Contoh Jaya").set_cell("city", Cell::Str("Bandung".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(&mut tx, &shop).await, text("PT Contoh Jaya"));
+    let contact = shop.related(&mut tx, "partner_id").await.unwrap();
+    assert_eq!(
+        contact.cell(&mut tx, "city").await.unwrap(),
+        Cell::Str("Bandung".into())
+    );
+    assert_eq!(names(&mut tx, &other).await, text("Shop"));
+
+    // a save that does not rename the company leaves a contact with a name of its own alone
+    contact
+        .write(&mut tx, rename("PT Contoh Jaya (Pusat)"))
+        .await
+        .unwrap();
+    shop.write(&mut tx, rename("PT Contoh Jaya")).await.unwrap();
+    assert_eq!(names(&mut tx, &shop).await, text("PT Contoh Jaya (Pusat)"));
+
+    // a company that takes another contact does not rename it
+    let taken = other.related(&mut tx, "partner_id").await.unwrap().ids()[0];
+    shop.write(
+        &mut tx,
+        rename("PT Contoh Baru").set_cell("partner_id", Cell::Id(taken)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(&mut tx, &shop).await, text("Shop"));
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn company_parent_is_indexed() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();
