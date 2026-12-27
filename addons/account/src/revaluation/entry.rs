@@ -9,7 +9,7 @@ use super::items::{Key, Valued};
 use super::{Header, db};
 use crate::fiscal::calendar::next_day;
 use crate::moves::post::{
-    account_names, first_open_date, post_moves, post_scheduled_moves, reverse_move_with_options,
+    account_names, first_open_date, post_generated_moves, post_moves, reverse_move_with_options,
     strip_default_context,
 };
 
@@ -217,7 +217,7 @@ pub(super) async fn post(
         Some("start of the next period"),
     ))
     .await?;
-    Box::pin(post_scheduled_moves(tx, &moves.browse([reversal])?)).await?;
+    Box::pin(post_generated_moves(tx, &moves.browse([reversal])?)).await?;
     Ok((entry, reversal))
 }
 
@@ -366,6 +366,7 @@ pub(super) async fn cancel(tx: &mut Transaction, env: &Env, run: i64) -> Result<
     for (row, slot) in rows.iter().zip(&mut entries) {
         let entry: i64 = row.try_get(0).map_err(db)?;
         let date: Date = row.try_get(1).map_err(db)?;
+        crate::moves::post::mark_cancelled_revaluation(tx, entry);
         let reversal = Box::pin(reverse_move_with_options(
             tx,
             &moves.browse([entry])?,

@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "6a8978587bc9d91768366bbe053cd022030a0997e7520a7ef6712148ceb2c7e9"
+source_hash: "b7337866e80cd212a43cfb07b1222f63ddbdf6f3d2574717caaf8fbca55c9f1a"
 models: []
 rpc: []
 spec_ids: []
@@ -88,7 +88,7 @@ Entri lama mempertahankan klasifikasinya setelah pembaruan sistem. Sebelum memba
 <a id="currency-revaluation"></a>
 ## Revaluasi Kurs Akhir Periode
 
-Saldo terbuka dalam mata uang asing dicatat pada kurs saat dibukukan. Revaluasi kurs menyajikannya kembali pada kurs penutupan akhir periode, lalu membalik jurnalnya pada hari berikutnya.
+Saldo terbuka dalam mata uang asing dicatat pada kurs saat dibukukan. Revaluasi kurs menyajikannya kembali pada kurs penutupan akhir periode, lalu membalik jurnalnya pada hari terbuka pertama sesudahnya.
 
 Sebelum menjalankannya pertama kali, buka **Settings → Users & Companies → Companies → Accounting**. Isi **Exchange difference journal**, akun **Unrealised exchange gain** dan **loss**, serta akun **Revaluation** untuk piutang, utang, dan bank.
 
@@ -96,7 +96,7 @@ Sebelum menjalankannya pertama kali, buka **Settings → Users & Companies → C
 2. Buka **Accounting → More → Accounting → Currency Revaluations**, klik **New**, lalu pilih akhir periode.
 3. Klik **Compute Balances**. Daftar menampilkan saldo valas, nilai buku, kurs penutupan, dan selisih setiap saldo. Belum ada jurnal yang diposting.
 4. Tinjau setiap **Unmatched Payment**. Pembayaran ini mungkin uang muka, yang tidak direvaluasi, sehingga tidak ikut dihitung. Aktifkan **Revalue** hanya jika pembayaran itu melunasi barang atau jasa yang sudah diserahkan.
-5. Klik **Post**. Jurnal bertanggal akhir periode dan pembaliknya bertanggal hari berikutnya.
+5. Klik **Post**. Jurnal bertanggal akhir periode dan pembaliknya bertanggal hari terbuka pertama sesudahnya.
 
 Run bertanda **Out of Date** tidak lagi cocok dengan pembukuan, misalnya setelah ada pembayaran bertanggal mundur. Klik **Cancel Revaluation**, lalu posting run baru. Akun lain, seperti pinjaman valas, ikut serta jika Anda mengisi **Revaluation Account** pada akun tersebut.
 

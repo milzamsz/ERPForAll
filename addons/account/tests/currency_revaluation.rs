@@ -880,6 +880,57 @@ async fn a_locked_next_period_moves_the_reversal_and_blocks_the_periods_it_skips
     h.cleanup().await.unwrap();
 }
 
+/// Only the periods that are locked in a row are skipped, not every one up to the latest lock.
+#[tokio::test]
+async fn a_later_locked_period_does_not_move_the_reversal_past_an_open_one() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    for month in [1, 2, 3] {
+        item(&mut tx, &b, trade, ymd(2024, month, 5), "1", "16500").await;
+    }
+    for month in [1, 3] {
+        let locked = tx
+            .execute(
+                "UPDATE account_fiscal_period SET status = 'hard_locked', closed_at = now(), \
+                        hard_locked_at = now(), stock_lock_status = 'stock_locked' \
+                 WHERE company_id = $1 AND date_from = $2",
+                &[&b.company, &ymd(2024, month, 1)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked, 1);
+    }
+    let run = posted(&mut tx, &b, year_end()).await;
+    let reversal = run.related(&mut tx, "reversal_move_id").await.unwrap();
+    assert_eq!(
+        reversal.cell(&mut tx, "date").await.unwrap(),
+        Cell::Date(ymd(2024, 2, 1))
+    );
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+/// The same value from another day is another rate: the preview has to be computed again.
+#[tokio::test]
+async fn a_closing_rate_of_a_later_day_outdates_the_preview() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, ymd(2023, 12, 30), "16500").await;
+    let trade = (b.company, b.receivable);
+    item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    let run = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &run, "action_compute").await.unwrap();
+    rate(&mut tx, &b, year_end(), "16500").await;
+    assert!(act(&mut tx, &run, "action_post").await.is_err());
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// Money returned to a customer or by a vendor is a payment too, on the other side.
 #[tokio::test]
 async fn an_unmatched_refund_payment_is_left_out() {
@@ -937,7 +988,7 @@ async fn a_reversed_payment_leaves_no_result() {
     tx.invalidate_model("account.move", None).await.unwrap();
     let mut entry = paid.related(&mut tx, "move_id").await.unwrap();
     // undone, and done again
-    for listed in [2, 3] {
+    for listed in [0, 1] {
         entry
             .call::<(), Value>(&mut tx, "action_reverse", ())
             .await
@@ -963,6 +1014,7 @@ async fn a_reversed_payment_leaves_no_result() {
         let run = draft(&mut tx, b.company, year_end()).await;
         act(&mut tx, &run, "action_compute").await.unwrap();
         let found = lines(&mut tx, &run).await;
+        // the payment and its reversals are one balance, which an undone payment empties
         assert_eq!(found.len(), listed);
         assert!(found.iter().all(|line| !line.4 && line.5), "{found:?}");
     }

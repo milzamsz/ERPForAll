@@ -482,6 +482,14 @@ pub(crate) fn mark_allocated(tx: &mut Transaction, id: i64) {
     tx.mark_scoped_id::<AllocatedEntry>(id);
 }
 
+/// The entry of a currency revaluation that is being cancelled. Its reversal of the next period
+/// stands, and cancelling reverses it on its own date too.
+struct CancelledRevaluation;
+
+pub(crate) fn mark_cancelled_revaluation(tx: &mut Transaction, id: i64) {
+    tx.mark_scoped_id::<CancelledRevaluation>(id);
+}
+
 /// [`post_moves`] for generated entries: a hard lock re-dates them.
 pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     mark_generated(tx, moves);
@@ -1967,7 +1975,10 @@ pub(super) async fn reverse_with_method(
             "in_refund" => "in_invoice",
             _ => "entry",
         };
-        if rev_type == "entry" && matches!(reversal, Reversal::Manual(_)) {
+        if rev_type == "entry"
+            && matches!(reversal, Reversal::Manual(_))
+            && !tx.scoped_ids::<CancelledRevaluation>().contains(&source_id)
+        {
             super::reversal::refuse_second(tx, source_id).await?;
         }
         let correction = method == "price";
@@ -2682,36 +2693,17 @@ async fn accounting_dates(
     Ok(dates)
 }
 
-/// The last day a hard-locked period or a lock date binds an entry of `journal` in `company`.
-async fn hard_locked_through(
-    tx: &mut Transaction,
-    company: i64,
-    journal: JournalClass,
-    taxed: bool,
-) -> Result<Date> {
+/// The last day of the fiscal period `period`.
+async fn period_end(tx: &mut Transaction, period: i64) -> Result<Date> {
     tx.query(
-        "SELECT GREATEST( \
-           (SELECT max(p.date_to) FROM account_fiscal_period p WHERE p.company_id = c.id \
-             AND p.status IN ('hard_locking', 'hard_locked')), \
-           (SELECT max(GREATEST(a.fiscalyear_lock_date, a.hard_lock_date, \
-              CASE WHEN $2 THEN a.sale_lock_date END, \
-              CASE WHEN $3 THEN a.purchase_lock_date END, \
-              CASE WHEN $4 THEN a.tax_lock_date END)) FROM res_company a \
-             WHERE starts_with(c.parent_path, a.parent_path))) \
-         FROM res_company c WHERE c.id = $1",
-        &[
-            &company,
-            &(journal == JournalClass::Sale),
-            &(journal == JournalClass::Purchase),
-            &taxed,
-        ],
+        "SELECT date_to FROM account_fiscal_period WHERE id = $1",
+        &[&period],
     )
     .await?
     .first()
-    .ok_or_else(|| Error::missing("The company of a journal entry no longer exists."))?
-    .try_get::<_, Option<Date>>(0)
-    .map_err(db)?
-    .ok_or_else(|| Error::invariant("A hard-locked period has no last day."))
+    .ok_or_else(|| Error::missing("The fiscal period no longer exists."))?
+    .try_get(0)
+    .map_err(db)
 }
 
 /// The first day from `date` on that takes an entry of a general journal of `company`.
@@ -2743,9 +2735,10 @@ pub(crate) async fn first_open_date(
             LockVerdict::Refused(LockRefusal::Dates { ref violations, .. }) => {
                 violations.iter().map(|v| v.through()).max()
             }
-            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock { .. })) => {
-                Some(hard_locked_through(tx, company, JournalClass::Other, false).await?)
-            }
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock {
+                period_id,
+                ..
+            })) => Some(period_end(tx, period_id).await?),
             LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::FiscalLock {
                 date_to,
                 ..

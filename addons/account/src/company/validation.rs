@@ -8,7 +8,7 @@ const PREFIXES: [&str; 3] = [
     "cash_account_code_prefix",
     "transfer_account_code_prefix",
 ];
-const ACCOUNT_FIELDS: [&str; 16] = [
+const ACCOUNT_FIELDS: [&str; 18] = [
     "customer_deposit_account_id",
     "vendor_advance_account_id",
     "transfer_account_id",

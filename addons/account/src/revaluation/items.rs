@@ -23,8 +23,10 @@ const CLOSING_RATE_TYPE: &str = "closing";
 ///
 /// A payment that is open on a receivable or payable account, in or out, may be an advance or the
 /// return of one, which is not a monetary item: it stays apart (`payment`). A payment is the entry of a payment or a bank
-/// statement line, one that moves money itself, or the reversal of a payment. A bank or credit card has one balance per
-/// currency; every other balance is split by partner.
+/// statement line, one that moves money itself, or the reversal of a payment. A payment and its
+/// reversals are one balance under the first item, so that an undone payment nets to nothing and
+/// one choice covers them. A bank or credit card has one balance per currency; every other balance
+/// is split by partner.
 const OPEN_ITEMS: &str = "\
 WITH item AS ( \
     SELECT l.id, l.move_id, l.account_id, l.currency_id, a.account_type, m.move_type, \
@@ -72,7 +74,12 @@ WITH item AS ( \
              OR EXISTS (SELECT 1 FROM account_move_line t JOIN account_account k ON k.id = t.account_id \
                         WHERE t.move_id = o.move_id \
                           AND k.account_type IN ('asset_cash', 'liability_credit_card'))) \
-        THEN o.id END AS payment \
+        THEN (WITH RECURSIVE chain(line) AS ( \
+                  SELECT o.id::int8 \
+                  UNION SELECT u.analytic_reversal_line_id::int8 \
+                  FROM chain JOIN account_move_line u ON u.id = chain.line \
+                  WHERE u.analytic_reversal_line_id IS NOT NULL) \
+              SELECT min(line) FROM chain) END AS payment \
     FROM open o \
     WHERE o.foreign_open <> 0 OR o.account_type NOT IN ('asset_receivable', 'liability_payable') \
 ) \
@@ -94,6 +101,8 @@ pub(super) struct Valued {
     pub rate: Decimal,
     /// The day of the rate that was used, the older one when two rates were needed.
     pub rate_date: Option<Date>,
+    /// The newer day, so that a change of either of two rates is seen.
+    pub newer_rate_date: Option<Date>,
 }
 
 /// Refuses a caller whom a record rule keeps from some of the items: the run would show them, or
@@ -176,6 +185,7 @@ pub(super) async fn read(
             .map(|(from, to)| [from.rate_date(), to.rate_date()])
             .unwrap_or_default();
         let rate_date = days.into_iter().flatten().min();
+        let newer_rate_date = days.into_iter().flatten().max();
         // the type's own settings can allow a later rate; a period end never takes one
         if days.into_iter().flatten().any(|day| day > date) {
             return Err(Error::user(format!(
@@ -197,6 +207,7 @@ pub(super) async fn read(
                 closing: closing.normalize(),
                 rate: rate.normalize(),
                 rate_date,
+                newer_rate_date,
             },
         );
     }

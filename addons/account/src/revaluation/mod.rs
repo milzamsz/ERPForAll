@@ -239,6 +239,9 @@ pub struct AccountCurrencyRevaluationLine {
     /// The day the closing rate was entered for.
     #[field(date, readonly = true, string = "Rate Date")]
     pub rate_date: Option<Date>,
+    /// The newer of the two rate days when the conversion used two.
+    #[field(date, readonly = true, string = "Newer Rate Date")]
+    pub newer_rate_date: Option<Date>,
     /// The balance at the closing rate.
     #[field(
         monetary,
@@ -318,7 +321,7 @@ async fn stored(tx: &mut Transaction, run: i64) -> Result<BTreeMap<Key, (Valued,
         .query(
             "SELECT account_id::int8, partner_id::int8, currency_id::int8, payment_item_id::int8, \
                     foreign_balance, booked_value, closing_value, closing_rate, rate_date, \
-                    COALESCE(included, false) \
+                    COALESCE(included, false), newer_rate_date \
              FROM account_currency_revaluation_line WHERE run_id = $1",
             &[&run],
         )
@@ -344,6 +347,7 @@ async fn stored(tx: &mut Transaction, run: i64) -> Result<BTreeMap<Key, (Valued,
                     closing: amount(6)?,
                     rate: amount(7)?,
                     rate_date: row.try_get(8).map_err(db)?,
+                    newer_rate_date: row.try_get(10).map_err(db)?,
                 },
                 row.try_get(9).map_err(db)?,
             ),
@@ -357,8 +361,21 @@ fn differs(lines: &BTreeMap<Key, (Valued, bool)>, now: &BTreeMap<Key, Valued>) -
     lines.len() != now.len()
         || lines.iter().any(|(key, (line, _))| {
             now.get(key).is_none_or(|value| {
-                (value.foreign, value.booked, value.closing, value.rate)
-                    != (line.foreign, line.booked, line.closing, line.rate)
+                (
+                    value.foreign,
+                    value.booked,
+                    value.closing,
+                    value.rate,
+                    value.rate_date,
+                    value.newer_rate_date,
+                ) != (
+                    line.foreign,
+                    line.booked,
+                    line.closing,
+                    line.rate,
+                    line.rate_date,
+                    line.newer_rate_date,
+                )
             })
         })
 }
@@ -580,6 +597,10 @@ impl AccountCurrencyRevaluation {
                     .set_cell("booked_value", Cell::Decimal(value.booked))
                     .set_cell("closing_rate", Cell::Decimal(value.rate))
                     .set_cell("rate_date", value.rate_date.map_or(Cell::Null, Cell::Date))
+                    .set_cell(
+                        "newer_rate_date",
+                        value.newer_rate_date.map_or(Cell::Null, Cell::Date),
+                    )
                     .set_cell("closing_value", Cell::Decimal(value.closing))
                     .set_cell("difference", Cell::Decimal(value.closing - value.booked))
             })
