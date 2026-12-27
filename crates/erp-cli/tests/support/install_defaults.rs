@@ -76,6 +76,7 @@ pub const ACCOUNT: &[(&str, &[&str])] = &[
             "menu_cost_allocation_cycles",
             "menu_cost_allocation_runs",
             "menu_exchange_rates",
+            "menu_currency_revaluation",
             "menu_finance",
             "menu_finance_configuration",
             "menu_finance_entries",
@@ -84,6 +85,7 @@ pub const ACCOUNT: &[(&str, &[&str])] = &[
             "menu_tax_exchange_rates",
             "menu_tax_groups",
             "menu_taxes",
+            "menu_unposted_exchange_difference",
         ],
     ),
     (

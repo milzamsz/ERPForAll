@@ -84,6 +84,21 @@ To transfer earnings before locking the year, an accounting manager can mark an 
 
 Earlier entries keep their classification after upgrade. Review historical transfers and customized report filters before comparing years. The balance sheet separates unallocated earnings by fiscal year even without a transfer.
 
+<a id="currency-revaluation"></a>
+## Period-End Currency Revaluation
+
+Open balances in a foreign currency are carried at the rate they were booked at. A currency revaluation restates them at the closing rate of a period end and reverses that entry on the next day.
+
+Before the first run, open **Settings → Users & Companies → Companies → Accounting** and set the **Exchange difference journal**, the **Unrealised exchange gain** and **loss** accounts, and the **Revaluation** accounts for receivables, payables, and banks.
+
+1. Under **Settings → Reference Data → Currencies**, enter the closing rates under the rate type **Closing**, dated on or before the period end.
+2. Open **Accounting → More → Accounting → Currency Revaluations**, click **New**, and choose the period end.
+3. Click **Compute Balances**. The list shows the foreign balance, booked value, closing rate, and difference of each balance. Nothing is posted yet.
+4. Review each **Unmatched Payment**. It may be an advance, which is not revalued, so it is left out. Turn on **Revalue** only when it settles goods or services already delivered.
+5. Click **Post**. The entry is dated on the period end and its reversal on the next day.
+
+A run marked **Out of Date** no longer agrees with the books, for example after a back-dated payment. Click **Cancel Revaluation** and post a new run. Other accounts, such as a foreign loan, take part when you set a **Revaluation Account** on the account itself.
+
 <a id="manual-journal-entries"></a>
 ## Posting and Reversing Manual Journal Entries
 
