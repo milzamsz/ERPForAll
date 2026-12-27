@@ -1101,6 +1101,17 @@ async fn a_run_includes_the_branches_of_its_entities() {
         "{refusal}"
     );
     call(&mut tx, &run, "action_execute_run").await;
+    // Reading the run needs the branch too, as executing it does.
+    let held: i64 = tx
+        .query(
+            "SELECT count(*)::int8 FROM account_consolidation_run_company_rel \
+             WHERE run_id = $1 AND company_id = $2",
+            &[&run.ids()[0], &id],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(held, 1);
     let expected = [("1100", "1400"), ("1250", "0"), ("4100", "-1400")];
     assert_items(&mut tx, &run, &expected).await;
     assert_eq!(text_of(&mut tx, &run, "review_notes").await, "");

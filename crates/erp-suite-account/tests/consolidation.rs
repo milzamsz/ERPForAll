@@ -11,7 +11,7 @@ use erp_addon_web::metadata_test_support::test_get_views;
 use erp_modules::{InitOptions, ModuleName};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{Value as Json, json};
-use erp_sdk::{Command, Context, Orm, SUPERUSER_ID, UserId};
+use erp_sdk::{Command, Context, ErrorKind, Orm, SUPERUSER_ID, UserId};
 use erp_testkit::TestDb;
 
 const MODELS: [&str; 4] = [
@@ -486,7 +486,16 @@ async fn company_leaves() {
     let readonly = xml_id(&mut tx, "account", "group_account_readonly").await;
     let parent_only = user(&mut tx, "main.reader", f.main.company, &[readonly]).await;
     let (debit, credit) = (f.other.receivable, f.other.income);
-    posted_entry(&mut tx, &f.other, debit, credit, None, "700", d(2024, 6, 15)).await;
+    posted_entry(
+        &mut tx,
+        &f.other,
+        debit,
+        credit,
+        None,
+        "700",
+        d(2024, 6, 15),
+    )
+    .await;
     tx.commit().await.unwrap();
     drop(tx);
     let parent_only = UserId::new(parent_only).unwrap();
@@ -536,6 +545,169 @@ async fn company_leaves() {
         "a reader of the parent only reads {} run(s) with lines of the other company",
         states.ids().len()
     );
+    assert_eq!(states.ids().len(), 0);
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    // Somebody of both companies still reads the run and its figures.
+    let mut tx = f.orm.begin(f.controller).await.unwrap();
+    let env = active(&tx.env(), &both);
+    let seen = readable(&env, &mut tx).await;
+    assert!(seen[0] == 1 && seen[1] > 0, "{seen:?}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+    let Fixture { db, orm, .. } = f;
+    drop(orm);
+    db.cleanup().await.unwrap();
+}
+
+/// An adjustment of 10 that names `company`, on the run.
+async fn adjustment(env: &Env, tx: &mut Transaction, run: i64, company: i64) {
+    let mut lines = Vec::new();
+    for (code, amount) in [("5100", "10"), ("1300", "-10")] {
+        let code = Domain::from_json(&json!([["code", "=", code]])).unwrap();
+        let item = env
+            .records("account.consolidation.account")
+            .unwrap()
+            .search(tx, &code)
+            .await
+            .unwrap()
+            .ids()[0];
+        lines.push(Command::create(
+            RawVals::new()
+                .set_cell("consolidation_account_id", Cell::Id(item))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("amount", Cell::Decimal(num(amount))),
+        ));
+    }
+    let vals = RawVals::new()
+        .set_cell("name", text("Unrealised profit"))
+        .set_cell("run_id", Cell::Id(run))
+        .set_cell("date", Cell::Date(d(2024, 6, 30)))
+        .set_commands("line_ids", lines);
+    let adjustment = env
+        .records("account.consolidation.adjustment")
+        .unwrap()
+        .create(tx, vec![vals])
+        .await
+        .unwrap();
+    adjustment
+        .call::<(), ()>(tx, "action_post_adjustment", ())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn adjustments_of_a_company_that_left_stay_closed() {
+    big_stack(adjustments_stay_closed);
+}
+
+async fn adjustments_stay_closed() {
+    let f = fixture().await;
+    let both = [f.main.company, f.other.company];
+    let mut tx = erp_testkit::begin_audited_fixture(&f.orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let readonly = xml_id(&mut tx, "account", "group_account_readonly").await;
+    let manager = xml_id(&mut tx, "account", "group_account_manager").await;
+    let parent_reader = user(&mut tx, "main.reader", f.main.company, &[readonly]).await;
+    let parent_manager = user(&mut tx, "main.manager", f.main.company, &[manager]).await;
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut tx = f.orm.begin(f.controller).await.unwrap();
+    let env = active(&tx.env(), &both);
+    let group = group(&env, &mut tx, &both, "G1").await;
+    let period = (d(2024, 1, 1), d(2024, 6, 30));
+    let locked = executed(&env, &mut tx, group, "First half", period).await;
+    adjustment(&env, &mut tx, locked.ids()[0], f.other.company).await;
+    locked
+        .call::<(), ()>(&mut tx, "action_execute_run", ())
+        .await
+        .unwrap();
+    locked
+        .call::<(), ()>(&mut tx, "action_lock_run", ())
+        .await
+        .unwrap();
+    // Not executed yet: only the adjustment holds figures.
+    let vals = RawVals::new()
+        .set_cell("name", text("Second half"))
+        .set_cell("group_id", Cell::Id(group))
+        .set_cell("date_from", Cell::Date(d(2024, 7, 1)))
+        .set_cell("date_to", Cell::Date(d(2024, 12, 31)));
+    let draft = env
+        .records("account.consolidation.run")
+        .unwrap()
+        .create(&mut tx, vec![vals])
+        .await
+        .unwrap();
+    adjustment(&env, &mut tx, draft.ids()[0], f.other.company).await;
+    // Nobody writes the stored companies, with commands either.
+    let fewer = vec![Command::set(vec![rec(f.main.company)])];
+    let vals = RawVals::new().set_commands("member_company_ids", fewer);
+    let refused = tx
+        .savepoint(async |tx| draft.write(tx, vals).await)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message().contains("cannot be entered"),
+        "{refused:?}"
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut tx = f.orm.begin(f.controller).await.unwrap();
+    let env = active(&tx.env(), &both);
+    let of_other = Domain::from_json(&json!([["company_id", "=", f.other.company]])).unwrap();
+    env.records("account.consolidation.unit")
+        .unwrap()
+        .search(&mut tx, &of_other)
+        .await
+        .unwrap()
+        .unlink(&mut tx)
+        .await
+        .unwrap();
+    // Executed again without that company in the group, the run still holds it: its adjustment.
+    draft
+        .with_env(env.clone())
+        .call::<(), ()>(&mut tx, "action_execute_run", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut tx = f
+        .orm
+        .begin(UserId::new(parent_reader).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(readable(&tx.env(), &mut tx).await, [0; 4]);
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    // Somebody of the parent only cannot copy them into a run of their own.
+    let mut tx = f
+        .orm
+        .begin(UserId::new(parent_manager).unwrap())
+        .await
+        .unwrap();
+    let env = tx.env();
+    let vals = RawVals::new()
+        .set_cell("name", text("Next year"))
+        .set_cell("group_id", Cell::Id(group))
+        .set_cell("date_from", Cell::Date(d(2025, 1, 1)))
+        .set_cell("date_to", Cell::Date(d(2025, 6, 30)));
+    let next = env
+        .records("account.consolidation.run")
+        .unwrap()
+        .create(&mut tx, vec![vals])
+        .await
+        .unwrap();
+    let refused = try_call(&next, &mut tx, "action_carry_adjustments")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Access, "{refused:?}");
+    assert_eq!(readable(&env, &mut tx).await, [1, 0, 0, 0]);
     tx.rollback().await.unwrap();
     drop(tx);
     let Fixture { db, orm, .. } = f;

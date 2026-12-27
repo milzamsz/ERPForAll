@@ -111,9 +111,14 @@ const RUN_RESULTS: [&str; 9] = [
     "review_notes",
 ];
 
-/// Replaces the stored companies of an executed run: the units of its group and the companies its
-/// adjustments name.
-async fn store_member_companies(tx: &mut Transaction, run: i64, group: i64) -> Result<()> {
+/// Replaces the stored companies of an executed run: the units of its group, the active branches
+/// whose entries it includes and the companies its adjustments name.
+async fn store_member_companies(
+    tx: &mut Transaction,
+    run: i64,
+    group: i64,
+    branches: &[i64],
+) -> Result<()> {
     tx.execute(
         "DELETE FROM account_consolidation_run_company_rel WHERE run_id = $1",
         &[&run],
@@ -121,20 +126,46 @@ async fn store_member_companies(tx: &mut Transaction, run: i64, group: i64) -> R
     .await?;
     tx.execute(
         "INSERT INTO account_consolidation_run_company_rel (run_id, company_id) \
-         SELECT $1, company_id FROM account_consolidation_unit WHERE group_id = $2 \
-         UNION SELECT $1, l.company_id FROM account_consolidation_adjustment a \
+         SELECT $1::int8, company_id FROM account_consolidation_unit WHERE group_id = $2::int8 \
+         UNION SELECT $1::int8, l.company_id FROM account_consolidation_adjustment a \
          JOIN account_consolidation_adjustment_line l ON l.adjustment_id = a.id \
-         WHERE a.run_id = $1 AND l.company_id IS NOT NULL",
-        &[&run, &group],
+         WHERE a.run_id = $1::int8 AND l.company_id IS NOT NULL \
+         UNION SELECT $1::int8, unnest($3::int8[])",
+        &[&run, &group, &branches],
     )
     .await?;
     Ok(())
 }
 
+/// Adds the companies that adjustment lines name to the stored companies of their runs, so that
+/// their figures are closed to others before and between executions as well.
+async fn hold_line_companies(
+    tx: &mut Transaction,
+    lines: &[i64],
+    adjustments: &[i64],
+) -> Result<()> {
+    tx.flush().await?;
+    tx.execute(
+        "INSERT INTO account_consolidation_run_company_rel (run_id, company_id) \
+         SELECT a.run_id, l.company_id FROM account_consolidation_adjustment a \
+         JOIN account_consolidation_adjustment_line l ON l.adjustment_id = a.id \
+         WHERE (l.id = ANY($1::int8[]) OR a.id = ANY($2::int8[])) AND l.company_id IS NOT NULL \
+         EXCEPT SELECT run_id, company_id FROM account_consolidation_run_company_rel",
+        &[&lines, &adjustments],
+    )
+    .await?;
+    tx.invalidate_model("account.consolidation.run", Some(&["member_company_ids"]))
+        .await
+}
+
 fn ensure_no_results(vals: &RawVals) -> Result<()> {
-    if RUN_RESULTS.iter().any(|name| vals.contains(name)) {
+    // x2many commands are kept apart from the plain values
+    if RUN_RESULTS
+        .iter()
+        .any(|name| vals.contains(name) || vals.commands(name).is_some())
+    {
         return Err(Error::validation(
-            "The totals and companies of a consolidation run are set by Execute Consolidation and cannot be entered.",
+            "The totals of a consolidation run are calculated by Execute Consolidation and cannot be entered.",
         ));
     }
     Ok(())
@@ -773,6 +804,7 @@ impl AccountConsolidationRun {
                 &[&group_id],
             )
             .await?;
+        let mut included_branches = Vec::new();
         for row in branches {
             let branch: i64 = row.try_get(0).map_err(db)?;
             let active: bool = row.try_get(2).map_err(db)?;
@@ -792,6 +824,13 @@ impl AccountConsolidationRun {
                 )));
             }
             entity_of.insert(branch, entity);
+            if active
+                && units
+                    .iter()
+                    .any(|u| u.company_id == entity && u.method != "equity")
+            {
+                included_branches.push(branch);
+            }
         }
 
         // Ensure Group FS Chart exists.
@@ -2054,7 +2093,7 @@ impl AccountConsolidationRun {
                 .await?;
         }
         tx.flush().await?;
-        store_member_companies(tx, run_id, group_id).await?;
+        store_member_companies(tx, run_id, group_id, &included_branches).await?;
         if let Some(open) = open_ic_differences(tx, run_id, ic_tolerance).await? {
             notes.insert(
                 0,
@@ -2159,6 +2198,12 @@ impl AccountConsolidationRun {
         let source: i64 = row.try_get(0).map_err(db)?;
         let source_name: String = row.try_get(1).map_err(db)?;
         let earlier: bool = row.try_get(2).map_err(db)?;
+        // its figures are copied, so the caller has to be able to read it
+        run.env()
+            .records("account.consolidation.run")?
+            .browse([source])?
+            .check_access(tx, Operation::Read)
+            .await?;
         let rows = tx
             .query(
                 "SELECT id::int8 FROM account_consolidation_account \
@@ -2499,7 +2544,8 @@ impl AccountConsolidationAdjustment {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
+        hold_line_companies(tx, &[], &this.as_records().ids()).await
     }
 
     #[method(override)]
@@ -2755,7 +2801,9 @@ impl AccountConsolidationAdjustmentLine {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals_list,)).await
+        let lines: Records = sup.call(tx, this.as_records(), (vals_list,)).await?;
+        hold_line_companies(tx, &lines.ids(), &[]).await?;
+        Ok(lines)
     }
 
     #[method(override)]
@@ -2799,7 +2847,8 @@ impl AccountConsolidationAdjustmentLine {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
+        hold_line_companies(tx, &this.as_records().ids(), &[]).await
     }
 
     #[method(override)]
