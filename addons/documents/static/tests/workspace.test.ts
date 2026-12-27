@@ -124,17 +124,19 @@ it("opens an authorized folder with a bounded metadata query and loads version h
 it("opens a new file request in its folder and assigns an open request by account login", async () => {
   const host = document.createElement("div");
   const open = vi.fn(), openAction = vi.fn();
-  let pending = Promise.resolve();
+  let pending = Promise.resolve(), revoked = false;
+  const notice = vi.fn();
   const call = vi.fn(async (model, method, args) => {
     if (method === "erp_assign_user") return true;
+    if (method === "erp_revoke_public") return revoked;
     if (model === "documents.folder" && JSON.stringify(args.domain).includes('"parent_id","=",false'))
       return { records: [{ id: 12, name: "Intake" }], length: 1 };
-    if (model === "documents.request") return { records: [{ id: 19, name: "Proof", state: "open" }], length: 1 };
+    if (model === "documents.request") return { records: [{ id: 19, name: "Proof", state: "open", assignee_id: { id: 4, display_name: "Budi" } }], length: 1 };
     return { records: [], length: 0 };
   });
   const handle = await workspace({
     rpc: { call }, host, open, openAction, currentCompanyId: 7, editorLocale: { lang: "en_US" },
-    run: (job: () => Promise<void>) => { pending = job(); }, notice: vi.fn(),
+    run: (job: () => Promise<void>) => { pending = job(); }, notice,
   } as unknown as ClientActionEnvironment);
   const action = (label: string) => [...host.querySelectorAll("button")].find((item) => item.textContent === label)!;
   action("Intake").click();
@@ -159,6 +161,13 @@ it("opens a new file request in its folder and assigns an open request by accoun
   await vi.waitFor(() => expect(call).toHaveBeenCalledWith("documents.request", "erp_assign_user", expect.objectContaining({
     ids: [19], login: "records@example.test",
   }), { write: true }));
+  expect(host.querySelector("tbody")!.textContent).toContain("Budi");
+  for (const text of ["No link was revoked.", "Links revoked."]) {
+    revoked = text === "Links revoked.";
+    action("Revoke links").click();
+    await pending;
+    expect(notice).toHaveBeenLastCalledWith(text);
+  }
   handle.dispose();
 });
 

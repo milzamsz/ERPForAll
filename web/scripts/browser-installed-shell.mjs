@@ -12,6 +12,7 @@ for await (const chunk of process.stdin) input += chunk;
 const fixture = JSON.parse(input);
 const output = process.env.SHELL_ACCEPTANCE_OUTPUT;
 await mkdir(output, {recursive:true});
+const actionModifier = process.platform === "darwin" ? "Control" : "Alt"; // as in the web client
 const browser = await chromium.launch({
   headless: true,
   executablePath: process.env.CHROME_BIN ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome"),
@@ -116,6 +117,60 @@ async function checkShell() {
   assert.ok(evidence.timings.at(-1).requests.some(r=>r.path.endsWith("/web_search_read")));
   evidence.scenarios.push(`Paged ${fixture.list_records} seeded contacts in ${size}-row pages`);
   await audit(admin,"desktop contact list",".list-table");
+  phase = "personal-dashboard";
+  await admin.locator(".personal-pin").click();
+  const add = admin.getByRole("dialog").getByRole("button", {name:"Add",exact:true});
+  const savedBoard = admin.waitForResponse(r => r.url().endsWith("/web.personal.dashboard/erp_save_personal_dashboard"));
+  await add.click();
+  assert.equal((await savedBoard).status(), 200);
+  await admin.goto(url(fixture.dashboard));
+  await admin.locator(".personal-card .list-table tbody [data-record-open]").first().waitFor();
+  await admin.getByRole("button",{name:"Edit layout",exact:true}).first().click();
+  await admin.getByRole("button",{name:"Wider",exact:true}).click();
+  const resized = admin.waitForResponse(r => r.url().endsWith("/web.personal.dashboard/erp_save_personal_dashboard"));
+  await admin.getByRole("button",{name:"Save dashboard layout",exact:true}).click();
+  assert.equal((await resized).status(), 200);
+  await admin.reload();
+  const personal = admin.locator(".personal-card");
+  await personal.locator(".list-table tbody [data-record-open]").first().waitFor();
+  assert.equal(await personal.evaluate(node => node.style.getPropertyValue("--card-width")), "7");
+  await audit(admin,"personal dashboard controls",".personal-toolbar");
+  evidence.scenarios.push("Saved a contact list to a private dashboard and restored its resized card");
+  phase = "personal-dashboard-drafts";
+  const work = await admin.context().newPage();
+  await work.goto(url(fixture.contacts,fixture.partner));
+  for (let i = 0; i < 2; i++) {
+    await work.locator(".personal-pin").click();
+    const inserted = work.waitForResponse(r => r.url().endsWith("/web.personal.dashboard/erp_save_personal_dashboard"));
+    await work.getByRole("dialog").getByRole("button",{name:"Add",exact:true}).click();
+    assert.equal((await inserted).status(), 200);
+    await work.getByRole("dialog").waitFor({state:"hidden"});
+  }
+  await work.goto(url(fixture.dashboard));
+  const forms = work.locator(".personal-card").filter({has:work.locator(".record-form")});
+  await forms.nth(1).waitFor();
+  const field = i => forms.nth(i).locator('.record-form input[name="name"]');
+  for (let i = 0; i < 2; i++) {
+    const edit = forms.nth(i).locator(".status-btn-edit");
+    if (await edit.isVisible()) await edit.click();
+    await field(i).fill("Contoh edit " + i);
+    await field(i).press("Tab");
+  }
+  await work.locator(".personal-card.has-draft").nth(1).waitFor();
+  await work.locator(".personal-toolbar").getByRole("button",{name:"Refresh",exact:true}).click();
+  await forms.nth(1).locator(".personal-status").filter({hasText:"Refresh pending"}).waitFor();
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await field(i).inputValue(), "Contoh edit " + i);
+    const response = work.waitForResponse(r => r.url().endsWith("/res.partner/web_save"));
+    await forms.nth(i).locator(".status-btn-save").first().click();
+    const reply = await response;
+    assert.equal(reply.status(), i === 0 ? 200 : 409);
+    if (i === 1) assert.equal((await reply.json()).name, "erp.exceptions.LockError");
+    await forms.nth(0).locator(".personal-status").filter({hasText:"Refresh pending"}).waitFor({state:"hidden"});
+  }
+  assert.equal(await field(1).inputValue(), "Contoh edit 1");
+  await work.close();
+  evidence.scenarios.push("Two independent drafts survived refresh, the first saved and a stale second save was refused");
   phase = "large-form";
   await measure(admin,phase,async()=>{
     await admin.goto(url(fixture.sales,fixture.order));
@@ -130,7 +185,7 @@ async function checkShell() {
   await name.fill("Measured acceptance port"); await name.press("Tab");
   await admin.waitForFunction(()=>!document.querySelector('input[name="name"]')?.disabled);
   const saved = admin.waitForResponse(r=>r.url().endsWith("/res.partner/web_save") && r.status()===200);
-  await name.focus(); await admin.keyboard.press("Alt+s"); await saved;
+  await name.focus(); await admin.keyboard.press(`${actionModifier}+s`); await saved;
   evidence.scenarios.push("Administrator edited and saved a contact with the keyboard");
   phase = "preferences";
   await admin.locator(".user-button").click(); await admin.getByRole("menuitem",{name:/my preferences/i}).press("Enter");
@@ -147,6 +202,10 @@ async function checkShell() {
   evidence.scenarios.push("Invalid email corrected and preferences saved");
   phase = "reader-login";
   const reader = await signIn("shell-reader","fixture-shell-reader",390);
+  await reader.goto(url(fixture.dashboard));
+  await reader.locator(".personal-placeholder").waitFor();
+  assert.equal(await reader.locator(".personal-card").count(), 0);
+  evidence.scenarios.push("A second user sees an empty personal dashboard");
   await reader.goto(url(fixture.contacts,fixture.partner)); await reader.locator(".record-form").waitFor();
   const attrs = await reader.locator("html").evaluate(el=>[el.lang,el.dir]);
   assert.deepEqual(attrs,["ar-001","rtl"]);
@@ -159,8 +218,8 @@ async function checkShell() {
   evidence.scenarios.push("Read-only Arabic session used RTL notebook navigation and focus on phone");
   phase = "scoped-map";
   await reader.goto(url(fixture.map));
-  await reader.locator(".stored-map circle").first().waitFor();
-  assert.equal(await reader.locator(".stored-map circle").count(),1);
+  await reader.locator(".stored-map-pin").first().waitFor();
+  assert.equal(await reader.locator(".stored-map-pin").count(),1);
   assert.match(await reader.locator(".stored-map-records").innerText(),/Measured acceptance port/);
   phase = "scoped-activity-grid";
   const described = reader.waitForResponse(reply => reply.url().endsWith("/sale.order/get_views") || reply.url().endsWith("/ir.actions.act_window/erp_load_web_action_views"));

@@ -167,6 +167,38 @@ impl ProjectMilestone {
         sup.call(tx, this.as_records(), (vals,)).await
     }
 
+    /// The tasks of a milestone are tasks of its project, archived ones included. A save of the
+    /// milestone's form may move both together.
+    #[constrains("project_id", "task_ids")]
+    async fn _check_task_project(
+        this: &RecordSet<ProjectMilestone>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let milestones = this.as_records();
+        let linked = this
+            .env()
+            .records("project.task")?
+            .with_context([("active_test", Value::Bool(false))])
+            .search(tx, &Domain::field("milestone_id")?.in_(milestones.ids()))
+            .await?;
+        let mut elsewhere = 0;
+        for task in linked.iter() {
+            let milestone = task.related(tx, "milestone_id").await?;
+            if task.cell(tx, "project_id").await? != milestone.cell(tx, "project_id").await? {
+                elsewhere += 1;
+            }
+        }
+        if elsewhere > 0 {
+            return Err(Error::validation(format!(
+                "{elsewhere} task(s) of this milestone, archived ones included, belong to \
+                 another project. Move them to the milestone's project or clear their milestone \
+                 first."
+            ))
+            .with_fields(["project_id"]));
+        }
+        Ok(())
+    }
+
     #[compute(
         depends = ["task_ids", "task_ids.active"],
         depends_context = ["uid", "allowed_company_ids"]

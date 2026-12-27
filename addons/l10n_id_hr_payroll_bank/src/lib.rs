@@ -5,6 +5,7 @@ erp_sdk::addon!(
 );
 mod beneficiary;
 mod file;
+mod prepared;
 mod wizard;
 
 #[erp_sdk::__private::linkme::distributed_slice(erp_sdk::access::GOVERNANCE)]

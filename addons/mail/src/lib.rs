@@ -31,6 +31,7 @@ pub mod thread_load;
 pub mod thread_rpc;
 pub mod tracking;
 
+mod ir_cron;
 mod res_company;
 mod res_partner;
 mod res_users;

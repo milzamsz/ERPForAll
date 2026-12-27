@@ -1631,6 +1631,78 @@ test("followers and thread failures render inline and never call the global erro
   second.dispose();
 });
 
+/** Runs `gate` before the answer to the n-th reading of a thread is handed over. */
+function gateReadings(rpc: RpcClient, gate: (nth: number) => unknown): void {
+  const call = rpc.call.bind(rpc);
+  let readings = 0;
+  rpc.call = async (model, method, args, opts) => {
+    const nth = JSON.stringify(args).includes('"messages":true') ? ++readings : 0;
+    const answer = await call(model, method, args, opts);
+    if (nth) await gate(nth);
+    return answer;
+  };
+}
+
+/// (partial: the live connection asks for a second reading before the first one is answered)
+test.each([
+  ["was overtaken", () => {}],
+  ["failed", () => { throw new Error("Connection lost"); }],
+])("the followers are counted once the thread was read, though the first of two readings %s", async (_outcome, first) => {
+  const live = Object.assign(new EventTarget(), { send: () => {}, close: () => {} });
+  const resync = (): boolean => live.dispatchEvent(new MessageEvent("message", { data: '{"type":"resync"}' }));
+  vi.stubGlobal("WebSocket", function () { return live; });
+  let answerSecond!: () => void;
+  const second = new Promise<void>((resolve) => { answerSecond = resolve; });
+  const fx = followerServer({ self: true });
+  gateReadings(fx.rpc, (nth) => (nth === 1 ? first() : nth === 2 ? second : undefined));
+  try {
+    const chatter = new Chatter({
+      host, model: "res.partner", recordId: 42, rpc: fx.rpc, store: newStore(), uid: 5,
+      threadSocket: { company: 1, csrf: "fixture", retry: [500, 30000] },
+    });
+    resync();
+    await flushAsync();
+    answerSecond();
+    await flushAsync();
+    expect(host.querySelector(".erp-mail-followers-button")!.getAttribute("aria-label")).toBe("Followers: 2");
+    expect(host.querySelector(".erp-mail-chatter-error")).toBeNull();
+    resync();
+    await flushAsync();
+    expect(fx.calls.filter((c) => JSON.stringify(c.body).includes('"followers":true'))).toHaveLength(1);
+    chatter.dispose();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+/// (partial: a message is opened on a thread that was read, not after a reading that was overtaken)
+test("a message is focused although a newer reading overtakes the one that was started for it", async () => {
+  let snap = 20;
+  const rpc = new RpcClient(async (_path, init) => {
+    const { topics } = JSON.parse(String(init?.body)) as { topics: { name: string; params?: { before: number } }[] };
+    const older = topics.find((t) => t.name === "thread.messages");
+    const messages = { message_ids: [older ? older.params!.before - 1 : 80], has_more_before: true };
+    return new Response(JSON.stringify({
+      store: answerPayload(++snap, { "mail.message": messages.message_ids.map((id) => ({
+        id, body: `Message ${id}`, message_type: "comment", date: "2026-11-10 10:00:00", author_id: null,
+      })) }),
+      topics: [{ topic: "schema", ok: true, data: JSON.parse(TEST_SCHEMA) },
+        { topic: older ? "thread.messages" : "thread", ok: true, data: older ? messages : { messages } }],
+    }), { headers: { "Content-Type": "application/json" } });
+  }, () => {});
+  let answerNewest!: () => void;
+  const newest = new Promise<void>((resolve) => { answerNewest = resolve; });
+  gateReadings(rpc, (nth) => (nth === 3 ? newest : undefined));
+  const chatter = new Chatter({ host, model: "res.partner", recordId: 42, rpc, store: newStore(),
+    conversation: { markRead: async () => {}, save: async () => "", receipts: async () => "" } });
+  const focused = chatter.focusMessage(19);
+  void chatter.refresh();
+  await flushAsync();
+  answerNewest();
+  await focused;
+  expect(chatter.thread!.displayedIds()).toEqual([19]);
+  expect(document.activeElement).toBe(chatter.thread!.message(19)!.element);
+  chatter.dispose();
+});
+
 /// (partial: follower count must be a safe integer; an invalid count fails loudly without displaying NaN)
 test("follower count must be a safe integer and fails loudly without showing NaN", async () => {
   const fx = followerServer({ self: false });

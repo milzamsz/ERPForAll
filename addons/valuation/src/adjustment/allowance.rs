@@ -315,8 +315,8 @@ pub(crate) async fn restore_allowance(
         product,
         site,
     };
-    let r=tx.query("SELECT a.quantity-COALESCE(SUM(r.quantity),0),-a.amount-COALESCE(SUM(r.amount),0),a.allowance_account_id::bigint,a.counterpart_account_id::bigint,d.journal_id::bigint,b.purpose='shadow',a.analytic_account_id::bigint FROM stock_cost_allowance a JOIN stock_posting_book b ON b.id=a.book_id JOIN stock_cost_distribution d ON d.id=a.distribution_id LEFT JOIN stock_cost_allowance r ON r.original_distribution_id=a.distribution_id WHERE a.distribution_id=$1 AND a.original_distribution_id IS NULL AND a.company_id=$2 AND a.book_id=$3 AND a.product_id=$4 AND a.cost_site_id IS NOT DISTINCT FROM $5 GROUP BY a.id,d.id,b.id",
-            &[&original_issue,&company,&book,&product,&site]).await?;
+    let r=tx.query("SELECT a.quantity-COALESCE(SUM(r.quantity),0),-a.amount-COALESCE(SUM(r.amount),0),a.allowance_account_id::bigint,a.counterpart_account_id::bigint,d.journal_id::bigint,b.purpose='shadow',a.analytic_account_id::bigint FROM stock_cost_allowance a JOIN stock_posting_book b ON b.id=a.book_id JOIN stock_cost_distribution d ON d.id=a.distribution_id LEFT JOIN stock_cost_allowance r ON r.original_distribution_id=a.distribution_id WHERE a.distribution_id=$1 AND a.original_distribution_id IS NULL AND a.company_id=$2 AND a.book_id=$3 AND a.product_id=$4 GROUP BY a.id,d.id,b.id",
+            &[&original_issue,&company,&book,&product]).await?;
     let Some(row) = r.first() else { return Ok(()) };
     let account = row.try_get(2).map_err(db)?;
     if balance(tx, unit)

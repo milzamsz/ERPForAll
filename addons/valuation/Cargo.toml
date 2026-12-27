@@ -10,6 +10,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+erp-addon-base.workspace = true
 erp-addon-account.workspace = true
 erp-addon-reporting.workspace = true
 erp-addon-stock.workspace = true

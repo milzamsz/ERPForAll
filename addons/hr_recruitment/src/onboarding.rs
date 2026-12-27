@@ -50,6 +50,26 @@ pub struct OnboardingTask {
 }
 #[methods(OnboardingTask, addon = "hr_recruitment")]
 impl OnboardingTask {
+    #[constrains("assignee_id")]
+    async fn _check_assignee(this: &RecordSet<OnboardingTask>, tx: &mut Transaction) -> Result<()> {
+        for task in this.as_records().iter() {
+            let Cell::Id(user) = task.cell(tx, "assignee_id").await? else {
+                continue;
+            };
+            let applicant = task.related(tx, "applicant_id").await?;
+            if !available(tx, &applicant, user).await?
+                || !tx
+                    .user_has_group(task.env(), erp_sdk::UserId::new(user)?, "base.group_user")
+                    .await?
+            {
+                return Err(Error::validation(
+                    "Assign onboarding to an active internal user with access to the application's company. For the initial task, check the recruiter.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[method(override)]
     async fn create(
         this: &RecordSet<OnboardingTask>,
@@ -92,7 +112,10 @@ impl OnboardingTask {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        require_hr(tx, this.env()).await?;
+        // The assignee completes the own task; everything else about it is for HR.
+        if vals.len() != 1 || vals.get("state") != Some(&Cell::Str("done".into())) {
+            require_hr(tx, this.env()).await?;
+        }
         if vals.contains("applicant_id")
             || vals.contains("employee_id")
             || vals.contains("company_id")

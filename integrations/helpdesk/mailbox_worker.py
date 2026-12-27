@@ -119,6 +119,7 @@ def parse_message(raw, authserv_id=None):
         text = "".join(parser.parts)
     result["body"] = bounded(text.strip(), 65536)
     attachments = []
+    left_out = []
     total = 0
     for attachment in mail.iter_attachments():
         filename = attachment.get_filename() or ""
@@ -127,10 +128,13 @@ def parse_message(raw, authserv_id=None):
                 or not safe_header(filename) or any(ch in "/\\\\" for ch in filename)
                 or not content or len(attachments) >= 4
                 or total + len(content) > 384 * 1024):
-            result["reason"] = "Review the attachment in the source mailbox."
-            break
+            name = "".join(ch if safe_header(ch) else " " for ch in filename).strip() or "unnamed file"
+            left_out.append(f"{name} ({len(content or b'') // 1024} KiB)")
+            continue
         total += len(content)
         attachments.append(dict(filename=filename, content=base64.b64encode(content).decode("ascii")))
+    if left_out:
+        result["reason"] = "Review the attachment in the source mailbox."
     if not result["sender"] or not result["body"] or mail.defects:
         result["reason"] = "Incomplete sender, body or message structure."
     elif len(text.strip().encode("utf-8", "replace")) > 65536:
@@ -139,9 +143,10 @@ def parse_message(raw, authserv_id=None):
         result["reason"] = "Invalid thread reference."
     elif str(mail.get("Auto-Submitted", "no")).lower() != "no" or mail.get_content_type() == "multipart/report":
         result["reason"] = "Automatic response or delivery report."
+    if left_out:
+        result["reason"] = bounded(result["reason"] + " Files left out: " + ", ".join(left_out) + ".", 512)
     result["review"] = bool(result["reason"])
-    if not result["review"]:
-        result["attachments"] = attachments
+    result["attachments"] = attachments
     return result
 
 

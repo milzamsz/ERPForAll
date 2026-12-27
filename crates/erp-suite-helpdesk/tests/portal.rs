@@ -9,6 +9,10 @@ mod common;
 mod company_routes;
 #[path = "portal/correspondence.rs"]
 mod correspondence;
+#[path = "portal/employees.rs"]
+mod employees;
+#[path = "portal/handling.rs"]
+mod handling;
 #[path = "portal/open_history.rs"]
 mod open_history;
 #[path = "portal/original_files.rs"]
@@ -17,8 +21,8 @@ mod original_files;
 mod work_statement;
 use erp_fields::{Cell, ErrorKind, RecId, Value, ValueMap};
 use erp_orm::{
-    BeginOptions, Command, Operation, OperationIdentity, Orm, RawVals, SUPERUSER_ID, Transaction,
-    UserId,
+    BeginOptions, Command, Env, Operation, OperationIdentity, Orm, RawVals, Records, SUPERUSER_ID,
+    Transaction, UserId,
     rpc::{BindError, Exposure, RpcArgs},
 };
 use serde_json::Value as Json;
@@ -80,15 +84,24 @@ async fn call(
     method: &str,
     args: &[(&str, Value)],
 ) -> erp_fields::Result<Json> {
-    let model = tx.env().records("helpdesk.ticket")?;
-    let Some(Exposure::Exposed(exposed)) = tx.exposure().get(model.model_id(), method).cloned()
+    let tickets = tx.env().records("helpdesk.ticket")?;
+    call_on(tx, tickets, method, args).await
+}
+
+async fn call_on(
+    tx: &mut Transaction,
+    records: Records,
+    method: &str,
+    args: &[(&str, Value)],
+) -> erp_fields::Result<Json> {
+    let Some(Exposure::Exposed(exposed)) = tx.exposure().get(records.model_id(), method).cloned()
     else {
         return Err(erp_fields::Error::invariant(format!(
             "Missing RPC {method}"
         )));
     };
     let vals = ValueMap::from_iter(args.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
-    let out = match exposed.call(tx, model, RpcArgs::new(vals)).await {
+    let out = match exposed.call(tx, records, RpcArgs::new(vals)).await {
         Ok(v) => v,
         Err(BindError::Call(err)) => return Err(err),
         Err(e) => {
@@ -203,6 +216,8 @@ fn reporter_can_reply_and_download_while_pic_can_monitor_until_revoked() {
         )
         .await
         .unwrap();
+        // A portal account answers as the customer, not under a name.
+        assert!(reply["events"][0]["author"].is_null());
         let file = reply["events"][0]["files"][0]["id"].as_i64().unwrap();
         assert_eq!(
             call(

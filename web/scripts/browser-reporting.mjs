@@ -75,6 +75,11 @@ const server = createServer(async (req, res) => {
     if (req.method === "GET" && ["/erp", "/erp/action-30"].includes(pathname)) {
       res.setHeader("Content-Type", "text/html"); res.end(`<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/erp/assets/${css.path}"><title>Report fixture</title><div id="erp-root"></div><script type="application/json" id="erp-bootstrap">${JSON.stringify(bootstrap)}</script><script type="module" src="/erp/assets/${js.path}"></script></html>`); return;
     }
+    if (req.method === "GET" && pathname === "/erp/service-worker.js") {
+      const worker = await readFile(path.join(root, "crates/erp-server/src/web/shell-worker.js"));
+      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Service-Worker-Allowed": "/erp" });
+      res.end(worker); return;
+    }
     if (pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     let input = ""; for await (const chunk of req) { input += chunk; if (input.length > 65536) throw new Error("Oversized fixture request"); }
     const body = input ? JSON.parse(input) : {};
@@ -308,7 +313,7 @@ try {
       assert.equal(download.suggestedFilename(), "contacts." + format);
       assert.deepEqual(await readFile(await download.path()), file.bytes);
       const exported = calls.findLast(c => c.path === "/erp/reporting/export").body;
-      assert.deepEqual(Object.keys(exported).sort(), ["format", "options", "report"]);
+      assert.deepEqual(Object.keys(exported).sort(), ["context", "format", "options", "report"]);
       assert.equal(exported.format, format);
       assert.equal(exported.options.search, "spa");
       assert.deepEqual(exported.options.loaded_pages, { [section]: 1 });

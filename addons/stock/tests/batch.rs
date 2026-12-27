@@ -143,6 +143,7 @@ async fn fixture() -> Fixture {
         &erp_addon_uom::ADDON,
         &erp_addon_product::ADDON,
         &erp_addon_stock::ADDON,
+        &erp_addon_stock_fleet::ADDON,
         &erp_addon_reporting::ADDON,
         &ADDON,
     ])
@@ -544,6 +545,39 @@ async fn transfers_join_a_batch_only_when_they_fit() {
         .get(0);
     assert_eq!(name, "BATCH/00001");
     assert_eq!(batch_row(&mut tx, batch).await.0, "draft");
+    // a date in the number is the day of the company, here one that is not the day in UTC
+    tx.batch(
+        "UPDATE ir_sequence SET prefix = '%(year)s-%(month)s-%(day)s/' \
+         WHERE code = 'stock.picking.batch'",
+    )
+    .await
+    .unwrap();
+    let zone: String = tx
+        .query(
+            "SELECT CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC') >= 10 \
+             THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    f.env(&tx)
+        .records("res.company")
+        .unwrap()
+        .browse([f.company])
+        .unwrap()
+        .write(&mut tx, RawVals::new().set_cell("tz", text(&zone)))
+        .await
+        .unwrap();
+    let dated = f.batch(&mut tx).await.unwrap();
+    let day = erp_addon_base::company_calendar::business_date(&mut tx, f.company)
+        .await
+        .unwrap();
+    let dated = f.batches(&tx, dated);
+    assert_eq!(
+        dated.cell(&mut tx, "name").await.unwrap(),
+        text(&format!("{day}/00002"))
+    );
 
     let first = f.transfer(&mut tx, true, "1").await;
     let second = f.transfer(&mut tx, true, "1").await;
@@ -596,6 +630,62 @@ async fn transfers_join_a_batch_only_when_they_fit() {
     assert_eq!(batch_row(&mut tx, batch).await.0, "draft");
 }
 
+/// The load follows the vehicle that is chosen, also in the same save, and follows the next one.
+#[tokio::test]
+async fn a_chosen_vehicle_shows_its_own_load() {
+    let f = fixture().await;
+    let mut tx = f.h.begin().await.unwrap();
+    let template = f
+        .env(&tx)
+        .records("product.product")
+        .unwrap()
+        .browse([f.p])
+        .unwrap()
+        .related(&mut tx, "product_tmpl_id")
+        .await
+        .unwrap();
+    template
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("weight", Cell::Decimal(dec("125"))),
+        )
+        .await
+        .unwrap();
+    let receipt = f.transfer(&mut tx, true, "10").await;
+    let batch = f.batch(&mut tx).await.unwrap();
+    f.add(&mut tx, batch, &[receipt]).await.unwrap();
+    tx.commit().await.unwrap();
+    for (name, capacity, load) in [("Van 01", "1000", "125"), ("Truck 02", "5000", "25")] {
+        let vehicle = create(
+            &mut tx,
+            "fleet.vehicle",
+            RawVals::new()
+                .set_cell("name", text(name))
+                .set_cell("company_id", Cell::Id(f.company))
+                .set_cell("max_weight", Cell::Decimal(dec(capacity))),
+        )
+        .await;
+        f.batches(&tx, batch)
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("vehicle_id", Cell::Id(vehicle)),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let row = tx
+            .query(
+                "SELECT dispatch_weight, weight_utilization FROM stock_picking_batch WHERE id = $1",
+                &[&batch],
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.get::<_, Decimal>(0), dec("1250"), "{name}");
+        assert_eq!(row.get::<_, Decimal>(1), dec(load), "{name}");
+    }
+}
+
 /// Confirm refuses an empty batch, confirms the draft transfers and starts the batch; a draft
 /// transfer cannot join a batch that is already in progress.
 #[tokio::test]
@@ -623,6 +713,58 @@ async fn confirming_starts_the_batch_and_its_draft_transfers() {
     let error = f.add(&mut tx, batch, &[late]).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UserError, "{error:?}");
     assert_eq!(picking_batch(&mut tx, late).await, None);
+}
+
+/// The first receipt needs the higher balance key. A worker retry must
+/// neither discard that receipt nor count the interrupted one as finished.
+#[tokio::test]
+async fn validation_resumes_in_a_fresh_transaction_for_a_lower_stock_key() {
+    let f = fixture().await;
+    let mut tx = f.h.begin().await.unwrap();
+    let higher = product(&mut tx, f.company, "Q", true).await;
+    assert!(higher > f.p);
+    let first = f.picking(&mut tx, f.receipt_type, f.vendor, f.l).await;
+    f.move_in(&mut tx, Some(first), higher, f.vendor, f.l, "2")
+        .await;
+    f.confirm(&mut tx, first).await;
+    let second = f.transfer(&mut tx, true, "3").await;
+    let batch = f.batch(&mut tx).await.unwrap();
+    f.add(&mut tx, batch, &[first, second]).await.unwrap();
+    f.call_batch(&mut tx, batch, "action_confirm")
+        .await
+        .unwrap();
+    f.call_batch(&mut tx, batch, "action_done").await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut tx = f.h.begin().await.unwrap();
+    let part = f.step(&mut tx, batch, 1).await;
+    assert!(!part.finished);
+    assert_eq!((part.processed, part.remaining), (1, Some(1)));
+    assert_eq!(
+        results(&mut tx, batch, 1).await,
+        vec![(first, "done".into(), None)]
+    );
+    assert_ne!(picking_state(&mut tx, second).await, "done");
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut tx = f.h.begin().await.unwrap();
+    let rest = f.step(&mut tx, batch, 1).await;
+    assert!(rest.finished);
+    assert_eq!(rest.processed, 1);
+    assert_eq!(f.step(&mut tx, batch, 1).await.processed, 0);
+    assert_eq!(batch_row(&mut tx, batch).await.0, "done");
+    assert_eq!(
+        results(&mut tx, batch, 1).await,
+        vec![(first, "done".into(), None), (second, "done".into(), None)]
+    );
+    let stock = tx.query(
+        "SELECT product_id, quantity FROM stock_quant WHERE company_id=$1 AND location_id=$2 ORDER BY product_id",
+        &[&f.company, &f.l],
+    ).await.unwrap();
+    let balances: Vec<(i64, Decimal)> = stock.iter().map(|r| (r.get(0), r.get(1))).collect();
+    assert_eq!(balances, [(f.p, dec("3")), (higher, dec("2"))]);
 }
 
 /// Validation goes chunk by chunk: each transfer has its own result, a failing transfer stays in

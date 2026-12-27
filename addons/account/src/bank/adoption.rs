@@ -144,7 +144,8 @@ async fn adopt_selected(
                      AND (e.qr IS NULL OR (l.history_adoption->>'liquidity_item')::int8=qi.res_id)
                      AND (e.sr IS NULL OR (l.history_adoption->>'suspense_item')::int8=si.res_id)) IS TRUE AS replay, \
                     (l.move_id IS NULL AND NOT COALESCE(l.is_reconciled,false) AND l.history_adoption IS NULL \
-                     AND COALESCE(s.state,'open')='open' AND l.matched_move_id IS NULL AND l.counterpart_account_id IS NULL \
+                     AND COALESCE(s.state,'open')='open' AND l.matched_move_id IS NULL AND l.counterpart_account_id IS NULL AND COALESCE(l.analytic_distribution,'{}'::jsonb)='{}'::jsonb \
+                     AND l.matched_batch_id IS NULL AND l.matched_payment_id IS NULL \
                      AND m.state='posted' AND m.move_type='entry' AND m.origin_payment_id IS NULL \
                      AND m.company_id=l.company_id AND m.journal_id=l.journal_id AND m.date=l.date \
                      AND m.currency_id=l.currency_id AND (
@@ -254,7 +255,8 @@ async fn adopt_selected(
         &parents,
         Some(&["is_complete", "balance_end", "unreconciled_count"]),
     )
-    .await
+    .await?;
+    crate::reconcile::refresh_matched(tx, &claimed_moves).await
 }
 
 /// The existing bank posting owns the cash movement. A separate ledger settlement of its
@@ -283,7 +285,7 @@ pub(super) async fn acknowledge_cleared_suspense(
             "Clear the original suspense journal item before acknowledging this bank transaction.",
         ));
     }
-    tx.execute("UPDATE account_bank_statement_line SET is_reconciled=true,write_uid=$2,write_date=now() WHERE id=$1", &[&line.ids()[0],&env.uid()]).await?;
+    tx.execute("UPDATE account_bank_statement_line SET is_reconciled=true,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1", &[&line.ids()[0],&env.uid()]).await?;
     tx.invalidate_records(line, Some(&["is_reconciled", "write_uid", "write_date"]))
         .await
 }
@@ -322,7 +324,7 @@ pub(crate) async fn reopen_suspense(tx: &mut Transaction, lines: &[i64]) -> Resu
         }
     }
     let env = tx.env();
-    tx.execute("UPDATE account_bank_statement_line SET is_reconciled=false, write_uid=$2, write_date=now() WHERE id=ANY($1)",
+    tx.execute("UPDATE account_bank_statement_line SET is_reconciled=false, write_uid=$2, write_date=now() AT TIME ZONE 'UTC' WHERE id=ANY($1)",
                 &[&banks,&env.uid()]).await?;
     tx.invalidate_records(
         &env.records("account.bank.statement.line")?.browse(banks)?,

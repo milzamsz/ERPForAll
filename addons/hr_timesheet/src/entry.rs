@@ -4,6 +4,7 @@
     reason = "named JSON-2 work entry fields and their generated method bindings"
 )]
 use crate::{
+    authority::{Admitted, admit},
     models::Entry,
     week::{company, day, employee, employee_zone, invalid, open_week, serialize, service},
 };
@@ -24,25 +25,18 @@ fn duration(minutes: i64) -> Result<i32> {
     Ok(minutes as i32)
 }
 
-async fn owned_draft(tx: &mut Transaction, env: &Env, id: i64) -> Result<(Records, i64, DateTime)> {
-    let c = company(env, tx).await?;
-    let e = employee(env, tx, c).await?;
-    let now = serialize(tx, env.uid(), e.int()?).await?;
-    let entry = env.records("hr.timesheet.entry")?.browse([id])?;
-    entry.check_access(tx, Operation::Read).await?;
-    if entry.cell(tx, "employee_id").await? != Cell::Id(e.int()?)
-        || entry
-            .related(tx, "week_id")
-            .await?
-            .cell(tx, "state")
-            .await?
-            != Cell::Str("draft".into())
-    {
-        return Err(Error::access(
-            "Only the employee can change an entry in an open week.",
-        ));
-    }
-    Ok((entry.with_env(service(env, c)?), c, now))
+/// An entry of an open week, with the rights to change it.
+async fn draft(tx: &mut Transaction, env: &Env, id: i64) -> Result<Admitted> {
+    let mut admitted = admit(
+        tx,
+        env,
+        id,
+        "draft",
+        "Only the employee can change an entry in an open week.",
+    )
+    .await?;
+    admitted.entry = admitted.entry.with_env(service(env, admitted.company)?);
+    Ok(admitted)
 }
 
 #[methods(Entry, addon = "hr_timesheet")]
@@ -77,9 +71,10 @@ impl Entry {
         }
         let mut vals = RawVals::new().set_cell(field, Cell::Id(id));
         if field == "task_id" {
+            // Somebody assigned to a task of an invitation-only project works on it without
+            // reading the project.
             let p = row.related(tx, "project_id").await?;
             if !p.is_empty() {
-                p.check_access(tx, Operation::Read).await?;
                 vals.insert("project_id".into(), Cell::Id(p.int()?));
             }
         }
@@ -135,10 +130,11 @@ impl Entry {
                 return Err(Error::validation("Billable work requires a project."));
             }
             if let Some(Cell::Id(id)) = vals.get("project_id") {
-                let project = env.records("project.project")?.browse([*id])?;
-                project.check_access(tx, Operation::Read).await?;
-                let distribution = project
-                    .with_env(env.sudo(true))
+                // The source above admitted the caller to the work.
+                let distribution = env
+                    .sudo(true)
+                    .records("project.project")?
+                    .browse([*id])?
                     .cell(tx, "analytic_distribution")
                     .await?;
                 if let Cell::Json(raw) = &distribution {
@@ -186,7 +182,13 @@ impl Entry {
     #[rpc(effect=write)]
     async fn stop_timer(this: &RecordSet<Entry>, tx: &mut Transaction) -> Result<()> {
         tx.savepoint(async |tx| {
-        let (entry, c, now) = owned_draft(tx, this.env(), this.ensure_one()?.int()?).await?;
+        let Admitted { entry, employee: employee_id, company: c, own, now } =
+            draft(tx, this.env(), this.ensure_one()?.int()?).await?;
+        if !own {
+            return Err(Error::user(
+                "Only the employee knows when the work ended. Discard the timer.",
+            ));
+        }
         let Cell::DateTime(start) = entry.cell(tx, "started_at").await? else {
             return Err(Error::user("This entry was recorded manually."));
         };
@@ -194,7 +196,6 @@ impl Entry {
             return Ok(());
         }
         let person = entry.related(tx, "employee_id").await?;
-        let employee_id = person.int()?;
         let tz = employee_zone(tx, &person).await?;
         if now.micros().saturating_sub(start.micros()) > 7 * 86_400_000_000i64 {
             return Err(Error::user(
@@ -253,7 +254,15 @@ impl Entry {
     #[method]
     #[rpc(effect=write)]
     async fn discard_entry(this: &RecordSet<Entry>, tx: &mut Transaction) -> Result<()> {
-        let (entry, _, _) = owned_draft(tx, this.env(), this.ensure_one()?.int()?).await?;
+        let Admitted { entry, own, .. } = draft(tx, this.env(), this.ensure_one()?.int()?).await?;
+        if !own
+            && entry.cell(tx, "minutes").await? != Cell::Int(0)
+            && entry.cell(tx, "correction_id").await? == Cell::Null
+        {
+            return Err(Error::user(
+                "Approve the recorded time of an employee who left, then correct it.",
+            ));
+        }
         entry.unlink(tx).await
     }
     #[method]
@@ -264,7 +273,12 @@ impl Entry {
         description: String,
         minutes: i64,
     ) -> Result<()> {
-        let (entry, _, _) = owned_draft(tx, this.env(), this.ensure_one()?.int()?).await?;
+        let Admitted { entry, own, .. } = draft(tx, this.env(), this.ensure_one()?.int()?).await?;
+        if !own {
+            return Err(Error::user(
+                "Approve the recorded time of an employee who left, then correct it.",
+            ));
+        }
         if (entry.cell(tx, "started_at").await? != Cell::Null
             && entry.cell(tx, "stopped_at").await? == Cell::Null)
             || entry.cell(tx, "correction_id").await? != Cell::Null
@@ -294,21 +308,15 @@ impl Entry {
         reason: String,
     ) -> Result<i64> {
         tx.savepoint(async |tx| {
-        let row = this.ensure_one()?.as_records();
-        let env = row.env();
-        let c = company(env, tx).await?;
-        let e = employee(env, tx, c).await?;
-        let now = serialize(tx, env.uid(), e.int()?).await?;
-        row.check_access(tx, Operation::Read).await?;
-        if row.cell(tx, "employee_id").await? != Cell::Id(e.int()?)
-            || row.cell(tx, "correction_id").await? != Cell::Null
-            || row.related(tx, "week_id").await?.cell(tx, "state").await?
-                != Cell::Str("approved".into())
-        {
-            return Err(Error::access(
-                "Choose one of your original approved entries to correct.",
-            ));
+        let env = this.env();
+        let refusal = "Choose one of your original approved entries to correct.";
+        let Admitted { entry: row, employee, company: c, now, .. } =
+            admit(tx, env, this.ensure_one()?.int()?, "approved", refusal).await?;
+        if row.cell(tx, "correction_id").await? != Cell::Null {
+            return Err(Error::access(refusal));
         }
+        let el = service(env, c)?;
+        let person = el.records("hr.employee")?.browse([employee])?;
         if minutes == 0 || !(-1500..=1500).contains(&minutes) {
             return Err(Error::validation(
                 "Enter the change in minutes, positive or negative.",
@@ -316,7 +324,7 @@ impl Entry {
         }
         let work_date = day(&date)?;
         let Cell::Date(original_date) = row.cell(tx, "work_date").await? else { return Err(invalid()); };
-        if work_date < original_date || work_date > Date::context_today_at(&employee_zone(tx, &e).await?, now)? {
+        if work_date < original_date || work_date > Date::context_today_at(&employee_zone(tx, &person).await?, now)? {
             return Err(Error::validation("Choose a correction date from the original work date through today."));
         }
         // Reserve pending deductions, and only count additions after a manager approves them.
@@ -329,8 +337,7 @@ impl Entry {
                 "The correction would reduce the original time below zero.",
             ));
         }
-        let el = service(env, c)?;
-        let w = open_week(&el, tx, e.int()?, c, work_date).await?;
+        let w = open_week(&el, tx, employee, c, work_date).await?;
         let source: RawVals = row
             .with_env(el.clone())
             .call(tx, "_timesheet_copy_source", ())
@@ -344,7 +351,7 @@ impl Entry {
                         .set_cell("name", Cell::Str(activity(&reason)?.into()))
                         .set_cell("minutes", Cell::Int(minutes as i32))
                         .set_cell("week_id", Cell::Id(w.int()?))
-                        .set_cell("employee_id", Cell::Id(e.int()?))
+                        .set_cell("employee_id", Cell::Id(employee))
                         .set_cell("company_id", Cell::Id(c))
                         .set_cell("work_date", Cell::Date(work_date)),
                 ],

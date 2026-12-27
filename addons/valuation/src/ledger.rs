@@ -9,6 +9,7 @@ mod models;
 mod movements;
 pub(crate) mod sales;
 mod store;
+pub(crate) use store::{changed_account, changed_method};
 
 pub(crate) use movements::complete;
 
@@ -147,7 +148,7 @@ async fn post_dimensional_entry(
         .set_cell("ref", Cell::Str(label.into()))
         .set_commands("line_ids", lines);
     let entry = svc.records("account.move")?.create(tx, vec![vals]).await?;
-    entry.call::<(), ()>(tx, "action_post", ()).await?;
+    entry.call::<(), ()>(tx, "_post_required", ()).await?;
     let id = entry.int()?;
     tx.flush().await?;
     if tx.query("SELECT id FROM account_move WHERE id=$1 AND company_id=$2 AND journal_id=$3 AND date=$4 AND state='posted'", &[&id,&company,&journal,&date]).await?.is_empty(){
@@ -219,6 +220,7 @@ pub(crate) async fn post_adjustment(
             | "period_reopen"
             | "landed_cost"
             | "conversion_cost"
+            | "production_settlement"
             | "downstream_cost"
     ) || (opening && qty <= Decimal::ZERO)
         || (!opening && !qty.is_zero())
@@ -227,7 +229,10 @@ pub(crate) async fn post_adjustment(
             "Invalid cost adjustment quantity or event.",
         ));
     }
-    let snapshot = unit.balance(tx, date, &profile.method).await?;
+    let earlier = opening || matches!(event, "period_close" | "period_reopen");
+    let snapshot = unit
+        .balance(tx, (!earlier).then_some(date), &profile.method)
+        .await?;
     let amount = balances_by_account(balances)?;
     if (event == "opening_import" && !balances.is_empty())
         || (event != "opening_import"

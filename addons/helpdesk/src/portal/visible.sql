@@ -1,7 +1,7 @@
 -- Start each access path from its indexed contact or organization. In particular, a contact
 -- invited to one old case need not scan every newer ticket in its company to find that case.
 WITH tickets AS NOT MATERIALIZED (
-    SELECT id, reference, name, state, partner_id, organization_id, portal_named_only, active
+    SELECT id, reference, name, state, partner_id, organization_id, team_id, portal_named_only, active
     FROM helpdesk_ticket
     WHERE company_id=$1::bigint
       AND ($3::bigint=0 OR id<$3)
@@ -26,7 +26,17 @@ WITH tickets AS NOT MATERIALIZED (
      JOIN tickets t ON t.id=n.ticket_id AND t.portal_named_only
      WHERE p.id=$2 AND (p.company_id IS NULL OR p.company_id=$1) AND ($4<>0 OR n.listed)
      ORDER BY t.id DESC LIMIT 51)
+    UNION ALL
+    -- Where the team accepts employees, they take part in the tickets shared with them. The
+    -- outcome stays with the reporter.
+    (SELECT t.id,t.reference,t.name,t.state,t.active,false,false
+     FROM helpdesk_ticket_shared_rel s JOIN tickets t ON t.id=s.ticket_id
+     JOIN helpdesk_team d ON d.id=t.team_id AND d.active AND d.employee_enabled
+     WHERE $5::boolean AND s.partner_id=$2
+       AND NOT COALESCE(t.portal_named_only,false) AND t.partner_id IS DISTINCT FROM $2
+     ORDER BY t.id DESC LIMIT 51)
 )
-SELECT jsonb_build_object('id',id,'reference',reference,'name',name,'state',state,
-                          'can_reply',can_reply,'can_reopen',can_reopen,'can_rate',can_rate)
-FROM visible ORDER BY id DESC LIMIT 51
+-- A supervisor's ticket may also be shared with them.
+SELECT jsonb_build_object('id',id,'reference',reference,'name',name,'state',state,'can_reply',bool_or(can_reply),
+                          'can_reopen',bool_or(can_reopen),'can_rate',bool_or(can_rate))
+FROM visible GROUP BY id,reference,name,state ORDER BY id DESC LIMIT 51

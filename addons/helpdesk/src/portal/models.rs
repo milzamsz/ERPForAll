@@ -146,7 +146,7 @@ pub struct PublicUpdate {
         groups = "helpdesk.group_helpdesk_manager"
     )]
     pub source_key: Option<Arc<str>>,
-    #[field(char, readonly, copy = false, string = "Original public author")]
+    #[field(char, readonly, copy = false, string = "Public author")]
     pub public_author: Option<Arc<str>>,
     #[field(
         many2one,

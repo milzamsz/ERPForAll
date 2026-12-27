@@ -142,14 +142,7 @@ async fn currency_and_rate_open_with_their_default_views() {
     assert_eq!(views.len(), 2, "{rate}");
     assert_eq!(
         field_names(&views[0]),
-        [
-            "name",
-            "rate_type_id",
-            "inverse_rate",
-            "rate",
-            "valid_until",
-            "company_id"
-        ]
+        ["name", "rate_type_id", "inverse_rate", "rate", "company_id"]
     );
     assert_eq!(
         field_names(&views[1]),
@@ -158,7 +151,6 @@ async fn currency_and_rate_open_with_their_default_views() {
             "rate_type_id",
             "inverse_rate",
             "rate",
-            "valid_until",
             "currency_id",
             "company_id"
         ]

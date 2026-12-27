@@ -4,13 +4,14 @@
 use erp_sdk::{Cell, RawVals};
 use erp_testkit::Harness;
 
-/// `(code, name, date_rule, later_fallback)` exactly as the data file seeds them.
+/// `(code, name, date_rule, later_fallback)` as the data file seeds them. A test that needs the
+/// validity days of `tax` sets them.
 pub const SEEDED: [(&str, &str, &str, bool); 6] = [
-    ("spot", "Spot", "on_or_before", true),
+    ("spot", "Spot", "strictly_before", true),
     ("monthly_average", "Monthly Average", "on_or_before", false),
     ("closing", "Closing", "on_or_before", false),
-    ("historical", "Historical", "on_or_before", false),
-    ("budget", "Budget", "on_or_before", false),
+    ("historical", "Historical", "strictly_before", false),
+    ("budget", "Budget", "strictly_before", false),
     ("tax", "Tax", "on_or_before", false),
 ];
 

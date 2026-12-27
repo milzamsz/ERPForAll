@@ -6,7 +6,7 @@
     <field name="model">mrp.cost.charge</field>
     <field name="arch" type="xml"><list>
       <field name="date"/><field name="name"/><field name="production_id"/><field name="workorder_id"/>
-      <field name="cost_element"/><field name="book_id"/><field name="amount"/>
+      <field name="cost_element"/><field name="book_id"/><field name="amount"/><field name="allocation_state" widget="badge"/>
     </list></field>
   </record>
   <record id="charge_form" model="ir.ui.view">
@@ -14,14 +14,26 @@
     <field name="model">mrp.cost.charge</field>
     <field name="arch" type="xml"><form>
       <header>
-        <button name="action_allocate" type="object" string="Allocate to receipts" class="btn-primary"/>
-        <button name="action_reset" type="object" string="Reset draft allocations" confirm="Remove all draft allocations for this charge?"/>
+        <button name="action_allocate" type="object" string="Allocate to receipts" class="btn-primary" groups="account.group_account_user" invisible="allocation_state != 'open'"/>
+        <button name="action_submit_allocations" type="object" string="Submit allocations" class="btn-primary" groups="account.group_account_user" invisible="allocation_state != 'draft'"/>
+        <button name="action_approve_allocations" type="object" string="Approve and post allocations" class="btn-primary" groups="account.group_account_manager" invisible="allocation_state != 'submitted'" confirm="Post all submitted allocations of this charge to the book?"/>
+        <button name="action_withdraw_allocations" type="object" string="Withdraw allocations" groups="account.group_account_user" invisible="allocation_state != 'submitted'"/>
+        <button name="action_reset" type="object" string="Reset draft allocations" groups="account.group_account_user" invisible="allocation_state != 'draft'" confirm="Remove the draft allocations of this charge? Posted allocations stay."/>
+        <field name="allocation_state" widget="statusbar" statusbar_visible="open,draft,submitted,posted"/>
       </header>
       <sheet><group>
         <group><field name="name"/><field name="production_id"/><field name="workorder_id" domain="[('production_id', '=', production_id)]"/><field name="cost_element"/></group>
         <group><field name="book_id"/><field name="source_line_id"/><field name="date"/><field name="amount"/></group>
-      </group><group string="Receipt allocations"><field name="adjustment_ids" readonly="1"/></group></sheet>
+      </group><group string="Receipt allocations"><field name="adjustment_ids" readonly="1" context="{'list_view_ref': 'mrp_valuation.receipt_adjustment_list'}"/></group></sheet>
     </form></field>
+  </record>
+  <record id="receipt_adjustment_list" model="ir.ui.view">
+    <field name="name">stock.cost.adjustment.list.receipt</field>
+    <field name="model">stock.cost.adjustment</field>
+    <field name="priority" eval="90"/>
+    <field name="arch" type="xml"><list>
+      <field name="date"/><field name="receipt_id"/><field name="product_id"/><field name="amount"/><field name="state" widget="badge"/>
+    </list></field>
   </record>
   <record id="adjustment_charge" model="ir.ui.view">
     <field name="name">stock.cost.adjustment.form.manufacturing</field><field name="model">stock.cost.adjustment</field>

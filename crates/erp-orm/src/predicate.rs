@@ -254,7 +254,7 @@ async fn filter_records_inner(
     Ok(records.derive(kept))
 }
 
-/// The bypass forms (`any!`, `bypass_search_access`) evaluate
+/// The bypass forms (`any!`, [`crate::relational::condition_bypasses`]) evaluate
 /// their targets as superuser; a plain `any` reached under one of them first keeps the targets
 /// the original user may read (`reset`).
 async fn resolve_any(
@@ -841,7 +841,12 @@ impl Builder<'_> {
                     )),
                 });
             };
-            let bypass = operator.is_internal() || field.bypass_search_access;
+            let bypass = operator.is_internal()
+                || crate::relational::condition_bypasses(
+                    field,
+                    self.registry.model_by_id(comodel),
+                    &sub,
+                );
             let column = self.column_as(field.id, bypass);
             return Ok(Leaf {
                 column,

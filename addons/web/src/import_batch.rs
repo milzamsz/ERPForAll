@@ -161,6 +161,7 @@ impl ImportBatch {
         header: Vec<String>,
         separator: String,
         sheet: Option<String>,
+        #[arg(default = None)] decimal: Option<String>,
     ) -> Result<Value> {
         let env = this.as_records().env();
         let company = authorize(tx, env, &model).await?;
@@ -169,12 +170,13 @@ impl ImportBatch {
             return Err(Error::validation("Enter a profile name of 1 to 128 bytes."));
         }
         if !matches!(separator.as_str(), "," | ";" | "\t")
+            || !matches!(decimal.as_deref(), None | Some("," | "."))
             || fields.len() != header.len()
             || !fields.iter().any(Option::is_some)
             || fields.iter().flatten().any(|f| f.trim().is_empty())
         {
             return Err(Error::validation(
-                "Check the separator and map at least one file column.",
+                "Check the separators and map at least one file column.",
             ));
         }
         let available = available_columns(tx, env, &model).await?;
@@ -186,7 +188,10 @@ impl ImportBatch {
         {
             return Err(Error::validation("Map each available field only once."));
         }
-        let settings = json!({"name":name,"fields":fields,"header":header,"separator":separator,"sheet":sheet});
+        let mut settings = json!({"name":name,"fields":fields,"header":header,"separator":separator,"sheet":sheet});
+        if let Some(decimal) = decimal {
+            settings["decimal"] = json!(decimal);
+        }
         if settings.to_string().len() > 256 * 1024 {
             return Err(Error::validation(
                 "An import profile is limited to 256 KiB.",

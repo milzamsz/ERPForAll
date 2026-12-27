@@ -1208,14 +1208,19 @@ fn stored_value_open_sites_are_listed() {
 /// leave the engine. replaces them with scoped elevation blocks where it can.
 const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
-        "erx/lib.rs::append_receipt",
+        "ai_base/implementation.rs::assigned_owner",
         1,
-        "Append a server-derived receipt after checking the salesperson, quotation and internal activity under the caller's permissions.",
+        "Counts whether the colleague the caller assigned works in the project's company. Only a refusal leaves the check; the caller may not read other user accounts.",
     ),
     (
         "erx/work/inbox.rs::scan",
         1,
-        "stores the case history of the review inbox after the work authorization; the source documents are searched and read under the caller's permissions, and taking a case needs write access to its document",
+        "Maintain internal case history for company documents visible to the caller. Case actions recheck write access and lock the source document.",
+    ),
+    (
+        "erx/lib.rs::append_receipt",
+        1,
+        "Append a server-derived receipt after checking the salesperson, quotation and internal activity under the caller's permissions.",
     ),
     (
         "survey/invite.rs::issue",
@@ -1245,7 +1250,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "calendar/meetings.rs::admin",
         1,
-        "Binds writes to the selected company. Creation sets the session user as organizer; update/cancel lock the organizer's event and revision; RSVP locks the caller's own attendee on that event.",
+        "Binds writes to a selected company of the caller. Creation sets the session user as organizer; update and cancel lock the organizer's event and revision, and only a Settings administrator may cancel for an organizer who can no longer sign in to that company; RSVP locks the caller's own invitations on that event or on the later events of its series.",
     ),
     (
         "crm/history.rs::close",
@@ -1283,9 +1288,14 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Applies the internal team membership operation after validation of the team, active internal candidate and salesperson role; the caller does not acquire user administration access.",
     ),
     (
-        "documents_sign/lib.rs::action_request_signature",
+        "sign/workflow.rs::remove_document",
         1,
-        "After checking the sealed version is readable and its document writable, asks Sign under the caller's rights to create the request, then inserts only the request/document/version link with cleared defaults.",
+        "After write access to the draft request or the template is checked and its row is locked, deletes one PDF row that belongs to it, with its file. Nobody has a delete right on these rows.",
+    ),
+    (
+        "documents_sign/lib.rs::link",
+        1,
+        "Inserts only the request/document/version link of a request that Sign made under the caller's rights. Both callers, a new request and its duplicate, first check that the caller may write the document.",
     ),
     (
         "helpdesk/bridge.rs::_helpdesk_finish_followup",
@@ -1300,7 +1310,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "helpdesk/inbound.rs::notify_customer",
         1,
-        "Resolves portal membership for the contacts of this ticket to deliver its notification; no user directory is returned.",
+        "Resolves portal or employee membership for the contacts of this ticket, and whether its company has the employees' menu, to deliver its notification; no user directory is returned.",
     ),
     (
         "helpdesk/inbound/delivery.rs::receive",
@@ -1348,6 +1358,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Creates the transition's service-level cycle from the locked and authorized ticket; direct cycle writes remain protected.",
     ),
     (
+        "helpdesk/workflow.rs::write",
+        1,
+        "After the caller's checked write on this ticket, which may have moved it to a team whose tickets they do not read, assigns it within its team, removes followers who lost ticket access and records its public status.",
+    ),
+    (
         "hr_expense/accounting.rs::publish_actuals",
         1,
         "After Finance posts or reverses the locked claim, links only its own generated expense ledger items to that claim and department with defaults stripped.",
@@ -1385,7 +1400,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "membership/ledger.rs::elevated",
         1,
-        "Private helper drops caller defaults for fixed ledger, reward, voucher and settlement operations. Their entry points check program and company participation, role or card admission before locks and service-owned writes; ledger rows are anchored to their sources.",
+        "Private helper drops caller defaults for fixed ledger, reward, voucher and settlement operations. Their entry points check program and company participation, role or card admission before locks and service-owned writes; ledger rows are anchored to their sources. A return and the cancellation of a redemption check the role and the company's own earlier entry instead, because the card, program or participation may have ended since; a register reads only the clearing account of its own company.",
     ),
     (
         "membership/settlement.rs::post",
@@ -1396,6 +1411,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "point_of_sale/checkout.rs::settle_late",
         3,
         "The manager action or inbox verifies the pending receipt, company and open shift of the original register. Reads only its stored payload and pricing, checks the new quote against the original lines and marks the receipt paid after settlement.",
+    ),
+    (
+        "point_of_sale/checkout.rs::invoice_receipt",
+        1,
+        "The cashier of the receipt's open shift or a manager names a customer whom the caller may read. Reads the stored quote of the locked, paid receipt and writes only its customer and the invoice posted for it; the caller gets the number and ID of that invoice.",
     ),
     (
         "point_of_sale/checkout.rs::receipt_v1",
@@ -1409,8 +1429,13 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "point_of_sale/checkout.rs::refund",
-        3,
-        "Requires returns access to the original receipt and an authorized open shift in the same company. Locks original lines, limits returned quantities and uses their stored allocations for refund and settlement updates.",
+        4,
+        "Requires returns access to the original receipt and an authorized open shift in the same company. Locks original lines, limits returned quantities and uses their stored allocations for refund and settlement updates. Prior refund totals on the same receipt determine the remaining cash rounding.",
+    ),
+    (
+        "point_of_sale/rounding.rs::rule",
+        1,
+        "Read the cash rounding policy selected on the authorized register. The company, currency grid and settlement accounts are checked before the rule enters the catalog.",
     ),
     (
         "point_of_sale/checkout.rs::replay",
@@ -1434,8 +1459,8 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "point_of_sale/finance.rs::close",
-        3,
-        "Requires the cashier's assigned shift or a manager, locks the open shift and validates cash rounding and differences. Reads its receipt clearing accounts and posts the shift's configured journal/reconciliation before marking it closed.",
+        4,
+        "Requires the cashier's assigned shift or a manager, locks the open shift and validates cash rounding and differences. Adds up the cash of all its receipts, reads its receipt clearing accounts and posts the shift's configured journal/reconciliation before marking it closed.",
     ),
     (
         "point_of_sale/finance.rs::invoice",
@@ -1453,9 +1478,29 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Checks only the assigned cashier's allowed companies during shift validation, together with the employee/cashier/company match; no restricted user fields are returned.",
     ),
     (
-        "point_of_sale/operations.rs::action_open",
+        "point_of_sale/operations.rs::open",
         1,
-        "After checking the scheduled shift's cashier or manager, company, state and employee assignment, locks the register and writes the derived live-register and opening state.",
+        "After checking the scheduled shift's cashier or manager, company, state, cash rounding and the reason for a difference, locks the register and writes the opening cash, its difference and reason, and the live-register and opening state.",
+    ),
+    (
+        "point_of_sale/operations.rs::last_count",
+        1,
+        "Reads one amount, the cash counted when the register's previous shift closed, for a caller who can read that register or a shift on it. That shift may belong to another cashier; nothing else of it is returned.",
+    ),
+    (
+        "point_of_sale/operations.rs::expected_cash_v1",
+        1,
+        "Requires a manager who can read the open shift in its company, then adds up its cash from all its receipts and movements. Only the sum is returned.",
+    ),
+    (
+        "point_of_sale/wizards.rs::_expected",
+        1,
+        "Runs only for a manager who can read the shift in its company, then adds up its cash from all its receipts and movements for the closing dialog. Only the sum is returned.",
+    ),
+    (
+        "point_of_sale/operations.rs::action_cancel",
+        1,
+        "Requires a manager who can read the shift in its company, locks it and writes only the cancelled state on a shift that was never opened.",
     ),
     (
         "point_of_sale/operations.rs::advance",
@@ -1466,6 +1511,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "point_of_sale/operations.rs::cash_movement_v1",
         1,
         "An authorized cashier or manager on the open shift records its checked cash amount and reason; the shift and operator identity are set by the server.",
+    ),
+    (
+        "point_of_sale/operations.rs::decimals",
+        1,
+        "Reads the number of digits of the named decimal precision, a system-wide setting that the cashier's price and quantity fields already use; nothing else is returned.",
     ),
     (
         "point_of_sale/operations.rs::inactive_register",
@@ -1505,22 +1555,12 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "pos_restaurant/service.rs::privileged",
         1,
-        "Drops caller defaults for server-owned room, check and kitchen workflows. Private callers check the selected company and register, session ownership, state/revision and related table, station or product before fixed writes.",
+        "Drops caller defaults for server-owned room, check and kitchen workflows. Private callers check the cashier's right to the register or check, the drawer's owner for payment and handover, state/revision and related table, station or product before fixed reads and writes.",
     ),
     (
         "promotion/service.rs::privileged",
         1,
         "Drops defaults for offer balances, redemption and reversal. The caller's offer creation or the company/role/currency checks, rule eligibility and locked receipt/retry key bound each operation.",
-    ),
-    (
-        "purchase/budget_recount.rs::action_count_open_purchases",
-        1,
-        "stores the calculated effect of a purchase count for the accounting manager who asked for it; managers may only read the record, so the effect that is applied is the one the server calculated",
-    ),
-    (
-        "purchase/budget_recount.rs::count",
-        1,
-        "reads the approved request lines an accounting manager counts against a budget; the caller has write access to that budget, the manager group is checked and the lines were selected by the budget's company",
     ),
     (
         "purchase/migrations.rs::backfill_order_currency_rate",
@@ -1530,7 +1570,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "sale_expense/lib.rs::action_release_to_sales",
         1,
-        "After Accounting checks the locked posted billable claim and its project/customer, inserts the charge with only the authorized claim's identity and approved costs; caller defaults are stripped.",
+        "After Accounting is admitted to the locked posted billable claim, reads only the customer of its project, which the accountant may not be able to open, and inserts the charge with the claim's identity and approved costs; caller defaults are stripped.",
     ),
     (
         "sale_expense/lib.rs::existing",
@@ -1545,17 +1585,27 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "sale_expense/lib.rs::withdraw",
         2,
-        "After locking the admitted charge and order and checking invoice history, detaches only that source and removes its held charge. Sales quantity changes retain the caller's rights in the same savepoint.",
+        "After locking the admitted charge and order and checking that no invoice still bills the line, detaches only that source and removes its held charge. Sales quantity changes retain the caller's rights in the same savepoint.",
     ),
     (
-        "sale_timesheet/lib.rs::action_release_hours",
+        "sale_timesheet/release.rs::release",
+        2,
+        "Requires Sales access to the approved entry, a readable contract and a writable order; reads and locks the entry's project only to compare its customer and company with the order, creates the order line as the caller, then writes its immutable link to the locked time entry.",
+    ),
+    (
+        "sale_timesheet/release.rs::withdraw",
         1,
-        "Requires Sales access to the approved entry, readable contract and writable order with matching company, customer and currency; creates the order line as the caller, then writes only its immutable link to the locked time entry.",
+        "Requires Sales access to the approved entry and a writable order whose line has no invoiced quantity and no released correction; removes only the release of that locked entry before its line quantity is cleared.",
     ),
     (
         "hr/attendance.rs::punch",
         1,
         "write the interval and immutable retry receipt for the current internal user's active employee in the validated company; no caller-supplied employee, times, or record IDs",
+    ),
+    (
+        "hr/attendance_correction.rs::action_void",
+        1,
+        "mark the interval void, close it when it was open, and append its audit row after the caller's HR role, owned wizard, active company, employee, attendance access, and revision have been checked",
     ),
     (
         "hr/attendance_correction.rs::action_apply",
@@ -1623,6 +1673,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "creates a private channel and its memberships for the internal caller and active internal peers in the current company after checking partner read access; clears caller defaults and requires current membership to reuse an existing direct channel",
     ),
     (
+        "sale/downpayment.rs::action_create_invoices",
+        1,
+        "after checking billing rights on the selected order, records only zero-quantity down-payment lines and temporarily unlocks that order in the same savepoint, with defaults cleared. Invoice creation retains the caller's access",
+    ),
+    (
         "sale/invoice_lineage.rs::assign_sources",
         1,
         "stores only the private source link of an invoice item after checking the caller's write access on the old and new sale lines and read access to the order and matching fields; validates document compatibility within the same savepoint",
@@ -1648,9 +1703,24 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads the one declared global base.report_barcode_dpi setting for the renderer and returns the validated module grid",
     ),
     (
+        "sale_crm/order.rs::write",
+        1,
+        "locks and versions the opportunity that an editable quotation is linked to before that link changes, after checking the caller's write right on the quotation; a new link is checked with the caller's own rights on the opportunity, and nothing is returned",
+    ),
+    (
+        "sale_crm/order.rs::_action_confirm",
+        1,
+        "records the win on the opportunities linked to orders whose confirmation and write right were checked for the caller, also when a deal belongs to another salesperson by now; the order supplies only its number and salesperson, and nothing is returned",
+    ),
+    (
+        "sale_crm/order.rs::_action_cancel",
+        1,
+        "locks the opportunities of the confirmed orders that the caller may write and cancels, and gives the salesperson of a deal without any booking left one review activity; its text, date and assignee come from the server, and nothing is returned",
+    ),
+    (
         "sale_stock/delivery.rs::delivery_env",
         1,
-        "creates the admitted quotation's outgoing transfer and exact moves, or reduces only the open shipment linked to a writable, row-locked sales line in the same company, product and unit. The private company-scoped environment drops default overrides, retains the caller identity, and returns no Stock records or new access rights to the caller",
+        "creates the outgoing transfer and exact moves of admitted demand of an order, changes the demand of only the open shipment linked to a writable sales line in the same company, product and unit, or writes the order's new address and promised date to its own open transfers after the write check on the order. The private company-scoped environment drops default overrides, retains the caller identity, and returns no Stock records or new access rights to the caller",
     ),
     (
         "account/fiscal/settings.rs::read",
@@ -1661,6 +1731,21 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "account/invoice/settings.rs::configured_code",
         1,
         "reads, on the invoice's own company, the account code chosen for receivable or payable accounts (one company-scope settings key) when several accounts of that type exist; the framework reads its own configuration, the caller needs no settings group, and only the code is returned to the invoice code",
+    ),
+    (
+        "account/invoice/sync.rs::load_lines",
+        1,
+        "reads the tax ids of the items of the documents being rebuilt, because the tax read rule would leave a tax out of the list without a word; the caller's rights on the documents and their items were checked before, the tax loader refuses every tax the caller may not read, and only the ids are used",
+    ),
+    (
+        "account/invoice/sync.rs::sync",
+        2,
+        "creates separate vendor tax items for opted-in inventory taxes with a system-owned reference to the product line that generated each one, and corrects a generated tax item of the draft document being rebuilt when that tax has, or just lost, an exchange rate of its own, because item writes refuse the protected source and rate fields from every other caller; each way into the sync checked the caller's write right on the document before (writing its header, adding or writing its items, posting, the two journal previews); amounts, rate, base, currency and partner are calculated by the server from the document and the stored rates, and nothing is returned",
+    ),
+    (
+        "account/invoice/sync/tax_rate.rs::book",
+        1,
+        "creates the tax items at an exchange rate of their own and creates, corrects or deletes the one exchange item of the same draft documents that the sync is rebuilding, after the check of the caller's write right described at the sync; accounts, amounts and rates are calculated by the server from the document, its taxes and the company's exchange accounts, users cannot write this item themselves, and nothing is returned",
     ),
     (
         "account/journal/dashboard.rs::_compute_dashboard_card",
@@ -1750,7 +1835,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "base/ir_cron/kind.rs::settle",
         1,
-        "the settle chunk of a cron run reaches the admin-notification hook as the system so the warning does not depend on the cron user's rights; it passes only the fixed warning text and reads no record (a later release)",
+        "the settle chunk of a cron run reaches the admin-notification hook as the system so the warning does not depend on the cron user's rights; it passes only the fixed warning text and the action it is about, and Discuss then notifies the administrators as the system",
     ),
     (
         "base/ir_cron/mod.rs::method_direct_trigger",
@@ -1863,6 +1948,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads only the name of the parent partner for the complete-name fallback (PARTNER section 4.3, as the reference ERP reads the parent name as the superuser); the answer is names only, and formatted display reads keep the ordinary compute environment",
     ),
     (
+        "base/res_company.rs::contacts_to_rename",
+        1,
+        "after `write` checked the caller's right to change the companies, reads their names and gives back the contacts of those that get another name; `write` puts only that name on them, as the company's own address fields already write to the same contacts",
+    ),
+    (
         "base/res_company.rs::link_to_creators",
         1,
         "links only newly created company IDs to the environment user and reserved superuser after the caller's company Create check, inside the company lifecycle guard/fence; no caller-supplied user ID enters the elevated write",
@@ -1876,6 +1966,26 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "base/res_users.rs::check_user_types",
         1,
         "reads the name of an offending user for the user-type constraint error (the reference ERP reads it as the superuser inside the constraint)",
+    ),
+    (
+        "base/res_users.rs::web_name_search",
+        1,
+        "the user picker of an internal user, who may read no other user: finds the active internal users of the caller's active companies by name and returns only their id and name; a requested field or a condition that would tell more is refused before the elevation",
+    ),
+    (
+        "base/res_users_partner.rs::follow",
+        1,
+        "hands a user's new name or email address on to the user's contact, after `write` checked the caller's right to change it: users may not write contacts; a contact with a value of its own is left alone, and the contact's own check of a protected account's address still judges the caller",
+    ),
+    (
+        "base/res_users_partner.rs::give_contacts",
+        1,
+        "makes the contact of a user that was just created or reactivated, after that call's own access check, or in the upgrade: whoever may do that need not hold rights on contacts; the values are the user's stored name and email address, and only an empty partner_id is filled",
+    ),
+    (
+        "base/res_users_partner.rs::identities",
+        1,
+        "reads the name, login and email address of the users being written, before and after the write, to tell which contacts still say the same; nothing is returned to the caller",
     ),
     (
         "base/res_users_auth.rs::renamed",
@@ -2088,6 +2198,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "the field's own domain= on x2many values",
     ),
     (
+        "erp-orm/relational.rs::names_env",
+        1,
+        "reads the names, and only the names, of the lines a `bypass_search_access` x2many field shows to a caller who read their record; without the keys of the client's context; any other value of a line keeps the caller's environment",
+    ),
+    (
         "erp-orm/relational.rs::x2many_visible",
         1,
         "x2many visibility filter (SEC-014)",
@@ -2233,6 +2348,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "finds one keyset page of follower rows of a record the caller was already checked to read, then hands the rows back in the caller's own environment, so a superuser recordset never leaves the method",
     ),
     (
+        "mass_mailing/campaign.rs::action_cancel",
+        1,
+        "cancels only the sending job of the locked campaign, after the caller's write access was checked; the job may belong to the colleague who queued it",
+    ),
+    (
         "mail/mail_thread.rs::unfollow",
         1,
         "deletes the follower rows `subscriptions` found for the requested partners, after the caller's write access (or, for only their own partner, read access) was checked; the follower rows are not readable by every caller who may stop following",
@@ -2373,19 +2493,29 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "the addon loader or an authorized warehouse creation provisions one generated Buy rule for each eligible warehouse using its own company, receiving operation and locations; a rule already serving the same company or shared destination prevents a duplicate",
     ),
     (
+        "purchase_stock/received_quantity.rs::reschedule",
+        1,
+        "Moves the internal stage transfers behind the open receipts of purchase lines whose expected arrival the caller changed. The receipts are written first with the caller's rights; the stages are the open moves linked to them within the same warehouse operation. Only `scheduled_date` and `date` are written and nothing is returned.",
+    ),
+    (
+        "purchase_stock/replenish.rs::_replenish_due",
+        1,
+        "The hourly run drafts quotations for rules with an automatic trigger. The base step first admits only the Inventory service account or the system; the rules are selected by saved policy, not named by the caller, and each is handled in its own company. The account has no purchasing rights, and only counts leave the step.",
+    ),
+    (
+        "purchase_stock/replenish.rs::replenish",
+        1,
+        "Clear only the single-use manual quantity after the requester successfully creates the quotation under their own access. The buyer cannot edit the stock rule.",
+    ),
+    (
         "purchase_stock/replenish.rs::warehouse_buy_route",
         1,
         "compares a bounded count of active local and shared rules on this route and destination to the caller-visible count; denies incomplete visibility, then reads and validates the selected rule as the caller",
     ),
     (
-        "purchase_stock/replenish.rs::forecast",
-        1,
-        "checks whether the caller can see every source in the orderpoint company's product and location forecast; refuses incomplete visibility and sizes the quotation from the caller's forecast",
-    ),
-    (
         "purchase/line.rs::sync_lines",
         1,
-        "after the base create or write of the caller's own lines (create and write access checked by then), reads those lines' product, quantity, unit, price, discount, taxes and currency, the definitions of the taxes linked to them (kept in the order's company by `check_company`; a tax is named only in a refusal of a tax kind the computation lacks), the currency rounding, the Product Unit precision and the product's unit, and writes only the four computed amount fields of those same lines before `sync_orders`; the amount fields are read-only to every caller, and nothing read leaves the function",
+        "after the base create or write of the caller's own lines (create and write access checked by then), reads those lines' product, quantity, unit, price, discount, taxes and currency, the definitions of the taxes linked to them (kept in the order's company by `check_company`; a tax is named only in a refusal of a tax kind the computation lacks), the currency rounding, the Product Unit precision and the product's unit, and writes only the computed amounts including the inventory tax and the product-unit quantities of those same lines before `sync_orders`; the amount fields are read-only to every caller, and nothing read leaves the function",
     ),
     (
         "purchase/line.rs::sync_orders",
@@ -2400,7 +2530,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "purchase/line.rs::reprice_orders",
         1,
-        "after the base write of orders the caller wrote (write access checked) with a new vendor, finds the ids of all lines of those orders and, with the same elevated environment, reads their order, unit price and last price to tell the lines no one priced by hand; those lines are priced again and the others lose their vendor price row and discount, both with `write_base` on caller-environment records; only ids leave the search and nothing is returned",
+        "after the base write of orders the caller wrote (write access checked) with a new vendor, currency or deadline, finds the ids of all lines of those orders and, with the same elevated environment, reads their order; each line is priced again from what the caller may read and written with `write_base` on caller-environment records; only ids leave the search and nothing is returned",
     ),
     (
         "purchase/line.rs::orders_without_product",
@@ -2410,17 +2540,12 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "purchase/direct_bill.rs::link_items",
         1,
-        "creates only the private source links of a vendor bill that this action just created as the caller (create access on the bill and its items checked, the order locked and its source fields authorized), one per bill item, so the billed quantities of the purchase lines follow through the ORM; no bill, order or line is read or written elevated and nothing is returned",
+        "creates only the private source links of the new vendor bill items created as the caller (create or write access on the bill and create access on its items checked, the order locked and its source fields authorized, new item positions above any existing ones), one per bill item, so the billed quantities of the purchase lines follow through the ORM; no bill, order or line is read or written elevated and nothing is returned",
     ),
     (
         "purchase/direct_bill_integrity.rs::_after_reverse_move",
         1,
         "propagates private `purchase.direct.bill.line` links from a posted vendor bill's items to its newly reversed vendor credit note inside the authorized reversal transaction and invalidates affected purchase order caches; no foreign record is returned",
-    ),
-    (
-        "purchase/order.rs::reconcile_procurement",
-        1,
-        "the same count for confirmed orders: only the reader of assets and request lines is elevated, and only when the count was authorized; budget checks keep the caller",
     ),
     (
         "purchase/settings.rs::default_bill_control",
@@ -2443,6 +2568,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads only `sale_invoice_policy` of the companies of the order lines being computed, or of the current company for a new product, so the policy does not depend on the reader's company rule; one selection value per company, which lands on the caller's own line or product and is never returned as a company record",
     ),
     (
+        "sale/order_ops.rs::action_confirm",
+        1,
+        "After the seller confirms a writable order, create only the automatic draft enabled by company settings. Check the selected company as the caller and discard context overrides. Manual invoicing still checks Accounting access.",
+    ),
+    (
         "sale/settings.rs::quotation_validity_days",
         1,
         "reads the company-scoped integer setting `sale.quotation_validity_days` to default quotation expiration dates; callers need no settings group and only the bounded integer leaves",
@@ -2460,7 +2590,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "purchase/request_rfq.rs::open",
         1,
-        "stores the fixed rows of the RFQ dialog, which no caller may create; the request, its lines and the remaining demand are read and locked under the caller's permissions, and the caller stays the creator",
+        "Populate the buyer's RFQ wizard with fixed rows derived from readable remaining demand on a locked, approved request.",
     ),
     (
         "purchase/request.rs::create",
@@ -2483,6 +2613,21 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "reads the company-scoped boolean setting `purchase.receipt_reminder` when creating orders/vendors; callers need no settings group and only the boolean leaves",
     ),
     (
+        "account/asset/cip.rs::record_cip_lines_for_moves",
+        1,
+        "Records the CIP cost lines of entries being posted after checking the caller's write access to their CIP assets; every value comes from the posted journal items, with the default context stripped.",
+    ),
+    (
+        "account/asset/mod.rs::action_compute_depreciation_board",
+        1,
+        "Creates the draft installments of the one asset whose write access was checked and whose row was locked; dates and amounts are calculated from its stored terms, with the default context stripped.",
+    ),
+    (
+        "account/asset/settlement.rs::action_post_settlement",
+        1,
+        "Creates the receiver lines of the draft settlement whose write access was checked and whose row was locked, from its calculated shares, with the default context stripped.",
+    ),
+    (
         "account/budget/amendment.rs::action_approve",
         1,
         "invalidates/updates linked budget lines after checking caller write access and `account.group_account_manager` on the budget amendment inside a savepoint",
@@ -2493,14 +2638,19 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Called from `post_moves` after the poster-group and write-access check on the entries and the lock of their headers; creates only `mail.message` notifications on those entries, with escaped, server-built budget warning text and the default context stripped.",
     ),
     (
-        "account/budget/avc/accounts.rs::purchase_accounts",
+        "account/budget/avc/procurement.rs::apply_exposure",
         1,
-        "finds the account a purchase line's vendor bill will get for a buyer who may not read the chart of accounts; the id only selects the budget lines of the document's own company and is never returned to the caller",
+        "records computed request reservations and order commitments on the private ledgers after authorization of the procurement transition or of the budget refresh, matching its company; a transition also checks the net increase against each locked budget line",
     ),
     (
-        "account/budget/avc/procurement.rs::sync_procurement_exposure",
+        "account/product_accounts.rs::expected_bill_accounts",
         1,
-        "records computed request reservations and order commitments on the private ledgers after authorization of the procurement transition, matching its company and checking the net increase against each locked budget line",
+        "for a budget check of a purchase, reads the default expense account of the company and the default account of its first purchase journal, which a buyer may not read, after the caller's own read of the products in that company; only the account id is used, to match budget lines",
+    ),
+    (
+        "purchase/budget.rs::_record_earlier_purchases",
+        1,
+        "called by the budget refresh after its write check on the budgets; reads the confirmed orders and approved requests of each budget's own company and period, which an accountant may not read, and writes only their computed amounts to the private budget ledgers; no purchase record is changed or returned",
     ),
     (
         "account/invoice/advance.rs::reserve",
@@ -2511,26 +2661,6 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "account/consolidation/engine.rs::action_execute_run",
         1,
         "reads subsidiary posted ledger lines across the consolidation group's member companies after explicitly checking `account.group_account_manager`, `account.group_group_consolidation`, and access to every member company of the group",
-    ),
-    (
-        "account/revaluation/mod.rs::_compute_outdated",
-        1,
-        "compares the caller's readable revaluation run with the current open items and closing rates of its own company and returns only whether they still agree",
-    ),
-    (
-        "account/revaluation/mod.rs::action_compute",
-        1,
-        "reads the open foreign items of the run's own company after the write check on the run; a caller who cannot read every one of those items is refused, so the generated balances show nothing hidden",
-    ),
-    (
-        "account/revaluation/mod.rs::action_post",
-        1,
-        "reads the same open items again after the write check on the run and refuses the same callers, to compare them with the reviewed balances before posting under the caller's own rights",
-    ),
-    (
-        "account/revaluation/mod.rs::clear",
-        1,
-        "deletes the generated balances of runs the caller holds with write access, in draft; users have no delete right on balances",
     ),
     (
         "account_dividend/resolution.rs::submit",
@@ -2560,7 +2690,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "stock/reservation_scheduler/worker.rs::sync",
         1,
-        "After authorized reservation policy changes, synchronize only the service user's company memberships from the saved operation types.",
+        "After authorized changes of reservation policies or replenishment rules, synchronize only the service user's company memberships from the saved operation types and rules.",
     ),
     (
         "stock/orderpoint_ops.rs::company_horizon_days",
@@ -2700,7 +2830,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "mail/activity.rs::subscribe_assignees",
         2,
-        "resolves the assignees' partners with a privileged read of `res.users`, then calls `follow` privileged on each activity's document for those partners; no other field is read and no other follower is added",
+        "resolves the assignees' partners with a privileged read of `res.users`, then calls `follow` privileged for those partners on each activity's document the caller may post on; no other field is read and no other follower is added",
     ),
     (
         "mail/activity.rs::check_owner_records",
@@ -2760,7 +2890,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "account/bank/batch.rs::settle",
         1,
-        "Private step of `action_reconcile_line`, after the reconciler-group check, write access and locks on the statement line, the sent inbound batch and its payments; inserts only the deposit match rows of that line. The payment, clearing-item and deposit-item ids come from the batch's own clearing query and the bank entry just posted, none from the client.",
+        "Private step of `action_reconcile_line`, after the reconciler-group check, write access and locks on the statement line, the sent batch and its payments or the single payment; inserts only the payment match rows of that line. The payment, clearing-item and bank-item ids come from the clearing query of those payments and the bank entry just posted, none from the client.",
     ),
     (
         "base/feature_gate.rs::disabled_features",
@@ -2788,9 +2918,29 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "Reached only from `restore_original` and `restore_originals`, which require an HR manager; after read access to the company, employee and leave type (same company, one of the caller's), creates one historical request receipt and its decision rows from the parsed fixed fields. A linked decision maker must be readable by the caller.",
     ),
     (
+        "hr/employee.rs::write",
+        1,
+        "After write access to the employee and before a wage or contract date is written on it, reads only whether that employee has a contract that counts, which decides the refusal; nothing about the contract is returned.",
+    ),
+    (
+        "hr/employee/review.rs::write",
+        1,
+        "After the write on the users passed the caller's own rights, and only when it archives or restores them or changes their companies, routes the pending reviews of the teams they manage again; only the reviewer of a pending stage changes, and nothing about the employees is returned.",
+    ),
+    (
+        "hr_payroll/workflow.rs::create",
+        1,
+        "After the caller has created the contract, copies only the salary structure of the same employee's latest contract in the same company to it when the caller gave none; the caller cannot see that field.",
+    ),
+    (
+        "hr_payroll/workflow.rs::write",
+        1,
+        "After write access to the employee and before a user without a payroll or Compensation role links another user to it, compares the present link and looks whether the employee has a payslip; only refuses, returns nothing.",
+    ),
+    (
         "hr_payroll/approval.rs::advance",
         1,
-        "Private helper that only upserts the per-company, per-employee, per-year payroll revision counter and adds one to it, with defaults stripped. `_approve_computed` reaches it for the employees of the locked batch after the payroll-manager check; the private `_advance_tax_basis_revision` reaches it for the history addon, which derives company, year and employees from locked historical payslips the reviewer can read.",
+        "Private helper that only upserts the per-company, per-employee, per-year payroll revision counter and adds one to it, with defaults stripped. `_approve_computed` reaches it for the employees of the locked batch after the payroll-manager check; the private `_advance_tax_basis_revision` reaches it for the history addon, which derives company, year and employees from locked historical payslips the reviewer can read, or from the finalized payslips that the caller has just imported with create access.",
     ),
     (
         "hr_payroll/approval.rs::revisions",
@@ -2823,6 +2973,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "After the Payroll Accountant check, read access and a row lock on the batch, the reversal is created and posted under the caller's own rights; the elevation only writes `reversal_id` on that batch's posting row, with the entry accounting returned.",
     ),
     (
+        "l10n_id_hr_payroll_bank/beneficiary.rs::confirm",
+        1,
+        "After the Payroll Accountant check on a locked approved batch, replaces the frozen row of one readable, payable employee, and only while that row has no bank channel, by the validated destination; the row keeps who did it and when.",
+    ),
+    (
         "l10n_id_hr_payroll_bank/beneficiary.rs::capture_at_approval",
         1,
         "Runs only inside the `_approve_computed` override, when the base approval (payroll manager, locked `computed` batch) has just succeeded; reads the name, company and bank destination fields of the employees paid by that batch's approved slips, checks the company, and passes them only to the frozen beneficiary rows. Nothing is returned to the approver.",
@@ -2831,6 +2986,11 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "l10n_id_hr_payroll_bank/beneficiary.rs::store",
         1,
         "Private insert of frozen beneficiary rows for one batch, the only way past the model's create refusal. Approval capture supplies rows read from the employees paid by the batch; Finance confirmation supplies one validated destination after the Payroll Accountant check on a locked approved batch, for a readable, payable employee of the same company that has no frozen row yet.",
+    ),
+    (
+        "l10n_id_hr_payroll_bank/prepared.rs::keep",
+        1,
+        "Runs only in `action_generate`, after the Payroll Accountant check on a locked approved batch; inserts the record of the file just prepared, a model on which the role can only write the paid date, and reads the user, time and totals of an earlier file of the same batch for the refusal.",
     ),
     (
         "mrp_quality/lib.rs::_mrp_after_release",
@@ -2905,7 +3065,7 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "purchase_stock/receipt.rs::_action_cancel",
         1,
-        "After the write check on the orders being cancelled, cancels the open transfers found through their `purchase.stock.receipt.link` rows, in the link's company: the receipt itself with the caller's rights, only the internal warehouse transfer stages behind it elevated. A done receipt or a backorder refuses first.",
+        "After the write check on the orders being cancelled, cancels the open transfers found through their `purchase.stock.receipt.link` rows, in the link's company: the receipt and its backorders with the caller's rights, only the generated internal warehouse transfer stages elevated. Received goods, billed quantities or pending replacements prevent cancellation.",
     ),
     (
         "sale_timesheet/history_delivery.rs::adopt",
@@ -2925,7 +3085,17 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
     (
         "stock/trade_steps.rs::confirm",
         1,
-        "Creates, chains and confirms the internal stage transfers behind the receipt or delivery a trade order just created. Operation types and locations come only from `resolve`, which takes them from the warehouse's own generated internal types of that company; company, partner, origin, products and quantities are those of the order its two callers (`sale_stock` `_action_confirm`, `purchase_stock` `_approve`) admitted after the caller's write check. Nothing is read back or returned.",
+        "Creates, chains and confirms the internal stage transfers behind the receipt or delivery a trade order or a replenishment rule just created. Operation types and locations come only from `resolve`, which takes them from the warehouse's own generated internal types of that company; company, partner, origin, products and quantities are those its callers admitted after the caller's write check: the order behind the delivery of `sale_stock` and the receipt of `purchase_stock`, at confirmation or for goods it still misses, and the rule of Order Once. Nothing is read back or returned.",
+    ),
+    (
+        "stock/trade_steps.rs::increase_demand",
+        1,
+        "Raises the open moves behind an order line whose raise the sales or purchase bridge admitted. `carriers` first checks the caller's write right on the order moves and their transfers and locks the chain; the order moves are then written with the caller's rights, and only the internal stage moves linked to them within the same warehouse operation, and the reservations, elevated. Only `product_uom_qty` is written; only the unchanged move ids of the caller are returned.",
+    ),
+    (
+        "stock/trade_steps.rs::reduce_demand",
+        1,
+        "Lowers the open moves behind an order line that asks for less. `carriers` first checks the caller's write right on the order moves and their transfers and locks the chain; the order moves are then written with the caller's rights, and only the internal stage moves linked to them within the same warehouse operation are written, released, cancelled when empty and reserved again elevated. Picked goods refuse the change; nothing is returned.",
     ),
     (
         "stock/trade_steps.rs::settle_short_supply",
@@ -2998,9 +3168,14 @@ const SUDO_SITES: &[(&str, usize, &str)] = &[
         "After write access on the locked draft landed cost and company, currency and receipt checks, submits only the generated adjustment for review. The stock manager remains the submitter and does not need direct ledger access.",
     ),
     (
+        "valuation/adjustment/landed.rs::resubmit",
+        1,
+        "With write access on the landed cost, submits only that cost's own withdrawn adjustment rows for review again. The caller becomes their submitter and does not need direct ledger access.",
+    ),
+    (
         "valuation/adjustment/landed.rs::withdraw",
         1,
-        "With write access on the landed cost, cancels reviews only for that cost's locked adjustment rows. Each must still be submitted by the caller before the source can return to draft.",
+        "With write access on the landed cost, cancels reviews only for that cost's locked adjustment rows that the caller submitted. A request submitted by someone else refuses the whole withdrawal.",
     ),
     (
         "valuation/ledger.rs::post_dimensional_entry",

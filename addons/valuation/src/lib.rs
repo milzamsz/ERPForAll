@@ -10,6 +10,7 @@ erp_sdk::addon!(
 
 mod accounting_evidence;
 mod adjustment;
+mod batch;
 mod billing;
 pub mod costing;
 mod evidence;

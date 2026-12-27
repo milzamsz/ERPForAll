@@ -59,7 +59,11 @@ export interface WidgetEnvironment extends FieldWidgetProps {
   columnScope?: string | undefined;
   numericLocale?: NumericLocale;
   currencies?: CurrencyDisplayCache;
+  /** The record's values. In a form these and `value` are live: the widget stays mounted after `change` and is drawn again
+   *  only later, so a click computes from what they hold then, not from what the widget was drawn with. */
   values?: Readonly<Record<string, unknown>>;
+  /** Replaced whenever the record is loaded, saved or discarded: what a widget staged on its own ends with it. */
+  revision?: object;
   /** Owning record of an unsaved one-to-many line, available to scoped field pickers. */
   parentValues?: Readonly<Record<string, unknown>> | undefined;
   /** The model of the record `values` belongs to. */
@@ -93,6 +97,9 @@ export interface WidgetEnvironment extends FieldWidgetProps {
   navigate?: (route: Route) => Promise<void>;
   rpc: RpcClient;
   context: Record<string, unknown>;
+  /** Resolves once the server has computed the form's changes made so far. */
+  settled?: () => Promise<void>;
+  /** Runs a job of the widget. In a form it waits until the server has computed the changes made before it. */
   run: (job: () => Promise<void>) => void;
   report: (error: unknown) => void;
   /** A change that is on its way but has not reached `change` yet (a one2many line's own onchange): the owner holds

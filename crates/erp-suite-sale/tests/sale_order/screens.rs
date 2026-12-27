@@ -115,3 +115,32 @@ fn quotations_and_orders_open_without_a_fixed_state_domain() {
         assert_eq!(text(&mut tx, &quotation, "state").await, "draft");
     });
 }
+
+/// The screens offer what the sales orders do: no promotion that applies by itself or grants
+/// points, and the invoicing policy that new products and lines without product take.
+#[test]
+fn the_forms_offer_only_the_choices_that_have_an_effect() {
+    run(async {
+        let (_db, orm) = cloned_sale().await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let company = xmlid(&mut tx, "base", "settings_companies_form").await;
+        for (model, view, shown, dropped) in [
+            ("loyalty.program", None, "program_type", "trigger"),
+            ("loyalty.rule", None, "minimum_qty", "reward_point_amount"),
+            ("res.company", Some(company), "sale_invoice_policy", ""),
+        ] {
+            let fields = erp_addon_web::metadata_test_support::test_form_readonly(
+                &tx.env(),
+                &mut tx,
+                model,
+                view,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(fields.get(shown), Some(&false), "{model}.{shown}");
+            assert!(!fields.contains_key(dropped), "{model}.{dropped}");
+        }
+        tx.rollback().await.unwrap();
+    });
+}

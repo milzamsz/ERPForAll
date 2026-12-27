@@ -100,7 +100,8 @@ async fn rewind_and_upgrade(db: &erp_testkit::TestDb, plain: i64, adopted: i64) 
         .unwrap();
     client
         .batch_execute(
-            "ALTER TABLE account_recurring_period DROP COLUMN state, DROP COLUMN entry_kind; \
+            "ALTER TABLE account_recurring_period DROP COLUMN state, DROP COLUMN entry_kind, \
+                 DROP COLUMN net_amount; \
              UPDATE ir_module_module SET latest_version = '1.41.1' WHERE name = 'account'",
         )
         .await
@@ -160,7 +161,8 @@ async fn upgrade_body() {
         &mut tx,
         company,
         general,
-        (b.expense, prepaid),
+        // the other way round, as the schedule of a credit note
+        (prepaid, b.expense),
         d(2024, 2, 10),
         2,
         "60",
@@ -216,6 +218,20 @@ async fn upgrade_body() {
         ),
     ];
     assert_eq!(periods_of(&mut tx, adopted).await, reserved);
+
+    // and the periods that were there count for the analysis on the side of their schedule
+    let net: Vec<Decimal> = tx
+        .query(
+            "SELECT net_amount FROM account_recurring_period WHERE entry_id = ANY($1) \
+             ORDER BY entry_id, sequence",
+            &[&vec![plain, adopted]],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(net, ["33.33", "33.34", "-30", "-30"].map(num));
 
     // a second run changes nothing
     erp_addon_account::recurring::upgrade::backfill_recognition_plan(

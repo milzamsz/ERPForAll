@@ -2,13 +2,15 @@
 //! PDF and XLSX export of a dynamic report (design, §9, §10;
 //! ).
 //!
-//! The browser posts `{"report": id, "options": {...}, "format": "pdf" | "xlsx"}` and never rows.
-//! [`prepare`] recomputes the lines as the caller (every line the options unfold, within the
-//! report's page bound), applies hide zero and the search text as the screen does, refuses an
+//! The browser posts `{"report": id, "options": {...}, "format": "pdf" | "xlsx"}` and never rows,
+//! with the `context` of its report calls, in which the route opens the transaction.
+//! [`prepare`] recomputes the lines as the caller (the pages the screen shows, or with `all_rows`
+//! every row below an unfolded line), applies hide zero and the search text as the screen does, refuses an
 //! answer over `reporting.export_max_rows`, and reads the company's letterhead. [`Prepared`] then
 //! builds the file: [`Prepared::xlsx`] is CPU work, [`Prepared::document`] is the PDF's document
 //! tree, which the node lays out (`report_job::layout`). The route is `POST /erp/reporting/export`
 //! in `erp-server`, composed in `erp-cli`.
+use erp_addon_base::{intersperse, parse_grouping};
 use erp_addon_web::table_xlsx::{
     self, Cell as XCell, CellValue, HeaderCell, Row as XRow, TableDocument, Workbook,
 };
@@ -69,6 +71,8 @@ pub struct Request {
     pub options: Json,
     /// The file format.
     pub format: Format,
+    /// Every row below an unfolded line instead of the pages the screen shows.
+    pub all_rows: bool,
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -78,8 +82,9 @@ fn bad(message: impl Into<String>) -> Error {
 /// Parse the posted body.
 ///
 /// # Errors
-/// `Validation` for anything but an object with exactly `report`, `options` and `format`: a key
-/// of rows or lines is refused as unknown, the server computes them.
+/// `Validation` for anything but an object with `report`, `options`, `format` and optionally
+/// `all_rows` and `context` (which the route has already applied): a key of rows or lines is
+/// refused as unknown, the server computes them.
 pub fn parse(body: &[u8]) -> Result<Request> {
     let value: Json = erp_sdk::serde_json::from_slice(body)
         .map_err(|error| bad(format!("The export request is not JSON: {error}.")))?;
@@ -88,7 +93,7 @@ pub fn parse(body: &[u8]) -> Result<Request> {
         .ok_or_else(|| bad("The export request must be an object."))?;
     if let Some(unknown) = object
         .keys()
-        .find(|key| !["report", "options", "format"].contains(&key.as_str()))
+        .find(|key| !["report", "options", "format", "all_rows", "context"].contains(&key.as_str()))
     {
         return Err(bad(format!(
             "'{unknown}' is not part of an export request: send report, options and format; the server computes the rows."
@@ -114,10 +119,16 @@ pub fn parse(body: &[u8]) -> Result<Request> {
         Some("xlsx") => Format::Xlsx,
         _ => return Err(bad("format must be \"pdf\" or \"xlsx\".")),
     };
+    let all_rows = match object.get("all_rows") {
+        None => false,
+        Some(Json::Bool(all)) => *all,
+        Some(_) => return Err(bad("all_rows must be true or false.")),
+    };
     Ok(Request {
         report,
         options: Json::Object(options),
         format,
+        all_rows,
     })
 }
 
@@ -242,6 +253,53 @@ async fn letterhead(env: &Env, tx: &mut Transaction, company: Option<i64>) -> Re
     })
 }
 
+/// How the caller's language writes numbers.
+#[derive(Debug)]
+struct Numbers {
+    decimal_point: String,
+    thousands_sep: String,
+    grouping: Vec<i32>,
+}
+
+impl Numbers {
+    async fn read(env: &Env, tx: &mut Transaction) -> Result<Self> {
+        // The formats of English stay usable when a company has switched the language off.
+        let lang = env
+            .lang()
+            .filter(|code| !code.is_empty())
+            .unwrap_or("en_US");
+        let rows = tx
+            .query(
+                "SELECT decimal_point, COALESCE(thousands_sep, ''), grouping FROM res_lang WHERE code = $1",
+                &[&lang],
+            )
+            .await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| bad(format!("The language {lang} is not installed.")))?;
+        let text = |i: usize| {
+            row.try_get::<_, String>(i)
+                .map_err(|_| Error::db("unexpected number format in res_lang"))
+        };
+        Ok(Self {
+            decimal_point: text(0)?,
+            thousands_sep: text(1)?,
+            grouping: parse_grouping(&text(2)?)?,
+        })
+    }
+
+    /// `fixed` (digits with a point before the decimals) as the language writes it.
+    fn write(&self, fixed: &str) -> Result<String> {
+        let (integer, decimals) = fixed.split_once('.').unwrap_or((fixed, ""));
+        let (mut out, _) = intersperse(integer, &self.grouping, &self.thousands_sep)?;
+        if !decimals.is_empty() {
+            out.push_str(&self.decimal_point);
+            out.push_str(decimals);
+        }
+        Ok(out)
+    }
+}
+
 /// Everything a file needs: computed lines, headers and the letterhead. Built by [`prepare`].
 #[derive(Debug)]
 pub struct Prepared {
@@ -255,11 +313,12 @@ pub struct Prepared {
     lines: Vec<Line>,
     notes: Vec<(String, String)>,
     letterhead: Letterhead,
+    numbers: Numbers,
     printed: String,
 }
 
 /// `from to to`, or the single date.
-fn period_text(period: &options::Period) -> String {
+fn period_text(period: options::Period) -> String {
     match period.from {
         Some(from) => format!("{} - {}", options::text(from), options::text(period.to)),
         None => options::text(period.to),
@@ -301,7 +360,8 @@ pub async fn prepare(tx: &mut Transaction, body: &[u8]) -> Result<Prepared> {
         .browse([request.report])?
         .check_access(tx, Operation::Read)
         .await?;
-    let (p, lines, hidden) = runtime::export_lines(&env, tx, &request.options).await?;
+    let (p, lines, hidden) =
+        runtime::export_lines(&env, tx, &request.options, request.all_rows).await?;
     let search = if p.searches_on_server() {
         ""
     } else {
@@ -330,11 +390,12 @@ pub async fn prepare(tx: &mut Transaction, body: &[u8]) -> Result<Prepared> {
     Ok(Prepared {
         format: request.format,
         title: p.def.name.clone(),
-        groups: p.options.column_groups.iter().map(period_text).collect(),
+        groups: p.options.display_periods().map(period_text).collect(),
         columns: p.def.columns.iter().map(|c| c.name.clone()).collect(),
         lines,
         notes,
         letterhead,
+        numbers: Numbers::read(&env, tx).await?,
         printed: DateTime::now().to_string(),
     })
 }
@@ -490,7 +551,7 @@ impl Prepared {
             for cell in &line.cells {
                 cells.push(text(
                     &mut b,
-                    &pdf_text(cell),
+                    &pdf_text(cell, &self.numbers)?,
                     style(9.0, bold)?.with_alignment(Alignment::End),
                 )?);
             }
@@ -541,11 +602,17 @@ fn sheet_cell(cell: &Cell, bold: bool) -> Result<XCell> {
     Ok(XCell { value, bold })
 }
 
-fn pdf_text(cell: &Cell) -> String {
-    match cell.kind() {
-        CellKind::Percent if cell.value().is_some() => format!("{} %", cell.display()),
-        _ => cell.display(),
+fn pdf_text(cell: &Cell, numbers: &Numbers) -> Result<String> {
+    let shown = cell.display();
+    if cell.value().is_none() {
+        return Ok(shown);
     }
+    let shown = numbers.write(&shown)?;
+    Ok(if cell.kind() == CellKind::Percent {
+        format!("{shown} %")
+    } else {
+        shown
+    })
 }
 
 #[cfg(test)]

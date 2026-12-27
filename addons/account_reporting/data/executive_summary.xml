@@ -83,7 +83,7 @@
       <field name="field">balance</field>
       <field name="date_field">date</field>
       <field name="date_scope">strict_range</field>
-      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","in",["income","income_other"]]]</field>
+      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","in",["income","income_other"]]]</field>
     </record>
     <record id="exec_sum_income_amt" model="reporting.report.expression">
       <field name="line_id" ref="exec_sum_income"/>
@@ -105,7 +105,7 @@
       <field name="field">balance</field>
       <field name="date_field">date</field>
       <field name="date_scope">strict_range</field>
-      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","in",["expense","expense_other","expense_depreciation","expense_direct_cost"]]]</field>
+      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["move_id.is_closing_entry","!=",true],["account_id.account_type","in",["expense","expense_other","expense_depreciation","expense_direct_cost"]]]</field>
     </record>
     <record id="exec_sum_profit" model="reporting.report.line">
       <field name="report_id" ref="report_executive_summary"/>

@@ -80,6 +80,55 @@ async fn principal(auth: &Auth, login: &str, password: &str) -> erp_orm::Princip
     principal
 }
 
+/// The linked user reads the employee's payslips: a person who may not see pay cannot link
+/// anybody to an employee with payslips. Removing the link needs no payroll role.
+async fn verify_linked_user(
+    service: &RpcService,
+    outsiders: [&erp_orm::Principal; 2],
+    officer: &erp_orm::Principal,
+    employee: i64,
+    owner: i64,
+) {
+    let link = async |who: &erp_orm::Principal, user: Value| {
+        call(
+            service,
+            who,
+            "hr.employee",
+            "write",
+            &json!({"ids":[employee],"vals":{"user_id":user}}),
+        )
+        .await
+    };
+    for person in outsiders {
+        // the same user again is not a change
+        let (status, reply) = link(person, json!(owner)).await;
+        assert_eq!(status, 200, "{reply}");
+        for removed in [false, true] {
+            if removed {
+                let (status, reply) = link(person, json!(false)).await;
+                assert_eq!(status, 200, "{reply}");
+            }
+            let (status, reply) = link(person, json!(person.subject().get())).await;
+            assert_eq!(status, 403, "{reply}");
+            assert!(reply.to_string().contains("Payroll Officer"), "{reply}");
+            for model in ["hr.payslip", "hr.payslip.line"] {
+                let (status, rows) = call(
+                    service,
+                    person,
+                    model,
+                    "search_read",
+                    &json!({"domain":[],"fields":["name"]}),
+                )
+                .await;
+                assert_eq!(status, 200, "{rows}");
+                assert!(rows.as_array().unwrap().is_empty(), "{rows}");
+            }
+        }
+        let (status, reply) = link(officer, json!(owner)).await;
+        assert_eq!(status, 200, "{reply}");
+    }
+}
+
 async fn seed_company(
     tx: &mut Transaction,
     company: i64,
@@ -390,14 +439,19 @@ async fn check() {
     .await;
     // The leave addon has its own approval tests. Seed the persisted upstream slots here so
     // payroll independently checks accepted versus pending leave and clipped local-date hours.
-    tx.execute("UPDATE hr_employee SET work_schedule_id=(SELECT res_id FROM ir_model_data WHERE module='hr_leave' AND name='office_schedule') WHERE user_id=$1 AND company_id=$2", &[&own,&company]).await.unwrap();
-    tx.execute("INSERT INTO hr_attendance(employee_id,company_id,revision,check_in,check_out) SELECT id,company_id,1,'2025-12-31 16:00'::timestamp,'2025-12-31 19:00'::timestamp FROM hr_employee WHERE user_id=$1", &[&own]).await.unwrap();
+    tx.execute("UPDATE hr_employee SET work_schedule_id=(SELECT res_id FROM ir_model_data WHERE module='hr_leave' AND name='office_schedule') WHERE company_id=$1 AND (user_id=$2 OR name='My colleague')", &[&company,&own]).await.unwrap();
+    // The colleague works a 3 hour shift on a Wednesday and one of 2 hours on a Saturday.
+    tx.execute("INSERT INTO hr_employee_shift(name,employee_id,company_id,start_at,end_at) SELECT 'Short shift',e.id,e.company_id,s.start_at,s.end_at FROM hr_employee e CROSS JOIN (VALUES ('2026-01-07 01:00'::timestamp,'2026-01-07 04:00'::timestamp),('2026-01-10 01:00','2026-01-10 03:00')) s(start_at,end_at) WHERE e.company_id=$1 AND e.name='My colleague'", &[&company]).await.unwrap();
+    tx.execute("INSERT INTO hr_attendance(employee_id,company_id,revision,check_in,check_out,voided) SELECT e.id,e.company_id,1,a.start_at,a.end_at,a.voided FROM hr_employee e CROSS JOIN (VALUES ('2025-12-31 16:00'::timestamp,'2025-12-31 19:00'::timestamp,false),('2026-01-08 01:00','2026-01-08 09:00',true)) a(start_at,end_at,voided) WHERE e.user_id=$1", &[&own]).await.unwrap();
     for (label, state) in [
         ("Frozen approved hours", "approved"),
         ("Pending hours", "draft"),
     ] {
         tx.execute("WITH source_request AS (INSERT INTO hr_leave_request(name,company_id,employee_id,type_id,unit,start_on,end_on,state) SELECT $2,e.company_id,e.id,t.res_id,'day','2026-01-05','2026-01-05',$3 FROM hr_employee e CROSS JOIN ir_model_data t WHERE e.user_id=$1 AND t.module='hr_leave' AND t.name='type_sick' RETURNING id) INSERT INTO hr_leave_slot(request_id,day,start_at,end_at) SELECT id,'2026-01-05','2026-01-05 02:00','2026-01-05 04:00' FROM source_request", &[&own,&label,&state]).await.unwrap();
     }
+    // Two unpaid hours on a working day, and two on a day that became a holiday afterwards.
+    tx.execute("INSERT INTO hr_leave_holiday(name,company_id,day,kind) VALUES ('Local closure',$1,'2026-01-20','local')", &[&company]).await.unwrap();
+    tx.execute("WITH source_request AS (INSERT INTO hr_leave_request(name,company_id,employee_id,type_id,unit,start_on,end_on,state) SELECT 'Unpaid hours',e.company_id,e.id,t.res_id,'day',d.day,d.day,'approved' FROM hr_employee e CROSS JOIN ir_model_data t CROSS JOIN (VALUES ('2026-01-06'::date),('2026-01-20')) d(day) WHERE e.user_id=$1 AND t.module='hr_leave' AND t.name='type_unpaid' RETURNING id,start_on) INSERT INTO hr_leave_slot(request_id,day,start_at,end_at) SELECT id,start_on,start_on+interval '2 hours',start_on+interval '4 hours' FROM source_request", &[&own]).await.unwrap();
     let batch = async |tx: &mut Transaction, name: &str, kind: &str| {
         let r = create(
             tx,
@@ -408,6 +462,32 @@ async fn check() {
                 .set_cell("date_to", last.clone()),
         )
         .await;
+        if kind == "adjustment" {
+            // an adjustment pays the contracts that have an input in it
+            tx.flush().await.unwrap();
+            for row in tx
+                .query(
+                    "SELECT id,employee_id FROM hr_employee_version
+                     WHERE company_id=$1 AND payroll_structure_id IS NOT NULL",
+                    &[&company],
+                )
+                .await
+                .unwrap()
+            {
+                create(
+                    tx,
+                    "hr.payslip.input",
+                    RawVals::new()
+                        .set_cell("company_id", Cell::Id(company))
+                        .set_cell("run_id", Cell::Id(r.ids()[0]))
+                        .set_cell("employee_id", Cell::Id(row.get(1)))
+                        .set_cell("contract_id", Cell::Id(row.get(0)))
+                        .set_cell("code", Cell::Str("SUPPLEMENT".into()))
+                        .set_cell("amount", Cell::Decimal(Decimal::ONE)),
+                )
+                .await;
+            }
+        }
         r.call::<_, ()>(tx, "action_compute", ()).await.unwrap();
         r.ids()[0]
     };
@@ -483,33 +563,46 @@ async fn check() {
         .unwrap()
         .get(0);
     assert_eq!(leaked, 0);
-    let slip = tx
-        .env()
-        .records("hr.payslip")
-        .unwrap()
-        .search(
-            &mut tx,
-            &(erp_sdk::Domain::condition("employee_id.user_id", erp_sdk::Operator::Eq, own)
-                .unwrap()
-                & erp_sdk::Domain::condition("run_id", erp_sdk::Operator::Eq, approved).unwrap()),
-        )
-        .await
-        .unwrap();
-    let Cell::Str(context) = slip.cell(&mut tx, "calculation_context").await.unwrap() else {
-        panic!("the slip has no calculation context");
+    let hours = async |tx: &mut Transaction, person: &str| -> Value {
+        let slip = tx
+            .env()
+            .records("hr.payslip")
+            .unwrap()
+            .search(
+                tx,
+                &(erp_sdk::Domain::condition("employee_id.name", erp_sdk::Operator::Eq, person)
+                    .unwrap()
+                    & erp_sdk::Domain::condition("run_id", erp_sdk::Operator::Eq, approved)
+                        .unwrap()),
+            )
+            .await
+            .unwrap();
+        let Cell::Str(context) = slip.cell(tx, "calculation_context").await.unwrap() else {
+            panic!("the slip has no calculation context");
+        };
+        serde_json::from_str(&context).unwrap()
     };
-    let totals: Value = serde_json::from_str(&context).unwrap();
+    let totals = hours(&mut tx, "My employee").await;
     assert_eq!(totals["contract_values"]["BONUS"], "150.12345678");
-    for (key, n) in [
-        ("scheduled_days", 22),
-        ("scheduled_hours", 176),
-        ("worked_days", 1),
-        ("worked_hours", 2),
-        ("leave_hours", 2),
-    ] {
+    let check = |totals: &Value, key: &str, n: i64| {
         let value = Decimal::from_str_exact(totals[key].as_str().unwrap()).unwrap();
         assert_eq!(value, Decimal::from(n), "{key}");
+    };
+    for (key, n) in [
+        ("scheduled_days", 21),
+        ("scheduled_hours", 168),
+        ("worked_days", 1),
+        ("worked_hours", 2),
+        ("leave_hours", 6),
+        ("unpaid_leave_hours", 2),
+    ] {
+        check(&totals, key, n);
     }
+    // 20 office days of 8 hours, the shift instead of the Wednesday, and the Saturday shift
+    let totals = hours(&mut tx, "My colleague").await;
+    check(&totals, "scheduled_days", 22);
+    check(&totals, "scheduled_hours", 165);
+    check(&totals, "unpaid_leave_hours", 0);
     let runs = tx.env().records("hr.payslip.run").unwrap();
     runs.browse([approved])
         .unwrap()
@@ -574,6 +667,8 @@ async fn check() {
     let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
         .await
         .unwrap();
+    // hired after the upgrade, so without the Compensation role
+    user(&mut tx, "new-hr-officer", "hr", "group_hr_user").await;
     let currency = tx
         .env()
         .records("res.company")
@@ -773,6 +868,34 @@ async fn check() {
             assert_eq!(status, 403, "{res}");
         }
     }
+    let junior = principal(&auth, "new-hr-officer", &password).await;
+    let paid_employee: i64 = client
+        .query_one("SELECT id FROM hr_employee WHERE user_id=$1", &[&own])
+        .await
+        .unwrap()
+        .get(0);
+    let outsiders = [&administrator, &junior];
+    verify_linked_user(&service, outsiders, &officer, paid_employee, own).await;
+    // whoever may not write the employee learns nothing about a contract or payslips
+    for vals in [
+        json!({"wage":"1"}),
+        json!({"user_id":administrator.subject().get()}),
+    ] {
+        let (status, reply) = call(
+            &service,
+            &me,
+            "hr.employee",
+            "write",
+            &json!({"ids":[paid_employee],"vals":vals}),
+        )
+        .await;
+        assert_eq!(status, 403, "{reply}");
+        let text = reply.to_string();
+        assert!(
+            !text.contains("Contract History") && !text.contains("payslips"),
+            "{text}"
+        );
+    }
     let mut tx = secured
         .begin_opts(erp_orm::BeginOptions::for_principal(officer.clone()))
         .await
@@ -816,6 +939,7 @@ async fn check() {
         .build()
         .unwrap();
     let service = RpcService::new(protected.clone(), Host, RpcConfig::default());
+    verify_linked_user(&service, outsiders, &officer, paid_employee, own).await;
     // Both sides of membership and a change to the group graph share the same guard.
     let manager_id: i64 = client.query_one(
         "SELECT res_id FROM ir_model_data WHERE module='hr_payroll' AND name='group_payroll_manager' AND model='res.groups'",

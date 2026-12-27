@@ -26,16 +26,20 @@ fn actions() -> Result<Vec<ClientActionDecl>> {
 }
 erp_sdk::client_action_declarations!(actions);
 
-async fn company(tx: &mut Transaction, env: &Env) -> Result<i64> {
+/// Every company the caller selected, the current one first.
+async fn companies(tx: &mut Transaction, env: &Env) -> Result<Vec<i64>> {
     tx.flush().await?;
     if !tx.has_group(env, "base.group_user").await? {
         return Err(Error::access("Sign in as an internal calendar user."));
     }
-    tx.companies(env)
-        .await?
-        .first()
-        .map(|c| c.get())
-        .ok_or_else(|| Error::access("Select an active company."))
+    let selected: Vec<i64> = tx.companies(env).await?.iter().map(|c| c.get()).collect();
+    if selected.is_empty() {
+        return Err(Error::access("Select an active company."));
+    }
+    Ok(selected)
+}
+async fn company(tx: &mut Transaction, env: &Env) -> Result<i64> {
+    Ok(companies(tx, env).await?[0])
 }
 fn output(v: erp_sdk::serde_json::Value) -> Value {
     Value::Json(Arc::new(v))

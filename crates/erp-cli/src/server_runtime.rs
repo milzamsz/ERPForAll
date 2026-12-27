@@ -608,7 +608,7 @@ async fn outbox_job_delivery(
             && tokio::time::Instant::now() >= next_mail_recovery
         {
             next_mail_recovery = tokio::time::Instant::now() + Duration::from_secs(60);
-            if let Err(error) = crate::mail_outgoing::recover_stopped(owner).await {
+            if let Err(error) = crate::mail_outgoing::recover_stopped(auth.orm()).await {
                 tracing::error!(kind=?error.kind(), "could not reconcile stopped outgoing email jobs");
             }
         }
@@ -975,7 +975,8 @@ mod tests {
             'system', 'system', 1, '{}', uuidv7(), 1)").await.unwrap();
         tx.commit().await.unwrap();
         drop(tx);
-        let cursor = tokio::time::timeout(Duration::from_secs(15), async {
+        // Delivery waits for every older transaction of the cluster, also those of other tests.
+        let cursor = tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 let result = first
                     .replay_outbox("test.restart", 1, |_, _| Box::pin(async { Ok(()) }))

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::{checkout, finance, models::*, pricing, wire::*};
 use erp_sdk::prelude::*;
-use erp_sdk::{Context, Operation, serde_json::Value as J};
+use erp_sdk::{Context, Operation, SearchOptions, serde_json::Value as J};
 
 pub(crate) async fn business_date(row: &Records, tx: &mut Transaction) -> Result<Date> {
     let company = row.related(tx, "company_id").await?;
@@ -11,6 +11,23 @@ pub(crate) async fn business_date(row: &Records, tx: &mut Transaction) -> Result
         .get(&company.int()?)
         .copied()
         .ok_or_else(|| Error::invariant("Missing register company calendar."))
+}
+
+/// The digits of a decimal precision such as "Product Price"; two when it has no record, as for
+/// the fields that use it.
+pub(crate) async fn decimals(env: &Env, tx: &mut Transaction, usage: &str) -> Result<u32> {
+    let found = env
+        .sudo(true)
+        .records("decimal.precision")?
+        .search(tx, &Domain::condition("name", Operator::Eq, usage)?)
+        .await?;
+    if found.is_empty() {
+        return Ok(2);
+    }
+    match found.cell(tx, "digits").await? {
+        Cell::Int(n) => u32::try_from(n).map_err(|_| invalid("Invalid decimal precision.")),
+        _ => Err(invalid("Invalid decimal precision.")),
+    }
 }
 
 pub(crate) async fn scope(row: &Records, tx: &mut Transaction, manager: bool) -> Result<Env> {
@@ -157,7 +174,25 @@ impl PosConfig {
                 inactive_register(&register, tx).await?;
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        let cash_account = vals.get("cash_account_id").cloned();
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        // Cash tenders post to the account of their method; change, movements and differences post
+        // to the register's. An archived method may come back, so it follows as well.
+        if let Some(account) = cash_account {
+            let env = this
+                .env()
+                .with_context([("active_test", Value::Bool(false))]);
+            env.records("pos.payment.method")?
+                .search(
+                    tx,
+                    &(Domain::field("config_id")?.in_(this.ids())
+                        & Domain::field("kind")?.eq("cash")),
+                )
+                .await?
+                .write(tx, RawVals::new().set_cell("account_id", account))
+                .await?;
+        }
+        Ok(())
     }
 
     #[constrains(
@@ -169,12 +204,14 @@ impl PosConfig {
         "sale_journal_id",
         "income_account_id",
         "difference_account_id",
+        "cash_rounding_id",
         "cash_account_id",
         "cash_transfer_account_id",
         "product_ids"
     )]
     async fn _valid_setup(this: &RecordSet<PosConfig>, tx: &mut Transaction) -> Result<()> {
         for c in this.as_records().iter() {
+            crate::rounding::rule(&c, tx).await?;
             let company = relation(c.cell(tx, "company_id").await?)?;
             let currency = c
                 .related(tx, "company_id")
@@ -370,6 +407,82 @@ pub(crate) async fn refund_voucher_method(cfg: &Records, tx: &mut Transaction) -
     check_voucher_account(cfg, tx, &methods).await?;
     Ok(methods)
 }
+/// The cash counted when the register's previous shift closed. That shift may belong to another
+/// cashier, so this looks past the caller's own shifts.
+async fn last_count(register: &Records, tx: &mut Transaction) -> Result<Option<Decimal>> {
+    let closed = register
+        .env()
+        .sudo(true)
+        .records("pos.register.event")?
+        .search_with(
+            tx,
+            &(Domain::field("config_id")?.eq(register.int()?)
+                & Domain::field("kind")?.eq("shift.closed")),
+            &SearchOptions::new().order("sequence desc").limit(1),
+        )
+        .await?;
+    if closed.is_empty() {
+        return Ok(None);
+    }
+    let shift = closed.related(tx, "session_id").await?;
+    amount(shift.cell(tx, "counted_cash").await?).map(Some)
+}
+
+async fn open(
+    s: &Records,
+    tx: &mut Transaction,
+    counted: Option<&str>,
+    reason: &str,
+) -> Result<()> {
+    tx.savepoint(async |tx| {
+        let env = session_env(s, tx, false).await?;
+        let s = s.with_env(env);
+        advance(&s, tx).await?;
+        if state(&s, tx).await? != "scheduled" {
+            return Err(invalid("Open a scheduled session."));
+        }
+        let config = s.related(tx, "config_id").await?;
+        crate::rounding::rule(&config, tx).await?;
+        let currency = s.related(tx, "currency_id").await?;
+        let float = amount(s.cell(tx, "opening_cash").await?)?;
+        let opening = match counted {
+            Some(value) => cash_amount(tx, &currency, value).await?,
+            None => cash_amount(tx, &currency, &float.to_string()).await?,
+        };
+        if reason.len() > 500 {
+            return Err(invalid("Keep the reason within 500 characters."));
+        }
+        config.lock_for_update(tx, true).await?;
+        if config.cell(tx, "active").await? != Cell::Bool(true) {
+            return Err(invalid("This register is archived."));
+        }
+        let left = last_count(&config, tx).await?;
+        let difference = opening - left.unwrap_or(float);
+        if !difference.is_zero() && reason.is_empty() {
+            let expected = match left {
+                Some(left) => format!("The last shift left {} in this drawer", left.normalize()),
+                None => format!("This shift was scheduled with {}", float.normalize()),
+            };
+            return Err(invalid(format!(
+                "{expected}, but it opens with {}. Count the drawer, then enter the amount and the reason for the difference.",
+                opening.normalize()
+            )));
+        }
+        s.sudo(true)
+            .write(
+                tx,
+                RawVals::new()
+                    .set_cell("state", Cell::Str("open".into()))
+                    .set_cell("live_register_id", Cell::Id(config.int()?))
+                    .set_cell("opening_cash", Cell::Decimal(opening))
+                    .set_cell("opening_difference", Cell::Decimal(difference))
+                    .set_cell("opening_note", Cell::Str(reason.into())),
+            )
+            .await?;
+        crate::events::append(tx, &s, crate::events::Fact::Opened).await
+    })
+    .await
+}
 #[methods(PosSession, addon = "point_of_sale")]
 impl PosSession {
     #[method(override)]
@@ -451,34 +564,71 @@ impl PosSession {
         }
         Ok(())
     }
+    /// Open with the scheduled float.
     #[method]
     #[rpc(effect=write)]
     async fn action_open(this: &RecordSet<PosSession>, tx: &mut Transaction) -> Result<()> {
+        open(this.ensure_one()?.as_records(), tx, None, "").await
+    }
+    /// Open with the cash counted in the drawer. The reason explains a difference with the last
+    /// count of the register.
+    #[method]
+    #[rpc(effect=write)]
+    async fn open_v1(
+        this: &RecordSet<PosSession>,
+        tx: &mut Transaction,
+        counted: String,
+        reason: String,
+    ) -> Result<()> {
+        open(
+            this.ensure_one()?.as_records(),
+            tx,
+            Some(&counted),
+            reason.trim(),
+        )
+        .await
+    }
+    #[compute(depends = ["config_id", "state", "opening_cash", "opening_difference"], depends_context = ["uid", "allowed_company_ids"])]
+    async fn _expected_opening(
+        this: &RecordSet<PosSession>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, PosSession>,
+    ) -> Result<()> {
+        let floats = this.mapped(tx, PosSession::OPENING_CASH).await?;
+        let differences = this.mapped(tx, PosSession::OPENING_DIFFERENCE).await?;
+        for (i, s) in this.as_records().iter().enumerate() {
+            let register = s.related(tx, "config_id").await?;
+            let scheduled = s.cell(tx, "state").await? == Cell::Str("scheduled".into());
+            let left = if scheduled && !register.is_empty() {
+                last_count(&register, tx).await?
+            } else {
+                None
+            };
+            let expected = left.unwrap_or(floats[i] - differences[i]);
+            out.set(i, PosSession::EXPECTED_OPENING, expected)?;
+        }
+        Ok(())
+    }
+    /// Withdraw a shift that was scheduled by mistake.
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_cancel(this: &RecordSet<PosSession>, tx: &mut Transaction) -> Result<()> {
         tx.savepoint(async |tx| {
             let s = this.ensure_one()?.as_records();
-            let env = session_env(s, tx, false).await?;
+            let env = session_env(s, tx, true).await?;
             let s = s.with_env(env);
             advance(&s, tx).await?;
             if state(&s, tx).await? != "scheduled" {
-                return Err(invalid("Open a scheduled session."));
-            }
-            let config = s.related(tx, "config_id").await?;
-            let currency = s.related(tx, "currency_id").await?;
-            let opening = amount(s.cell(tx, "opening_cash").await?)?;
-            cash_amount(tx, &currency, &opening.to_string()).await?;
-            config.lock_for_update(tx, true).await?;
-            if config.cell(tx, "active").await? != Cell::Bool(true) {
-                return Err(invalid("This register is archived."));
+                return Err(invalid(
+                    "Only a scheduled shift can be cancelled. Close an open shift with its cash count.",
+                ));
             }
             s.sudo(true)
                 .write(
                     tx,
-                    RawVals::new()
-                        .set_cell("state", Cell::Str("open".into()))
-                        .set_cell("live_register_id", Cell::Id(config.int()?)),
+                    RawVals::new().set_cell("state", Cell::Str("cancelled".into())),
                 )
-                .await?;
-            crate::events::append(tx, &s, crate::events::Fact::Opened).await
+                .await
         })
         .await
     }
@@ -537,6 +687,21 @@ impl PosSession {
             ));
         }
         Ok(())
+    }
+    /// What the drawer of an open shift must hold. The cashier counts without this figure.
+    #[method]
+    #[rpc(effect=read)]
+    async fn expected_cash_v1(
+        this: &RecordSet<PosSession>,
+        tx: &mut Transaction,
+    ) -> Result<String> {
+        let s = this.ensure_one()?.as_records();
+        session_env(s, tx, true).await?;
+        if state(s, tx).await? != "open" {
+            return Err(invalid("Choose an open register session."));
+        }
+        let expected = finance::expected_cash(&s.sudo(true), tx).await?;
+        Ok(expected.to_string())
     }
     #[method]
     #[rpc(effect=write)]

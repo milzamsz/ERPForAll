@@ -8,7 +8,7 @@ const PREFIXES: [&str; 3] = [
     "cash_account_code_prefix",
     "transfer_account_code_prefix",
 ];
-const ACCOUNT_FIELDS: [&str; 18] = [
+const ACCOUNT_FIELDS: [&str; 13] = [
     "customer_deposit_account_id",
     "vendor_advance_account_id",
     "transfer_account_id",
@@ -19,11 +19,6 @@ const ACCOUNT_FIELDS: [&str; 18] = [
     "account_journal_early_pay_discount_loss_account_id",
     "income_currency_exchange_account_id",
     "expense_currency_exchange_account_id",
-    "unrealised_exchange_gain_account_id",
-    "unrealised_exchange_loss_account_id",
-    "receivable_revaluation_account_id",
-    "payable_revaluation_account_id",
-    "bank_revaluation_account_id",
     "account_default_pos_receivable_account_id",
     "expense_accrual_account_id",
     "revenue_accrual_account_id",
@@ -33,8 +28,7 @@ const JOURNAL_FIELDS: [&str; 3] = [
     "automatic_entry_default_journal_id",
     "tax_cash_basis_journal_id",
 ];
-const OPTIONS: [&str; 21] = [
-    "advance_recognition",
+const OPTIONS: [&str; 20] = [
     "deferral_from_lines",
     "deferral_start",
     "deferral_method",
@@ -155,8 +149,54 @@ pub(crate) async fn prepare_write(
     authorize_company(records, tx).await?;
     validate_scalars(vals)?;
     targets_readable(records, tx, vals).await?;
-    super::advances::check(tx, records, vals).await?;
     Ok(true)
+}
+/// Recorded amounts are in the company currency and nothing converts them, so the first journal
+/// item of a company or of one of its branches (they follow its currency) fixes the currency.
+pub(crate) async fn check_currency(
+    records: &Records,
+    tx: &mut Transaction,
+    vals: &RawVals,
+) -> Result<()> {
+    let Some(value) = vals.get("currency_id") else {
+        return Ok(());
+    };
+    let wanted = match value {
+        Cell::Id(id) => Some(*id),
+        Cell::Int(id) => Some(i64::from(*id)),
+        _ => None,
+    };
+    let current = records.cells(tx, "currency_id").await?;
+    let changed: Vec<i64> = records
+        .ids()
+        .into_iter()
+        .zip(&current)
+        .filter(|(_, now)| !matches!(now, Cell::Id(id) if Some(*id) == wanted))
+        .map(|(id, _)| id)
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT c.name FROM res_company c WHERE c.id = ANY($1::int8[]) AND EXISTS ( \
+                 SELECT 1 FROM res_company b JOIN account_move_line l ON l.company_id = b.id \
+                 WHERE b.id = c.id OR b.parent_path LIKE c.parent_path || '%') \
+             ORDER BY c.id LIMIT 1",
+            &[&changed],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let name: String = row.try_get(0).map_err(|e| Error::db(e.to_string()))?;
+    Err(Error::validation(format!(
+        "{name} already has journal entries, drafts included, and their amounts are in its \
+         current currency, so the currency can no longer change. Record business in another \
+         currency on the documents themselves; for books in another currency, create a new company."
+    ))
+    .with_fields(["currency_id"]))
 }
 /// Called by account's existing company create override before the first mutation.
 pub(crate) async fn prepare_create(

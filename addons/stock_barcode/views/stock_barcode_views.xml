@@ -10,6 +10,7 @@
         <field name="barcode"/>
         <field name="product_id"/>
         <field name="lot_name"/>
+        <field name="expiration_date" optional="hide"/>
         <field name="location_id"/>
         <field name="package_id"/>
         <field name="owner_id"/>
@@ -30,6 +31,7 @@
               <field name="barcode" readonly="1"/>
               <field name="product_id" readonly="1"/>
               <field name="lot_name" readonly="1"/>
+              <field name="expiration_date" readonly="1"/>
             </group>
             <group>
               <field name="location_id" readonly="1"/>
@@ -74,7 +76,7 @@
           <button name="action_process_barcode" type="object" string="Process Scan" class="oe_highlight" data-hotkey="s" invisible="state != 'open'"/>
           <button name="action_validate_session" type="object" string="Finish Scanning" invisible="state != 'open'"/>
           <button name="action_clear_scope" type="object" string="Clear Pallet and Owner" invisible="state != 'open'"/>
-          <button name="action_cancel_session" type="object" string="Cancel" data-hotkey="x" invisible="state != 'open'"/>
+          <button name="action_cancel_session" type="object" string="Cancel" data-hotkey="x" invisible="state != 'open'" confirm="Cancel this session? The quantities that it scanned are taken off the transfer."/>
           <field name="state" widget="statusbar" statusbar_visible="open,done,cancel"/>
         </header>
         <sheet>

@@ -49,6 +49,16 @@ export function returnItems(records: readonly PosOrderLineRecord[], priced: read
 import type { ReceiptDecorator } from "@erpforall/client";
 export type PaperWidthMm = 58 | 80;
 
+/** The user's wall clock as slips print it: YYYY-MM-DD HH:MM:SS. */
+export function printedAt(timeZone: string, at = new Date()): string {
+  const parts = new Map<string, string>(new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(at).map(part => [part.type, part.value]));
+  const join = (types: readonly string[], separator: string) => types.map(type => parts.get(type)).join(separator);
+  return `${join(["year", "month", "day"], "-")} ${join(["hour", "minute", "second"], ":")}`;
+}
+
 // Browser presentation follows duplicate copies, but never enters serialized device jobs or receipt hashes.
 const decoration = Symbol("receipt decoration");
 export interface ReceiptDocument {
@@ -59,7 +69,8 @@ export interface ReceiptDocument {
   readonly referenceKey: string;
   readonly cashierName: string;
   readonly timestamp: string;
-  readonly state: OrderState | "offline_pending" | "test";
+  /** "bill" is what a guest reads before paying, not a proof of payment. */
+  readonly state: OrderState | "offline_pending" | "test" | "bill";
   readonly duplicate: boolean;
   readonly duplicateReason?: string;
   readonly duplicateAt?: string;
@@ -75,8 +86,11 @@ export interface ReceiptDocument {
   readonly tax: string;
   readonly total: string;
   readonly change: string;
+  readonly cashRounding?: string;
   readonly payments: readonly { readonly label: string; readonly amount: string }[];
   readonly issuedVoucherCode?: string;
+  /** Set when the document hands over a voucher and sells nothing. */
+  readonly issuedVoucher?: { readonly value: string; readonly expires: string };
 }
 
 export function maskMemberCard(cardNumber: string | null | undefined): string | undefined {
@@ -98,8 +112,6 @@ export function buildReceiptDocument(input: {
   currencySymbol?: string;
   currencyPosition?: "before" | "after";
   locale?: string;
-  duplicate?: boolean;
-  duplicateReason?: string;
   originalReceipt?: string;
   memberCard?: string | null;
   issuedVoucherCode?: string;
@@ -123,9 +135,7 @@ export function buildReceiptDocument(input: {
     cashierName: input.cashierName,
     timestamp: input.timestamp ?? input.receipt.business_date,
     state: input.receipt.state,
-    duplicate: input.duplicate ?? false,
-    ...(input.duplicateReason ? { duplicateReason: input.duplicateReason } : {}),
-    ...(input.duplicate ? { duplicateAt: new Date().toISOString().slice(0, 19).replace("T", " ") } : {}),
+    duplicate: false,
     ...(input.originalReceipt ? { originalReceipt: input.originalReceipt } : {}),
     ...(input.memberCard ? { maskedMemberCard: maskMemberCard(input.memberCard) } : {}),
     rounding: input.receipt.rounding,
@@ -138,6 +148,7 @@ export function buildReceiptDocument(input: {
     tax: input.receipt.tax,
     total: input.receipt.signed_total,
     change: input.receipt.change,
+    ...(input.receipt.cash_rounding !== undefined ? { cashRounding: input.receipt.cash_rounding } : {}),
     payments: input.receipt.payments.map(p => ({
       label: methodNames.get(p.method_id) ?? `#${p.method_id}`,
       amount: p.amount,
@@ -146,7 +157,7 @@ export function buildReceiptDocument(input: {
   };
 }
 
-export function buildTestReceiptDocument(storeName: string, registerCode: string, cashierName: string, decorate?: ReceiptDecorator): ReceiptDocument {
+export function buildTestReceiptDocument(storeName: string, registerCode: string, cashierName: string, timeZone: string, decorate?: ReceiptDecorator): ReceiptDocument {
   return {
     ...(decorate ? { [decoration]: decorate } : {}),
     storeName,
@@ -154,7 +165,7 @@ export function buildTestReceiptDocument(storeName: string, registerCode: string
     receiptNumber: "TEST-PRINT-0001",
     referenceKey: "test-print",
     cashierName,
-    timestamp: new Date().toISOString().slice(0, 19).replace("T", " "),
+    timestamp: printedAt(timeZone),
     state: "test",
     duplicate: false,
     rounding: "1",
@@ -215,11 +226,11 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
     paper.append(el("div", t("Pending sync").toUpperCase(), "pos-receipt-banner"));
   } else if (doc.state === "review") {
     paper.append(el("div", t("Awaiting manager review").toUpperCase(), "pos-receipt-banner"));
+  } else if (doc.state === "bill") {
+    paper.append(el("div", t("Bill, not a payment receipt").toUpperCase(), "pos-receipt-banner"));
   }
   if (doc.duplicate) {
-    const dupText = doc.duplicateReason
-      ? `${t("DUPLICATE")} · ${doc.duplicateReason}${doc.duplicateAt ? ` (${doc.duplicateAt})` : ""}`
-      : t("DUPLICATE");
+    const dupText = `${t("DUPLICATE")}${doc.duplicateReason ? ` · ${doc.duplicateReason}` : ""}${doc.duplicateAt ? ` (${doc.duplicateAt})` : ""}`;
     paper.append(el("div", dupText, "pos-receipt-banner pos-receipt-duplicate"));
   }
 
@@ -238,6 +249,15 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
     head.append(el("div", `${t("Member Card")}: ${doc.maskedMemberCard}`, "pos-receipt-meta"));
   }
   paper.append(head);
+
+  if (doc.issuedVoucher) {
+    const row = el("div", undefined, "pos-receipt-row pos-receipt-grand");
+    row.append(el("span", t("Voucher value")), el("strong", money(doc.issuedVoucher.value), "pos-num"));
+    paper.append(row);
+    if (doc.issuedVoucher.expires) {
+      paper.append(el("div", t("Valid through {date}", { date: doc.issuedVoucher.expires }), "pos-receipt-meta"));
+    }
+  }
 
   const items = el("div", undefined, "pos-receipt-items");
   for (const line of displayLines(doc.lines)) {
@@ -261,7 +281,7 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
     }
     items.append(row);
   }
-  paper.append(items);
+  if (!doc.issuedVoucher) paper.append(items);
 
   const totals = el("div", undefined, "pos-receipt-totals");
   const addRow = (label: string, val: string, strong = false) => {
@@ -272,8 +292,15 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
   addRow(t("Subtotal"), money(doc.subtotal));
   if (!Decimal.parse(doc.discount).isZero()) addRow(t("Discount"), `-${money(doc.discount)}`);
   if (!Decimal.parse(doc.tax).isZero()) addRow(t("Tax"), money(doc.tax));
-  addRow(t("Total"), money(doc.total), true);
-  paper.append(totals);
+  const adjustment = Decimal.parse(doc.cashRounding ?? "0");
+  if (!adjustment.isZero()) {
+    addRow(t("Total"), money(doc.total));
+    addRow(t("Cash rounding"), money(doc.cashRounding!));
+    addRow(t("Cash total"), money(Decimal.parse(doc.total).add(adjustment).toString()), true);
+  } else {
+    addRow(t("Total"), money(doc.total), true);
+  }
+  if (!doc.issuedVoucher) paper.append(totals);
 
   const tenders = el("div", undefined, "pos-receipt-tenders");
   for (const p of doc.payments) {
@@ -286,7 +313,7 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
     r.append(el("span", t("Change")), el("strong", money(doc.change), "pos-num"));
     tenders.append(r);
   }
-  paper.append(tenders);
+  if (!doc.issuedVoucher) paper.append(tenders);
 
   if (doc.issuedVoucherCode) {
     paper.append(el("div", `${t("Voucher")}: ${doc.issuedVoucherCode}`, "pos-receipt-voucher"));
@@ -299,6 +326,8 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
 }
 
 export interface KitchenTicketDocument {
+  /** A slip that does not order new food: a second copy, or portions the kitchen must not cook. */
+  readonly kind?: "copy" | "cancel";
   readonly stationName: string;
   readonly tableLabel: string;
   readonly checkName: string;
@@ -313,6 +342,7 @@ export function renderKitchenTicketElement(doc: KitchenTicketDocument, widthMm: 
   paper.setAttribute("data-paper-width", String(widthMm));
   paper.append(
     el("div", doc.stationName.toUpperCase(), "pos-receipt-banner"),
+    ...(doc.kind ? [el("div", doc.kind === "copy" ? t("DUPLICATE") : t("CANCELLED"), "pos-receipt-banner pos-receipt-duplicate")] : []),
     el("div", `${doc.tableLabel} · ${doc.checkName}`, "pos-receipt-no"),
     el("div", `${t("Course {n}", { n: doc.course })} · #${doc.ticketId} · ${doc.timestamp}`, "pos-receipt-meta"),
   );

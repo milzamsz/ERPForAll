@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Manager-approved inventory opening balances, measurement and closing entries.
+pub(crate) use erp_addon_base::company_calendar::business_date as today;
 use erp_sdk::{Operation, prelude::*};
 
 mod allowance;
-mod attribution;
+pub(crate) mod attribution;
 mod downstream;
 mod estimate;
 mod landed;
@@ -44,6 +45,13 @@ pub(crate) struct Adjustment {
         copy = false
     )]
     approval_visible: bool,
+    #[field(
+        boolean,
+        compute = "_compute_from_landed_cost",
+        readonly = true,
+        copy = false
+    )]
+    from_landed_cost: bool,
     #[field(char, required = true, string = "Reference")]
     name: Option<Arc<str>>,
     #[field(
@@ -82,7 +90,8 @@ pub(crate) struct Adjustment {
         comodel = "stock.cost.distribution",
         ondelete = "restrict",
         check_company = true,
-        string = "Original Receipt"
+        string = "Original Receipt",
+        help = "For a signed cost correction, select the original receipt or a posted opening in a moving average or FIFO book."
     )]
     receipt_id: Option<RecId>,
     #[field(
@@ -259,6 +268,16 @@ async fn require_active_book(tx: &mut Transaction, records: &Records) -> Result<
     Ok(())
 }
 
+/// A posting dated ahead would stop every movement of its product until that day.
+async fn require_due(tx: &mut Transaction, company: i64, date: Date) -> Result<()> {
+    if date <= today(tx, company).await? {
+        return Ok(());
+    }
+    Err(Error::validation(format!(
+        "The accounting date {date} is still ahead. A posting on that day would stop every movement of the product until then. Use an earlier date, or continue on {date}."
+    )))
+}
+
 async fn require_editable_source(tx: &mut Transaction, records: &Records) -> Result<()> {
     for id in records.ids() {
         if crate::billing::variance_account(tx, id).await?.is_some() {
@@ -267,7 +286,23 @@ async fn require_editable_source(tx: &mut Transaction, records: &Records) -> Res
             ));
         }
     }
-    Ok(())
+    refuse_landed_share(tx, records).await
+}
+
+/// A withdrawn share of a partly posted landed cost stays with its document.
+async fn refuse_landed_share(tx: &mut Transaction, records: &Records) -> Result<()> {
+    let shares = tx
+        .query(
+            "SELECT 1 FROM stock_cost_adjustment WHERE id=ANY($1) AND landed_document_id>0 LIMIT 1",
+            &[&records.ids()],
+        )
+        .await?;
+    if shares.is_empty() {
+        return Ok(());
+    }
+    Err(Error::validation(
+        "This request belongs to a landed cost. Open the landed cost and press Submit Cost Requests.",
+    ))
 }
 
 #[methods(Adjustment, addon = "valuation")]
@@ -281,6 +316,27 @@ impl Adjustment {
         let ids = crate::reviews::visible(tx, this.as_records()).await?;
         for (i, id) in this.as_records().rec_ids().iter().enumerate() {
             out.set(i, Adjustment::APPROVAL_VISIBLE, ids.contains(&id.get()))?;
+        }
+        Ok(())
+    }
+    #[compute(depends=["landed_document_id"])]
+    async fn _compute_from_landed_cost(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Adjustment>,
+    ) -> Result<()> {
+        let ids: Vec<i64> = tx
+            .query(
+                "SELECT id FROM stock_cost_adjustment WHERE id=ANY($1) AND landed_document_id>0",
+                &[&this.ids()],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0).map_err(db))
+            .collect::<Result<_>>()?;
+        for (i, id) in this.rec_ids().iter().enumerate() {
+            let landed = id.as_real().is_some_and(|id| ids.contains(&id.get()));
+            out.set(i, Adjustment::FROM_LANDED_COST, landed)?;
         }
         Ok(())
     }
@@ -312,7 +368,7 @@ impl Adjustment {
             ));
         }
         if !approved {
-            // The original preparer can withdraw the submission, including all related
+            // The preparer or an accounting manager can withdraw a submission, including related
             // landed costs. A rejected request cannot be posted from the form.
             return Ok(());
         }
@@ -361,6 +417,14 @@ impl Adjustment {
         id: i64,
     ) -> Result<()> {
         landed::withdraw(this.env(), tx, id).await
+    }
+    #[method]
+    async fn _resubmit_landed_document(
+        this: &RecordSet<Adjustment>,
+        tx: &mut Transaction,
+        id: i64,
+    ) -> Result<()> {
+        landed::resubmit(this.env(), tx, id).await
     }
     #[method(override)]
     async fn create(
@@ -456,7 +520,20 @@ impl Adjustment {
     async fn action_submit(this: &RecordSet<Adjustment>, tx: &mut Transaction) -> Result<()> {
         let records = this.ensure_one()?.as_records().clone();
         lock_editable(tx, &records, Operation::Write).await?;
+        refuse_landed_share(tx, &records).await?;
         require_active_book(tx, &records).await?;
+        let scope = tx
+            .query(
+                "SELECT company_id,date FROM stock_cost_adjustment WHERE id=$1",
+                &[&records.ids()[0]],
+            )
+            .await?;
+        require_due(
+            tx,
+            scope[0].try_get(0).map_err(db)?,
+            scope[0].try_get(1).map_err(db)?,
+        )
+        .await?;
         let changed=tx.execute("UPDATE stock_cost_adjustment SET state='submitted', submitted_by=$2,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1 AND state='draft' AND btrim(reason)<>'' AND btrim(name)<>''",&[&records.ids()[0],&this.env().uid()]).await?;
         if changed != 1 {
             return Err(Error::validation(
@@ -472,14 +549,22 @@ impl Adjustment {
     async fn action_withdraw(this: &RecordSet<Adjustment>, tx: &mut Transaction) -> Result<()> {
         let records = this.ensure_one()?.as_records().clone();
         records.check_access(tx, Operation::Write).await?;
-        let changed=tx.execute("UPDATE stock_cost_adjustment SET state='draft',submitted_by=NULL,write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1 AND state='submitted' AND submitted_by=$2 AND COALESCE(landed_document_id,0)=0",&[&records.ids()[0],&this.env().uid()]).await?;
-        if changed != 1 {
-            return Err(Error::validation(
-                "Only the preparer may withdraw a submitted adjustment.",
-            ));
-        }
-        crate::reviews::cancel(tx, &records).await?;
-        tx.invalidate_records(&records, None).await
+        let manager = crate::reviews::can_withdraw_others(tx, this.env()).await?;
+        tx.savepoint(async |tx| {
+            let changed = tx.execute(
+                "UPDATE stock_cost_adjustment SET state='draft',submitted_by=NULL,
+                 write_uid=$2,write_date=now() AT TIME ZONE 'UTC'
+                 WHERE id=$1 AND state='submitted' AND (submitted_by=$2 OR $3) AND COALESCE(landed_document_id,0)=0",
+                &[&records.int()?, &records.env().uid(), &manager],
+            ).await?;
+            if changed != 1 {
+                return Err(Error::validation(
+                    "Only the preparer or an accounting manager may withdraw a submitted adjustment. Withdraw landed costs on the original document.",
+                ));
+            }
+            crate::reviews::cancel(tx, &records).await?;
+            tx.invalidate_records(&records, None).await
+        }).await
     }
 
     #[method]
@@ -513,14 +598,31 @@ pub(crate) async fn check_open_period(
     site: Option<i64>,
     date: Date,
 ) -> Result<()> {
-    let r=tx.query("SELECT date,kind FROM stock_cost_adjustment c WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 AND state='posted' AND ((kind='period_close' AND date >= $5 AND NOT EXISTS(SELECT 1 FROM stock_cost_adjustment r WHERE r.reverses_id=c.id AND r.state='posted')) OR (kind='nrv' AND date > $5)) ORDER BY date DESC LIMIT 1",&[&company,&book,&product,&site,&date]).await?;
-    if let Some(row) = r.first() {
-        let day: Date = row.try_get(0).map_err(db)?;
-        return Err(Error::validation(format!(
+    let day = closed_through(tx, company, book, product, site, date, true).await?;
+    refuse_closed(day)
+}
+
+fn refuse_closed(day: Option<Date>) -> Result<()> {
+    match day {
+        Some(day) => Err(Error::validation(format!(
             "Inventory for this valuation unit was closed or measured through {day}. Use an open accounting date."
-        )));
+        ))),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The day of the latest close of the pool that leaves no room for an entry on `date`, or of the
+/// latest measurement when that counts as well.
+async fn closed_through(
+    tx: &mut Transaction,
+    company: i64,
+    book: i64,
+    product: i64,
+    site: Option<i64>,
+    date: Date,
+    measured: bool,
+) -> Result<Option<Date>> {
+    tx.query("SELECT date FROM stock_cost_adjustment c WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 AND state='posted' AND ((kind='period_close' AND date >= $5 AND NOT EXISTS(SELECT 1 FROM stock_cost_adjustment r WHERE r.reverses_id=c.id AND r.state='posted')) OR ($6 AND kind='nrv' AND date > $5)) ORDER BY date DESC LIMIT 1",&[&company,&book,&product,&site,&date,&measured]).await?.first().map(|r|r.try_get(0).map_err(db)).transpose()
 }
 
 /// Approved dated standard prices, in the same currency and scope as the cost pool.

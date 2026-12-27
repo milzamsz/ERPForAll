@@ -1,15 +1,16 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { createFieldControl } from "../src/client/fields.js";
 import { describeViews, type Description, type Field, type Subview, type View } from "../src/client/metadata.js";
 import { RecordState, applyOnchangeUpdate, lineCommands, lineOnchangeValues, specification, touchNewLine } from "../src/client/record.js";
-import { fieldWidgets } from "../src/client/registry.js";
+import { fieldWidgets, type WidgetEnvironment } from "../src/client/registry.js";
 import { RpcClient } from "../src/client/transport.js";
 import { MessageServices } from "../src/client/messages.js";
 import { PopoverService } from "../src/client/popover.js";
 import { DialogService } from "../src/client/dialog-service.js";
 import type { EditorEnvironment } from "../src/client/editor-types.js";
 import { attachSubviews } from "../src/client/x2many.js";
+import { click, press, release, tab, type } from "./support/leave-field.js";
 
 let relationServices: EditorEnvironment | undefined;
 function relationEnvironment(): EditorEnvironment {
@@ -319,13 +320,19 @@ test("many2many tags add from the suggestions, quick-create a typed name and rem
   await vi.waitFor(() => expect([...document.querySelectorAll("[role=option]")].at(-1)?.textContent).toBe('Create "Space Opera"'));
   await Promise.all(jobs);
   [...document.querySelectorAll<HTMLElement>("[role=option]:not([aria-disabled=true])")].at(-1)!.click();
+  // The next name may be typed while the server creates this one.
+  expect(input.value).toBe("");
+  input.value = "Hist";
   await Promise.all(jobs);
+  expect(input.value).toBe("Hist");
+  expect([...control.node.querySelectorAll(".relation-chip-name")].map(n => n.textContent)).toEqual(["Fantasy", "Science Fiction", "Space Opera"]);
   expect(calls.at(-1)).toMatchObject({ path: "/erp/json/2/library.genre/name_create", body: { name: "Space Opera" } });
   expect(changed).toHaveBeenLastCalledWith([{ id: 3, display_name: "Fantasy" }, { id: 12, display_name: "Space Opera" }]);
 
   input.value = "";
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace" }));
   expect(changed).toHaveBeenLastCalledWith([]);
+  expect([...control.node.querySelectorAll(".relation-chip-name")].map(n => n.textContent)).toEqual(["Fantasy", "Science Fiction"]);
   control.dispose();
 });
 
@@ -349,6 +356,27 @@ test("many2many tags offer Search more…, which opens the picker without the ch
   document.querySelector<HTMLButtonElement>("dialog [data-record-id='7']")!.click();
   await vi.waitFor(() => expect(changed).toHaveBeenLastCalledWith([{ id: 3, display_name: "Fantasy" }, expect.objectContaining({ id: 7, display_name: "Space Opera" })]));
   control.dispose();
+});
+
+test("a coloured tag taken from Search more… is drawn without a colour until it is read back", async () => {
+  const rpc = rpcWith(() => [{ id: 7, display_name: "Urgent", color: 2 }]);
+  const tags = field("tag_ids", "many2many", { label: "Tags", relation: "library.tag", widget: "many2many_tags", options: { color_field: { model: "library.tag", name: "color" } } });
+  const changed = vi.fn();
+  const control = createFieldControl({ field: tags, value: [], rpc, context: {}, change: changed, run, editor: relationEnvironment() });
+  document.body.append(control.node);
+  const input = control.node.querySelector<HTMLInputElement>("input.many2many-input")!;
+  input.value = "u"; input.dispatchEvent(new Event("input"));
+  await Promise.all(jobs);
+  const more = () => [...document.querySelectorAll<HTMLElement>("[role=option]")].find(option => option.textContent === "Search more…");
+  await vi.waitFor(() => expect(more()).toBeDefined());
+  more()!.click();
+  await vi.waitFor(() => expect(document.querySelector("dialog [data-record-id='7']")).not.toBeNull());
+  document.querySelector<HTMLButtonElement>("dialog [data-record-id='7']")!.click();
+  await vi.waitFor(() => expect(changed).toHaveBeenCalled());
+  control.dispose();
+  const again = createFieldControl({ field: tags, value: changed.mock.lastCall![0], rpc, context: {}, change: vi.fn(), run, editor: relationEnvironment() });
+  expect(again.node.querySelector(".relation-chip-name")!.textContent).toBe("Urgent");
+  again.dispose();
 });
 
 test("disposing a record scope removes a line modal without flushing staged edits", async () => {
@@ -793,6 +821,50 @@ test("inline entry loads line defaults, adds an inline row with relation search 
   dispose(); messages.dispose();
 });
 
+test("a new inline row names the relation that its defaults give as an id", async () => {
+  const owner = books();
+  owner.relationField = null;
+  owner.subview = { ...subview, list: [title, author] };
+  const rpc = rpcWith(path => path.endsWith("/default_get") ? { title: "", author_id: 5 } : { value: { title: "", author_id: { id: 5, display_name: "Ayu" } } });
+  const change = vi.fn(), messages = new MessageServices(document.body, error => { throw error; });
+  const { node, dispose } = fieldWidgets.get("one2many").render({ field: owner, value: [], rpc, change, run, context: {}, messages, report: error => { throw error; } });
+  document.body.append(node);
+  node.querySelector<HTMLButtonElement>(".x2many-add")!.click();
+  await Promise.all(jobs);
+  expect(node.querySelector<HTMLInputElement>('tbody tr.x2many-row-editing td[data-column="author_id"] input')!.value).toBe("Ayu");
+  dispose(); messages.dispose();
+});
+
+test("a new inline row without an amount offers a relation whose domain reads the amount", async () => {
+  const str = (value: string) => ({ kind: "literal" as const, value: { kind: "str" as const, value } });
+  const zero = { kind: "literal" as const, value: { kind: "int" as const, value: "0" } };
+  const amount = field("amount", "float", { label: "Amount" });
+  // [('batch_type', '=', 'inbound' if (amount or 0) > 0 else 'outbound')], as on a bank statement line
+  const batch = field("matched_batch_id", "many2one", { label: "Batch", relation: "account.batch.payment", options: { domain: { schema: 1, nodes: [
+    str("batch_type"), str("="), { kind: "name", name: "amount" }, zero, { kind: "bool_op", op: "or", values: [2, 3] },
+    zero, { kind: "compare", left: 4, ops: ["gt"], comparators: [5] }, str("inbound"), str("outbound"),
+    { kind: "if_exp", test: 6, body: 7, orelse: 8 }, { kind: "tuple", items: [0, 1, 9] }, { kind: "list", items: [10] }
+  ] } } });
+  const form: View = { ...formView, fields: [title, amount, batch], nodes: [{ kind: "root", children: [{ kind: "sheet", children: [
+    { kind: "field", field: title, label: "Title", widget: "char" },
+    { kind: "field", field: amount, label: "Amount", widget: "float" },
+    { kind: "field", field: batch, label: "Batch", widget: "many2one" }
+  ] }] }] };
+  const owner = books();
+  owner.relationField = null;
+  owner.subview = { ...subview, list: [title, batch], form, fields: new Map([[title.name, title], [amount.name, amount], [batch.name, batch]]) };
+  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  const rpc = rpcWith(path => path.endsWith("/default_get") ? { title: "" } : path.endsWith("/web_name_search") ? [] : { value: {} }, calls);
+  const messages = new MessageServices(document.body, error => { throw error; });
+  const { node, dispose } = fieldWidgets.get("one2many").render({ field: owner, value: [], rpc, change: vi.fn(), run, context: {}, messages, report: error => { throw error; } });
+  document.body.append(node);
+  node.querySelector<HTMLButtonElement>(".x2many-add")!.click();
+  await Promise.all(jobs);
+  node.querySelector<HTMLInputElement>('tbody tr.x2many-row-editing td[data-column="matched_batch_id"] input')!.click();
+  await vi.waitFor(() => expect(calls.find(call => call.path.endsWith("/web_name_search"))?.body["domain"]).toEqual([["batch_type", "=", "outbound"]]));
+  dispose(); messages.dispose();
+});
+
 test("an inline row keeps field help as the control's description and the cell tooltip, not as text in the row", async () => {
   const help = "Blocks are placed left to right, top to bottom in this order.";
   const helped = { ...title, options: { help } };
@@ -1013,18 +1085,17 @@ test.each(["empty", "echo", "derived"] as const)("reviewer autocomplete survives
     first.value = "Riv";
     first.dispatchEvent(new Event("input"));
     const suggestion = () => dialog.querySelector<HTMLElement>('[role="option"]:not([aria-disabled="true"])');
-    await vi.waitFor(() => expect(suggestion()?.textContent).toBe("Riley Rivera"));
-    expect(shown.has(suggestion()!.closest<HTMLElement>("[popover=manual]")!)).toBe(true);
+    // The names are looked up with the values that the server computes from the title.
+    await vi.waitFor(() => expect(first.getAttribute("aria-busy")).toBe("true"));
+    expect(suggestion()).toBeNull();
 
     finishChange();
+    await vi.waitFor(() => expect(suggestion()?.textContent).toBe("Riley Rivera"));
+    expect(shown.has(suggestion()!.closest<HTMLElement>("[popover=manual]")!)).toBe(true);
     await Promise.all(jobs);
-    if (response === "derived") {
-      expect(dialog.querySelector<HTMLInputElement>('input[name="publication_year"]')?.value).toBe("2027");
-      expect(input()).not.toBe(first);
-    } else expect(input()).toBe(first);
+    expect(input()).toBe(first);
     expect(input().value).toBe("Riv");
     expect(document.activeElement).toBe(input());
-    await vi.waitFor(() => expect(suggestion()?.textContent).toBe("Riley Rivera"));
     if (response === "echo") suggestion()!.click();
     else {
       input().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
@@ -1036,6 +1107,7 @@ test.each(["empty", "echo", "derived"] as const)("reviewer autocomplete survives
     expect(dialog.querySelector(".relation-chip-name")?.textContent).toBe("Riley Rivera");
     expect(input().value).toBe("");
     expect(input().validity.valid).toBe(true);
+    if (response === "derived") await vi.waitFor(() => expect(dialog.querySelector<HTMLInputElement>('input[name="publication_year"]')?.value).toBe("2027"));
     [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Save & Close")!.click();
     await vi.waitFor(() => expect(change).toHaveBeenCalledWith([
       expect.objectContaining({ title: "Review stage", user_ids: [{ id: 8, display_name: "Riley Rivera" }] }),
@@ -1285,6 +1357,284 @@ test("clicking an existing editable row edits inline without a dialog, merges li
     host.remove();
     messages.dispose();
   }
+});
+
+/** Two stored lines in a table that edits them in place. */
+function twoLines() {
+  const { node, change } = render([{ id: 1, title: "First", publication_year: 2020 }, { id: 2, title: "Second", publication_year: 2021 }]);
+  const rows = (): HTMLElement[] => [...node.querySelectorAll<HTMLElement>("tbody tr")];
+  const cell = (row: number, name: string): HTMLElement => rows()[row]!.querySelector<HTMLElement>(`td[data-column="${name}"]`)!;
+  return {
+    change, rows, cell, find: (selector: string) => node.querySelector<HTMLElement>(selector)!,
+    edited: () => rows().findIndex(row => row.classList.contains("x2many-row-editing")),
+    focused: async (row: number, name: string) => {
+      await vi.waitFor(() => expect(cell(row, name).contains(document.activeElement)).toBe(true));
+      return document.activeElement as HTMLInputElement;
+    },
+    /** What a press queued runs before the button is released. */
+    clickFrom: async (from: HTMLElement, to: HTMLElement) => { press(from, to); await Promise.resolve(); release(to); await Promise.all(jobs); },
+  };
+}
+
+test("a click on another line opens it at once, and the line left keeps what was typed", async () => {
+  const { change, cell, edited, focused, clickFrom } = twoLines();
+  cell(0, "title").click();
+  const input = await focused(0, "title");
+  type(" edition");
+  await clickFrom(input, cell(1, "publication_year"));
+  expect(edited()).toBe(1);
+  await focused(1, "publication_year");
+  await vi.waitFor(() => expect(change).toHaveBeenLastCalledWith([expect.objectContaining({ id: 1, title: "First edition" }), expect.objectContaining({ id: 2, title: "Second" })]));
+  expect(edited()).toBe(1);
+});
+
+test("the buttons of another line work while a line is edited", async () => {
+  const { change, rows, cell, edited, focused, clickFrom } = twoLines();
+  cell(0, "title").click();
+  await clickFrom(await focused(0, "title"), rows()[1]!.querySelector<HTMLElement>(".x2many-open-form")!);
+  expect(document.querySelector("dialog[open]")?.textContent).toContain("Open: Books");
+  expect(edited()).toBe(-1);
+  document.querySelector<HTMLElement>("dialog[open] .message-dialog-header button")!.click();
+  cell(0, "title").click();
+  await clickFrom(await focused(0, "title"), rows()[1]!.querySelector<HTMLElement>(".x2many-remove")!);
+  expect(change).toHaveBeenLastCalledWith([expect.objectContaining({ id: 1 })]);
+  expect(rows()).toHaveLength(1);
+});
+
+test("a double click opens one line form", async () => {
+  const { find } = twoLines();
+  for (const opener of [".x2many-open-form", ".x2many-detail-add", ".x2many-open-form"]) {
+    find(opener).click();
+    find(opener).click();
+    await Promise.all(jobs);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    document.querySelector<HTMLElement>("dialog[open] .message-dialog-header button")!.click();
+  }
+});
+
+test("a new line nobody typed into goes away with its edit", async () => {
+  const { change, rows, cell, find, edited, focused, clickFrom } = twoLines();
+  const add = async (): Promise<HTMLInputElement> => { find(".x2many-add").click(); await Promise.all(jobs); return focused(rows().length - 1, "title"); };
+  // Another new line, another line, the line form and the trash of another line.
+  await clickFrom(await add(), find(".x2many-add"));
+  expect([rows().length, edited()]).toEqual([3, 2]);
+  await clickFrom(await focused(2, "title"), cell(0, "title"));
+  expect([rows().length, edited()]).toEqual([2, 0]);
+  await clickFrom(await add(), find(".x2many-detail-add"));
+  expect([rows().length, edited()]).toEqual([2, -1]);
+  document.querySelector<HTMLElement>("dialog[open] .message-dialog-header button")!.click();
+  expect(change).not.toHaveBeenCalled();
+  await clickFrom(await add(), rows()[1]!.querySelector<HTMLElement>(".x2many-remove")!);
+  expect(change).toHaveBeenLastCalledWith([expect.objectContaining({ id: 1 })]);
+  expect(reports).toEqual([]);
+});
+
+/** The open form of a stored line, its language shown by `widget`. The server's answers to its edits come when `answer` is called. */
+async function heldLineForm(widget = "char") {
+  const { decodeAst, parseBoundedJson } = await import("../../../../web/packages/expr/src/index.js");
+  const when = (name: string) => decodeAst(parseBoundedJson(`{"schema":1,"nodes":[{"kind":"name","name":"${name}"}]}`));
+  const shelf = field("shelf", "char", { label: "Shelf" }), rare = field("rare", "boolean", { label: "Rare" });
+  const note = field("note", "char", { label: "Note", modifiers: { required: when("rare"), readonly: null, invisible: null } });
+  const labels = field("tag_ids", "many2many", { label: "Tags", relation: "library.tag", modifiers: { required: when("rare"), readonly: null, invisible: null } });
+  const language = field("language", "char", { label: "Language" });
+  const code = field("code", "char", { label: "Code", modifiers: { required: null, readonly: null, invisible: when("language") } });
+  const fields = [title, shelf, rare, note, labels, language, code];
+  const form: View = { type: "form", mode: "record", fields, nodes: [{ kind: "root", children: fields.map(item => ({ kind: "field", field: item, label: item.label, widget: item === labels ? "many2many_tags" : item === language ? widget : item.kind })) }] };
+  const target = { ...books(), subview: { model: "library.book", list: [title], form, fields: new Map(fields.map(item => [item.name, item])) } };
+  const answers: ((answer: unknown) => void)[] = [], change = vi.fn();
+  const rpc = new RpcClient(async path => {
+    const payload = String(path).endsWith("/onchange") ? await new Promise(resolve => { answers.push(resolve); }) : [];
+    return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
+  }, () => {});
+  const line = { id: 1, title: "First", shelf: "A-1", rare: false, note: "", tag_ids: [], language: "", code: "" };
+  const messages = new MessageServices(document.body, error => { reports.push(error); });
+  onTestFinished(() => messages.dispose());
+  const { node } = fieldWidgets.get("one2many").render({ field: target, value: [line], change, rpc, context: {}, run, messages, report: error => { reports.push(error); } });
+  document.body.append(node);
+  node.querySelector<HTMLElement>(".x2many-open-form")!.click();
+  await Promise.all(jobs);
+  const dialog = document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  const control = (name: string): HTMLInputElement => dialog.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+  return {
+    answers, change, dialog, control,
+    save: [...dialog.querySelectorAll("button")].find(item => item.textContent === "Save & Close")!,
+    /** Puts the cursor in a field and types there. */
+    edit: (name: string, text: string): HTMLInputElement => { control(name).focus(); type(text); return control(name); },
+    answer: async (value: Record<string, unknown>): Promise<void> => {
+      await vi.waitFor(() => expect(answers).not.toHaveLength(0));
+      answers.shift()!({ value });
+      await Promise.all(jobs);
+    },
+  };
+}
+
+test("an empty line field that is not required any more does not stop the save", async () => {
+  const { change, control, save, answer } = await heldLineForm();
+  for (const required of [true, false]) {
+    control("rare").click();
+    await answer({});
+    expect([control("note").validity.valid, control("tag_ids").validity.valid]).toEqual([!required, !required]);
+  }
+  save.click();
+  await vi.waitFor(() => expect(change).toHaveBeenCalledOnce());
+  expect(reports).toEqual([]);
+});
+
+test("a click in the line form counts when the answer comes before the button is released", async () => {
+  const { control, edit, answer } = await heldLineForm();
+  const rare = control("rare");
+  press(edit("title", " edition"), rare);
+  await answer({ shelf: "B-2" });
+  release(rare);
+  expect(control("rare").checked).toBe(true);
+  await vi.waitFor(() => expect(control("shelf").value).toBe("B-2"));
+  expect(control("note").required).toBe(true);
+});
+
+test("Tab out of a field that others in the line form depend on reaches the next field", async () => {
+  const { control, edit, answer } = await heldLineForm();
+  tab(edit("language", "id"), control("title"));
+  type("Kedua");
+  expect(document.activeElement).toBe(control("title"));
+  expect(control("title").value).toBe("Kedua");
+  await answer({ shelf: "B-2" });
+  expect(control("title").value).toBe("Kedua");
+  tab(control("title"), control("shelf"));
+  await vi.waitFor(() => expect(control("code")).toBeNull());
+  expect(document.activeElement).toBe(control("shelf"));
+  expect(control("shelf").value).toBe("B-2");
+});
+
+test("the text selected in the line form is replaced by typing after the answer came", async () => {
+  const { control, edit, answer } = await heldLineForm();
+  tab(edit("title", " edition"), control("shelf"));
+  await answer({ note: "Checked" });
+  await vi.waitFor(() => expect(control("note").value).toBe("Checked"));
+  type("Z-9");
+  expect(control("shelf").value).toBe("Z-9");
+});
+
+test("Save & Close checks the line form as the answer left it", async () => {
+  const { change, control, edit, save, answer } = await heldLineForm();
+  control("rare").click();
+  await answer({});
+  expect(control("note").required).toBe(true);
+  press(edit("title", " edition"), save);
+  // The empty note is not required any more, and the press on Save keeps the form from being drawn again.
+  await answer({ rare: false });
+  release(save);
+  await vi.waitFor(() => expect(change).toHaveBeenCalledWith([expect.objectContaining({ title: "First edition", rare: false })]));
+  expect(reports).toEqual([]);
+});
+
+test("nothing can be typed in the line form while Save & Close waits, unless the server refuses the edit", async () => {
+  const { answers, change, control, edit, save, answer } = await heldLineForm();
+  click(edit("title", " edition"), save);
+  edit("shelf", "-2");
+  expect(control("shelf").value).toBe("A-1");
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers.shift()!("refused");
+  await Promise.allSettled(jobs.splice(0));
+  await vi.waitFor(() => expect(control("shelf").readOnly).toBe(false));
+  edit("shelf", "-2");
+  expect(control("shelf").value).toBe("A-1-2");
+  expect(change).not.toHaveBeenCalled();
+  click(control("shelf"), save);
+  await answer({});
+  await vi.waitFor(() => expect(change).toHaveBeenCalledWith([expect.objectContaining({ title: "First edition", shelf: "A-1-2" })]));
+});
+
+test("Save & Close waits for the answer to a change made meanwhile", async () => {
+  const { answers, change, control, edit, save, answer } = await heldLineForm();
+  click(edit("title", " edition"), save);
+  control("rare").click();
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers.shift()!({ value: {} });
+  await answer({ rare: false, shelf: "B-2" });
+  await vi.waitFor(() => expect(change).toHaveBeenCalledOnce());
+  expect(change).toHaveBeenCalledWith([expect.objectContaining({ title: "First edition", rare: false, shelf: "B-2" })]);
+});
+
+/** The same form with a widget that hands out its environment each time it is drawn. */
+async function probedLineForm() {
+  const drawn: WidgetEnvironment[] = [];
+  fieldWidgets.add("live_test", { kinds: ["char"], render: env => { drawn.push(env); return { node: document.createElement("span"), dispose() {} }; } });
+  onTestFinished(() => { fieldWidgets.remove("live_test"); });
+  return { ...await heldLineForm("live_test"), drawn };
+}
+
+test("a widget in the line form reads the values as they are now", async () => {
+  const { control, edit, drawn } = await probedLineForm();
+  press(edit("title", " edition"), control("shelf"));
+  expect(drawn).toHaveLength(1);
+  expect(drawn[0]!.values).toMatchObject({ title: "First edition" });
+});
+
+test("a job of a widget in the line form runs on the computed values, and nothing is drawn again before it ends", async () => {
+  const { control, edit, answer, drawn } = await probedLineForm();
+  const job = vi.fn(); let end!: () => void;
+  tab(edit("title", " edition"), control("shelf"));
+  drawn[0]!.run(async () => { job(drawn[0]!.values!["note"]); await new Promise<void>(resolve => { end = resolve; }); });
+  await new Promise(resolve => setTimeout(resolve));
+  expect(job).not.toHaveBeenCalled();
+  const answered = answer({ note: "Checked" });
+  await vi.waitFor(() => expect(job).toHaveBeenCalledWith("Checked"));
+  await new Promise(resolve => setTimeout(resolve, 120));
+  expect(drawn).toHaveLength(1);
+  end(); await answered;
+  await vi.waitFor(() => expect(drawn).toHaveLength(2));
+});
+
+test("a job of a widget in the line form does not run on top of an edit the server refused", async () => {
+  const { control, edit, answers, drawn } = await probedLineForm();
+  const job = vi.fn(async () => {});
+  tab(edit("title", " edition"), control("shelf"));
+  drawn[0]!.run(job);
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers[0]!("refused");
+  expect((await Promise.allSettled(jobs)).filter(({ status }) => status === "rejected")).toHaveLength(1);
+  expect(job).not.toHaveBeenCalled();
+});
+
+test("Save & Close takes along what a widget in the line form is still doing, and stops when that fails", async () => {
+  const { change, control, edit, save, answer, drawn, dialog } = await probedLineForm();
+  click(edit("title", " edition"), control("shelf"));
+  drawn[0]!.run(async () => { await new Promise(resolve => setTimeout(resolve)); throw new Error("No such language."); });
+  save.click();
+  await answer({}).catch(() => {});
+  expect((await Promise.allSettled(jobs.splice(0))).filter(({ status }) => status === "rejected")).toHaveLength(1);
+  expect(change).not.toHaveBeenCalled();
+  expect(dialog.open).toBe(true);
+  drawn.at(-1)!.run(async () => { await new Promise(resolve => setTimeout(resolve)); drawn.at(-1)!.change("Latin"); });
+  save.click();
+  await answer({ shelf: "B-2" });
+  await vi.waitFor(() => expect(change).toHaveBeenCalledWith([expect.objectContaining({ title: "First edition", language: "Latin", shelf: "B-2" })]));
+  expect(reports).toEqual([]);
+});
+
+test("Save & Close waits for a dialog that a widget in the line form was asked to open", async () => {
+  const { change, save, answer, drawn } = await probedLineForm(), picker = document.createElement("dialog");
+  drawn[0]!.run(async () => { document.body.append(picker); picker.showModal(); });
+  save.click();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  expect(change).not.toHaveBeenCalled();
+  drawn[0]!.change("Latin");
+  picker.remove();
+  await answer({});
+  await vi.waitFor(() => expect(change).toHaveBeenCalledWith([expect.objectContaining({ language: "Latin" })]));
+});
+
+test("a widget in a line reads its value as it is now", () => {
+  let cell!: { value: unknown; values?: Readonly<Record<string, unknown>>; change: (value: unknown) => void };
+  fieldWidgets.add("live_test", { kinds: ["char"], render: env => { cell = env; return { node: document.createElement("span"), dispose() {} }; } });
+  try {
+    const target = { ...books(), subview: { ...subview, list: [{ ...title, widget: "live_test" }, year] } };
+    const { node } = render([{ id: 1, title: "First", publication_year: 2020 }], vi.fn(), rpcWith(() => ({})), target);
+    node.querySelector<HTMLElement>('td[data-column="title"]')!.click();
+    cell.change("Second");
+    expect(cell.values).toMatchObject({ title: "Second" });
+    expect(cell.value).toBe("Second");
+  } finally { fieldWidgets.remove("live_test"); }
 });
 
 test("attachSubviews and specification stay acyclic when a nested comodel has a self-referential one2many (project -> milestone -> task -> child_ids)", async () => {

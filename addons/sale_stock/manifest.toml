@@ -3,8 +3,12 @@ summary = "Sales orders, delivery, and invoicing control for stock"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.4.0"
-required_migrations = ["migrations/1.3/pre-bundle-delivery-slots.sql"]
+version = "1.5.0"
+required_migrations = [
+    "migrations/1.3/pre-bundle-delivery-slots.sql",
+    "migrations/1.5/post-follow-up-deliveries.sql",
+    "migrations/1.5/post-count_replacements.sql",
+]
 depends = ["base", "sale", "stock", "stock_account"]
 auto_install = true
 data = ["views/sale_order_views.xml"]

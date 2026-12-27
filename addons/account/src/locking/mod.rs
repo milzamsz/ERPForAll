@@ -2,6 +2,7 @@
 //! Company lock policy (foundation). Entry hooks and exceptions are deferred;
 //! a successful check is a decision in this transaction, never a reusable execution permission.
 mod check;
+mod closing;
 mod company;
 mod policy;
 

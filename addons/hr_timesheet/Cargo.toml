@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 erp-addon-analytic.workspace = true
+erp-addon-base.workspace = true
 erp-addon-hr.workspace = true
 erp-sdk.workspace = true
 

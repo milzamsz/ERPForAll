@@ -46,8 +46,7 @@ async fn compete(orm: &Orm, actor: UserId, company: i64, po: i64, method: &'stat
 #[test]
 fn stale_purchase_snapshot_cannot_generate_duplicate_first_or_followup_bills() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_module(&db, "purchase_stock").await;
+        let (_db, orm) = installed(&["purchase_stock"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();

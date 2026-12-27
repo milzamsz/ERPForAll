@@ -605,6 +605,8 @@ async fn installed() {
             "form view lacks {field}"
         );
     }
+    // An onchange answers a new branch in both lists: a writable second list saves it twice.
+    assert_eq!(fields["all_child_ids"]["readonly"], true);
     for token in [
         "\"action_all_company_branches\"",
         "\"child_ids\"",

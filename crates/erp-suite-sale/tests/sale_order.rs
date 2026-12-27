@@ -29,6 +29,9 @@ mod crm_lifecycle;
 #[path = "sale_order/crm.rs"]
 mod crm;
 
+#[path = "sale_order/discounts.rs"]
+mod discounts;
+
 #[path = "sale_order/erx.rs"]
 mod erx;
 
@@ -40,6 +43,9 @@ mod moves;
 
 #[path = "sale_order/prices.rs"]
 mod prices;
+
+#[path = "sale_order/saved_edits.rs"]
+mod saved_edits;
 
 #[path = "support/report_access.rs"]
 mod report_access;
@@ -62,9 +68,6 @@ mod purchase_approvals;
 
 #[path = "sale_order/delivery.rs"]
 mod delivery;
-
-#[path = "sale_order/golden.rs"]
-mod golden;
 
 fn system(db: &TestDb) -> ModuleSystem {
     system_with_stock(db, false)
@@ -123,6 +126,8 @@ fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool, stock: bool) -> M
                 &erp_addon_sales_team::ADDON,
                 &erp_addon_sale::ADDON,
                 &erp_addon_sale_stock::ADDON,
+                &erp_addon_delivery::ADDON,
+                &erp_addon_stock_delivery::ADDON,
                 &erp_addon_purchase::ADDON,
                 &erp_addon_purchase_stock::ADDON,
                 &erp_addon_purchase_mail::ADDON,
@@ -161,6 +166,8 @@ fn system_for_pool(pool: erp_testkit::deadpool_postgres::Pool, stock: bool) -> M
                 &erp_addon_sale::ADDON,
                 &erp_addon_erx::ADDON,
                 &erp_addon_utm::ADDON,
+                &erp_addon_link_tracker::ADDON,
+                &erp_addon_mass_mailing::ADDON,
                 &erp_addon_crm::ADDON,
                 &erp_addon_sale_crm::ADDON,
             ])
@@ -1481,3 +1488,6 @@ fn numbering_checks_existing_orders_before_accepting_a_format_change() {
         tx.rollback().await.unwrap();
     });
 }
+
+#[path = "sale_order/golden.rs"]
+mod golden;

@@ -4,6 +4,7 @@
 //! set-based statements, with the answers ([`Answers`]). Both runs take the same branches because
 //! the questions asked never depend on earlier answers within a record.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -207,6 +208,58 @@ impl Lookups for Answers {
 
 // ----- conversion -------------------------------------------------------------------------------
 
+/// How the numbers of a load are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decimals {
+    /// Plain literals with a point: calls and the data files of addons.
+    Plain,
+    /// A file that does not say: a number that can be read in two ways is refused.
+    Unknown,
+    /// The sign before the decimals, a comma or a point. The other one groups thousands.
+    Mark(char),
+}
+
+impl Decimals {
+    /// `text` as the plain literal the parsers take; `None` when it does not fit the notation.
+    fn literal(self, text: &str) -> Option<Cow<'_, str>> {
+        let Self::Mark(mark) = self else {
+            return Some(text.into());
+        };
+        let text = text.trim();
+        if !text.contains(',') && (mark == '.' || !text.contains('.')) {
+            return Some(text.into());
+        }
+        let group = if mark == ',' { '.' } else { ',' };
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let number = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let sign = &text[..text.len() - number.len()];
+        let (whole, decimals) = number.split_once(mark).unwrap_or((number, ""));
+        let (first, groups) = whole.split_once(group).unwrap_or((whole, "000"));
+        let grouped = first.len() < whole.len();
+        if !digits(first)
+            || !digits(decimals)
+            || first.len() + decimals.len() == 0
+            || grouped && (!(1..=3).contains(&first.len()) || first.starts_with('0'))
+            || !groups.split(group).all(|g| g.len() == 3 && digits(g))
+        {
+            return None;
+        }
+        let whole = whole.replace(group, "");
+        Some(if decimals.is_empty() {
+            format!("{sign}{whole}").into()
+        } else {
+            format!("{sign}{whole}.{decimals}").into()
+        })
+    }
+
+    /// The two values of a number like `750.000` when nobody said how the file writes decimals.
+    fn two_values(self, text: &str) -> Option<(String, f64)> {
+        let fraction = py_float(text).filter(|_| self == Self::Unknown)?;
+        let whole = Self::Mark(',').literal(text)?;
+        (whole != text.trim()).then(|| (whole.into_owned(), fraction))
+    }
+}
+
 /// Settings of one `load` call, from its context.
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
@@ -218,6 +271,8 @@ pub(crate) struct Settings {
     pub(crate) update_many2many: bool,
     /// The environment's timezone, for datetimes.
     pub(crate) tz: String,
+    /// `import_decimal`: how the numbers of a file are written.
+    pub(crate) decimals: Decimals,
     pub(super) choices: super::selection::Choices,
 }
 
@@ -516,6 +571,20 @@ impl Converter<'_> {
             )
             .with_extra(Extra::default())
         };
+        let decimals = self.settings.decimals;
+        let two_values = |value: &str| {
+            decimals.two_values(value).map(|(whole, fraction)| {
+                Issue::error(
+                    Template::new()
+                        .text(format!(
+                            "'{value}' can mean {whole} or {fraction} in field '"
+                        ))
+                        .field()
+                        .text("'. Choose the decimal separator of the file."),
+                )
+                .with_extra(Extra::default())
+            })
+        };
         let outcome = match &field.ty {
             FieldType::Id => Ok((Converted::Cell(Cell::Null), Vec::new())),
             // the row version is set by the server only
@@ -533,7 +602,10 @@ impl Converter<'_> {
             }
             FieldType::Integer => {
                 let value = text.ok_or_else(not_text)?;
-                match py_int(value) {
+                match decimals
+                    .literal(value)
+                    .map_or(PyInt::Invalid, |plain| py_int(&plain))
+                {
                     PyInt::Fits(n) if i32::try_from(n).is_ok() => scalar(Value::Int(n), Vec::new()),
                     PyInt::Fits(_) | PyInt::Huge => Err(Issue {
                         record_level: true,
@@ -555,16 +627,22 @@ impl Converter<'_> {
             }
             FieldType::Float { digits: None } => {
                 let value = text.ok_or_else(not_text)?;
-                match py_float(value) {
-                    Some(f) => scalar(Value::Float(f), Vec::new()),
+                match decimals.literal(value).and_then(|plain| py_float(&plain)) {
+                    Some(f) => match two_values(value) {
+                        Some(issue) => Err(issue),
+                        None => scalar(Value::Float(f), Vec::new()),
+                    },
                     None => Err(invalid(value, "a number")),
                 }
             }
             // numeric columns: parsed exactly as a decimal
             FieldType::Float { digits: Some(_) } | FieldType::Monetary { .. } => {
                 let value = text.ok_or_else(not_text)?;
-                match py_decimal(value) {
-                    Some(d) => scalar(Value::Decimal(d), Vec::new()),
+                match decimals.literal(value).and_then(|plain| py_decimal(&plain)) {
+                    Some(d) => match two_values(value) {
+                        Some(issue) => Err(issue),
+                        None => scalar(Value::Decimal(d), Vec::new()),
+                    },
                     None => Err(invalid(value, "a number")),
                 }
             }
@@ -1063,6 +1141,58 @@ mod tests {
     }
 
     #[test]
+    fn numbers_follow_the_decimal_separator_of_the_file() {
+        let read = |mark: char, text: &str| Decimals::Mark(mark).literal(text).map(Cow::into_owned);
+        for (mark, text, plain) in [
+            (',', "750.000", "750000"),
+            (',', " -1.250.000,5 ", "-1250000.5"),
+            (',', "12,5", "12.5"),
+            (',', "+12.345,678", "+12345.678"),
+            (',', ",5", ".5"),
+            (',', "1500", "1500"),
+            ('.', "750.000", "750.000"),
+            ('.', "1,250,000.5", "1250000.5"),
+            ('.', "85,500", "85500"),
+            ('.', "1e2", "1e2"),
+        ] {
+            assert_eq!(read(mark, text).as_deref(), Some(plain), "{mark} {text}");
+        }
+        for (mark, text) in [
+            (',', "1.23,4"),
+            (',', "12.34.567"),
+            (',', "1250.50"),
+            (',', "0.125"),
+            (',', "1.234.5678"),
+            (',', "1,234,567"),
+            (',', "1,234.567"),
+            (',', ".500"),
+            (',', "1..000"),
+            (',', ","),
+            (',', "Rp 1.500"),
+            ('.', "12,5"),
+            ('.', "1.234,56"),
+            ('.', "1,23,456.7"),
+        ] {
+            assert_eq!(read(mark, text), None, "{mark} {text}");
+        }
+        let two = |text: &str| Decimals::Unknown.two_values(text);
+        assert_eq!(two("750.000"), Some(("750000".to_owned(), 750.0)));
+        assert_eq!(two(" -85.500"), Some(("-85500".to_owned(), -85.5)));
+        for text in [
+            "750",
+            "0.125",
+            "12.5",
+            "1234.567",
+            "1.2345",
+            "1.250.000",
+            "12,5",
+        ] {
+            assert_eq!(two(text), None, "{text}");
+        }
+        assert_eq!(Decimals::Plain.two_values("750.000"), None);
+    }
+
+    #[test]
     fn local_datetime_to_utc() {
         let local = DateTime::parse_odoo("2012-01-01 10:00:00").unwrap();
         assert_eq!(local_to_utc(local, "UTC"), Some(local));
@@ -1104,6 +1234,7 @@ mod native_fields_tests {
             import_file: true,
             update_many2many: false,
             tz: "Asia/Jakarta".into(),
+            decimals: Decimals::Plain,
             choices: Default::default(),
         };
         let converter = Converter {

@@ -61,7 +61,7 @@ Open **Sales Analysis**, set the company and dates, then group by customer or pr
 
 ### Order additional goods
 
-Open the confirmed PO and check its receipt. Create a new RFQ for the additional items, reference the original PO where appropriate, and confirm the RFQ. Open the new receipt and verify the added demand. This keeps a supplier order behind each receipt.
+For more units of a product on the confirmed PO, raise the quantity on its line and save: the open receipt asks for them, or a further receipt is created. For other items, open the confirmed PO and check its receipt. Create a new RFQ for the additional items, reference the original PO where appropriate, and confirm the RFQ. Open the new receipt and verify the added demand. This keeps a supplier order behind each receipt.
 
 ### Select purchase taxes
 
@@ -87,7 +87,7 @@ Open **Inventory → Moves History**, filter by product and date and open one mo
 
 ### Apply a physical count
 
-In **Physical Inventory**, select the product and location and request a count. Enter **Counted Quantity** only after counting. Enter zero when the location was checked and found empty. Review the difference and location before **Apply**, then reopen the stock position and check the result.
+In **Physical Inventory**, select the product and location and request a count. Enter **Counted Quantity** only after counting. When the location was checked and found empty, leave the quantity at zero and tick **Counted**. An Inventory Administrator reviews the difference and location, clicks **Apply Count**, then reopens the stock position and checks the result. If goods moved in or out after the count was entered, Apply Count refuses it and shows both quantities. Click **Clear Count** and count the location again.
 
 ## Accounting
 
@@ -97,7 +97,7 @@ Use the [financial report walkthrough](workspace.md#check-a-financial-report) to
 
 ### Enter an exchange rate
 
-Open the foreign currency under **Settings → Currencies** and add a dated rate. The rate is foreign units per unit of company currency. For example, with IDR as company currency and 16,000 IDR per USD, enter 0.0000625 for USD. Save, reopen the rate and check a demo conversion for the same date.
+An Accounting manager opens **Accounting → More → Configuration → Exchange Rates**, chooses **New**, selects the foreign currency and enters the value of one unit in company currency with the first day it is valid, for example 16,000 for USD with IDR as company currency. An administrator can also open the foreign currency under **Settings → Reference Data → Currencies** and add a dated rate there. That rate is foreign units per unit of company currency. For example, with IDR as company currency and 16,000 IDR per USD, enter 0.0000625 for USD. Save, reopen the rate and check a demo conversion for the same date.
 
 ### Map a tax with a fiscal position
 
@@ -109,7 +109,7 @@ Set the invoice date and choose a payment term with multiple instalments. Inspec
 
 ### Reconcile a partial payment
 
-Prepare an invoice for 100 and a payment for 60 for the same partner and company. Match their open items in reconciliation and reopen the invoice. Check that 40 remains outstanding. A payment covering another partner's invoice is a separate scenario.
+Prepare an invoice for 100 and a payment for 60 for the same partner and company. Open the invoice, click **Items to Reconcile**, select both items and choose **Actions → Reconcile**. Reopen the invoice. Check that 40 remains outstanding. A payment covering another partner's invoice is a separate scenario.
 
 ### Match a bank deposit to a payment batch
 
@@ -117,7 +117,7 @@ Group two eligible incoming payments, submit the batch and open reconciliation f
 
 ### Correct a posted invoice
 
-Inspect the invoice status, reconciliations and accounting lock dates. When the company's **Allow Resetting Posted Entries** setting and document state permit it, use **Reset to Draft**. When the issued document must remain on record, use the applicable reversal or credit note and check the reference and outstanding balance.
+Inspect the invoice status, reconciliations and accounting lock dates. When the company's **Allow Resetting Posted Entries** setting and document state permit it, use **Reset to Draft**. The document keeps its number, so its journal and the month or year in the number cannot change, and it cannot be deleted. Cancel it when it was a mistake. When the issued document must remain on record, use the applicable reversal or credit note and check the reference and outstanding balance.
 
 ### Compare invoice reports
 

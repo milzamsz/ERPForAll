@@ -12,6 +12,14 @@
           <button name="action_activate_chart_template" type="object" string="Activate Chart of Accounts" class="oe_highlight"/>
         </header>
         <sheet>
+          <div class="oe_button_box" name="button_box">
+            <button name="action_open_lock_drafts" type="object" class="oe_stat_button" icon="lucide:file-text" groups="account.group_account_manager" invisible="lock_draft_count == 0">
+              <field name="lock_draft_count" widget="statinfo" string="Drafts in Closed Months"/>
+            </button>
+            <button name="action_open_lock_bank_lines" type="object" class="oe_stat_button" icon="lucide:banknote" groups="account.group_account_manager" invisible="lock_bank_line_count == 0">
+              <field name="lock_bank_line_count" widget="statinfo" string="Bank Lines in Closed Months"/>
+            </button>
+          </div>
           <div class="oe_title">
             <h1><field name="name" readonly="1"/></h1>
           </div>
@@ -26,15 +34,12 @@
               <field name="account_sale_tax_id"/>
               <field name="account_purchase_tax_id"/>
               <field name="account_price_include"/>
-              <field name="tax_calculation_rounding_method"/>
               <field name="account_cash_rounding_enabled" string="Configure Cash Rounding Rules"/>
             </group>
           </group>
           <group string="Default Product Accounts" groups="account.group_account_manager">
             <field name="customer_deposit_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', '=', 'liability_current')]"/>
             <field name="vendor_advance_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', 'in', ['asset_current', 'asset_prepayments'])]"/>
-            <field name="advance_recognition"/>
-            <field name="advance_document_taxes" readonly="1" invisible="advance_recognition != 'payment' or not advance_document_taxes"/>
             <field name="income_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', 'not in', ['asset_receivable','liability_payable','asset_cash','liability_credit_card','off_balance'])]"/>
             <field name="expense_account_id" domain="[('company_ids', 'parent_of', id), ('active', '=', True), ('account_type', 'not in', ['asset_receivable','liability_payable','asset_cash','liability_credit_card','off_balance'])]"/>
           </group>
@@ -52,11 +57,6 @@
               <field name="currency_exchange_journal_id" domain="[('company_id', 'parent_of', id), ('type', '=', 'general')]"/>
               <field name="income_currency_exchange_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="expense_currency_exchange_account_id" domain="[('company_ids', 'parent_of', id)]"/>
-              <field name="unrealised_exchange_gain_account_id" domain="[('company_ids', 'parent_of', id)]"/>
-              <field name="unrealised_exchange_loss_account_id" domain="[('company_ids', 'parent_of', id)]"/>
-              <field name="receivable_revaluation_account_id" domain="[('company_ids', 'parent_of', id)]"/>
-              <field name="payable_revaluation_account_id" domain="[('company_ids', 'parent_of', id)]"/>
-              <field name="bank_revaluation_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="account_journal_early_pay_discount_gain_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="account_journal_early_pay_discount_loss_account_id" domain="[('company_ids', 'parent_of', id)]"/>
               <field name="account_default_pos_receivable_account_id" domain="[('company_ids', 'parent_of', id)]"/>
@@ -94,6 +94,7 @@
           <group string="Stored Preferences · Processing Not Yet Available">
             <group>
               <field name="anglo_saxon_accounting" readonly="1"/>
+              <field name="tax_calculation_rounding_method" readonly="1"/>
               <field name="tax_exigibility" readonly="1"/>
               <field name="tax_cash_basis_journal_id" readonly="1" invisible="not tax_exigibility"/>
               <field name="account_use_credit_limit" readonly="1"/>

@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import {
-  ClientError, createDomainEditor, registerFieldWidget, t,
+  ClientError, createDomainEditor, registerFieldWidget, registerTranslations, t,
   type ConditionNode, type DomainEditorOptions, type WidgetEnvironment, type WidgetHandle,
 } from "@erpforall/client";
+
+registerTranslations("id", {
+  "Purchase Match": "Pencocokan pembelian",
+  "Matched": "Sesuai",
+  "Review purchase items": "Tinjau rincian pembelian",
+  "Match unavailable": "Pencocokan tidak tersedia",
+  "Not applicable": "Tidak berlaku",
+  "Highest reduction from the pricelist (%)": "Penurunan tertinggi dari daftar harga (%)",
+});
 
 // The existing tree editor authors literals. Persist data only, never executable source.
 export function conditionTokens(node: ConditionNode): unknown[] {
@@ -27,9 +36,13 @@ export function conditionTokens(node: ConditionNode): unknown[] {
 const fields: DomainEditorOptions["fields"] = model => {
   const field = (name: string, label: string, kind: "float" | "integer" | "selection" = "float") => ({
     name, label, kind, relation: null, relationField: null, readonly: false, required: false,
-    selection: kind === "selection" ? [
+    selection: name === "purchase_match_status" ? [
+      ["matched", t("Matched")], ["review", t("Review purchase items")],
+      ["unavailable", t("Match unavailable")], ["not_applicable", t("Not applicable")],
+    ] as const : kind === "selection" ? [
       ["out_refund", t("Customer Credit Note")], ["out_invoice", t("Customer Invoice")],
-      ["in_invoice", t("Vendor Bill")], ["in_refund", t("Vendor Credit Note")], ["entry", t("Journal Entry")],
+      ["out_receipt", t("Sales Receipt")], ["in_invoice", t("Vendor Bill")], ["in_refund", t("Vendor Credit Note")],
+      ["in_receipt", t("Purchase Receipt")], ["entry", t("Journal Entry")],
     ] as const : null,
   });
   const list = [
@@ -38,8 +51,12 @@ const fields: DomainEditorOptions["fields"] = model => {
     field("partner_id", t("Partner ID"), "integer"),
   ];
   if (model !== "sale.order") list.push(field("company_amount", t("Amount in company currency")));
-  if (model === "sale.order") list.push(field("discount", t("Highest line or effective discount (%)")));
+  if (model === "sale.order") list.push(
+    field("discount", t("Highest line or effective discount (%)")),
+    field("price_reduction", t("Highest reduction from the pricelist (%)")),
+  );
   if (model === "account.move") list.unshift(field("move_type", t("Document type"), "selection"),
+    field("purchase_match_status", t("Purchase Match"), "selection"),
     field("journal_id", t("Journal ID"), "integer"), field("company_currency_id", t("Company currency ID"), "integer"));
   return new Map(list.map(item => [item.name, item]));
 };

@@ -3,6 +3,7 @@ use crate::wire::*;
 use erp_sdk::prelude::*;
 use erp_sdk::{
     Operation,
+    money::{Increment, RoundingMode},
     serde_json::{Value as J, json},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -298,6 +299,7 @@ pub(crate) async fn catalog(
         None => None,
     };
     let mut visible = Vec::new();
+    let digits = crate::operations::decimals(env, tx, "Product Unit").await?;
     let pids = ids(cfg.cell(tx, "product_ids").await?)?;
     if pids.is_empty() || pids.len().saturating_mul(breaks.len()) > 20000 {
         return Err(invalid(
@@ -311,6 +313,10 @@ pub(crate) async fn catalog(
         }
         let mut i = item(&cfg, tx, pid).await?;
         i["prices"] = catalog_prices(&list, tx, pid, &breaks, at).await?;
+        if bundles {
+            // The web terminal checks a quantity offline with it.
+            i["qty_decimals"] = json!(digits);
+        }
         if packaged {
             let frozen = tx
                 .savepoint(async |tx| {
@@ -385,7 +391,10 @@ pub(crate) async fn catalog(
             methods.push(json!({"id":m.int()?,"code":text(m.cell(tx,"code").await?)?,"name":text(m.cell(tx,"name").await?)?,"kind":text(m.cell(tx,"kind").await?)?}));
         }
     }
-    let doc = json!({"items":items,"gift_items":gift_items,"payment_methods":methods,"promotion":promo,"date":date.to_string(),"store":store,"rounding":rounding.to_string()});
+    let mut doc = json!({"items":items,"gift_items":gift_items,"payment_methods":methods,"promotion":promo,"date":date.to_string(),"store":store,"rounding":rounding.to_string()});
+    if let Some(rule) = crate::rounding::rule(&cfg, tx).await? {
+        doc["cash_rule"] = rule;
+    }
     let version = if let (Some(id), Some(old)) = (previous, prior.as_ref())
         && old == &doc
     {
@@ -416,9 +425,11 @@ pub(crate) async fn catalog(
             .collect::<Result<Vec<_>>>()?,
         None => Vec::new(),
     };
-    Ok(
-        json!({"version":if bundles{2}else{1},"catalog_id":version,"previous_id":previous,"business_date":date.to_string(),"currency_id":currency,"rounding":rounding.to_string(),"products":visible,"gift_products":gift_products,"removed_product_ids":removed,"payment_methods":methods,"promotion":promotion}),
-    )
+    let mut output = json!({"version":if bundles{2}else{1},"catalog_id":version,"previous_id":previous,"business_date":date.to_string(),"currency_id":currency,"rounding":rounding.to_string(),"products":visible,"gift_products":gift_products,"removed_product_ids":removed,"payment_methods":methods,"promotion":promotion});
+    if let Some(rule) = doc.get("cash_rule") {
+        output["cash_rule"] = crate::rounding::public_rule(rule);
+    }
+    Ok(output)
 }
 async fn stored_catalog(s: &Records, tx: &mut Transaction, id: i64) -> Result<J> {
     let ver = s.env().records("pos.catalog")?.browse([id])?;
@@ -548,6 +559,9 @@ pub(crate) fn public_quote(mut quote: J) -> Result<J> {
         .map(public_line)
         .collect::<Result<Vec<_>>>()?;
     quote["lines"] = J::Array(rows);
+    if let Some(rule) = quote.get_mut("cash_rule") {
+        *rule = crate::rounding::public_rule(rule);
+    }
     Ok(quote)
 }
 fn serde_map() -> erp_sdk::serde_json::Map<String, J> {
@@ -578,6 +592,87 @@ fn catalog_business_date(snapshot: Option<&J>) -> Result<Option<Date>> {
                 .ok_or_else(|| invalid("Missing or invalid catalog date."))
         })
         .transpose()
+}
+
+async fn taxed(
+    env: &Env,
+    tx: &mut Transaction,
+    item: &J,
+    unit: Decimal,
+    qty: Decimal,
+    rounding: Decimal,
+) -> Result<J> {
+    let snapshot = item["taxes"]
+        .as_str()
+        .ok_or_else(|| invalid("Missing tax snapshot."))?
+        .to_owned();
+    let amounts: String = env
+        .records("account.tax")?
+        .call(
+            tx,
+            "_amount_from_sale_snapshot_v1",
+            (snapshot, unit, qty, rounding),
+        )
+        .await?;
+    json(&amounts)
+}
+
+/// The amounts of `qty` units returned from a receipt line, after `prior` returned units.
+///
+/// Rounding the net and each tax on their own can refund more or less than the customer paid. An
+/// invoiced return is calculated like its credit note. Otherwise the return is the receipt up to
+/// this unit less the receipt up to the earlier ones, so all returns add up to the sale.
+pub(crate) async fn returned(
+    env: &Env,
+    tx: &mut Transaction,
+    line: &J,
+    prior: Decimal,
+    qty: Decimal,
+    inc: &Increment,
+    invoiced: bool,
+) -> Result<J> {
+    let unit = decimal(&line["taxable_unit"])?;
+    let rounding = inc.as_decimal();
+    let until = add(prior, qty)?;
+    if invoiced {
+        let gross = |n: Decimal| -> Result<Decimal> {
+            let value = n
+                .checked_mul(unit)
+                .ok_or_else(|| invalid("POS total exceeds the supported range."))?;
+            Ok(inc.quantize(value, RoundingMode::HalfAwayFromZero)?)
+        };
+        let unit = (gross(until)? - gross(prior)?)
+            .checked_div(qty)
+            .ok_or_else(|| invalid("Invalid receipt quantity."))?;
+        let mut part = taxed(env, tx, line, unit, qty, rounding).await?;
+        part["taxable_unit"] = json!(unit.to_string());
+        return Ok(part);
+    }
+    let mut part = if until == decimal(&line["qty"])? {
+        line.clone()
+    } else {
+        taxed(env, tx, line, unit, until, rounding).await?
+    };
+    part["taxable_unit"] = line["taxable_unit"].clone();
+    if prior.is_zero() {
+        return Ok(part);
+    }
+    let before = taxed(env, tx, line, unit, prior, rounding).await?;
+    let less = |now: &J, earlier: &J| -> Result<J> {
+        Ok(json!((decimal(now)? - decimal(earlier)?).to_string()))
+    };
+    for f in ["net", "tax", "total"] {
+        part[f] = less(&part[f], &before[f])?;
+    }
+    let earlier = array(&before["entries"], 256)?;
+    let entries = part["entries"]
+        .as_array_mut()
+        .filter(|entries| entries.len() == earlier.len())
+        .ok_or_else(|| invalid("Missing original tax entries."))?;
+    for (entry, earlier) in entries.iter_mut().zip(earlier) {
+        entry["amount"] = less(&entry["amount"], &earlier["amount"])?;
+    }
+    Ok(part)
 }
 
 pub(crate) async fn quote(
@@ -613,9 +708,12 @@ pub(crate) async fn quote(
         return Err(invalid("Choose a customer to request an invoice."));
     }
     let mut pays = Vec::new();
+    let mut cash_only = true;
     for p in array(&j["payments"], 16)? {
         let m = method(env, tx, cfg.int()?, id(&p["method_id"])?).await?;
-        let voucher = m.cell(tx, "kind").await? == Cell::Str("voucher".into());
+        let kind = m.cell(tx, "kind").await?;
+        cash_only &= kind == Cell::Str("cash".into());
+        let voucher = kind == Cell::Str("voucher".into());
         if let Some(vid) = optional_id(&p["voucher_id"])? {
             let v = env.records("membership.voucher")?.browse([vid])?;
             if v.cell(tx, "program_id").await? != cfg.cell(tx, "membership_program_id").await? {
@@ -767,6 +865,14 @@ pub(crate) async fn quote(
     };
     let promo: J =
         erp_sdk::serde_json::from_str(&raw).map_err(|_| invalid("Invalid promotion quote."))?;
+    let digits = crate::operations::decimals(env, tx, "Product Unit").await?;
+    // Refuse here what the invoice cannot show, before the customer pays.
+    let invoice = if j["invoice"] == true {
+        let price = crate::operations::decimals(env, tx, "Product Price").await?;
+        Some((Increment::from_places(price)?, Increment::new(rounding)?))
+    } else {
+        None
+    };
     let mut lines = Vec::new();
     let mut total = Decimal::ZERO;
     let mut tax = Decimal::ZERO;
@@ -818,27 +924,17 @@ pub(crate) async fn quote(
         for part in postings {
             let i = &part.item;
             let q = part.qty;
+            if q.normalize().scale() > digits {
+                return Err(invalid(format!(
+                    "Enter the quantity of {} with at most {digits} decimals.",
+                    i["name"].as_str().unwrap_or("this item")
+                )));
+            }
             let eff = part
                 .net
                 .checked_div(q)
                 .ok_or_else(|| invalid("Invalid receipt quantity."))?;
-            let amounts: String = env
-                .records("account.tax")?
-                .call(
-                    tx,
-                    "_amount_from_sale_snapshot_v1",
-                    (
-                        i["taxes"]
-                            .as_str()
-                            .ok_or_else(|| invalid("Missing tax snapshot."))?
-                            .to_owned(),
-                        eff,
-                        q,
-                        rounding,
-                    ),
-                )
-                .await?;
-            let a = json(&amounts)?;
+            let a = taxed(env, tx, i, eff, q, rounding).await?;
             let mut row = i.clone();
             if let Some(lot) = cart_line.get("lot_name") {
                 if part.group.is_some() {
@@ -859,6 +955,9 @@ pub(crate) async fn quote(
             row["is_gift"] = json!(false);
             for f in ["net", "tax", "total", "entries"] {
                 row[f] = a[f].clone();
+            }
+            if let Some((price, currency)) = &invoice {
+                crate::finance::invoiced(&row, price, currency)?;
             }
             total = add(total, decimal(&row["total"])?)?;
             tax = add(tax, decimal(&row["tax"])?)?;
@@ -904,9 +1003,35 @@ pub(crate) async fn quote(
     } else if offline.is_some() {
         return Err(invalid("Offline replay requires the original total."));
     }
-    Ok(
-        json!({"version":1,"business_date":date,"rounding":rounding.to_string(),"partner_id":partner,"lines":lines,"total":total.to_string(),"tax":tax.to_string(),"discount":discount.to_string(),"promotion":promo}),
-    )
+    let mut q = json!({"version":1,"business_date":date,"rounding":rounding.to_string(),"partner_id":partner,"lines":lines,"total":total.to_string(),"tax":tax.to_string(),"discount":discount.to_string(),"promotion":promo});
+    let rule = match snapshot {
+        Some(catalog) => catalog.get("cash_rule").cloned(),
+        None => crate::rounding::rule(&cfg, tx).await?,
+    };
+    let mut adjustment = Decimal::ZERO;
+    if let Some(mut rule) = rule {
+        if cash_only && !pays.is_empty() {
+            adjustment = crate::rounding::adjustment(&rule, total, None)?;
+            // Keep a single account for the whole sale. Partial returns can round
+            // in opposite directions and must cancel against the same account.
+            let field = if adjustment > Decimal::ZERO {
+                "profit_account_id"
+            } else {
+                "loss_account_id"
+            };
+            rule["posting_account_id"] = rule[field].clone();
+            q["cash_rounding"] = json!(adjustment.to_string());
+        }
+        q["cash_rule"] = rule;
+    }
+    if let Some(expected) = j.get("expected_cash_rounding")
+        && decimal(expected)? != adjustment
+    {
+        return Err(invalid(
+            "Cash rounding changed. Review the amount and change before payment.",
+        ));
+    }
+    Ok(q)
 }
 
 #[cfg(test)]

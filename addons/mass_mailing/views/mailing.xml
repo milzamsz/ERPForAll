@@ -4,19 +4,23 @@
   <record id="campaign_list" model="ir.ui.view">
     <field name="name">mailing.mailing.list</field><field name="model">mailing.mailing</field>
     <field name="arch" type="xml"><list string="Campaigns">
-      <field name="name"/><field name="list_id"/><field name="scheduled_at"/><field name="state" widget="badge"/><field name="company_id"/>
+      <field name="name"/><field name="list_id"/><field name="scheduled_at"/><field name="state" widget="badge"/><field name="stalled"/><field name="failed_count"/><field name="company_id"/>
     </list></field>
   </record>
   <record id="campaign_form" model="ir.ui.view">
     <field name="name">mailing.mailing.form</field><field name="model">mailing.mailing</field>
     <field name="arch" type="xml"><form string="Email Campaign">
       <header><button name="action_schedule" type="object" string="Queue Campaign" class="btn-primary" invisible="state != 'draft'" confirm="Queue this campaign for subscribed recipients at the scheduled time?"/>
-        <field name="state" widget="statusbar" readonly="1"/></header>
+        <button name="action_schedule" type="object" string="Resume Sending" class="btn-primary" invisible="not stalled" confirm="Continue with the recipients who are still missing? Nobody receives this campaign twice."/>
+        <button name="action_retry_failed" type="object" string="Retry Failed" invisible="failed_count == 0 or state == 'cancelled'" confirm="Send the failed deliveries of this campaign again?"/>
+        <button name="action_cancel" type="object" string="Cancel Campaign" invisible="state != 'scheduled'" confirm="Stop this campaign? It returns to draft if no recipient was queued yet. Emails that already left cannot be recalled."/>
+        <field name="state" widget="statusbar" statusbar_visible="draft,scheduled,queued" readonly="1"/></header>
       <sheet>
         <div class="oe_title"><h1><field name="name" readonly="state != 'draft'"/></h1></div>
         <group>
           <group string="Recipients"><field name="company_id" readonly="id"/><field name="list_id" readonly="state != 'draft'"/>
-            <field name="audience_tag" readonly="state != 'draft'"/><field name="scheduled_at" readonly="state != 'draft'"/></group>
+            <field name="audience_tag" readonly="state != 'draft'"/><field name="scheduled_at" readonly="state != 'draft'"/>
+            <field name="stalled" invisible="not stalled"/><field name="failed_count" invisible="state == 'draft'"/></group>
           <group string="Message"><field name="template_id" readonly="state != 'draft'" domain="[('code','=like','mailing.%')]"/>
             <field name="tracked_link_id" readonly="state != 'draft'"/></group>
         </group>
@@ -35,7 +39,7 @@
   <record id="contact_form" model="ir.ui.view"><field name="name">mailing.contact.form</field><field name="model">mailing.contact</field><field name="arch" type="xml"><form><sheet><group><group><field name="id" invisible="1"/><field name="name"/><field name="email" widget="email" readonly="id"/><field name="list_id" readonly="id"/><field name="audience_tag"/></group><group string="Consent"><field name="consent"/><field name="subscribed_at" readonly="1"/><field name="unsubscribed_at" readonly="1"/></group></group></sheet></form></field></record>
   <record id="blacklist_list" model="ir.ui.view"><field name="name">mailing.blacklist.list</field><field name="model">mailing.blacklist</field><field name="arch" type="xml"><list><field name="email"/><field name="company_id"/><field name="reason"/></list></field></record>
   <record id="blacklist_form" model="ir.ui.view"><field name="name">mailing.blacklist.form</field><field name="model">mailing.blacklist</field><field name="arch" type="xml"><form><sheet><group><field name="id" invisible="1"/><field name="email" readonly="id"/><field name="company_id" readonly="id"/><field name="reason"/></group></sheet></form></field></record>
-  <record id="trace_list" model="ir.ui.view"><field name="name">mailing.trace.list</field><field name="model">mailing.trace</field><field name="arch" type="xml"><list create="0" edit="0" delete="0"><field name="contact_id"/><field name="mailing_id"/><field name="sent_at"/><field name="opened_at"/><field name="open_count"/><field name="clicked_at"/><field name="click_count"/><field name="unsubscribed_at"/></list></field></record>
+  <record id="trace_list" model="ir.ui.view"><field name="name">mailing.trace.list</field><field name="model">mailing.trace</field><field name="arch" type="xml"><list create="0" edit="0" delete="0"><field name="contact_id"/><field name="mailing_id"/><field name="delivery_state" widget="badge"/><field name="delivery_error"/><field name="sent_at"/><field name="opened_at"/><field name="open_count"/><field name="clicked_at"/><field name="click_count"/><field name="unsubscribed_at"/></list></field></record>
   <record id="trace_form" model="ir.ui.view">
     <field name="name">mailing.trace.form</field>
     <field name="model">mailing.trace</field>
@@ -46,6 +50,8 @@
             <group string="Delivery">
               <field name="contact_id"/>
               <field name="mailing_id"/>
+              <field name="delivery_state"/>
+              <field name="delivery_error"/>
               <field name="sent_at"/>
               <field name="unsubscribed_at"/>
             </group>

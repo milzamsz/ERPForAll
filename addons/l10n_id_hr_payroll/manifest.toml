@@ -1,6 +1,6 @@
 name = "Indonesian Payroll"
 summary = "PPh 21, BPJS, THR, overtime, contract compensation and payroll declarations"
-version = "1.2.0"
+version = "1.3.0"
 category = "Human Resources/Payroll"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"

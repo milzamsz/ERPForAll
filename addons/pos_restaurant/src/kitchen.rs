@@ -84,14 +84,18 @@ pub(crate) fn transition(old: &str, new: &str) -> Result<()> {
     ))
 }
 
+pub(crate) fn pending_tickets(check: &Records) -> Result<Domain> {
+    Ok(Domain::field("line_id.check_id")?.eq(check.int()?)
+        & (Domain::field("state")?.eq("sent") | Domain::field("state")?.eq("ready")))
+}
+
 pub(crate) async fn finished(tx: &mut Transaction, check: &Records) -> Result<bool> {
     let pending = check
         .env()
         .records("pos.restaurant.ticket")?
         .search_with(
             tx,
-            &(Domain::field("line_id.check_id")?.eq(check.int()?)
-                & (Domain::field("state")?.eq("sent") | Domain::field("state")?.eq("ready"))),
+            &pending_tickets(check)?,
             &erp_sdk::SearchOptions::new().limit(1),
         )
         .await?;

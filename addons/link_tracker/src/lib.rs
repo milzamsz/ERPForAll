@@ -175,7 +175,8 @@ pub async fn follow(tx: &mut Transaction, code: &str) -> Result<Option<String>> 
     follow_with_tags(tx, code, [None, None, None]).await
 }
 
-/// An attributed campaign uses its own dimensions when the destination has none.
+/// A label on the link replaces the one in its address. The campaign's label is added when neither
+/// has one.
 pub async fn follow_with_tags(
     tx: &mut Transaction,
     code: &str,
@@ -197,6 +198,7 @@ pub async fn follow_with_tags(
         let tag: Option<String> = row
             .try_get(index)
             .map_err(|_| Error::invariant("Invalid attribution tag."))?;
+        let fallback = fallback.filter(|_| !url.query_pairs().any(|(k, _)| k == key));
         if let Some(tag) = tag.or(fallback) {
             let keep: Vec<_> = url
                 .query_pairs()

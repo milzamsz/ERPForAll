@@ -26,7 +26,7 @@
       <form>
         <header>
           <button name="action_post" type="object" string="Post" data-hotkey="q" class="oe_highlight" invisible="state != 'draft'"/>
-          <button name="action_reverse" type="object" string="Reverse Entry" invisible="state != 'posted'"/>
+          <button name="action_open_reversal_wizard" type="object" string="Reverse Entry" invisible="state != 'posted' or reversal_id or origin_payment_id"/>
           <button name="button_draft" type="object" string="Reset to Draft" invisible="reset_blocked"/>
           <button name="button_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state != 'draft'"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,posted"/>
@@ -45,10 +45,14 @@
           <group>
             <group>
               <field name="reset_blocked" invisible="1"/>
+              <field name="origin_payment_id" invisible="1"/>
               <field name="move_type" invisible="1" readonly="state != 'draft'"/>
               <field name="date" readonly="state != 'draft'"/>
               <field name="journal_id" readonly="state != 'draft'"/>
               <field name="ref"/>
+              <field name="is_closing_entry" invisible="move_type != 'entry'" readonly="state != 'draft'" groups="account.group_account_manager"/>
+              <field name="full_reversal_of_id" string="Reversal of" readonly="1" invisible="not full_reversal_of_id"/>
+              <field name="reversal_id" readonly="1" invisible="not reversal_id"/>
             </group>
             <group>
               <field name="partner_id" readonly="state != 'draft'"/>
@@ -138,10 +142,13 @@
         <field name="account_id"/>
         <field name="partner_id"/>
         <field name="name"/>
+        <field name="asset_id" domain="[('asset_type', '=', 'cip')]" feature_group="account.group_asset_cip"/>
         <field name="analytic_account_id" feature_group="account.group_cost_center_controlling"/>
         <field name="analytic_distribution" widget="analytic_distribution" string="Dimensions" feature_group="account.group_cost_center_controlling"/>
         <field name="ledger_dimension_label" readonly="1"/>
-        <field name="tax_ids" widget="many2many_tags"/>
+        <!-- only documents compute taxes; an item of a plain entry names the tax it belongs to -->
+        <field name="tax_ids" widget="many2many_tags" invisible="not tax_ids"/>
+        <field name="tax_repartition_line_id" string="Tax Line" invisible="not tax_repartition_line_id"/>
         <field name="currency_id" invisible="1"/>
         <field name="entry_debit"/>
         <field name="entry_credit"/>
@@ -160,6 +167,7 @@
           <group>
             <group>
               <field name="account_id" readonly="parent_state in ('posted', 'cancel')"/>
+              <field name="asset_id" domain="[('asset_type', '=', 'cip')]" feature_group="account.group_asset_cip" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="partner_id" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="analytic_account_id" feature_group="account.group_cost_center_controlling" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="analytic_distribution" widget="analytic_distribution" string="Dimensions" feature_group="account.group_cost_center_controlling" readonly="parent_state in ('posted', 'cancel')"/>
@@ -177,7 +185,8 @@
               <field name="product_uom_id" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="price_unit" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="discount" readonly="parent_state in ('posted', 'cancel')"/>
-              <field name="tax_ids" widget="many2many_tags" readonly="parent_state in ('posted', 'cancel')"/>
+              <field name="tax_ids" widget="many2many_tags" readonly="parent_state in ('posted', 'cancel')" invisible="not tax_ids"/>
+              <field name="tax_repartition_line_id" string="Tax Line" readonly="parent_state in ('posted', 'cancel')"/>
               <field name="price_subtotal" readonly="1"/>
             </group>
           </group>
@@ -225,6 +234,7 @@
               <field name="price_unit"/>
               <field name="discount"/>
               <field name="tax_ids" widget="many2many_tags"/>
+              <field name="tax_repartition_line_id" string="Tax Line"/>
               <field name="price_subtotal" readonly="1"/>
             </group>
           </group>
@@ -259,8 +269,27 @@
         <field name="debit"/>
         <field name="credit"/>
         <field name="balance"/>
+        <field name="amount_residual"/>
+        <field name="matching_number"/>
       </list>
     </field>
+  </record>
+
+  <!-- the Actions menu of chosen journal items -->
+  <record id="action_reconcile_items" model="ir.actions.server">
+    <field name="name">Reconcile</field>
+    <field name="model_id" ref="model_account_move_line"/>
+    <field name="binding_model_id" ref="model_account_move_line"/>
+    <field name="binding_view_types">list</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_user'))]"/>
+    <field name="state">account_match</field>
+  </record>
+  <record id="action_unreconcile_items" model="ir.actions.server">
+    <field name="name">Unreconcile</field>
+    <field name="model_id" ref="model_account_move_line"/>
+    <field name="binding_model_id" ref="model_account_move_line"/>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_user'))]"/>
+    <field name="state">account_unmatch</field>
   </record>
 
   <record id="view_move_line_search" model="ir.ui.view">
@@ -276,6 +305,7 @@
         <filter name="missing_ledger_dimensions" string="Without ledger dimensions" domain="[('dimension_set_id', '=', False)]"/>
         <filter name="posted" string="Posted" domain="[('parent_state', '=', 'posted')]"/>
         <filter name="unposted" string="Unposted" domain="[('parent_state', '!=', 'posted')]"/>
+        <filter name="to_reconcile" string="To Reconcile" domain="[('parent_state', '=', 'posted'), ('account_id.reconcile', '=', True), ('full_reconcile_id', '=', False)]"/>
         <group>
           <filter name="groupby_ledger_set" string="Posted combination" context="{'group_by': 'dimension_set_id'}"/>
           <filter name="groupby_account" string="Account" context="{'group_by': 'account_id'}"/>

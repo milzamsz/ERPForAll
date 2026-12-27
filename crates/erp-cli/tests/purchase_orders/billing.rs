@@ -65,8 +65,7 @@ fn d(value: &str) -> (Decimal, Decimal) {
 #[test]
 fn bill_control_drives_billed_quantities_the_status_and_the_bill_buttons() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_modules(&db, &["purchase_stock"]).await;
+        let (_db, orm) = installed(&["purchase_stock"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -366,6 +365,30 @@ fn bill_control_drives_billed_quantities_the_status_and_the_bill_buttons() {
             "billed above receipt"
         );
         assert_eq!(status(&mut tx, &po).await, "to invoice");
+        // the other lines are billed while the bolts wait for their credit
+        let work = lines(&tx, &[company]).browse(work.ids()).unwrap();
+        write(
+            &mut tx,
+            &work,
+            RawVals::new().set_cell("product_qty", Cell::Decimal(dec("3"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(billed(&mut tx, &work).await, d("2/1"));
+        let fifth = bill(&mut tx, &po, "action_bill_remaining").await;
+        let work_item = item_of(&mut tx, company, fifth, &work).await;
+        assert_eq!(num(&mut tx, &work_item, "quantity").await, dec("1"));
+        let items: i64 = tx
+            .query(
+                "SELECT count(*) FROM account_move_line WHERE move_id=$1 AND display_type='product'",
+                &[&fifth],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_eq!(items, 1);
+        assert_eq!(billed(&mut tx, &goods).await, d("3/-1"));
+        assert_eq!(billed(&mut tx, &work).await, d("3/0"));
         let over_billed = po.clone();
         refused(
             tx.savepoint(async move |tx| {
@@ -482,8 +505,7 @@ fn bill_control_drives_billed_quantities_the_status_and_the_bill_buttons() {
 #[test]
 fn the_setting_decides_new_products_and_an_upgrade_fills_existing_orders() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -632,7 +654,9 @@ fn the_setting_decides_new_products_and_an_upgrade_fills_existing_orders() {
         // a database of the previous release: none of the new columns, purchase at 1.3.0
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         tx.execute(
-            "ALTER TABLE purchase_order_line DROP COLUMN qty_invoiced, DROP COLUMN qty_to_invoice",
+            "ALTER TABLE purchase_order_line DROP COLUMN qty_invoiced, DROP COLUMN qty_to_invoice,
+             DROP COLUMN product_qty_invoiced, DROP COLUMN product_qty_received,
+             DROP COLUMN price_subtotal_cc",
             &[],
         )
         .await
@@ -671,7 +695,8 @@ fn the_setting_decides_new_products_and_an_upgrade_fills_existing_orders() {
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         let empty: i64 = tx
             .query(
-                "SELECT (SELECT count(*) FROM purchase_order_line WHERE qty_invoiced IS NULL OR qty_to_invoice IS NULL)
+                "SELECT (SELECT count(*) FROM purchase_order_line WHERE qty_invoiced IS NULL OR qty_to_invoice IS NULL
+                         OR product_qty_invoiced IS NULL OR product_qty_received IS NULL OR price_subtotal_cc IS NULL)
                       + (SELECT count(*) FROM purchase_order WHERE invoice_status IS NULL)
                       + (SELECT count(*) FROM product_template WHERE purchase_method IS NULL)",
                 &[],
@@ -689,6 +714,15 @@ fn the_setting_decides_new_products_and_an_upgrade_fills_existing_orders() {
         // products without a stored control take the setting's (now ordered quantities)
         assert_eq!(billed(&mut tx, &ordered).await, d("3/1"));
         assert_eq!(billed(&mut tx, &received).await, d("0/2"));
+        let amount = num(&mut tx, &ordered, "price_subtotal").await;
+        assert!(amount > Decimal::ZERO);
+        for (field, value) in [
+            ("product_qty_invoiced", dec("3")),
+            ("product_qty_received", Decimal::ZERO),
+            ("price_subtotal_cc", amount),
+        ] {
+            assert_eq!(num(&mut tx, &ordered, field).await, value, "{field}");
+        }
         assert_eq!(status(&mut tx, &po).await, "to invoice");
         // the ordered quantity edited after a bill exists: the quantity to bill follows
         write(
@@ -733,8 +767,7 @@ fn the_setting_decides_new_products_and_an_upgrade_fills_existing_orders() {
 fn installing_purchase_over_products_takes_the_stored_bill_control_or_the_default() {
     for (stored, expected) in [(None, "receive"), (Some("purchase"), "purchase")] {
         run(async move {
-            let db = TestDb::builder().pool_size(8).create().await.unwrap();
-            let orm = install_module(&db, "product").await;
+            let (db, orm) = installed(&["product"]).await;
             let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
             let washer = tx
                 .env()
@@ -812,8 +845,7 @@ async fn bill_state(tx: &mut Transaction, bill: i64) -> String {
 #[test]
 fn cancelled_purchases_take_their_draft_bills_along_and_keep_the_billed_floor() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_modules(&db, &["purchase"]).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -987,11 +1019,108 @@ fn cancelled_purchases_take_their_draft_bills_along_and_keep_the_billed_floor() 
     })
 }
 
+/// Dropping the undelivered rest of a billed line keeps the price the vendor billed.
+#[test]
+fn a_billed_line_keeps_its_agreed_price_when_its_quantity_changes() {
+    run(async {
+        let (_db, orm) = installed(&["purchase"]).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xmlid(&mut tx, "base", "main_company").await;
+        let system = xmlid(&mut tx, "base", "group_system").await;
+        user(&mut tx, "rest-admin", &[system], &[company]).await;
+        let purchase = xmlid(&mut tx, "purchase", "group_purchase_user").await;
+        let accounting = xmlid(&mut tx, "account", "group_account_user").await;
+        let clerk = user(&mut tx, "rest-clerk", &[purchase, accounting], &[company]).await;
+        bill_books::books(&mut tx, company).await;
+        let k = catalog(&mut tx, company).await;
+        let env = tx.env().with_company(company).unwrap();
+        let widget = env
+            .records("product.product")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", text("Widget"))
+                        .set_cell("purchase_method", text("purchase"))
+                        .set_cell("uom_id", Cell::Id(k.unit)),
+                ],
+            )
+            .await
+            .unwrap()
+            .ids()[0];
+        let row = |min_qty: &str, price: &str| {
+            RawVals::new()
+                .set_cell("partner_id", Cell::Id(k.vendor))
+                .set_cell("product_id", Cell::Id(widget))
+                .set_cell("min_qty", Cell::Decimal(dec(min_qty)))
+                .set_cell("price", Cell::Decimal(dec(price)))
+        };
+        let rows = env
+            .records("product.supplierinfo")
+            .unwrap()
+            .create(&mut tx, vec![row("100", "10000"), row("0", "12000")])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let mut tx = orm.begin(clerk).await.unwrap();
+        let quantity =
+            |value: &str| RawVals::new().set_cell("product_qty", Cell::Decimal(dec(value)));
+        let po = order(
+            &mut tx,
+            &[company],
+            RawVals::new()
+                .set_cell("partner_id", Cell::Id(k.vendor))
+                .set_commands(
+                    "order_line",
+                    [Command::Create(
+                        quantity("100").set_cell("product_id", Cell::Id(widget)),
+                    )],
+                ),
+        )
+        .await;
+        act(&mut tx, &po, "button_confirm").await.unwrap();
+        let line = lines_of(&mut tx, &[company], &po).await.remove(0);
+        let first = bill(&mut tx, &po, "action_create_vendor_bill").await;
+        let item = item_of(&mut tx, company, first, &line).await;
+        set_quantity(&mut tx, &item, "60").await;
+        write(&mut tx, &line, quantity("60")).await.unwrap();
+        assert_eq!(num(&mut tx, &line, "price_unit").await, dec("10000"));
+        assert_eq!(num(&mut tx, &po, "amount_untaxed").await, dec("600000"));
+        assert_eq!(status(&mut tx, &po).await, "invoiced");
+
+        // twenty more under a price list raised since: still the agreed price, on the bill too
+        tx.env()
+            .sudo(true)
+            .with_company(company)
+            .unwrap()
+            .records("product.supplierinfo")
+            .unwrap()
+            .browse(rows.ids())
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("price", Cell::Decimal(dec("15000"))),
+            )
+            .await
+            .unwrap();
+        write(&mut tx, &line, quantity("80")).await.unwrap();
+        assert_eq!(num(&mut tx, &po, "amount_untaxed").await, dec("800000"));
+        let rest = bill(&mut tx, &po, "action_bill_remaining").await;
+        let rest = bill_books::moves(&tx, company).browse([rest]).unwrap();
+        assert_eq!(num(&mut tx, &rest, "amount_untaxed").await, dec("200000"));
+        tx.rollback().await.unwrap();
+    })
+}
+
 #[test]
 fn service_po_bills_ordered_qty_second_receipt_creates_second_bill_and_reversal_links_po() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();

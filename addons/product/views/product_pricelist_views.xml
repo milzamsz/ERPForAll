@@ -53,8 +53,9 @@
         <field name="product_id"/>
         <field name="min_quantity"/>
         <field name="compute_price"/>
-        <field name="fixed_price"/>
-        <field name="price_discount"/>
+        <field name="fixed_price" invisible="compute_price != 'fixed'"/>
+        <field name="price_discount" invisible="compute_price != 'discount'"/>
+        <field name="price_markup" invisible="compute_price != 'markup'"/>
         <field name="date_start"/>
         <field name="date_end"/>
       </list>
@@ -81,9 +82,12 @@
             <field name="base" invisible="compute_price == 'fixed'"/>
             <field name="base_pricelist_id" invisible="base != 'pricelist'"/>
             <field name="fixed_price" invisible="compute_price != 'fixed'"/>
-            <field name="price_discount" invisible="compute_price == 'fixed'"/>
+            <field name="price_discount" invisible="compute_price != 'discount'"/>
+            <field name="price_markup" invisible="compute_price != 'markup'"/>
             <field name="price_surcharge" invisible="compute_price == 'fixed'"/>
             <field name="price_round" invisible="compute_price == 'fixed'"/>
+            <field name="price_min_margin" invisible="compute_price == 'fixed'"/>
+            <field name="price_max_margin" invisible="compute_price == 'fixed'"/>
           </group>
         </group>
       </form>

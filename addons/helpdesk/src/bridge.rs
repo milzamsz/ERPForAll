@@ -88,7 +88,7 @@ BEGIN
         AND f.target_model = replace(TG_TABLE_NAME, '_', '.')
       JOIN public.res_partner p ON p.id = n.partner_id
      WHERE n.state IS DISTINCT FROM o.state AND n.state IS NOT NULL
-       AND f.company_id = n.company_id AND f.organization_id = p.commercial_partner_id;
+       AND f.company_id = COALESCE(n.company_id, f.company_id) AND f.organization_id = p.commercial_partner_id;
     RETURN NULL;
 END
 "#,
@@ -111,9 +111,16 @@ async fn ticket_scope(tx: &mut Transaction, ticket: &Records) -> Result<Option<(
     }
 }
 
-async fn document_scope(tx: &mut Transaction, records: &Records) -> Result<Option<(i64, i64)>> {
-    let Cell::Id(company) = records.cell(tx, "company_id").await? else {
-        return Ok(None);
+/// The company and customer of a document. One without a company is shared by every company, and
+/// so it also serves the `shared` one, the ticket's.
+async fn document_scope(
+    tx: &mut Transaction,
+    records: &Records,
+    shared: i64,
+) -> Result<Option<(i64, i64)>> {
+    let company = match records.cell(tx, "company_id").await? {
+        Cell::Id(company) => company,
+        _ => shared,
     };
     let customer = records.related(tx, "partner_id").await?;
     if customer.is_empty() {
@@ -150,7 +157,7 @@ async fn validate(
     let scoped = ticket_scope(tx, ticket)
         .await?
         .ok_or_else(|| Error::user("Choose a ticket customer and company first."))?;
-    if document_scope(tx, doc).await? != Some(scoped) {
+    if document_scope(tx, doc, scoped.0).await? != Some(scoped) {
         return Err(Error::validation(
             "The document must belong to the ticket's customer organization and company.",
         ));
@@ -187,13 +194,35 @@ impl Followup {
             &[&id],
         )
         .await?;
-        let rows = tx.query("SELECT target_model, document_id FROM helpdesk_followup WHERE ticket_id=$1 AND kind=$2 AND source_key=$3",&[&id,&kind,&source_key]).await?;
+        let rows = tx.query("SELECT target_model, document_id, id FROM helpdesk_followup WHERE ticket_id=$1 AND kind=$2 AND source_key=$3",&[&id,&kind,&source_key]).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let model: &str = row.try_get(0).map_err(db)?;
         let document: i64 = row.try_get(1).map_err(db)?;
+        let link: i64 = row.try_get(2).map_err(db)?;
         let doc = ticket.env().records(model)?.browse([document])?;
+        if doc.exists(tx).await?.is_empty() {
+            tx.execute("DELETE FROM helpdesk_followup WHERE id=$1", &[&link])
+                .await?;
+            return Ok(None);
+        }
+        doc.check_access(tx, Operation::Read).await?;
+        // A cancelled document, or one that went to another customer, makes room for a new one. Its
+        // link stays, under the key of a document that the agent selects, with what was published.
+        let state = doc.cell(tx, "state").await?;
+        let closed = matches!(&state, Cell::Str(s) if matches!(s.as_ref(), "cancel" | "cancelled"));
+        let scoped = ticket_scope(tx, ticket).await?;
+        let company = scoped.map_or(0, |(company, _)| company);
+        let moved = document_scope(tx, &doc, company).await? != scoped;
+        if source_key != document && (closed || moved) {
+            tx.execute(
+                "UPDATE helpdesk_followup SET source_key=document_id WHERE id=$1",
+                &[&link],
+            )
+            .await?;
+            return Ok(None);
+        }
         validate(tx, ticket, &doc, Operation::Read).await?;
         Ok(Some(open(&doc)?))
     }
@@ -299,11 +328,12 @@ impl Followup {
         // before reading the trigger history in this transaction.
         tx.flush().await?;
         let mut events = Vec::new();
-        let rows=tx.query("SELECT f.kind, f.target_model, f.document_id, e.document_state, e.happened_at
+        let rows=tx.query("SELECT f.kind, f.target_model, f.document_id, e.document_state, e.happened_at, f.id
             FROM helpdesk_followup f JOIN helpdesk_followup_event e ON e.followup_id=f.id
             WHERE f.ticket_id=$1 AND f.company_id=$2 AND f.organization_id=$3 ORDER BY e.happened_at,e.id",
             &[&ticket.ids()[0],&company,&org]).await?;
         let mut docs = std::collections::BTreeMap::new();
+        let mut shown = std::collections::BTreeSet::new();
         for row in rows {
             let kind: String = row.try_get(0).map_err(db)?;
             let model: String = row.try_get(1).map_err(db)?;
@@ -320,17 +350,23 @@ impl Followup {
                 std::collections::btree_map::Entry::Occupied(item) => *item.get(),
                 std::collections::btree_map::Entry::Vacant(item) => *item.insert(
                     !doc.exists(tx).await?.is_empty()
-                        && document_scope(tx, &doc).await? == Some((company, org)),
+                        && document_scope(tx, &doc, company).await? == Some((company, org)),
                 ),
             };
             if !valid {
                 continue;
             }
             let state: String = row.try_get(3).map_err(db)?;
+            let link: i64 = row.try_get(5).map_err(db)?;
+            // A draft that was cancelled before the customer saw anything stays private.
+            if state == "cancel" && !shown.contains(&link) {
+                continue;
+            }
             let public: Option<(String, bool)> = doc
                 .call(tx, "_helpdesk_progress_label", (kind.clone(), state))
                 .await?;
             if let Some((body, show_reference)) = public {
+                shown.insert(link);
                 // Accounting assigns the credit number after posting, in the same transaction.
                 // Publish the committed number from the already scope-checked source document.
                 let reference = if show_reference {

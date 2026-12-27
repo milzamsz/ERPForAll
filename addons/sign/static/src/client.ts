@@ -52,7 +52,8 @@ export async function editor(env: ClientActionEnvironment): Promise<ClientAction
         "Pilih permintaan atau templat tersimpan serta perusahaan.",
       ),
     );
-  const context = { allowed_company_ids: [company] },
+  // A draft can belong to any of the selected companies, not only to the first one.
+  const context = { allowed_company_ids: env.activeCompanyIds ?? [company] },
     model = template ? "sign.template" : "sign.request";
   const controller = new AbortController(),
     sources: Source[] = [],
@@ -282,6 +283,7 @@ export async function editor(env: ClientActionEnvironment): Promise<ClientAction
     const ready = loaded && !loading && !busy;
     select.disabled = !ready || !sources.length;
     uploadButton.disabled = !ready;
+    removePdfButton.disabled = !ready || !source || sources.length < 2;
     saveButton.disabled = !ready;
     if (sendButton) sendButton.disabled = !ready;
     side.inert = !ready;
@@ -526,6 +528,25 @@ export async function editor(env: ClientActionEnvironment): Promise<ClientAction
       }
     });
   const uploadButton = control(tr("Add PDF", "Tambah PDF"), () => file.click(), "plus");
+  const removePdfButton = generic(tr("Remove PDF", "Hapus PDF"), async () => {
+    const removed = source;
+    if (!removed) return;
+    const answer = await env.messages.dialogs.confirm({
+      title: tr("Remove PDF", "Hapus PDF"),
+      message: tr(
+        `Remove “${removed.name}” and the fields placed on it?`,
+        `Hapus “${removed.name}” beserta bidang yang ditempatkan di dalamnya?`,
+      ),
+      confirmLabel: tr("Remove", "Hapus"),
+      cancelLabel: tr("Keep", "Batal"),
+      destructive: true,
+    }).result;
+    if (answer !== "confirm" || disposed) return;
+    await save(false);
+    await call("erp_remove_document", { document_id: removed.id });
+    await load();
+    updateStatus(tr("PDF removed.", "PDF dihapus."));
+  }, "trash");
   const saveButton = generic(tr("Save draft", "Simpan draf"), () => save(), "save", template);
   const sendButton = template ? undefined : generic(
     tr("Send for signature", "Kirim untuk ditandatangani"),
@@ -539,7 +560,7 @@ export async function editor(env: ClientActionEnvironment): Promise<ClientAction
     true,
   );
   const documentControls = el("div", undefined, "sign-document-controls");
-  documentControls.append(labelled(tr("PDF document", "Dokumen PDF"), select), file, uploadButton);
+  documentControls.append(labelled(tr("PDF document", "Dokumen PDF"), select), file, uploadButton, removePdfButton);
   const draftActions = el("div", undefined, "sign-draft-actions");
   draftActions.append(saveButton);
   if (sendButton) draftActions.append(sendButton);

@@ -2,7 +2,7 @@
 use erp_sdk::Load;
 use erp_sdk::prelude::*;
 
-use crate::operations::current_company;
+use crate::operations::{current_company, folder_scope};
 
 const LIMIT: u64 = 20;
 
@@ -124,6 +124,42 @@ impl UploadRule {
         }
         sup.call(tx, this.as_records(), (vals,)).await
     }
+
+    /// A rule runs with the rights of whoever uploads, so a destination that some of them cannot
+    /// use would refuse their files.
+    #[constrains("folder_id", "destination_id", "active")]
+    async fn _check_destination(this: &RecordSet<UploadRule>, tx: &mut Transaction) -> Result<()> {
+        for row in this
+            .as_records()
+            .read_with(tx, &["folder_id", "destination_id", "active"], Load::Raw)
+            .await?
+        {
+            let (Some(folder), Some(destination), Some(Value::Bool(true))) = (
+                id(row.get("folder_id")),
+                id(row.get("destination_id")),
+                row.get("active"),
+            ) else {
+                continue;
+            };
+            if folder == destination {
+                continue;
+            }
+            let origin = folder_scope(tx, this.env(), folder).await?;
+            let target = folder_scope(tx, this.env(), destination).await?;
+            if !target.active
+                || origin.private
+                || target.private
+                || origin.confidential != target.confidential
+            {
+                return Err(Error::validation(
+                    "A rule can only move files to an active folder that is not private and has \
+                     the same confidentiality as the folder of the rule. Choose another \
+                     destination or switch the rule off.",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn id(value: Option<&Value>) -> Option<i64> {
@@ -150,6 +186,8 @@ pub(crate) async fn after_upload(
             tx,
             &Domain::and([
                 Domain::condition("folder_id", Operator::Eq, folder_id)?,
+                // The workspace reads archived records too, so the filter is not automatic.
+                Domain::condition("active", Operator::Eq, true)?,
                 Domain::or([
                     Domain::condition("mimetype", Operator::Eq, false)?,
                     Domain::condition("mimetype", Operator::Eq, mimetype)?,

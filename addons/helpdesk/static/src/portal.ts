@@ -46,11 +46,11 @@ function messageBody(entry: Data): HTMLElement {
   paragraph.append(body.slice(previous));
   return paragraph;
 }
-function stateLabel(value: unknown): string {
+function stateLabel(value: unknown, employee: boolean): string {
   switch (value) {
     case "new": return t("Received");
     case "open": return t("In progress");
-    case "waiting": return t("Waiting for customer");
+    case "waiting": return employee ? t("Waiting for reporter") : t("Waiting for customer");
     case "resolved": return t("Resolved");
     default: throw new Error(t("Unknown ticket status."));
   }
@@ -93,6 +93,7 @@ async function screen(env: ClientActionEnvironment, agent: boolean): Promise<Cli
   });
   const context = { lang: env.editorLocale.lang, tz: env.editorLocale.tz,
     ...(env.currentCompanyId === undefined ? {} : { allowed_company_ids: [env.currentCompanyId] }) };
+  const employee = env.action.params["employee"] === true, reporter = employee ? t("Reporter") : t("Customer");
   let busy = false, disposed = false, selected = 0, ticketPage = 0;
   let teams: Data[] = [], items: Data[] = [], loaded: Data | null = null, editor: DateTimeEditorHandle | undefined;
   let draftForm: HTMLFormElement | null = null, dirty = false;
@@ -195,7 +196,7 @@ async function screen(env: ClientActionEnvironment, agent: boolean): Promise<Cli
     for (const item of items) {
       const li = el("li");
       const open = action("", () => loadDetail(id(item["id"])));
-      open.append(el("span", string(item["reference"]), "helpdesk-ref"), el("strong", string(item["name"])), el("span", stateLabel(item["state"]), "helpdesk-status"));
+      open.append(el("span", string(item["reference"]), "helpdesk-ref"), el("strong", string(item["name"])), el("span", stateLabel(item["state"], employee), "helpdesk-status"));
       li.append(open); ul.append(li);
     }
     page.append(ul);
@@ -244,7 +245,7 @@ async function screen(env: ClientActionEnvironment, agent: boolean): Promise<Cli
     const ol = el("ol", undefined, "helpdesk-timeline");
     for (const entry of entries) {
       const li = el("li"), at = date(entry["at"]);
-      const author = typeof entry["author"] === "string" ? entry["author"] : entry["kind"] === "customer" ? t("Customer") : entry["kind"] === "agent" ? t("Support") : "";
+      const author = typeof entry["author"] === "string" ? entry["author"] : entry["kind"] === "customer" ? reporter : entry["kind"] === "agent" ? t("Support") : "";
       if (author || at) li.append(el("small", [author, at ? fmt.format(at) : ""].filter(Boolean).join(" · ")));
       li.append(messageBody(entry));
       if (entry["reference"]) li.append(el("strong", string(entry["reference"]), "helpdesk-ref"));
@@ -302,9 +303,9 @@ async function screen(env: ClientActionEnvironment, agent: boolean): Promise<Cli
       customerLink.target = "_blank"; customerLink.rel = "noopener";
       page.append(customerLink);
     }
-    const status = stateLabel(item["state"]), resolved = item["state"] === "resolved", at = date(item["next_update_at"]);
+    const status = stateLabel(item["state"], employee), resolved = item["state"] === "resolved", at = date(item["next_update_at"]);
     const facts = el("dl", undefined, "helpdesk-facts");
-    const actor = item["actor"] === "customer" ? t("Customer") : item["actor"] === "done" ? t("Completed") : t("Support");
+    const actor = item["actor"] === "customer" ? reporter : item["actor"] === "done" ? t("Completed") : t("Support");
     facts.append(fact(t("Status"), status), fact(t("Handled by"), string(item["owner"])), fact(t("Next to act"), actor));
     if (!resolved && at) {
       const promised = fact(t("Next update"), fmt.format(at));
@@ -341,7 +342,8 @@ async function screen(env: ClientActionEnvironment, agent: boolean): Promise<Cli
   }
   const location = new URL(window.location.href);
   const addressed = location.pathname === `/erp/action-${env.action.id}` ? location.searchParams.get("active_id") : null;
-  const selectedTicket = env.action.params["ticket_id"] ?? addressed;
+  // The employee client names the page in its address and keeps the linked ticket in its route.
+  const selectedTicket = env.action.params["ticket_id"] ?? env.route?.active_id ?? addressed;
   await attempt(() => (agent || selectedTicket != null) ? loadDetail(id(Number(selectedTicket))) : listPage(0));
   return { dispose() { disposed = true; abort.abort(); editor?.dispose(); pending = undefined; root.remove(); },
     edits: { dirty: () => dirty, busy: () => busy,

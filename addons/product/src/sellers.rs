@@ -494,7 +494,7 @@ async fn currency_factors(
             tx,
             real(company)?,
             date,
-            RateDateRule::OnOrBefore,
+            RateDateRule::StrictlyBefore,
             &ids,
         )
         .await?;

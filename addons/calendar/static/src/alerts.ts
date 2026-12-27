@@ -14,12 +14,30 @@ interface Alert {
   id: number;
   name: string;
   start: string;
+  /** How many meetings of the series this entry stands for. */
+  meetings: number;
 }
 interface Alerts {
   company_id: number;
   invitations: Alert[];
   reminders: Alert[];
+  cancellations: Alert[];
   truncated: boolean;
+}
+
+/** The replies to one meeting, or to it and every later meeting of its series. */
+export function replies(following: boolean) {
+  return following
+    ? ([
+        ["accepted", t("Accept this and following meetings")],
+        ["tentative", t("Maybe for this and following meetings")],
+        ["declined", t("Decline this and following meetings")],
+      ] as const)
+    : ([
+        ["accepted", t("Accept")],
+        ["tentative", t("Maybe")],
+        ["declined", t("Decline")],
+      ] as const);
 }
 
 export function renderAlerts(env: SystrayEnvironment) {
@@ -62,15 +80,16 @@ export function renderAlerts(env: SystrayEnvironment) {
   }
   function show(data: Alerts) {
     panel.replaceChildren();
-    const n = data.invitations.length + data.reminders.length;
+    const n = data.invitations.length + data.reminders.length + data.cancellations.length;
     count.textContent = n ? String(n) + (data.truncated ? "+" : "") : "";
     trigger.setAttribute(
       "aria-label",
       t("Meeting invitations and reminders") + (n ? " · " + count.textContent : ""),
     );
-    for (const [label, rows, invitation] of [
-      [t("Meeting reminders"), data.reminders, false],
-      [t("Invitations awaiting your reply"), data.invitations, true],
+    for (const [label, rows, kind] of [
+      [t("Meeting reminders"), data.reminders, "reminder"],
+      [t("Invitations awaiting your reply"), data.invitations, "invitation"],
+      [t("Cancelled meetings"), data.cancellations, "cancellation"],
     ] as const) {
       if (!rows.length) continue;
       panel.append(el("h3", label));
@@ -78,29 +97,28 @@ export function renderAlerts(env: SystrayEnvironment) {
         const article = el("article"),
           at = format.format(instant(row.start));
         article.append(el("strong", row.name), el("p", at));
-        if (invitation) {
-          for (const [response, title] of [
-            ["accepted", t("Accept")],
-            ["tentative", t("Maybe")],
-            ["declined", t("Decline")],
-          ] as const) {
-            article.append(
-              button(title, async () => {
-                await env.rpc!.call(
-                  "calendar.event",
-                  "respond",
-                  { event_id: row.id, response, context: env.context ?? {} },
-                  {
-                    write: true,
-                    idempotencyKey: newRequestId(),
-                    signal: controller.signal,
-                  },
-                );
-                await load();
-              }),
-            );
-          }
-        } else {
+        if (row.meetings > 1)
+          article.append(el("p", t("{count} meetings of this series", { count: String(row.meetings) })));
+        if (kind === "invitation") {
+          for (const following of row.meetings > 1 ? [false, true] : [false])
+            for (const [response, title] of replies(following)) {
+              article.append(
+                button(title, async () => {
+                  await env.rpc!.call(
+                    "calendar.event",
+                    "respond",
+                    { event_id: row.id, response, following, context: env.context ?? {} },
+                    {
+                      write: true,
+                      idempotencyKey: newRequestId(),
+                      signal: controller.signal,
+                    },
+                  );
+                  await load();
+                }),
+              );
+            }
+        } else if (kind === "reminder") {
           const key = [env.userId, data.company_id, row.id, row.start].join(":");
           if (!announced.has(key)) {
             announced.add(key);

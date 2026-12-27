@@ -7,7 +7,7 @@
     <field name="inherit_id" ref="account.view_invoice_form"/>
     <field name="arch" type="xml">
       <xpath expr="//field[@name='ref']" position="after">
-        <field name="purchase_match_status" groups="purchase.group_purchase_user" invisible="move_type != 'in_invoice'"/>
+        <field name="purchase_match_status" groups="purchase.group_purchase_user,account.group_account_readonly" invisible="move_type != 'in_invoice'"/>
       </xpath>
     </field>
   </record>
@@ -17,7 +17,7 @@
     <field name="inherit_id" ref="purchase.vendor_bill_line_purchase_review"/>
     <field name="arch" type="xml">
       <xpath expr="//field[@name='purchase_source_order_id']" position="before">
-        <field name="purchase_match_status" groups="purchase.group_purchase_user" invisible="not purchase_match_status"/>
+        <field name="purchase_match_status" groups="purchase.group_purchase_user,account.group_account_readonly" invisible="not purchase_match_status"/>
       </xpath>
     </field>
   </record>

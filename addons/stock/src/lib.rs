@@ -35,12 +35,14 @@ erp_sdk::addon!(
 );
 
 mod assistant_skills;
+pub mod automatic_transfer;
 mod barcode;
 pub mod batch;
 pub mod bundle;
 mod bundle_availability;
 pub mod error;
 mod features;
+mod header_follow;
 pub mod inventory_count;
 mod link_defaults;
 pub mod location;

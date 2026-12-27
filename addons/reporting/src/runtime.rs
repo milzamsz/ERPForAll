@@ -11,11 +11,24 @@ use crate::options::{self, Options};
 use crate::provider::{self, ReportCx, ReportProvider};
 use crate::settings::{self, Bounds};
 
+/// Addons can specialize a report's resolved periods and source scope before provider
+/// validation. Only the options call supplies the filter bar. Reads, drills and exports
+/// always resolve the same options again as the caller.
+pub type ReportOptionsHook = for<'a> fn(
+    &'a mut ReportCx<'_>,
+    &'a mut ReportDef,
+    &'a mut Options,
+    Option<&'a mut Json>,
+) -> erp_sdk::BoxFuture<'a, Result<()>>;
+
 pub(crate) struct Prepared {
+    filters: Option<Json>,
     pub(crate) def: ReportDef,
     pub(crate) options: Options,
     pub(crate) bounds: Bounds,
     provider: &'static dyn ReportProvider,
+    /// Follow every page below an unfolded line (an export of all rows).
+    all_rows: bool,
 }
 
 impl Prepared {
@@ -40,6 +53,7 @@ async fn projected(env: &Env, tx: &mut Transaction, p: &Prepared) -> Result<bool
     if p.options.companies.len() != 1
         || p.options.column_groups.len() != 1
         || !p.options.provider.is_empty()
+        || !p.options.extensions.is_empty()
     {
         return Ok(false);
     }
@@ -78,18 +92,28 @@ async fn read<T>(
 ) -> Result<T> {
     require_viewer(env, tx, report).await?;
     let bounds = settings::read(env, tx).await?;
-    let def = definition::load(env, tx, report, true, &bounds).await?;
+    let mut def = definition::load(env, tx, report, true, &bounds).await?;
     let provider = provider::find(env, &def.provider)?;
     let mut options = options::resolve(env, tx, &def, input, strict, &bounds).await?;
     let mut cx = ReportCx::new(env.clone(), tx, bounds);
+    let mut filters = (!strict).then(|| def.filters());
+    for (owner, hook) in
+        erp_sdk::extensions::items::<ReportOptionsHook>("reporting.report_options")?
+    {
+        if env.registry().addons().iter().any(|a| a.name == owner) {
+            hook(&mut cx, &mut def, &mut options, filters.as_mut()).await?;
+        }
+    }
     provider
         .init_options(&mut cx, &def, &mut options, strict)
         .await?;
     let p = Prepared {
+        filters,
         def,
         options,
         bounds,
         provider,
+        all_rows: false,
     };
     if projected(env, tx, &p).await? {
         crate::storage::read(env, tx, async move |tx| operation(tx, p).await).await
@@ -116,9 +140,12 @@ pub async fn report_options(
     previous: &Json,
 ) -> Result<Json> {
     read(env, tx, report, previous, false, async |_, p| {
-        let mut filters = p.def.filters();
+        let server_search = p.searches_on_server();
+        let mut filters = p
+            .filters
+            .ok_or_else(|| Error::invariant("Missing report filter bar."))?;
         filters["indexed_cells"] = Json::Bool(true);
-        if p.searches_on_server() {
+        if server_search {
             filters["server_search"] = Json::Bool(true);
         }
         Ok(json!({"name": p.def.name, "options": p.options.to_json(&p.def), "filters": filters}))
@@ -128,7 +155,8 @@ pub async fn report_options(
 
 /// Share the screen among the parents of this level. Leave room for opening
 /// balances, continuation markers, subtotals and another page on demand.
-/// Exports replay the same pages as the screen, even with a larger export limit.
+/// Exports replay the same pages as the screen, even with a larger export limit,
+/// unless they ask for all rows.
 fn initial_page_size(configured: u64, available: usize, parents: usize, totals: bool) -> u64 {
     let reserve = (configured as usize).min(available / 4);
     let share = (available - reserve) / parents;
@@ -214,12 +242,15 @@ async fn unfold(
                 }
             };
             let mut children = expansion.lines;
-            let extra = p
-                .options
-                .loaded_pages
-                .get(&line.id.to_string())
-                .copied()
-                .unwrap_or(0);
+            let extra = if p.all_rows {
+                u64::MAX
+            } else {
+                p.options
+                    .loaded_pages
+                    .get(&line.id.to_string())
+                    .copied()
+                    .unwrap_or(0)
+            };
             let mut offset = 0;
             for _ in 0..extra {
                 if children.len() > room {
@@ -299,20 +330,35 @@ fn screen(p: &Prepared) -> (usize, &'static str) {
     (p.bounds.max_screen_lines, settings::MAX_SCREEN_LINES)
 }
 
-/// The lines of an export: those of [`report_lines`], bounded by the export's own row setting.
+/// The lines of an export, bounded by the export's own row setting: those of [`report_lines`],
+/// or with `all_rows` every row below an unfolded line.
 pub(crate) async fn export_lines(
     env: &Env,
     tx: &mut Transaction,
     input: &Json,
+    all_rows: bool,
 ) -> Result<(Prepared, Vec<Line>, Vec<String>)> {
-    read(env, tx, report_of(input)?, input, true, async |tx, p| {
-        let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
-        let top = p.provider.lines(&mut cx, &p.def, &p.options).await?;
-        let bound = (p.bounds.export_max_rows, settings::EXPORT_MAX_ROWS);
-        let hidden = top.hidden;
-        let lines = unfold(&mut cx, &p, top.lines, bound).await?;
-        Ok((p, lines, hidden))
-    })
+    read(
+        env,
+        tx,
+        report_of(input)?,
+        input,
+        true,
+        async |tx, mut p| {
+            p.all_rows = all_rows;
+            if all_rows {
+                // Providers refuse a page past the screen's bound; the export's row bound ends this file.
+                let rows = p.bounds.export_max_rows + p.def.load_more_limit as usize;
+                p.bounds.max_screen_lines = p.bounds.max_screen_lines.max(rows);
+            }
+            let mut cx = ReportCx::new(env.clone(), tx, p.bounds);
+            let top = p.provider.lines(&mut cx, &p.def, &p.options).await?;
+            let bound = (p.bounds.export_max_rows, settings::EXPORT_MAX_ROWS);
+            let hidden = top.hidden;
+            let lines = unfold(&mut cx, &p, top.lines, bound).await?;
+            Ok((p, lines, hidden))
+        },
+    )
     .await
 }
 

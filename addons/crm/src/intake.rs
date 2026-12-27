@@ -118,6 +118,21 @@ impl SubmitLead {
                         prospect.insert(field.into(), value);
                     }
                 }
+                // Campaign Attribution counts by source record: use the one of this name.
+                if let Some(Cell::Str(name)) = prospect.get("source") {
+                    let pattern = name
+                        .trim()
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_");
+                    let known = env
+                        .records("utm.source")?
+                        .search(tx, &Domain::condition("name", Operator::EqILike, pattern)?)
+                        .await?;
+                    if let [id] = known.ids()[..] {
+                        prospect.insert("source_id".into(), Cell::Id(id));
+                    }
+                }
                 env.records("crm.lead")?.create(tx, vec![prospect]).await?;
                 wizard
                     .write_base(tx, RawVals::new().set_cell("submitted", Cell::Bool(true)))

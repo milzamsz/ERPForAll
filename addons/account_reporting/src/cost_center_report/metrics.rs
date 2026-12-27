@@ -236,6 +236,19 @@ fn key_members(key: &str) -> Result<Vec<i64>> {
         })
         .collect()
 }
+/// Keep non-ledger items and secondary allocations, but never offset costs with sales.
+pub(super) fn cost_items(company: i64, from: Date, to: Date) -> Result<Domain> {
+    cond(json!([
+        ["company_id", "=", company],
+        ["active", "=", true],
+        ["date", ">=", day(from)],
+        ["date", "<=", day(to)],
+        "|",
+        ["general_account_id", "=", false],
+        ["general_account_id.internal_group", "!=", "income"]
+    ]))
+}
+
 pub(super) async fn actuals(
     cx: &mut ReportCx<'_>,
     company: i64,
@@ -249,15 +262,10 @@ pub(super) async fn actuals(
         .records("account.analytic.line")?
         ._read_group(
             cx.tx(),
-            ReadGroup::new(cond(json!([
-                ["company_id", "=", company],
-                ["active", "=", true],
-                ["date", ">=", day(from)],
-                ["date", "<=", day(to)]
-            ]))?)
-            .groupby(["dimension_key", "cost_kind"])
-            .aggregates(["amount:sum"])
-            .limit(MAX_GROUPS + 1),
+            ReadGroup::new(cost_items(company, from, to)?)
+                .groupby(["dimension_key", "cost_kind"])
+                .aggregates(["amount:sum"])
+                .limit(MAX_GROUPS + 1),
         )
         .await?;
     if grouped.len() as u64 > MAX_GROUPS {

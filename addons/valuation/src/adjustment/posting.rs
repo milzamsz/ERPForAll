@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::{
     allowance::{self, Pool},
-    check_open_period, db,
+    check_open_period, closed_through, db,
 };
 use crate::{
     costing::{self, Method},
     ledger,
     profile::{self, PostingProfile},
 };
+use erp_addon_account::fiscal::{PeriodVerdict, WriteClass, period_admission};
 use erp_sdk::{
     money::{ExactRatio, Increment, RoundingMode},
     prelude::*,
@@ -38,6 +39,45 @@ struct Document {
     linked_offset: Option<i64>,
 }
 
+/// A receipt cost correction can wait for its approval while the goods move on. It keeps its own
+/// date as long as nothing stands in the way. Once the pool moved, was measured or closed after that
+/// date, or the fiscal period is locked, it is posted on the day of the approval. The pools that
+/// received the goods from this one count as well: every part of a correction is posted on one date.
+async fn correction_date(
+    tx: &mut Transaction,
+    company: i64,
+    receipt: Option<i64>,
+    prepared: Date,
+) -> Result<Date> {
+    let pools = tx
+        .query(include_str!("reached_pools.sql"), &[&receipt, &company])
+        .await?;
+    if pools.is_empty() {
+        return Ok(prepared);
+    }
+    let mut waits = period_admission(tx, WriteClass::Stock, &[(company, prepared)])
+        .await?
+        .iter()
+        .any(|p| !p.is_open() && !matches!(p, PeriodVerdict::NoPeriod { .. }));
+    let mut last = prepared;
+    for pool in pools {
+        let (book, product, site) = (
+            pool.try_get(0).map_err(db)?,
+            pool.try_get(1).map_err(db)?,
+            pool.try_get(2).map_err(db)?,
+        );
+        last = last.max(pool.try_get(3).map_err(db)?);
+        waits = waits
+            || closed_through(tx, company, book, product, site, prepared, true)
+                .await?
+                .is_some();
+    }
+    if last == prepared && !waits {
+        return Ok(prepared);
+    }
+    Ok(super::today(tx, company).await?.max(last))
+}
+
 pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<()> {
     let env = records.env();
     tx.flush().await?;
@@ -46,7 +86,7 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
     // document after locking: an editable draft may have moved to another valuation unit.
     let scope = tx
         .query(
-            "SELECT company_id,product_id,date,state FROM stock_cost_adjustment WHERE id=$1",
+            "SELECT company_id,product_id,date,state,kind,receipt_id FROM stock_cost_adjustment WHERE id=$1",
             &[&id],
         )
         .await?;
@@ -58,7 +98,15 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
     }
     let company: i64 = scope.try_get(0).map_err(db)?;
     let product: i64 = scope.try_get(1).map_err(db)?;
-    let date: Date = scope.try_get(2).map_err(db)?;
+    let prepared: Date = scope.try_get(2).map_err(db)?;
+    let date = match scope.try_get::<_, &str>(4).map_err(db)? {
+        "landed_cost" | "conversion_cost" | "production_settlement" => {
+            let receipt = scope.try_get(5).map_err(db)?;
+            correction_date(tx, company, receipt, prepared).await?
+        }
+        _ => prepared,
+    };
+    super::require_due(tx, company, date).await?;
     let _: () = env
         .records("account.fiscal.period")?
         .call(tx, "_admit_inventory_cost", (company, date))
@@ -77,7 +125,7 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
             "A submitted adjustment must be approved by someone other than its preparer.",
         ));
     }
-    let d = Document {
+    let mut d = Document {
         id,
         company: row.try_get(1).map_err(db)?,
         product: row.try_get(2).map_err(db)?,
@@ -131,10 +179,18 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
             "Period closing calculates its own amount.",
         ));
     }
-    if (company, product, date) != (d.company, d.product, d.date) {
+    if (company, product, prepared) != (d.company, d.product, d.date) {
         return Err(Error::validation(
             "The adjustment was edited while approval was pending. Review it again.",
         ));
+    }
+    if date != prepared {
+        tx.execute(
+            "UPDATE stock_cost_adjustment SET date=$2 WHERE id=$1",
+            &[&id, &date],
+        )
+        .await?;
+        d.date = date;
     }
     crate::billing::check_variance_source(tx, d.id).await?;
     let operation = match d.kind.as_str() {
@@ -162,27 +218,36 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
         product: d.product,
         site,
     };
-    if d.kind != "period_reopen" {
-        check_open_period(tx, d.company, p.book_id, d.product, site, d.date).await?;
+    match d.kind.as_str() {
+        "period_reopen" => {}
+        "period_close" => check_unclosed(tx, unit, d.date).await?,
+        _ => check_open_period(tx, d.company, p.book_id, d.product, site, d.date).await?,
     }
     let last=tx.query("SELECT quantity,value,last_date,method,asset_account_id FROM stock_cost_pool WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 FOR UPDATE",&[&d.company,&p.book_id,&d.product,&site]).await?;
+    let last_date: Option<Date> = last.first().map(|r| r.try_get(2).map_err(db)).transpose()?;
     let (on_hand, gross): (Decimal, Decimal) = match last.first() {
         Some(r) => {
-            if r.try_get::<_, Date>(2).map_err(db)? > d.date {
+            // An opening comes before everything else, whatever was posted in the meantime. A close
+            // takes the state of its own day, while the next period can already have movements.
+            let earlier = is_opening || matches!(d.kind.as_str(), "period_close" | "period_reopen");
+            if !earlier && last_date > Some(d.date) {
                 return Err(Error::validation(
                     "Later inventory postings exist. Reconcile in the current open period.",
                 ));
             }
             let qty: Decimal = r.try_get(0).map_err(db)?;
-            if qty > Decimal::ZERO
-                && (r.try_get::<_, &str>(3).map_err(db)? != p.method
-                    || r.try_get::<_, Option<i64>>(4).map_err(db)? != Some(p.asset_id))
-            {
-                return Err(Error::validation(
-                    "Reconcile the existing inventory method and control account before approving a cost adjustment.",
-                ));
+            let value: Decimal = r.try_get(1).map_err(db)?;
+            if !(qty.is_zero() && value.is_zero()) {
+                let method: &str = r.try_get(3).map_err(db)?;
+                let asset: Option<i64> = r.try_get(4).map_err(db)?;
+                if method != p.method {
+                    return Err(ledger::changed_method(tx, d.product, method, &p.method).await?);
+                }
+                if asset != Some(p.asset_id) {
+                    return Err(ledger::changed_account(tx, d.product, asset, p.asset_id).await?);
+                }
             }
-            (qty, r.try_get(1).map_err(db)?)
+            (qty, value)
         }
         None => (Decimal::ZERO, Decimal::ZERO),
     };
@@ -200,7 +265,8 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
                     "Specific identification requires one lot or serial per opening. Other costing methods use total owned stock.",
                 ));
             }
-            if !last.is_empty() && (d.lot.is_none() || !tx.query("SELECT 1 FROM stock_cost_distribution WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 AND (event NOT IN ('opening','opening_import') OR lot_id IS NOT DISTINCT FROM $5) LIMIT 1",&[&d.company,&p.book_id,&d.product,&site,&d.lot]).await?.is_empty()) {
+            // A standard price approved before the opening moved no goods.
+            if !tx.query("SELECT 1 FROM stock_cost_distribution WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 AND CASE WHEN event IN ('opening','opening_import') THEN lot_id IS NOT DISTINCT FROM $5 ELSE quantity<>0 END LIMIT 1",&[&d.company,&p.book_id,&d.product,&site,&d.lot]).await?.is_empty() {
                 return Err(Error::validation("Opening stock must precede movements, and may be entered only once per valuation unit or identified lot."));
             }
             if d.qty <= Decimal::ZERO || d.amount < Decimal::ZERO {
@@ -233,7 +299,25 @@ pub(super) async fn approve(records: &Records, tx: &mut Transaction) -> Result<(
                 let counter = p.opening_id.ok_or_else(|| {
                     Error::validation("Configure the opening inventory clearing account.")
                 })?;
-                (d.qty, value, vec![(p.asset_id, value), (counter, -value)])
+                let standard = if mode == Method::Standard {
+                    let day = last_date.map_or(d.date, |last| last.max(d.date));
+                    super::standard_at(tx, d.company, p.book_id, d.product, site, day).await?
+                } else {
+                    None
+                };
+                let mut entries = vec![(counter, -value)];
+                let stock = if standard.is_some() {
+                    let booked = costing::receipt(mode, d.qty, value, standard, inc)?;
+                    let variance = p.variance_id.ok_or_else(|| {
+                        Error::validation("Configure the standard cost variance account.")
+                    })?;
+                    entries.push((variance, booked.variance));
+                    booked.inventory_value
+                } else {
+                    value
+                };
+                entries.push((p.asset_id, stock));
+                (d.qty, stock, entries)
             }
         }
         "standard_revaluation" => {
@@ -311,22 +395,6 @@ async fn finish(
 
 type ResultLines = (Decimal, Decimal, Vec<(i64, Decimal)>);
 
-/// Whether every unit of the receipt went back to the vendor, so a price correction has no unit
-/// left to change.
-async fn all_returned(tx: &mut Transaction, u: Pool, receipt: i64) -> Result<bool> {
-    let rows = tx
-        .query(
-            "SELECT 1 FROM stock_cost_distribution d WHERE d.id=$1 AND d.quantity <= (
-                SELECT COALESCE(SUM(a.quantity),0) FROM stock_cost_allocation a
-                JOIN stock_cost_distribution r ON r.id=a.distribution_id
-                WHERE a.source_id=d.id AND a.kind='return' AND r.event='vendor_return'
-                  AND r.book_id=$2 AND r.company_id=$3)",
-            &[&receipt, &u.book, &u.company],
-        )
-        .await?;
-    Ok(!rows.is_empty())
-}
-
 async fn late_cost(
     env: &Env,
     tx: &mut Transaction,
@@ -341,10 +409,10 @@ async fn late_cost(
         .ok_or_else(|| Error::validation("Choose the original receipt distribution."))?;
     let r=tx.query("SELECT d.quantity,d.asset_account_id::bigint,d.recognition_date,
         d.source_value+COALESCE((SELECT SUM(a.amount) FROM stock_cost_adjustment a WHERE a.receipt_id=d.id AND a.state='posted' AND a.kind IN ('landed_cost','downstream_cost','conversion_cost','production_settlement')),0),
-        d.counterpart_account_id FROM stock_cost_distribution d
+        d.counterpart_account_id,d.event,d.method FROM stock_cost_distribution d
         WHERE d.id=$1 AND d.company_id=$2 AND d.book_id=$3 AND d.product_id=$4 AND d.cost_site_id IS NOT DISTINCT FROM $5 AND d.quantity>0
           AND (($6='downstream_cost' AND d.event IN ('transfer_in','production_receipt'))
-            OR ($6='landed_cost' AND d.event='receipt')
+            OR ($6='landed_cost' AND d.event IN ('receipt','opening'))
             OR ($6 IN ('conversion_cost','production_settlement') AND d.event='production_receipt'))",
         &[&receipt,&u.company,&u.book,&u.product,&u.site,&d.kind]).await?;
     let row = r.first().ok_or_else(|| {
@@ -364,10 +432,7 @@ async fn late_cost(
             "Enter a cost adjustment in multiples of the book currency increment ({inc})."
         )));
     }
-    let ap_account = crate::billing::variance_account(tx, d.id).await?;
-    let returned = ap_account.is_some() && all_returned(tx, u, receipt).await?;
-    // the limit protects a value that units still carry
-    if !returned && add(row.try_get(3).map_err(db)?, paid)? < Decimal::ZERO {
+    if add(row.try_get(3).map_err(db)?, paid)? < Decimal::ZERO {
         return Err(Error::validation(
             "The correction exceeds the original acquisition or conversion cost plus its previously approved adjustments.",
         ));
@@ -382,6 +447,7 @@ async fn late_cost(
     if let Some(j) = document_journal {
         p.journal_id = j;
     }
+    let ap_account = crate::billing::variance_account(tx, d.id).await?;
     let source = env.records("stock.cost.distribution")?.browse([receipt])?;
     let conversion_account = if d.kind == "production_settlement" {
         let expected: Option<Decimal> = source
@@ -433,7 +499,32 @@ async fn late_cost(
     } else {
         None
     };
-    let offset = ap_account
+    // An opening has no supplier or freight bill. Correct the money against
+    // its original clearing account without changing the physical quantity.
+    let opening = if row.try_get::<_, &str>(5).map_err(db)? == "opening" {
+        let original = Method::parse(row.try_get::<_, &str>(6).map_err(db)?)?;
+        if !matches!(mode, Method::MovingAverage | Method::Fifo)
+            || original != mode
+            || d.landed_line.is_some_and(|line| line > 0)
+            || ap_account.is_some()
+        {
+            return Err(Error::validation(
+                "Correct an opening directly on the original moving average or FIFO book.",
+            ));
+        }
+        Some(
+            row.try_get::<_, Option<i64>>(4)
+                .map_err(db)?
+                .or(p.opening_id)
+                .ok_or_else(|| {
+                    Error::validation("Configure the opening inventory clearing account.")
+                })?,
+        )
+    } else {
+        None
+    };
+    let offset = opening
+        .or(ap_account)
         .or(conversion_account)
         .or(d.linked_offset)
         .or(charge_account)
@@ -441,7 +532,7 @@ async fn late_cost(
         .ok_or_else(|| {
             Error::validation("Configure the receipt cost correction clearing account.")
         })?;
-    if mode == Method::Standard || returned {
+    if mode == Method::Standard {
         let variance = p
             .variance_id
             .ok_or_else(|| Error::validation("Configure the purchase price variance account."))?;
@@ -507,8 +598,17 @@ async fn close(
     Ok((Decimal::ZERO, plan.delta, entries))
 }
 
+/// A close can follow a later measurement: it changes the cost and leaves the allowance alone.
+async fn check_unclosed(tx: &mut Transaction, u: Pool, date: Date) -> Result<()> {
+    let day = closed_through(tx, u.company, u.book, u.product, u.site, date, false).await?;
+    super::refuse_closed(day)
+}
+
 #[derive(Default)]
 struct ClosingPlan {
+    /// The units on hand at the end of the closing date, and their settled value.
+    on_hand: Decimal,
+    closing: Decimal,
     delta: Decimal,
     quantity_issued: Decimal,
     provisional: Decimal,
@@ -526,8 +626,16 @@ async fn closing_plan(
     inc: Decimal,
 ) -> Result<ClosingPlan> {
     crate::publication::require_settled(tx, u.company, u.book, date).await?;
+    let later = tx.query("SELECT COALESCE(SUM(quantity),0),COALESCE(SUM(value),0) FROM stock_cost_distribution WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4 AND recognition_date>$5",&[&u.company,&u.book,&u.product,&u.site,&date]).await?;
+    let on_hand = add(on_hand, -later[0].try_get::<_, Decimal>(0).map_err(db)?)?;
+    let gross = add(gross, -later[0].try_get::<_, Decimal>(1).map_err(db)?)?;
+    let unchanged = ClosingPlan {
+        on_hand,
+        closing: gross,
+        ..ClosingPlan::default()
+    };
     if mode != Method::PeriodicAverage {
-        return Ok(ClosingPlan::default());
+        return Ok(unchanged);
     }
     let rows = tx
         .query(
@@ -549,10 +657,10 @@ async fn closing_plan(
         }
         issued = add(issued, qty)?;
         provisional = add(provisional, value)?;
-        issues.push((id, acc, qty, value));
+        issues.push((id, acc, qty, value, r.try_get(4).map_err(db)?));
     }
     if issued.is_zero() && provisional.is_zero() {
-        return Ok(ClosingPlan::default());
+        return Ok(unchanged);
     }
     let totals = costing::period_close(
         add(on_hand, issued)?,
@@ -561,10 +669,10 @@ async fn closing_plan(
         provisional,
         inc,
     )?;
-    let delta = -totals.issue_adjustment;
+    let mut delta = Decimal::ZERO;
     let mut corrections = Vec::new();
     let (mut remaining, mut to_distribute) = (issued, totals.issue_value);
-    for (id, account, qty, old) in issues {
+    for (id, account, qty, old, kept) in issues {
         if qty.is_zero() {
             if !old.is_zero() {
                 return Err(Error::validation(
@@ -574,14 +682,19 @@ async fn closing_plan(
             continue;
         }
         let target = costing::return_issue(qty, remaining, to_distribute, inc)?;
-        let diff = add(target, -old)?;
+        // Units that came back after the closing date did so at the old cost. Their share stays
+        // with the stock.
+        let diff = costing::cost_adjustment(qty, kept, add(target, -old)?, inc)?.inventory_value;
         if !diff.is_zero() {
             corrections.push((id, account, diff));
+            delta = add(delta, -diff)?;
         }
         remaining = add(remaining, -qty)?;
         to_distribute = add(to_distribute, -target)?;
     }
     Ok(ClosingPlan {
+        on_hand,
+        closing: add(gross, delta)?,
         delta,
         quantity_issued: issued,
         provisional,
@@ -669,21 +782,16 @@ pub(super) async fn preview_close(records: &Records, tx: &mut Transaction) -> Re
         book: p.book_id,
         site: if p.per_site { site } else { None },
     };
-    check_open_period(tx, company, unit.book, product, unit.site, date).await?;
-    let snapshot=tx.query("SELECT quantity,value,last_date FROM stock_cost_pool WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4",&[&company,&unit.book,&product,&unit.site]).await?;
+    check_unclosed(tx, unit, date).await?;
+    let snapshot=tx.query("SELECT quantity,value FROM stock_cost_pool WHERE company_id=$1 AND book_id=$2 AND product_id=$3 AND cost_site_id IS NOT DISTINCT FROM $4",&[&company,&unit.book,&product,&unit.site]).await?;
     let (qty, gross) = if let Some(r) = snapshot.first() {
-        if r.try_get::<_, Date>(2).map_err(db)? > date {
-            return Err(Error::validation(
-                "A later inventory movement exists. Select a later open date.",
-            ));
-        }
         (r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)
     } else {
         (Decimal::ZERO, Decimal::ZERO)
     };
     let plan = closing_plan(tx, unit, date, Method::parse(&p.method)?, qty, gross, inc).await?;
-    let closing = add(gross, plan.delta)?;
-    allowance::check_cover(tx, unit, closing).await?;
+    allowance::check_cover(tx, unit, add(gross, plan.delta)?).await?;
+    let (qty, closing) = (plan.on_hand, plan.closing);
     let message = if p.method == "periodic_average" {
         format!(
             "Closing stock {qty} units at {closing} {currency}. Issued {} units. Provisional issue cost {} {currency}, final {} {currency}. Inventory correction {} {currency} across {} affected issues.",
@@ -695,7 +803,7 @@ pub(super) async fn preview_close(records: &Records, tx: &mut Transaction) -> Re
         )
     } else {
         format!(
-            "Closing stock {qty} units at {gross} {currency}. Closing through {date} locks the valuation unit."
+            "Closing stock {qty} units at {closing} {currency}. Closing through {date} locks the valuation unit."
         )
     };
     Ok(Value::Json(Arc::new(

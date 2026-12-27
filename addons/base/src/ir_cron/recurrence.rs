@@ -1,5 +1,6 @@
 //! The next run of a schedule: the interval is added in the
-//! cron user's time zone, so a daily run keeps its wall-clock hour across daylight saving
+//! cron user's time zone (their company's when they have none), so a run on the first of a month
+//! stays there, a daily run keeps its wall-clock hour across daylight saving
 //! changes, and repeated until the result lies strictly in the future.
 
 use erp_sdk::{Error, Result};

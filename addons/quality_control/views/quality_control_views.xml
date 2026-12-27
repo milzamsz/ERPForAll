@@ -154,7 +154,7 @@
       <form string="Quality Check">
         <header>
           <button name="do_measure" type="object" string="Check Measurement" class="oe_highlight" invisible="test_type != 'measure' or quality_state != 'none'"/>
-          <button name="do_pass" type="object" string="Pass" class="oe_highlight" invisible="quality_state != 'none'"/>
+          <button name="do_pass" type="object" string="Pass" class="oe_highlight" invisible="test_type == 'measure' or quality_state != 'none'"/>
           <button name="do_fail" type="object" string="Fail" invisible="quality_state != 'none'"/>
           <button name="action_release_hold" type="object" string="Release Quality Hold" groups="stock.group_stock_manager" invisible="quality_state != 'fail' or released_at"/>
           <button name="action_create_alert" type="object" string="Create Quality Alert" invisible="quality_state != 'fail'"/>
@@ -175,13 +175,13 @@
               <field name="point_id" readonly="1"/>
             </group>
             <group>
-              <field name="test_type" readonly="quality_state != 'none'"/>
+              <field name="test_type" readonly="point_id or quality_state != 'none'"/>
               <field name="team_id" readonly="quality_state != 'none'"/>
               <field name="company_id" readonly="quality_state != 'none'"/>
               <field name="measure" readonly="quality_state != 'none'" invisible="test_type != 'measure'"/>
-              <field name="norm" readonly="1" invisible="test_type != 'measure'"/>
-              <field name="tolerance_min" readonly="1" invisible="test_type != 'measure'"/>
-              <field name="tolerance_max" readonly="1" invisible="test_type != 'measure'"/>
+              <field name="norm" readonly="point_id or quality_state != 'none'" invisible="test_type != 'measure'"/>
+              <field name="tolerance_min" readonly="point_id or quality_state != 'none'" invisible="test_type != 'measure'"/>
+              <field name="tolerance_max" readonly="point_id or quality_state != 'none'" invisible="test_type != 'measure'"/>
               <field name="control_date" readonly="1"/>
               <field name="user_id" readonly="1"/>
             </group>

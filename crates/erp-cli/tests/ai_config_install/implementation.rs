@@ -83,7 +83,9 @@ fn scoped_project_resumes_and_import_receipt_is_atomic() {
             company,
             users,
         } = retail::install(&db).await;
-        let mut setup = installed.begin(SUPERUSER_ID).await.unwrap();
+        let mut setup = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
+            .await
+            .unwrap();
         let admin = UserId::new(
             setup
                 .query("SELECT id FROM res_users WHERE login='catalog-base'", &[])
@@ -107,6 +109,42 @@ fn scoped_project_resumes_and_import_receipt_is_atomic() {
                         .set_cell("name", erp_sdk::Cell::Str("Second implementation".into()))
                         .set_cell("currency_id", currency)
                         .set_cell("tz", erp_sdk::Cell::Str("UTC".into())),
+                ],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let group: i64 = setup
+            .query(
+                "SELECT res_id::int8 FROM ir_model_data \
+                 WHERE module='ai_base' AND name='group_implementation'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let real = |id: i64| erp_sdk::RecId::from_real(id).unwrap();
+        let accounts = setup.env().records("res.users").unwrap();
+        accounts
+            .browse([users[3].get()])
+            .unwrap()
+            .write(
+                &mut setup,
+                RawVals::new().set_commands("group_ids", [Command::link(real(group))]),
+            )
+            .await
+            .unwrap();
+        let outsider = accounts
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Outsider".into()))
+                        .set_cell("login", Cell::Str("implementation-outsider".into()))
+                        .set_cell("company_id", Cell::Id(other_company))
+                        .set_commands("company_ids", [Command::set([real(other_company)])])
+                        .set_commands("group_ids", [Command::set([real(group)])]),
                 ],
             )
             .await
@@ -360,6 +398,43 @@ fn scoped_project_resumes_and_import_receipt_is_atomic() {
         );
         wrong.rollback().await.unwrap();
         drop(wrong);
+
+        // a consultant who reads no other account names a colleague as the project lead, and
+        // nobody of another company
+        let mut consultant = orm.begin_with(users[3], context.clone()).await.unwrap();
+        let led = consultant
+            .env()
+            .records("ai.implementation.project")
+            .unwrap()
+            .browse([project.int().unwrap()])
+            .unwrap();
+        led.write(
+            &mut consultant,
+            RawVals::new().set_cell("owner_id", Cell::Id(users[0].get())),
+        )
+        .await
+        .unwrap();
+        consultant.flush().await.unwrap();
+        assert_eq!(
+            led.cell(&mut consultant, "owner_id").await.unwrap(),
+            Cell::Id(users[0].get())
+        );
+        let refused = async {
+            led.write(
+                &mut consultant,
+                RawVals::new().set_cell("owner_id", Cell::Id(outsider)),
+            )
+            .await?;
+            consultant.flush().await
+        }
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("belongs to the project company"),
+            "{refused}"
+        );
+        consultant.rollback().await.unwrap();
+        drop(consultant);
 
         let mut buyer = orm.begin_with(users[0], context.clone()).await.unwrap();
         let blind = buyer

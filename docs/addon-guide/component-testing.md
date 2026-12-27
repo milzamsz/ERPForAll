@@ -116,56 +116,47 @@ own records and denied responses: it does not establish real authentication,
 authorization grants, database persistence, multi-node behavior or deployment
 acceptance.
 
-The full CI browser stage runs this fixture as `web-browser-human-ui`. It builds
-`erp-ui-compiler-cli`'s `erp-ui-compile` executable from the same revision, through
-the build gate with `cargo build --locked`, and honors `CARGO_TARGET_DIR`. It then
-sets `ERP_UI_COMPILER` to that executable and runs
-`node web/scripts/build-human-ui.mjs --addons web,acceptance_notes`. The explicit
-addon list is required because the fixture exercises the acceptance-notes title
-widget; the asset builder's default selects only `web`.
+No CI job runs this fixture: run it yourself, on the build host, when you change
+the client's shell, views or styles. `web/tests/browser-human-ui-harness.test.ts`
+and `web/tests/browser-readiness.test.ts` check only how the script starts Chrome
+and waits for a page.
 
-Run the full check from a clean, committed task worktree. Have the operator set
-`ERP_CI_HOST` to an approved build host:
-
-```bash
-CI_HOST="${ERP_CI_HOST:?Select an approved build host}" scripts/ci-remote.sh --no-wait <slice>
-```
-
-The wrapper syncs the revision, starts CI under `nohup`, and prints the remote
-location. Follow that existing run with `--wait`; do not launch a duplicate run
-while it is active. Standalone `scripts/ci.sh --lane web` retains its cargo-free
-TypeScript/Vitest checks and does not run this compiler-dependent fixture.
-
-Use the pinned web toolchain on the build host. Chrome must already be installed;
-`CHROME_BIN` can select its executable. On macOS the default is
+Use the pinned web toolchain. Chrome must already be installed; `CHROME_BIN` can
+select its executable. The default is `/usr/bin/google-chrome`, and on macOS
 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. A missing or
 non-executable browser fails the check with its path. Report that prerequisite to
-the operator rather than installing software or skipping the browser step.
+the operator rather than installing software or skipping the check.
 
-CI runs the complete default/light fixture with its diagnostic and reduced-scope
-options disabled. Each run gets a fresh directory under
-`logs/browser-human-ui-<revision>-<timestamp>.*`, with `evidence/result.json` and
-screenshots. Keep the surrounding CI log as well. A successful result records the
-source revision, asset hashes, browser version, host and capture time. A missing,
-failed, mismatched-revision or diagnostic-only result cannot satisfy the gate.
-
-For a focused rerun after building the compiler from the same revision on
-the approved build host, choose a new output directory rather than reusing an old receipt.
-The wrapper sync can remove generated assets, so rebuild them inside the wrapped command:
+Build the template compiler and the client assets from the revision you test. The
+explicit addon list is required because the fixture exercises the acceptance-notes
+title widget; the asset builder's default selects only `web`. The script copies the
+revision into its result from a `REVISION` file at the root of the checkout, which
+Git does not track:
 
 ```bash
-scripts/mini-build.sh <slice> 'set -eu
+set -eu
 eval "$(scripts/web-toolchain.sh env)"
+cargo build --locked -p erp-ui-compiler-cli --bin erp-ui-compile
 target_dir="${CARGO_TARGET_DIR:-target}"
 case "$target_dir" in
   /*) compiler="$target_dir/debug/erp-ui-compile" ;;
   *) compiler="$PWD/$target_dir/debug/erp-ui-compile" ;;
 esac
 ERP_UI_COMPILER="$compiler" node web/scripts/build-human-ui.mjs --addons web,acceptance_notes
+git rev-parse HEAD > REVISION
 mkdir -p logs
-capture=$(mktemp -d "$PWD/logs/browser-human-ui-focused.XXXXXX")
-env -u CLIENT_BROWSER_CDP CLIENT_BROWSER_OUTPUT="$capture/evidence" CLIENT_BROWSER_THEME=light CLIENT_BROWSER_OFFICE_BLUE=0 CLIENT_BROWSER_LIST_ONLY=0 CLIENT_BROWSER_DIALOG_PROBE=0 CLIENT_BROWSER_VIEWPORT_ONLY=0 node web/scripts/browser-human-ui.mjs'
+capture=$(mktemp -d "$PWD/logs/browser-human-ui.XXXXXX")
+CLIENT_BROWSER_OUTPUT="$capture/evidence" node web/scripts/browser-human-ui.mjs
 ```
+
+This is the complete check in the default light theme; it takes a few minutes. The
+output directory must not exist yet, so an old result is never overwritten. It
+receives the screenshots and `result.json`, or `failure.json` when a check fails. A
+successful result records the source revision, asset hashes, browser version, host
+and capture time. The other `CLIENT_BROWSER_*` settings select another theme or a
+reduced or diagnostic scope; such a result does not replace the complete check.
+Remove `REVISION` when you are done: other tools read it as the identity of a
+release.
 
 Preserve the complete failure log before diagnosing a stale assertion or client
 defect. A missing browser, failed asset build or fixture setup error is not proof

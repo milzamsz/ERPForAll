@@ -4,9 +4,10 @@ summary = "Messages, followers, activities and chatter for purchase orders"
 category = "Supply Chain/Purchase"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.1.0"
+version = "1.2.0"
 depends = ["base", "purchase", "mail"]
 auto_install = true
 data = [
+    "data/email_template.xml",
     "views/purchase_order_views.xml",
 ]

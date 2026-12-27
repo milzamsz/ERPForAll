@@ -325,6 +325,30 @@ fn force_demo_reloads_cleanly_on_demo_database_and_ships_complete_demo_defaults(
         );
 
         let mut tx = reloaded.orm.begin(SUPERUSER_ID).await.unwrap();
+        // The reload wrote the same budget link. Changing that link is still forbidden.
+        let line_id: i64 = tx.query(
+            "SELECT res_id::int8 FROM ir_model_data WHERE module='account' AND name='demo_budget_line_prod'",
+            &[],
+        ).await.unwrap()[0].get(0);
+        let line = tx
+            .env()
+            .records("account.budget.line")
+            .unwrap()
+            .browse([line_id])
+            .unwrap();
+        let error = line
+            .write(
+                &mut tx,
+                erp_sdk::RawVals::new().set_cell("budget_id", erp_sdk::Cell::Null),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("cannot be transferred between budgets"),
+            "{error}"
+        );
         // Verify demo taxes carry explicit tax payable / tax receivable repartition accounts.
         let missing_tax_acc: i64 = tx
             .query(

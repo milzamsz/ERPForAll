@@ -10,9 +10,10 @@ use erp_sdk::prelude::*;
     check_company_auto = true,
     company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
     indexes = [("_parent_path_idx", "(parent_path, id)")],
-    constraints = [(
-        "_sibling_name",
-        "UNIQUE NULLS NOT DISTINCT (company_id, parent_id, name)",
+    // Folders that one person may not see take no name away from the others.
+    unique_indexes = [(
+        "_name_in_scope",
+        "(company_id, parent_id, name, confidential, (CASE WHEN private THEN owner_id END)) NULLS NOT DISTINCT",
         "A folder with this name already exists here."
     )]
 )]

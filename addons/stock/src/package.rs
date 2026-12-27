@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Packages (`stock.package`): table only. The stored computes over contained
-//! quants and child packages (`complete_name`, `location_id`, `company_id`) and the name sequence
-//! default are's.
+//! Packages (`stock.package`). A package belongs to one company, so nobody outside it sees or
+//! changes it; one without a company is shared. The stored computes over contained
+//! quants and child packages (`complete_name`, `location_id`) do not exist yet.
 
 use erp_sdk::sequence::draw_by_code;
 use erp_sdk::{CompanyId, Operation, ValueMap, prelude::*};
@@ -14,7 +14,8 @@ use crate::picking::StockPicking;
     description = "Package",
     order = "name, id",
     parent_store = true,
-    parent_name = "parent_package_id"
+    parent_name = "parent_package_id",
+    company_access = direct(field = "company_id", branch = "exact", empty = "allow")
 )]
 pub struct StockPackage {
     /// Package reference.
@@ -27,6 +28,9 @@ pub struct StockPackage {
         string = "Package Reference"
     )]
     pub name: Option<Arc<str>>,
+    /// Company that owns the package; one without a company is shared.
+    #[field(many2one, comodel = "res.company", index = true, string = "Company")]
+    pub company_id: Option<RecId>,
     /// Package type (dimensions, weights, sequence).
     #[field(
         many2one,
@@ -143,6 +147,11 @@ impl StockPackage {
             if matches!(vals.get("pack_date"), None | Some(Cell::Null)) {
                 vals.insert("pack_date".into(), Cell::Date(today));
             }
+            if !vals.contains("company_id")
+                && let Some(company) = env.company_id()?
+            {
+                vals.insert("company_id".into(), Cell::Id(company));
+            }
         }
         sup.call(tx, this.as_records(), (vals_list,)).await
     }
@@ -165,15 +174,15 @@ impl StockPicking {
             tx.flush().await?;
             let state_rows = tx
                 .query(
-                    "SELECT state FROM stock_picking WHERE id = $1 FOR UPDATE",
+                    "SELECT state, company_id::int8 FROM stock_picking WHERE id = $1 FOR UPDATE",
                     &[&id],
                 )
                 .await?;
-            let state: String = state_rows
+            let transfer = state_rows
                 .first()
-                .ok_or_else(|| Error::missing("Transfer not found."))?
-                .try_get(0)
-                .map_err(db_err)?;
+                .ok_or_else(|| Error::missing("Transfer not found."))?;
+            let state: String = transfer.try_get(0).map_err(db_err)?;
+            let company: i64 = transfer.try_get(1).map_err(db_err)?;
             if matches!(state.as_str(), "done" | "cancel") {
                 return Err(Error::user(
                     "Cannot put lines in a pack on a completed or cancelled transfer.",
@@ -200,7 +209,10 @@ impl StockPicking {
             let env = records.env();
             let pkg = env
                 .records("stock.package")?
-                .create(tx, vec![RawVals::new()])
+                .create(
+                    tx,
+                    vec![RawVals::new().set_cell("company_id", Cell::Id(company))],
+                )
                 .await?;
             tx.flush().await?;
             let pkg_id = pkg
@@ -240,6 +252,36 @@ impl StockPackage {
                 boxes.push(*id);
             }
             crate::package_transfer::fence_containers(tx, &boxes).await?;
+        }
+        if let Some(company) = vals.get("company_id") {
+            let company = match company {
+                Cell::Id(id) => Some(*id),
+                _ => None,
+            };
+            let records = this.as_records();
+            records.check_access(tx, Operation::Write).await?;
+            tx.flush().await?;
+            let ids = records.ids();
+            crate::package_transfer::fence_containers(tx, &ids).await?;
+            let filled = tx
+                .query(
+                    "SELECT root.name FROM stock_package root
+                      WHERE root.id = ANY($1) AND root.company_id IS DISTINCT FROM $2
+                        AND (EXISTS (SELECT 1 FROM stock_package box WHERE box.parent_package_id = root.id
+                                        AND box.company_id <> COALESCE($2, 0))
+                          OR EXISTS (SELECT 1 FROM stock_quant q WHERE q.package_id = root.id
+                                        AND q.company_id <> COALESCE($2, 0)
+                                        AND (q.quantity <> 0 OR q.reserved_quantity <> 0)))
+                      ORDER BY root.id LIMIT 1",
+                    &[&ids, &company],
+                )
+                .await?;
+            if let Some(row) = filled.first() {
+                let name: String = row.try_get(0).map_err(db_err)?;
+                return Err(Error::user(format!(
+                    "Package {name} holds goods or packages that do not belong to the new company. Take them out before you change its company."
+                )));
+            }
         }
         sup.call(tx, this.as_records(), (vals,)).await
     }

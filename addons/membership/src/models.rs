@@ -156,9 +156,11 @@ pub struct Entry {
     pub scope: Option<Arc<str>>,
     #[field(char, string = "Receipt / Reference", required = true)]
     pub name: Option<Arc<str>>,
+    // A return is recorded also after the store left the program.
     #[field(
         many2one,
         string = "Program",
+        check_company = false,
         comodel = "membership.program",
         ondelete = "restrict",
         required = true,
@@ -257,6 +259,22 @@ pub struct Entry {
         readonly = true
     )]
     pub coupon_ids: Vec<RecId>,
+    #[field(
+        selection,
+        selection = [
+            ("draft", "Draft"),
+            ("waiting", "Waiting Another Operation"),
+            ("confirmed", "Waiting"),
+            ("assigned", "Ready"),
+            ("done", "Done"),
+            ("cancel", "Cancelled")
+        ],
+        related = "picking_id.state",
+        string = "Gift Delivery Status"
+    )]
+    pub gift_delivery_state: Option<Arc<str>>,
+    #[field(boolean, string = "Cancelled", readonly = true)]
+    pub cancelled: bool,
     #[field(char, string = "Reservation Reference")]
     pub reservation: Option<Arc<str>>,
 }
@@ -523,6 +541,7 @@ pub struct Settlement {
     #[field(
         many2one,
         string = "Program",
+        check_company = false,
         comodel = "membership.program",
         ondelete = "restrict",
         required = true,
@@ -602,4 +621,31 @@ pub struct Redeem {
         default = 1
     )]
     pub quantity: i32,
+}
+
+#[model(
+    name = "membership.settlement.post",
+    description = "Post Settlements",
+    kind = "transient",
+    company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
+    transient_max_age_seconds = 1800
+)]
+pub struct PostSettlements {
+    #[field(
+        many2one,
+        string = "Operating Company",
+        comodel = "res.company",
+        required = true,
+        ondelete = "cascade"
+    )]
+    pub company_id: Option<RecId>,
+    #[field(
+        many2one,
+        string = "Program (empty = all)",
+        comodel = "membership.program",
+        ondelete = "cascade"
+    )]
+    pub program_id: Option<RecId>,
+    #[field(date, string = "Settlements Up To", required = true)]
+    pub date_to: Option<Date>,
 }

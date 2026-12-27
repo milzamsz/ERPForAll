@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use erp_addon_base::attachments::content::{ContentLookup, lookup_route};
+use erp_orm::{
+    ApiKeyId, BeginOptions, MethodAllow, ModelAllow, PrincipalBuilder, Resolution, Scope,
+};
 use erp_sdk::blob::ByteRange;
 use erp_sdk::prelude::*;
 use tokio::io::AsyncReadExt;
@@ -151,4 +154,77 @@ async fn only_the_selected_original_streams_to_its_current_customer() {
         lookup_route(&mut tx, selected).await.unwrap(),
         ContentLookup::NotFound
     ));
+}
+
+#[tokio::test]
+async fn an_employee_streams_the_original_of_a_record_they_cannot_open() {
+    let w = world().await;
+    let mut tx = w.orm.begin(erp_orm::SUPERUSER_ID).await.unwrap();
+    let rows = tx
+        .env()
+        .records("test.attachment.customer")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("company_id", Cell::Id(w.company))
+                    .set_cell("reader_id", Cell::Id(w.alice)),
+            ],
+        )
+        .await
+        .unwrap();
+    let parent = || {
+        Some(ParentRef::new(
+            "test.attachment.customer",
+            rows.int().unwrap(),
+        ))
+    };
+    let files = attachments::create(
+        &mut tx,
+        vec![
+            bytes_attachment("own.txt", b"Their original", parent()),
+            bytes_attachment("private.txt", b"Another file", parent()),
+        ],
+    )
+    .await
+    .unwrap();
+    rows.write(
+        &mut tx,
+        RawVals::new().set_cell("original_id", Cell::Id(files[0].get())),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = begin(&w, w.alice).await;
+    let ContentLookup::Found(found) = lookup_route(&mut tx, files[0].get()).await.unwrap() else {
+        panic!("the employee's own original")
+    };
+    assert_eq!(found.name(), "own.txt");
+    // The grant is for the person at the screen, not for a key that acts for them.
+    let person = Resolution::clone(tx.env().principal().resolution());
+    let key = Scope::builder(ApiKeyId::new(7).unwrap(), "key")
+        .models(ModelAllow::All)
+        .methods(MethodAllow::All)
+        .build()
+        .unwrap();
+    let key = PrincipalBuilder::user(UserId::new(w.alice).unwrap())
+        .companies(person.all_companies().to_vec())
+        .resolution(person)
+        .scope(key)
+        .build()
+        .unwrap();
+    drop(tx);
+    let key = w.orm.begin_opts(BeginOptions::for_principal(key)).await;
+    for (mut tx, file) in [
+        (key.unwrap(), files[0].get()),
+        (begin(&w, w.alice).await, files[1].get()),
+        (begin(&w, w.bob).await, files[0].get()),
+    ] {
+        assert!(matches!(
+            lookup_route(&mut tx, file).await.unwrap(),
+            ContentLookup::NotFound
+        ));
+    }
 }

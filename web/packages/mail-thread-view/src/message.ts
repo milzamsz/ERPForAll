@@ -1,6 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { effect, signal, type Signal } from "@erpforall/elang";
-import { partnerName, readMessage, type MessageData } from "./contract";
+import { partnerName, readMessage, type EmailDelivery, type MessageData } from "./contract";
 import { t } from "./context";
 import { formatBytes, glyphNode, h, normalize, SR_ONLY, uniqueId } from "./dom";
 import { ThreadViewError } from "./errors";
@@ -241,6 +241,7 @@ export class Message {
       if (this.showSubject(message, this.#options.threadName?.())) main.push(h(doc, "div", { class: "erp-mail-subject" }, message.subject ?? ""));
       main.push(body);
       if (message.attachments.length > 0) main.push(this.#drawAttachments(message));
+      if (message.delivery.length > 0) main.push(this.#drawDelivery(message));
       main.push(this.#drawControls(message));
       const row = h(doc, "div", { class: "erp-mail-message-row" }, ...(squashed ? [] : [initialsAvatar(doc, this.authorName(message))]), h(doc, "div", { class: "erp-mail-message-main" }, ...main));
       this.#inner.replaceChildren(...(dayLabel === null ? [row] : [h(doc, "div", { class: "erp-mail-day" }, dayLabel), row]));
@@ -257,6 +258,19 @@ export class Message {
       this.#view.reportError(error);
       return h(this.#view.document, "div", { class: "erp-mail-body-failed", role: "alert" }, t(this.#view, "This message could not be displayed."));
     }
+  }
+
+  /** What became of the viewer's own email, one line per address. */
+  #drawDelivery(message: MessageData): Node {
+    const view = this.#view;
+    const line = ({ recipient, state, reason }: EmailDelivery): string => {
+      if (state === "accepted") return t(view, "Email sent to %s", recipient);
+      if (state === "failed") return t(view, "Email to %s was not delivered: %s", recipient, reason ?? "");
+      if (state === "uncertain") return t(view, "Email to %s may not have arrived: %s", recipient, reason ?? "");
+      return reason === null ? t(view, "Email to %s is waiting to be sent", recipient) : t(view, "Email to %s will be tried again: %s", recipient, reason);
+    };
+    return h(view.document, "ul", { class: "erp-mail-delivery" },
+      ...message.delivery.map((email) => h(view.document, "li", { "data-state": email.state }, line(email))));
   }
 
   #drawAttachments(message: MessageData): Node {

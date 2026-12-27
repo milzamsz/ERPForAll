@@ -15,17 +15,22 @@
 //! equal to the balance in the company currency) are checked by the ORM for now.
 
 pub(crate) mod bill_ledger;
-mod credit;
+pub(crate) mod credit;
+pub use credit::DiscountBase;
 mod display;
 pub(crate) use display::draft_label;
 mod line;
+mod payment_block;
 pub(crate) mod post;
 mod reversal;
 
 pub use line::AccountMoveLine;
+pub(crate) use line::{Conversion, convert_amounts};
+use post::db;
 pub(crate) use post::refuse_locked_items;
 pub use post::{POSTED_LINE_WRITABLE, POSTED_MOVE_WRITABLE};
 pub use post::{POSTER_GROUP, cancel_document_drafts, cancel_moves, post_moves, reset_moves};
+pub(crate) use reversal::take_back;
 
 use erp_sdk::Operation;
 use erp_sdk::ValueMap;
@@ -65,6 +70,10 @@ pub(crate) const TEXT_LINE_TYPES: [&str; 3] = ["line_section", "line_subsection"
     check_company_auto = true,
     company_access = direct(field = "company_id", branch = "exact", empty = "deny"),
     owner_only_stored_fields = [],
+    indexes = [(
+        "_vendor_number",
+        "(company_id, lower(regexp_replace(ref, '\\s', '', 'g'))) WHERE ref IS NOT NULL AND move_type IN ('in_invoice', 'in_receipt')"
+    )],
     unique_indexes = [(
         "_full_reversal",
         "(full_reversal_of_id) WHERE full_reversal_of_id IS NOT NULL AND state <> 'cancel'",
@@ -102,6 +111,25 @@ pub struct AccountMove {
         string = "Full reversal of"
     )]
     pub full_reversal_of_id: Option<RecId>,
+    /// The asset retains both sides of an undo after its schedule or disposal is cleared.
+    #[field(
+        many2one,
+        comodel = "account.asset",
+        readonly = true,
+        copy = false,
+        check_company = true,
+        ondelete = "restrict",
+        string = "Undone Asset Operation"
+    )]
+    pub undone_asset_id: Option<RecId>,
+    /// The draft or posted entry that reverses this journal entry.
+    #[field(
+        many2one,
+        comodel = "account.move",
+        compute = "_compute_reversal_id",
+        string = "Reversed By"
+    )]
+    pub reversal_id: Option<RecId>,
     /// A correction to the line amount that leaves the billed units unchanged.
     #[field(
         boolean,
@@ -146,6 +174,17 @@ pub struct AccountMove {
         string = "Type"
     )]
     pub move_type: Option<Arc<str>>,
+    /// A fiscal-year transfer to equity. Posting verifies the balances before reports exclude it.
+    #[field(
+        boolean,
+        required,
+        default = false,
+        db_default,
+        copy = false,
+        string = "Closing Entry",
+        help = "Transfer year-end income and expense balances to equity without reducing profit in the closed year."
+    )]
+    pub is_closing_entry: bool,
     /// The journal; the first miscellaneous journal of the company when none is given.
     #[field(
         many2one,
@@ -258,91 +297,16 @@ pub struct AccountMove {
     /// Invoice or bill date; a customer document confirmed without one takes today.
     #[field(date, copy = false, string = "Invoice/Bill Date")]
     pub invoice_date: Option<Date>,
-    /// The day that gives the exchange rate of the taxes with a rate of their own; the invoice
-    /// date when it is empty. Posting stores it.
+    /// The day that chooses the rate of the taxes with a rate of their own, and nothing else; empty
+    /// means the invoice date. Posting stores it.
     #[field(
         date,
         copy = false,
         string = "Tax Date",
-        help = "The day the tax invoice has to be made. It gives the tax rate. Leave empty for the invoice date."
+        help = "The day the tax becomes due. It chooses the tax rate. Leave it empty to use the invoice date."
     )]
     pub tax_date: Option<Date>,
-    /// The first payment of a foreign order advance on another day than its accounting date, which
-    /// gives the rate of the advance. The reconciliation service keeps it.
-    #[field(
-        date,
-        readonly = true,
-        copy = false,
-        index = "btree_not_null",
-        string = "Paid on Another Day"
-    )]
-    pub advance_paid_date: Option<Date>,
-    /// The payment request this document was made for (`crate::invoice::payment_request`).
-    #[field(
-        many2one,
-        comodel = "account.payment.request",
-        readonly = true,
-        copy = false,
-        ondelete = "restrict",
-        index = "btree_not_null",
-        string = "Payment Request"
-    )]
-    pub payment_request_id: Option<RecId>,
-    /// The day of the payment that makes this advance. Empty for a claim that fell due unpaid.
-    #[field(
-        date,
-        readonly = true,
-        copy = false,
-        index = "btree_not_null",
-        string = "Payment Day"
-    )]
-    pub request_payment_date: Option<Date>,
-    /// The journal of the payment that is booked with this draft.
-    #[field(
-        many2one,
-        comodel = "account.journal",
-        readonly = true,
-        copy = false,
-        ondelete = "set null",
-        string = "Payment Journal"
-    )]
-    pub request_journal_id: Option<RecId>,
-    /// Its payment method.
-    #[field(
-        many2one,
-        comodel = "account.payment.method.line",
-        readonly = true,
-        copy = false,
-        ondelete = "set null",
-        string = "Payment Method"
-    )]
-    pub request_method_line_id: Option<RecId>,
-    /// The open item of money that was booked before this draft. It takes the place of a new payment.
-    #[field(
-        many2one,
-        comodel = "account.move.line",
-        readonly = true,
-        copy = false,
-        ondelete = "set null",
-        string = "Booked Money"
-    )]
-    pub request_item_id: Option<RecId>,
-    /// The amounts per tax combination that were prepared. The draft can be edited, but not these.
-    #[field(json, readonly = true, copy = false, string = "Prepared Amounts")]
-    pub request_split: Option<erp_sdk::serde_json::Value>,
-    /// On the credit note of an undo: the day it is booked.
-    #[field(date, readonly = true, copy = false, string = "Undone On")]
-    pub request_undo_date: Option<Date>,
-    /// On an advance: a credit note has undone it.
-    #[field(
-        boolean,
-        default = false,
-        readonly = true,
-        copy = false,
-        string = "Undone"
-    )]
-    pub request_undone: bool,
-    /// Whether a tax of the document has an exchange rate of its own (`crate::invoice::tax_rate`).
+    /// Whether the document is in another currency and has a tax with a rate of its own.
     #[field(
         boolean,
         default = false,
@@ -351,45 +315,20 @@ pub struct AccountMove {
         string = "Own Tax Rate"
     )]
     pub own_tax_rate: bool,
-    /// Why the taxes have no rate of their own yet. The document cannot be posted with it.
-    #[field(text, readonly = true, copy = false, string = "Tax Rate Missing")]
+    /// What such a tax still needs. The document cannot be posted with it.
+    #[field(text, readonly = true, copy = false, string = "Missing for the Tax")]
     pub tax_rate_note: Option<Arc<str>>,
-    /// The tax on the vendor's tax invoice, to compare with the calculated one.
-    #[field(
-        monetary,
-        currency_field = "company_currency_id",
-        copy = false,
-        string = "Tax on Tax Invoice",
-        help = "The tax the vendor's tax invoice shows, in company currency. Posting stops when it differs from the calculated tax and nobody confirmed the difference."
-    )]
-    pub tax_invoice_amount: Decimal,
-    /// Whether the vendor's tax invoice is here, so its tax is compared, a tax of zero too.
-    #[field(
-        boolean,
-        default = false,
-        copy = false,
-        string = "Tax Invoice Received"
-    )]
-    pub tax_invoice_received: bool,
-    /// The difference an accountant accepted (`action_confirm_tax_difference`).
-    #[field(
-        monetary,
-        currency_field = "company_currency_id",
-        readonly = true,
-        copy = false,
-        string = "Confirmed Difference"
-    )]
-    pub tax_confirmed_difference: Decimal,
-    /// The taxes with a rate of their own, in company currency.
+    /// The tax items with a rate of their own.
     #[field(
         one2many,
-        comodel = "account.move.tax.amount",
+        comodel = "account.move.line",
         inverse_name = "move_id",
+        domain = [("tax_rate", ">", 0)],
         readonly = true,
         copy = false,
-        string = "Taxes in Company Currency"
+        string = "Taxes at the Tax Rate"
     )]
-    pub tax_amount_ids: Vec<RecId>,
+    pub tax_rate_line_ids: Vec<RecId>,
     /// Due date: the last instalment of the payment terms; without terms the one set by hand,
     /// else the invoice date.
     #[field(
@@ -574,7 +513,18 @@ impl AccountMove {
                 "in_invoice" | "in_refund" | "in_receipt" => "purchase",
                 _ => "general",
             };
-            if let Some(jid) = document_journal(tx, env, company, jtype).await? {
+            let found = env
+                .records("account.journal")?
+                .search_with(
+                    tx,
+                    &Domain::and([
+                        Domain::condition("type", Operator::Eq, jtype)?,
+                        Domain::condition("company_id", Operator::ParentOf, company)?,
+                    ]),
+                    &SearchOptions::new().limit(1),
+                )
+                .await?;
+            if let Some(jid) = found.ids().first().copied() {
                 journal = Some(jid);
                 values.insert("journal_id".to_owned(), Value::Int(jid));
             }
@@ -637,12 +587,14 @@ impl AccountMove {
             &env,
             &[
                 "state",
+                "name",
                 PAYMENT_LINK,
                 "issued_bank_instructions",
                 "issued_installments",
                 "issued_tax_items",
                 "reversal_control_account_id",
                 "full_reversal_of_id",
+                "undone_asset_id",
                 "price_only_credit",
             ],
         )?;
@@ -650,12 +602,18 @@ impl AccountMove {
         let mut bank_defaults = crate::invoice::bank::DefaultBanks::new();
         for vals in &mut vals_list {
             refuse_state(vals, "state")?;
+            refuse_number(vals)?;
             refuse_sync_owned(vals)?;
             refuse_payment_link(vals)?;
             refuse_service_owned_links(vals)?;
+            vals.insert("name".into(), Cell::Null);
             vals.insert("issued_bank_instructions".into(), Cell::Null);
             vals.insert("full_reversal_of_id".into(), Cell::Null);
+            vals.insert("undone_asset_id".into(), Cell::Null);
             vals.insert("price_only_credit".into(), Cell::Bool(false));
+            if !vals.contains("is_closing_entry") {
+                vals.insert("is_closing_entry".into(), Cell::Bool(false));
+            }
             vals.insert("issued_installments".into(), Cell::Null);
             vals.insert("issued_tax_items".into(), Cell::Null);
             // given with the record, so no default (context or stored) can stand in for Post
@@ -685,7 +643,10 @@ impl AccountMove {
         .await
     }
 
-    /// A journal change of a never-posted draft clears its number; line commands
+    /// A number is never written: posting gives it. A draft that was posted before keeps its number,
+    /// so it also keeps its journal, type and numbering period ([`post::keep_issued_numbers`]). A
+    /// journal change of another draft clears a number that an earlier version let a caller write.
+    /// Line commands
     /// (`line_ids` and `invoice_line_ids`) are checked for balance once, after all of them ran. A
     /// draft invoice whose accounting date changes has its foreign-currency balances converted
     /// again at the new date. On a posted or cancelled entry only
@@ -703,6 +664,22 @@ impl AccountMove {
         refuse_state(&vals, "state")?;
         refuse_payment_link(&vals)?;
         refuse_service_owned_links(&vals)?;
+        if matches!(
+            vals.get("is_closing_entry"),
+            Some(Cell::Bool(false) | Cell::Null)
+        ) {
+            this.as_records()
+                .check_access(tx, erp_sdk::Operation::Write)
+                .await?;
+            tx.flush().await?;
+            if !tx.query(
+                "SELECT FROM account_move_line l JOIN account_move_line o ON o.id=l.analytic_reversal_line_id
+                 JOIN account_move m ON m.id=o.move_id WHERE l.move_id=ANY($1::bigint[]) AND m.is_closing_entry LIMIT 1",
+                &[&this.ids()],
+            ).await?.is_empty() {
+                return Err(Error::validation("A reversal must keep the closing entry classification."));
+            }
+        }
         if let Some(kind) = vals.get("move_type") {
             let moves = this.as_records();
             let types = moves.cells(tx, "move_type").await?;
@@ -720,27 +697,33 @@ impl AccountMove {
                     "A linked credit or reversal must keep its document type.",
                 ));
             }
-            // a journal entry is not synchronized, so the stored taxes would stay on a tax return
-            if matches!(kind, Cell::Str(kind) if kind.as_ref() == "entry")
+            // no sync would look after the exchange item of a journal entry
+            if !matches!(kind, Cell::Str(kind) if crate::invoice::is_invoice(kind))
                 && this
                     .mapped(tx, AccountMove::OWN_TAX_RATE)
                     .await?
                     .contains(&true)
             {
                 return Err(Error::user(
-                    "An invoice whose taxes have their own exchange rate cannot become a journal \
-                     entry. Cancel it and enter the journal entry on its own.",
+                    "A tax of this document has its own exchange rate. Remove that tax from the lines before you change the document to a journal entry.",
                 ));
             }
         }
         let skip = skip_balance_check(this.env())?;
-        if vals.contains("journal_id") && !vals.contains("name") {
+        let renumbered = vals.contains("journal_id") && !vals.contains("name");
+        if renumbered {
             vals.insert("name".into(), Cell::Null);
         }
         // invoice lines are journal items too: on a plain entry no sync balances them
         let lines_changed =
             vals.commands("line_ids").is_some() || vals.commands("invoice_line_ids").is_some();
+        let retotal = lines_changed || vals.contains("currency_id") || vals.contains("date");
         let sync = crate::invoice::prepare_write(tx, this.as_records(), &mut vals).await?;
+        let undue = if sync {
+            crate::invoice::outdated_due_dates(tx, this.as_records(), &vals).await?
+        } else {
+            Vec::new()
+        };
         // a new accounting date (given, or carried by the invoice date above) is a new rate date
         let redated = vals.contains("date");
         // on the final values: the invoice date above may have added the accounting date
@@ -777,7 +760,13 @@ impl AccountMove {
         // after the posted-entry guard, so a refused retype names only the fields the caller wrote
         crate::invoice::clear_salesperson_on_type_change(&mut vals);
         refuse_sync_owned(&vals)?;
+        refuse_number(&vals)?;
+        let kept = post::keep_issued_numbers(tx, &this.ids(), &vals, renumbered).await?;
+        if kept && renumbered {
+            vals.remove("name");
+        }
         let records = this.as_records();
+        let renumbered = vals.contains("ref");
         let changes = crate::invoice::bank::write_bank_changes(tx, records, &vals).await?;
         if records.len() == 1 {
             if let Some(bank) = changes.assign.keys().next() {
@@ -812,22 +801,31 @@ impl AccountMove {
             })
             .await?;
         }
+        if !undue.is_empty() {
+            this.as_records()
+                .browse(undue)?
+                .write_base(tx, RawVals::new().set_cell("invoice_date_due", Cell::Null))
+                .await?;
+        }
         if sync && redated {
             crate::invoice::sync_lines_redated(tx, this.env(), &this.ids()).await?;
         } else if sync {
             crate::invoice::sync_lines(tx, this.env(), &this.ids()).await?;
         }
-        if lines_changed {
+        if retotal {
             refresh_entry_totals(tx, &this.ids()).await?;
         }
         if lines_changed && !skip {
             check_balanced(tx, &this.ids()).await?;
         }
+        if renumbered {
+            crate::invoice::post::refuse_repeated_numbers(tx, this.as_records()).await?;
+        }
         Ok(())
     }
 
     /// Deleting a draft deletes its lines; no balance check runs on the way.
-    /// A posted or cancelled entry is refused.
+    /// A posted or cancelled entry is refused, and a draft that was posted before.
     #[method(override)]
     async fn unlink(this: &RecordSet<AccountMove>, tx: &mut Transaction, sup: Super) -> Result<()> {
         tx.flush().await?;
@@ -842,7 +840,7 @@ impl AccountMove {
         )
         .await?;
         post::refuse_consequences(tx, &this.ids(), "delete").await?;
-        let requests = crate::invoice::payment_request::of_moves(tx, &this.ids()).await?;
+        post::refuse_issued_numbers(tx, &this.ids()).await?;
         if this
             .as_records()
             .cells(tx, "issued_tax_items")
@@ -855,17 +853,17 @@ impl AccountMove {
             ));
         }
         sup.call(tx, &unchecked(this.as_records()), ()).await?;
-        crate::invoice::payment_request::refresh(tx, &requests).await?;
-        tx.invalidate_model("account.move", Some(&["reset_blocked"]))
+        tx.invalidate_model("account.move", Some(&["reset_blocked", "reversal_id"]))
             .await
     }
 }
 
 /// The figures of an entry that only the invoice line sync writes (past this override, with the
-/// base write): the totals, the amount due and the payment status. A caller value for one of them
+/// base write): the totals, the amount due, the payment status and whether a tax has a rate of its
+/// own and lacks something for it. A caller value for one of them
 /// is refused on create and on write, drafts included: posting does not recompute them, so a
 /// draft written with a paid status or another total would keep it once posted.
-pub(crate) const SYNC_OWNED_FIELDS: [&str; 9] = [
+pub(crate) const SYNC_OWNED_FIELDS: [&str; 7] = [
     "amount_untaxed",
     "amount_tax",
     "amount_total",
@@ -873,8 +871,6 @@ pub(crate) const SYNC_OWNED_FIELDS: [&str; 9] = [
     "payment_state",
     "own_tax_rate",
     "tax_rate_note",
-    "tax_confirmed_difference",
-    "advance_paid_date",
 ];
 
 /// Refuses a caller value for one of [`SYNC_OWNED_FIELDS`], naming the field.
@@ -893,7 +889,6 @@ pub(crate) fn refuse_sync_owned(vals: &RawVals) -> Result<()> {
 fn refuse_sync_owned_defaults(env: &Env) -> Result<()> {
     let named = SYNC_OWNED_FIELDS
         .iter()
-        .chain(&crate::invoice::payment_request::DOCUMENT_FIELDS)
         .find(|field| env.context().contains(&format!("default_{field}")));
     match named {
         None => Ok(()),
@@ -905,12 +900,9 @@ fn refuse_sync_owned_defaults(env: &Env) -> Result<()> {
 }
 
 fn refuse_service_owned_links(vals: &RawVals) -> Result<()> {
-    if crate::invoice::payment_request::DOCUMENT_FIELDS
-        .iter()
-        .any(|field| vals.contains(field))
-    {
+    if vals.contains("undone_asset_id") {
         return Err(Error::user(
-            "Only a payment request can set the payment of an advance.",
+            "Only the asset can record an undone asset operation.",
         ));
     }
     if vals.contains("price_only_credit") {
@@ -944,6 +936,18 @@ fn refuse_service_owned_links(vals: &RawVals) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Refuses a number given by the caller: it could repeat a posted number or take one the journal
+/// gives out later.
+fn refuse_number(vals: &RawVals) -> Result<()> {
+    match vals.get("name") {
+        None | Some(Cell::Null | Cell::Bool(false)) => Ok(()),
+        Some(_) => Err(Error::user(
+            "The number (name) of a journal entry comes from its journal when the entry is posted; \
+             it cannot be entered. Keep a number of your own in the reference (ref).",
+        )),
+    }
 }
 
 /// The entry's link to its payment, set by the payment service only.
@@ -1002,55 +1006,40 @@ pub(crate) fn skip_balance_check(env: &Env) -> Result<bool> {
     }
 }
 
-/// The journal a new document of `kind` takes when none is chosen.
-pub(crate) async fn document_journal(
-    tx: &mut Transaction,
-    env: &Env,
-    company: i64,
-    kind: &str,
-) -> Result<Option<i64>> {
-    let found = env
-        .records("account.journal")?
-        .search_with(
-            tx,
-            &Domain::and([
-                Domain::condition("type", Operator::Eq, kind)?,
-                Domain::condition("company_id", Operator::ParentOf, company)?,
-            ]),
-            &SearchOptions::new().limit(1),
-        )
-        .await?;
-    Ok(found.ids().first().copied())
-}
-
 /// The same records with the balance check skipped, so nested line commands do not check an entry
 /// that is only half written; the caller checks once at the end.
 pub(crate) fn unchecked(records: &Records) -> Records {
     records.with_context([(CHECK_KEY, Value::Bool(false))])
 }
 
-/// The statement setting the total of plain entries (`move_type = entry`) from their items: the
-/// sum of the debit items' amounts in the entry's currency, as the reference shows a
-/// miscellaneous entry's total (invoice totals come from the invoice line sync). Bound the
-/// UPDATE target as well as the aggregate: a generic plan cannot infer the small ID list
-/// through GROUP BY and otherwise hashes or scans the whole partitioned ledger.
-fn entry_totals_sql(targeted: bool) -> String {
-    let (lines, entries, target) = if targeted {
-        (
-            " AND l.move_id = ANY($1::int8[])",
-            " AND e.id = ANY($1::int8[])",
-            " AND m.id = ANY($1::int8[])",
-        )
-    } else {
-        ("", "", "")
-    };
+/// The sides of an entry's items `l`: the debit in company currency, and per side the first and
+/// last currency with the sum of the amounts in currency.
+const ENTRY_SIDES: &str = "COALESCE(SUM(l.balance) FILTER (WHERE l.balance > 0), 0) AS debit, \
+    MIN(l.currency_id) FILTER (WHERE l.balance > 0) AS debit_first, \
+    MAX(l.currency_id) FILTER (WHERE l.balance > 0) AS debit_last, \
+    SUM(l.amount_currency) FILTER (WHERE l.balance > 0) AS debit_currency, \
+    MIN(l.currency_id) FILTER (WHERE l.balance < 0) AS credit_first, \
+    MAX(l.currency_id) FILTER (WHERE l.balance < 0) AS credit_last, \
+    -SUM(l.amount_currency) FILTER (WHERE l.balance < 0) AS credit_currency";
+
+/// The total of entry `m` of company `c` in its currency, from its [`ENTRY_SIDES`] `t`. An item may
+/// have another currency than its entry, so amounts in currency count only from a side that is
+/// all in the entry's currency. Null when neither side is: the debit must be converted.
+const ENTRY_TOTAL: &str = "CASE WHEN m.currency_id = c.currency_id OR t.debit = 0 THEN t.debit \
+    WHEN m.currency_id = t.debit_first AND m.currency_id = t.debit_last THEN t.debit_currency \
+    WHEN m.currency_id = t.credit_first AND m.currency_id = t.credit_last THEN t.credit_currency \
+    END";
+
+/// The statement setting the total of plain entries (`move_type = entry`) from their sides `items`
+/// (invoice totals come from the invoice line sync). Bound the UPDATE target with `target` as well
+/// as the aggregate: a generic plan cannot infer the small ID list through GROUP BY and otherwise
+/// hashes or scans the whole partitioned ledger.
+fn entry_totals_sql(items: &str, target: &str) -> String {
     format!(
-        "UPDATE account_move m SET amount_total = t.total \
-         FROM (SELECT e.id, COALESCE(SUM(l.amount_currency) FILTER (WHERE l.balance > 0), 0) \
-               AS total \
-               FROM account_move e LEFT JOIN account_move_line l ON l.move_id = e.id{lines} \
-               WHERE e.move_type = 'entry'{entries} GROUP BY e.id) t \
-         WHERE m.id = t.id{target} AND m.amount_total IS DISTINCT FROM t.total"
+        "UPDATE account_move m SET amount_total = COALESCE({ENTRY_TOTAL}, m.amount_total) \
+         FROM ({items}) t, res_company c \
+         WHERE m.id = t.id{target} AND m.move_type = 'entry' AND c.id = m.company_id \
+           AND (({ENTRY_TOTAL}) IS NULL OR m.amount_total IS DISTINCT FROM {ENTRY_TOTAL})"
     )
 }
 
@@ -1062,25 +1051,69 @@ pub(crate) async fn refresh_entry_totals(tx: &mut Transaction, move_ids: &[i64])
         return Ok(());
     }
     tx.flush().await?;
-    if let [id] = move_ids {
+    let returning = format!(
+        " RETURNING m.id::int8, m.company_id::int8, m.date, c.currency_id::int8, \
+         m.currency_id::int8, t.debit, ({ENTRY_TOTAL}) IS NULL"
+    );
+    let rows = if let [id] = move_ids {
         // One scalar aggregate also covers a draft with no items. Avoid a second
         // scan of the header partitions just to group the items by this same ID.
+        let items = format!(
+            "SELECT $1::int8 AS id, {ENTRY_SIDES} FROM account_move_line l WHERE l.move_id = $1"
+        );
+        let sql = entry_totals_sql(&items, " AND m.id = $1") + &returning;
+        tx.query(&sql, &[id]).await?
+    } else {
+        let items = format!(
+            "SELECT e.id, {ENTRY_SIDES} FROM account_move e LEFT JOIN account_move_line l \
+             ON l.move_id = e.id AND l.move_id = ANY($1::int8[]) \
+             WHERE e.move_type = 'entry' AND e.id = ANY($1::int8[]) GROUP BY e.id"
+        );
+        let sql = entry_totals_sql(&items, " AND m.id = ANY($1::int8[])") + &returning;
+        tx.query(&sql, &[&move_ids]).await?
+    };
+    let mut converted = Vec::new();
+    let mut conversions = Vec::new();
+    for row in &rows {
+        if row.try_get(6).map_err(db)? {
+            let home = row.try_get(3).map_err(db)?;
+            converted.push(row.try_get::<_, i64>(0).map_err(db)?);
+            conversions.push(Conversion {
+                company: row.try_get(1).map_err(db)?,
+                date: row.try_get(2).map_err(db)?,
+                company_currency: home,
+                from: home,
+                to: row.try_get(4).map_err(db)?,
+                amount: row.try_get(5).map_err(db)?,
+            });
+        }
+    }
+    if !converted.is_empty() {
+        let env = tx.env().clone();
+        let totals = convert_amounts(&env, tx, &conversions).await?;
         tx.execute(
             "UPDATE account_move m SET amount_total = t.total \
-             FROM (SELECT COALESCE(SUM(amount_currency) FILTER (WHERE balance > 0), 0) AS total \
-                   FROM account_move_line WHERE move_id = $1) t \
-             WHERE m.id = $1 AND m.move_type = 'entry' AND m.amount_total IS DISTINCT FROM t.total",
-            &[id],
+             FROM unnest($1::int8[], $2::numeric[]) t(id, total) WHERE m.id = t.id",
+            &[&converted, &totals],
         )
         .await?;
-    } else {
-        tx.execute(&entry_totals_sql(true), &[&move_ids]).await?;
     }
     let moves = tx
         .env()
         .records("account.move")?
         .browse(move_ids.iter().copied())?;
     tx.invalidate_records(&moves, Some(&["amount_total"])).await
+}
+
+/// Sets the stored totals of all plain entries. An entry in a foreign currency without a side in
+/// that currency keeps the total it has: a missing rate must not stop an upgrade.
+async fn refresh_all_entry_totals(tx: &mut Transaction) -> Result<()> {
+    let items = format!(
+        "SELECT e.id, {ENTRY_SIDES} FROM account_move e \
+         LEFT JOIN account_move_line l ON l.move_id = e.id WHERE e.move_type = 'entry' GROUP BY e.id"
+    );
+    tx.execute(&entry_totals_sql(&items, ""), &[]).await?;
+    Ok(())
 }
 
 /// Entries posted before 1.3 kept a zero total unless they were invoices: give every plain entry
@@ -1090,7 +1123,63 @@ pub async fn fill_entry_totals(
     tx: &mut Transaction,
     _from: &erp_sdk::migrations::SemverVersion,
 ) -> Result<()> {
-    tx.execute(&entry_totals_sql(false), &[]).await?;
+    refresh_all_entry_totals(tx).await
+}
+
+/// The total of a plain entry added up amounts in different currencies before 1.51 when its items
+/// were not all in the entry's currency.
+#[erp_sdk::migration(addon = "account", version = "1.51", stage = post)]
+pub async fn restate_entry_totals(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    refresh_all_entry_totals(tx).await
+}
+
+/// Before 1.51 the items of an invoice to a contact or an address were booked on that contact, and
+/// the payment on its firm. This moves the items of documents, of bank transactions and of exchange
+/// differences to the firm. Entries that people wrote keep their partners, and so do documents
+/// whose original items are sealed.
+#[erp_sdk::migration(addon = "account", version = "1.51", stage = post)]
+pub async fn book_items_on_firms(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.execute(
+        "WITH moved AS ( \
+             UPDATE account_move_line l SET partner_id = p.commercial_partner_id \
+             FROM account_move m, res_partner p \
+             WHERE m.id = l.move_id AND p.id = l.partner_id AND p.commercial_partner_id <> p.id \
+               AND m.issued_installments IS NULL \
+               AND (m.move_type <> 'entry' \
+                    OR EXISTS (SELECT 1 FROM account_bank_statement_line b \
+                               WHERE b.move_id = m.id AND b.history_adoption IS NULL) \
+                    OR EXISTS (SELECT 1 FROM account_partial_reconcile x \
+                               WHERE x.exchange_move_id = m.id)) \
+             RETURNING l.id, l.partner_id) \
+         UPDATE account_open_item o SET partner_id = moved.partner_id \
+         FROM moved WHERE o.line_id = moved.id",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Invoices and bills without a total stayed "Not Paid" after posting before 1.51, although
+/// nothing is due and no payment can settle them.
+#[erp_sdk::migration(addon = "account", version = "1.51", stage = post)]
+pub async fn settle_zero_documents(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    let types: Vec<&str> = crate::invoice::INVOICE_TYPES.to_vec();
+    tx.execute(
+        "UPDATE account_move SET payment_state = 'paid', amount_residual = 0 \
+         WHERE state = 'posted' AND move_type = ANY($1::text[]) AND amount_total = 0 \
+         AND payment_state = 'not_paid'",
+        &[&types],
+    )
+    .await?;
     Ok(())
 }
 

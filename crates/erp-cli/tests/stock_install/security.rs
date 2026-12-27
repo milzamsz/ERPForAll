@@ -2864,8 +2864,8 @@ fn stock_security_derived_assignments_refuse_context_defaults() {
                 "location {field}"
             );
         }
-        // A location's policy row comes from an insertion trigger, so the context default never
-        // reaches it: the location is created with the guard off.
+        // The negative stock switch is an input of the location form: a context default fills it
+        // like the other inputs and reaches the policy row through the policy's own access.
         let location = locations
             .with_context([("default_forbid_negative", erp_fields::Value::Bool(true))])
             .create(
@@ -2878,6 +2878,7 @@ fn stock_security_derived_assignments_refuse_context_defaults() {
             )
             .await
             .unwrap();
+        tx.flush().await.unwrap();
         let rows = tx
             .query(
                 "SELECT forbid_negative FROM stock_location_policy WHERE location_id = $1",
@@ -2886,10 +2887,7 @@ fn stock_security_derived_assignments_refuse_context_defaults() {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(
-            !rows[0].get::<_, bool>(0),
-            "the context default reached the row"
-        );
+        assert!(rows[0].get::<_, bool>(0), "the switch reached the row");
         // A direct policy create with the same context default reaches the unique key (the
         // location already has its row).
         let error = tx

@@ -7,6 +7,15 @@ import {
 } from "@erpforall/client";
 
 type Plan = { id: number; name: string };
+type Account = Plan & { code?: string; plan_id: number | [number, string] };
+type Selection = {
+  company: number;
+  row: number;
+  column: number;
+  from: string;
+  to: string;
+  filters: [number, number][];
+};
 type Cell = { row: number; column: number; items: number; amount: string };
 interface Summary {
   company_id: number;
@@ -85,7 +94,8 @@ function option(value: number, name: string) {
 async function create(env: ClientActionEnvironment) {
   const company = env.currentCompanyId,
     open = env.openAction;
-  if (!company || !open)
+  if (!company || !open || !env.companies.some((item) => item.id === company) ||
+      (env.activeCompanyIds && env.activeCompanyIds[0] !== company))
     throw new Error(t("Select a company to open dimension analysis."));
   const abort = new AbortController();
   const context = {
@@ -117,6 +127,7 @@ async function create(env: ClientActionEnvironment) {
   const status = el("p", t("Loading dimensions…"));
   status.setAttribute("role", "status");
   let revision = 0;
+  let displayed: Selection | undefined;
   const buttonApply = el(
     "button",
     t("Run analysis"),
@@ -125,6 +136,7 @@ async function create(env: ClientActionEnvironment) {
   buttonApply.type = "submit";
   function stale() {
     ++revision;
+    displayed = undefined;
     output.replaceChildren();
     status.textContent = t("Run analysis to show the selected dimensions.");
   }
@@ -140,7 +152,7 @@ async function create(env: ClientActionEnvironment) {
     filterList.delete(id);
     stale();
   }
-  function addFilter() {
+  function addFilter(saved?: Account) {
     const plan = Number(filterMode.node.value);
     const desc = filterMode.node.selectedOptions[0]?.textContent ?? "";
     if (!plan || filterList.has(plan)) return;
@@ -148,7 +160,7 @@ async function create(env: ClientActionEnvironment) {
     const term = control("input", t("Find value") + " · " + desc);
     term.node.type = "search";
     const sel = control("select", desc);
-    const item = { value: 0, node: block };
+    const item = { value: saved?.id ?? 0, node: block };
     filterList.set(plan, item);
     let gen = 0;
     const search = async () => {
@@ -206,10 +218,14 @@ async function create(env: ClientActionEnvironment) {
     );
     filters.append(block);
     stale();
-    env.run(search);
+    if (saved) {
+      sel.node.append(option(saved.id, (saved.code ? saved.code + " · " : "") + saved.name));
+    } else {
+      env.run(search);
+    }
   }
   const bar = el("div", undefined, "dimension-analysis-filterbar");
-  bar.append(filterMode.wrapper, button(t("Add filter"), addFilter));
+  bar.append(filterMode.wrapper, button(t("Add filter"), () => addFilter()));
   form.append(
     row.wrapper,
     column.wrapper,
@@ -224,6 +240,7 @@ async function create(env: ClientActionEnvironment) {
   const plans: Plan[] = [];
   async function run() {
     const version = ++revision;
+    displayed = undefined;
     output.replaceChildren();
     const r = Number(row.node.value),
       c = Number(column.node.value);
@@ -264,6 +281,11 @@ async function create(env: ClientActionEnvironment) {
         !Array.isArray(data.domain)
       )
         throw new Error(t("Invalid dimension analysis response."));
+      displayed = {
+        company: data.company_id, row: r, column: c,
+        from: start.node.value, to: end.node.value,
+        filters: [...filterList].map(([plan, item]) => [plan, item.value]),
+      };
       const money = (n: string) => numberText(n, env.editorLocale.lang, data.currency_digits);
       const name = (id: number) =>
         id ? (data.labels[String(id)] ?? String(id)) : t("Unassigned");
@@ -357,6 +379,41 @@ async function create(env: ClientActionEnvironment) {
       }
     }
   }
+  async function restore(input: unknown) {
+    const unavailable = () => new Error(t("The saved dimensions or filters are no longer available for this company."));
+    const saved = input as Selection;
+    const known = (id: number) => plans.some((plan) => plan.id === id);
+    if (!saved || saved.company !== company || !known(saved.row) ||
+        (saved.column !== 0 && !known(saved.column)) || saved.column === saved.row ||
+        typeof saved.from !== "string" || typeof saved.to !== "string" ||
+        !Array.isArray(saved.filters) || saved.filters.length > 64) throw unavailable();
+    row.node.value = String(saved.row);
+    column.node.value = String(saved.column);
+    start.node.value = saved.from;
+    end.node.value = saved.to;
+    if (!start.node.value || !end.node.value || start.node.value > end.node.value) throw unavailable();
+    if (!saved.filters.length) return;
+    const selected = new Map<number, number>();
+    for (const pair of saved.filters) {
+      if (!Array.isArray(pair) || pair.length !== 2 || !known(pair[0]) || selected.has(pair[0]) ||
+          !Number.isSafeInteger(pair[1]) || pair[1] < 1) throw unavailable();
+      selected.set(pair[0], pair[1]);
+    }
+    // Resolve labels and membership again, even for accounts outside the first
+    // page of the value picker. A missing filter must never widen the report.
+    const accounts = await env.rpc.call("account.analytic.account", "search_read", {
+      domain: [["id", "in", [...selected.values()]], "|", ["company_id", "=", false], ["company_id", "=", company]],
+      fields: ["id", "code", "name", "plan_id"], limit: selected.size,
+      context: { ...context, active_test: false },
+    }, { signal: abort.signal }) as Account[];
+    for (const [plan, id] of selected) {
+      const account = accounts.find((item) => item.id === id);
+      if (!account || (Array.isArray(account.plan_id) ? account.plan_id[0] : account.plan_id) !== plan) throw unavailable();
+      filterMode.node.value = String(plan);
+      addFilter(account);
+    }
+    filterMode.node.value = "0";
+  }
   try {
     for (let offset = 0; ; offset += 100) {
       const rows = (await env.rpc.call(
@@ -385,7 +442,8 @@ async function create(env: ClientActionEnvironment) {
       column.node.append(option(p.id, p.name));
       filterMode.node.append(option(p.id, p.name));
     }
-    if (plans[1]) column.node.value = String(plans[1].id);
+    if (env.restored != null) await restore(env.restored);
+    else if (plans[1]) column.node.value = String(plans[1].id);
     if (plans.length) await run();
     else {
       status.textContent = t(
@@ -398,6 +456,7 @@ async function create(env: ClientActionEnvironment) {
     throw error;
   }
   return {
+    captureState: () => displayed,
     dispose() {
       abort.abort();
       host.remove();

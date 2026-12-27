@@ -61,8 +61,8 @@ pub struct Mapping {
 
 #[model(name="hr.payroll.posting",description="Payroll posting",rec_name="run_id",
  check_company_auto=true, company_access=direct(field="company_id",branch="exact",empty="deny",parent="run_id"),
- constraints=[("_run","UNIQUE(run_id)","The payroll batch already has a journal posting."),
- ("_entry","UNIQUE(move_id)","This journal entry is in use.")])]
+ constraints=[("_entry","UNIQUE(move_id)","This journal entry is in use.")],
+ unique_indexes=[("_open_run","(run_id) WHERE reversal_id IS NULL","The payroll batch already has a journal posting.")])]
 pub struct Posting {
     #[field(
         many2one,
@@ -114,6 +114,14 @@ pub struct AccountRun {
         string = "Posting"
     )]
     pub posting_ids: Vec<RecId>,
+    /// A posting that was not reversed. After a reversal the batch can be posted again.
+    #[field(
+        boolean,
+        compute = "_payroll_posted",
+        groups = "hr_payroll_account.group_payroll_finance",
+        string = "Posted"
+    )]
+    pub payroll_posted: bool,
 }
 #[extend(Slip, addon = "hr_payroll_account")]
 pub struct AccountSlip {}

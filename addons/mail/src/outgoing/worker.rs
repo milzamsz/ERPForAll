@@ -10,14 +10,32 @@ use erp_sdk::{BoxFuture, Operation};
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// Attempts until a temporary refusal is final. With [`retry_wait`] they span five hours, so a
+/// relay that restarts, limits its rate or asks for a later attempt still gets the email.
+const MAX_ATTEMPTS: i32 = 12;
+
+/// The wait after a temporary refusal of `attempt`: 30 seconds, doubled up to an hour.
+fn retry_wait(attempt: i32) -> Duration {
+    Duration::from_secs((30u64 << (attempt - 1).clamp(0, 7)).min(3600))
+}
+
 pub struct Envelope {
     pub recipient: String,
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
     pub html: Option<String>,
+    /// Where one POST withdraws the recipient's consent; mail programs offer it as a button.
+    pub unsubscribe: Option<String>,
     pub message_id: String,
     pub attachments: Vec<OutgoingAttachment>,
+}
+
+/// What `_outgoing_email_prepare` of a source document adds to its email.
+#[derive(Default)]
+pub struct Prepared {
+    pub html: Option<String>,
+    pub unsubscribe: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +65,7 @@ erp_sdk::jobs::register_job_kind!(
 );
 
 enum Reservation {
-    Send(Box<dyn PreparedSender>, Envelope, i32),
+    Send(Box<dyn PreparedSender>, Box<Envelope>, i32),
     Finished,
 }
 
@@ -88,7 +106,7 @@ async fn reserve(tx: &mut Transaction, id: i64, job: &str) -> Result<Reservation
             UPDATE mail_outgoing SET state='sending', attempts=attempts+1, last_error=NULL
             WHERE id=$1::bigint RETURNING id,job_uuid,attempts
          ) INSERT INTO mail_outgoing_attempt(outgoing_id,job_uuid,attempt,started,outcome)
-           SELECT id,job_uuid,attempts,clock_timestamp(),'sending' FROM submitting",
+           SELECT id,job_uuid,attempts,clock_timestamp() AT TIME ZONE 'UTC','sending' FROM submitting",
         &[&id],
     )
     .await?;
@@ -104,10 +122,10 @@ async fn reserve(tx: &mut Transaction, id: i64, job: &str) -> Result<Reservation
             refusal = "The source record is unavailable or the sender lost write access.";
             let source = env.records(&model)?.browse([record])?;
             source.check_access(tx, Operation::Write).await?;
-            let html = if tx.has_method(source.model_id(), "_outgoing_email_prepare") {
+            let prepared = if tx.has_method(source.model_id(), "_outgoing_email_prepare") {
                 refusal = "The source document no longer permits this delivery.";
                 source
-                    .call::<_, Option<String>>(
+                    .call::<_, Prepared>(
                         tx,
                         "_outgoing_email_prepare",
                         (
@@ -117,15 +135,15 @@ async fn reserve(tx: &mut Transaction, id: i64, job: &str) -> Result<Reservation
                     )
                     .await?
             } else {
-                None
+                Prepared::default()
             };
             refusal = "No outbound mail transport is installed on this server.";
             let transport = env.generation_attachment::<TransportService>()?;
             refusal = "Check neutralization, the SMTP profile and the company's sender address.";
-            Ok::<_, Error>((transport.0.prepare(tx, company).await?, html))
+            Ok::<_, Error>((transport.0.prepare(tx, company).await?, prepared))
         })
         .await;
-    let (relay, html) = match relay {
+    let (relay, prepared) = match relay {
         Ok(relay) => relay,
         Err(e) if e.retries_transaction() || e.kind() == erp_sdk::ErrorKind::Database => {
             return Err(e);
@@ -159,11 +177,12 @@ async fn reserve(tx: &mut Transaction, id: i64, job: &str) -> Result<Reservation
         recipient: r.try_get(1).map_err(|_| invalid_row())?,
         subject: r.try_get(2).map_err(|_| invalid_row())?,
         body: r.try_get(3).map_err(|_| invalid_row())?,
-        html,
+        html: prepared.html,
+        unsubscribe: prepared.unsubscribe,
         message_id: r.try_get(9).map_err(|_| invalid_row())?,
         attachments,
     };
-    Ok(Reservation::Send(relay, envelope, attempt))
+    Ok(Reservation::Send(relay, Box::new(envelope), attempt))
 }
 
 async fn record_result(
@@ -190,6 +209,9 @@ async fn record_result(
                 .call::<_, ()>(tx, "_outgoing_email_accepted", ())
                 .await?;
         }
+    }
+    if state != "pending" {
+        super::notice::tell_sender(tx, id).await?;
     }
     Ok(())
 }
@@ -239,14 +261,14 @@ impl JobHandler for SendExternal {
                             "Email submission was cancelled.",
                         ));
                     }
-                    Ok(relay.send(message).await)
+                    Ok(relay.send(*message).await)
                 })
                 .await?;
             let (state, reason) = match outcome {
                 Delivery::Accepted => ("accepted", None),
                 Delivery::Uncertain(reason) => ("uncertain", Some(reason)),
                 Delivery::Permanent(reason) => ("failed", Some(reason)),
-                Delivery::Temporary(reason) if attempt >= 5 => ("failed", Some(reason)),
+                Delivery::Temporary(reason) if attempt >= MAX_ATTEMPTS => ("failed", Some(reason)),
                 Delivery::Temporary(reason) => ("pending", Some(reason)),
             };
             ctx.chunk(move |tx| {
@@ -261,8 +283,7 @@ impl JobHandler for SendExternal {
             })
             .await?;
             if state == "pending" {
-                let seconds = 30u64 << (attempt - 1).clamp(0, 4);
-                return Ok(RunOutcome::RescheduleAfter(Duration::from_secs(seconds)));
+                return Ok(RunOutcome::RescheduleAfter(retry_wait(attempt)));
             }
             Ok(RunOutcome::Done)
         })

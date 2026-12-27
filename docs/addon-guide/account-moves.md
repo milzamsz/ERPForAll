@@ -43,7 +43,7 @@ then id (no copy of the entry number on the line).
 - **Company**: the active company when the journal belongs to it or to one of its parents, else the journal's company.
 - **Currency**: the journal's, else the company's. A line takes the entry's currency.
 - **Date**: today in the caller's time zone. **Type**: `entry` (invoice types arrive with the invoicing tasks).
-- Changing the journal of a draft clears its number (`name`), unless the same write gives one.
+- **Number** (`name`): empty. Only posting gives a number; a value or a `default_name` context key is refused.
 
 <a id="debit-credit-and-balance"></a>
 ## Debit, credit and balance
@@ -76,8 +76,8 @@ rate (SPEC-ACCMOVE-014, 025, 032, 034):
 | write | `currency_id` alone | both amounts are kept |
 
 - The rate is the `spot` rate of the entry's company (its root company's rates, else shared ones) on the entry's
-  `date`, under the base rule `RateDateRule::OnOrBefore`: the latest rate on or before that date; with none
-  up to it, the earliest later one (`erp_addon_base::money`, SPEC-BASE-061). Invoices, which convert at their invoice
+  `date`, under the base rule `RateDateRule::StrictlyBefore`: the latest rate strictly before that date; with none
+  before it, the earliest later one (`erp_addon_base::money`, SPEC-BASE-061). Invoices, which convert at their invoice
   date, are not delivered yet.
 - The rate is an exact ratio: no float is involved. The quotient is rounded once, on the increment of the currency it
   is converted into, half away from zero (`CURRENCY_ROUNDING_MODE`, ADR 0046 D2/D3).
@@ -86,6 +86,9 @@ rate (SPEC-ACCMOVE-014, 025, 032, 034):
 - Conversions are batched: one rate read per company and entry date (and per 255 currencies), never one per line.
 - The rates are read as the caller: internal users read `res.currency.rate`, so no right is added and nothing is
   elevated.
+- The total of a plain entry (`amount_total`) is in the entry's currency. In the company currency it is the sum of the
+  debits. In another currency it is the sum of the amounts in currency of the debits, or of the credits when a debit
+  has another currency; when both sides do, the debits are converted at the entry date.
 - Rounding each line on its own can leave an entry that balances in the line currency unbalanced in the company
   currency (1, 1 and -2 EUR at a rate of 3 give 0.33, 0.33 and -0.67 USD). The balance check then refuses it like any
   other unbalanced entry.
@@ -134,21 +137,32 @@ superuser mode) and write access to every entry, and is atomic: a refusal leaves
     a lock date committed after the posting transaction began fails the posting with a serialization error
     (`40001`) and the unit of work is retried under the new date, and a lock-date change waits for postings in
     flight.
-  - A draft that carries a name is refused with the collected checks: a posted entry never returns to draft, so
-    such a name was written by hand, and it could repeat a posted number or take one the chain gives out later.
-    Clear the name to post the entry.
+  - A draft that carries a number is refused with the collected checks where posted entries cannot be reset: such a
+    number was written by hand under an earlier version, and it could repeat a posted number or take one the chain
+    gives out later. Clear the number or change the journal to post the entry. Where posted entries can be reset, a
+    draft keeps the number it was given, and a number that another entry of the journal has is refused.
   - The draft invoices of the batch are first rebuilt from their product lines (`invoice::sync_lines`), so a price,
     quantity, discount or tax written on an invoice line directly is in the tax line, the receivable or payable
     line and the totals before the invoice checks read them. This part writes each changed line and header on its
     own.
   - A re-dated entry keeps its company-currency balances; they are not converted again at the new date.
-- `button_draft` ([`reset_moves`]) returns cancelled entries to draft. A posted entry is refused: every company's
-  posting policy is reversal-only (ADR 0146) until the opt-in policy exists; a posted entry is corrected by a
-  reversal (not available yet).
+- `button_draft` ([`reset_moves`]) returns cancelled entries to draft. A posted entry is refused and corrected by a
+  reversal, unless the company has **Allow Resetting Posted Entries** on (`allow_posted_reset`, off by default).
+  - An entry that was posted before keeps its number. As a draft it can be changed within the journal, type and
+    numbering period of that number; another journal, type or period, clearing the number and deleting the entry are
+    refused. When a lock date would move it into another period, posting refuses it. Cancel such an entry and enter a
+    new one: the cancelled entry keeps the number, so the journal has no gap.
 - `button_cancel` ([`cancel_moves`]) cancels draft entries; a posted one is refused for the same reason.
+- A posted plain entry is reversed once, in full. The form opens the dialog `account.move.reversal`, which posts the
+  reversal and matches its open items with those of the original, per account, partner and currency.
+  `action_reverse` prepares the same reversal as a draft for services. While a reversal is a draft or posted, the
+  original shows it in `reversal_id`, a second one is refused by name, and the original stays posted. A cancelled
+  reversal makes room for another one. The reversal keeps the taxes, tax items and due dates of the original's items.
 
-An entry with a line that carries taxes, or with a tax line, reaches the tax report: the tax lock date binds it at
-posting and re-dates it like the other lock dates.
+The tax lock date binds an entry with a line that carries taxes, or with a tax line, at posting and re-dates it like
+the other lock dates. The tax report counts tax lines only (`tax_line_id`). On an invoice the line sync makes them; on
+a plain entry no tax is computed from `tax_ids`, so its form shows **Tax Line** (`tax_repartition_line_id`) instead: the
+item counts as an amount of the tax of that line.
 
 A posted or cancelled entry keeps everything but its reference (`moves::post::POSTED_MOVE_WRITABLE`), and its items
 everything but their label and due date (`POSTED_LINE_WRITABLE`, both lists from ADR 0048 D3 R1b). Any other field

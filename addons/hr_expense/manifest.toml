@@ -1,6 +1,6 @@
 name = "Expenses"
 summary = "Employee expenses, advances, cost analysis and reimbursement"
-version = "1.8.0"
+version = "1.9.0"
 required_migrations = [
     "migrations/1.2/post-restore_pending_approvals.sql",
     "migrations/1.1/pre-prepare_posted_report.sql",

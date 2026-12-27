@@ -211,6 +211,18 @@ struct BudgetMetrics {
 }
 
 impl BudgetMetrics {
+    fn include_approved(&mut self, state: &str, line: Self) {
+        if !matches!(state, "validate" | "done") || self.is_revenue != line.is_revenue {
+            return;
+        }
+        self.original += line.original;
+        self.revision += line.revision;
+        self.released += line.released;
+        self.reserved += line.reserved;
+        self.committed += line.committed;
+        self.actual += line.actual;
+    }
+
     fn available(&self) -> Decimal {
         self.released - self.reserved - self.committed - self.actual
     }
@@ -221,14 +233,6 @@ impl BudgetMetrics {
             ((self.reserved + self.committed + self.actual) / self.released * Decimal::from(100))
                 .round_dp(2)
         }
-    }
-    fn is_zero(&self) -> bool {
-        self.original.is_zero()
-            && self.revision.is_zero()
-            && self.released.is_zero()
-            && self.reserved.is_zero()
-            && self.committed.is_zero()
-            && self.actual.is_zero()
     }
 }
 
@@ -461,21 +465,26 @@ impl ReportProvider for BudgetAvcReport {
             let rows = found
                 .read_rows(
                     cx.tx(),
-                    &["id", "name", "version_code", "budget_type"],
+                    &["id", "name", "version_code", "budget_type", "state"],
                     Load::Raw,
                 )
                 .await?;
 
             let root = LineId::root(report.id);
             let mut out = Vec::new();
-            let mut grand = BudgetMetrics::default();
+            let mut spending = BudgetMetrics::default();
+            let mut revenue = BudgetMetrics {
+                is_revenue: true,
+                ..Default::default()
+            };
 
             for row in rows.iter().map(Value::Row) {
                 let bid = int_field(&row, "id")?;
                 let name = text_field(&row, "name")?;
                 let ver = text_field(&row, "version_code")?;
                 let btype = text_field(&row, "budget_type")?;
-                let label = if ver.is_empty() {
+                let state = text_field(&row, "state")?;
+                let mut label = if ver.is_empty() {
                     name
                 } else {
                     format!("{name} ({ver})")
@@ -483,15 +492,11 @@ impl ReportProvider for BudgetAvcReport {
                 // A visible budget can legitimately have zero lines in this window.
                 let mut m = by_budget.remove(&bid).unwrap_or_default();
                 m.is_revenue = btype == "revenue";
-                if options.hide_zero && m.is_zero() {
-                    continue;
+                spending.include_approved(&state, m);
+                revenue.include_approved(&state, m);
+                if state == "confirm" {
+                    label.push_str(" (Awaiting approval)");
                 }
-                grand.original += m.original;
-                grand.revision += m.revision;
-                grand.released += m.released;
-                grand.reserved += m.reserved;
-                grand.committed += m.committed;
-                grand.actual += m.actual;
 
                 let lid = root.child(Segment::group(
                     "budget_id",
@@ -509,12 +514,17 @@ impl ReportProvider for BudgetAvcReport {
                 out.push(line);
             }
 
-            out.push(Line::new(
-                root.child(Segment::total()),
-                "Total Budgets",
-                LineKind::Total,
-                build_cells(report, currency, scale, grand, false),
-            ));
+            for (code, label, total) in [
+                ("spending", "Total Spending Budgets", spending),
+                ("revenue", "Total Revenue Budgets", revenue),
+            ] {
+                out.push(Line::new(
+                    root.child(Segment::line(code)),
+                    label,
+                    LineKind::Total,
+                    build_cells(report, currency, scale, total, false),
+                ));
+            }
             Ok(Expansion::new(out))
         })
     }
@@ -870,6 +880,41 @@ mod budget_avc_tests {
     }
 
     #[test]
+    fn totals_separate_spending_and_revenue_and_exclude_pending_budgets() {
+        for is_revenue in [false, true] {
+            let mut total = BudgetMetrics {
+                is_revenue,
+                ..Default::default()
+            };
+            for (state, revenue, released) in [
+                ("validate", false, 100),
+                ("validate", true, 60),
+                ("confirm", false, 10),
+                ("confirm", true, 50),
+                ("done", false, 20),
+            ] {
+                total.include_approved(
+                    state,
+                    BudgetMetrics {
+                        is_revenue: revenue,
+                        released: Decimal::from(released),
+                        actual: Decimal::from(released / 2),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                total.released,
+                Decimal::from(if is_revenue { 60 } else { 120 })
+            );
+            assert_eq!(
+                total.available(),
+                Decimal::from(if is_revenue { 30 } else { 60 })
+            );
+        }
+    }
+
+    #[test]
     fn partial_conversion_and_partial_billing_count_each_portion_once() {
         for (reserved, committed, actual, available) in [
             (100_000, 0, 0, 20_000),
@@ -893,13 +938,6 @@ mod budget_avc_tests {
                 }
             );
         }
-        assert!(
-            !BudgetMetrics {
-                reserved: Decimal::ONE,
-                ..Default::default()
-            }
-            .is_zero()
-        );
     }
 
     #[test]

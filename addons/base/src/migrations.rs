@@ -739,37 +739,55 @@ async fn refresh_regular_access_groups(tx: &mut Transaction, _from: &SemverVersi
         .await
 }
 
-/// The `spot`, `historical` and `budget` rate of a date is the latest one on or before it, so
-/// a rate dated the first day of a period applies on that day. Which date is asked is up to the
-/// caller: consolidation asks every type, `historical` included, for the end of its period. The type rows are tenant data (`noupdate`), so the data file no
-/// longer reaches a database that has them. The remaining types keep their rule.
-///
-/// # Errors
-///
-/// Database errors.
+/// A rate of type `tax` is valid for a week, as the data file says for a new database. The type is
+/// `noupdate` data, so an existing database does not get it from there.
 #[erp_sdk::migration(addon = "base", version = "1.37", stage = post)]
-pub async fn rates_apply_on_their_day(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
-    tx.execute(
-        "UPDATE res_currency_rate_type SET date_rule = 'on_or_before' \
-         WHERE code = ANY($1::text[]) AND date_rule = 'strictly_before'",
-        &[&[crate::SPOT_RATE_TYPE, "historical", "budget"].as_slice()],
-    )
-    .await?;
-    tx.invalidate_model("res.currency.rate.type", None).await
-}
-
-/// A rate of type `tax` is valid for a week, as the data file says for a new database.
-///
-/// # Errors
-///
-/// Database errors.
-#[erp_sdk::migration(addon = "base", version = "1.38", stage = post)]
-pub async fn tax_rates_expire(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+async fn tax_rates_expire(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
     tx.execute(
         "UPDATE res_currency_rate_type SET validity_days = 7 \
-         WHERE code = 'tax' AND COALESCE(validity_days, 0) = 0",
+         WHERE code = 'tax' AND validity_days IS NULL",
         &[],
     )
     .await?;
-    tx.invalidate_model("res.currency.rate.type", None).await
+    tx.invalidate_model("res.currency.rate.type", Some(&["validity_days"]))
+        .await
+}
+
+/// Before 1.40 a new name of a company did not reach its contact, so documents printed the shipped
+/// name of the first company as its address. Other contacts with a name of their own may have it on
+/// purpose. At the end, because other addons add columns to a contact.
+#[erp_sdk::migration(addon = "base", version = "1.40", stage = end)]
+async fn name_the_first_company_contact(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    let rows = tx
+        .query(
+            "SELECT p.id, c.name FROM ir_model_data d \
+             JOIN res_partner p ON p.id = d.res_id AND p.name = 'My Company' \
+             JOIN res_company c ON c.partner_id = p.id AND c.name <> p.name \
+             WHERE d.module = 'base' AND d.name = 'main_partner' AND d.model = 'res.partner' \
+             ORDER BY c.id LIMIT 1",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let decode = |error| Error::db(format!("name of the first company: {error}"));
+    let contact: i64 = row.try_get(0).map_err(decode)?;
+    let name: String = row.try_get(1).map_err(decode)?;
+    let contact = tx.env().records("res.partner")?.browse([contact])?;
+    contact
+        .write(tx, RawVals::new().set_cell("name", Cell::Str(name.into())))
+        .await
+}
+
+/// Users made before 1.39 have no contact, and without one they cannot write a message. At the end,
+/// because creating a contact needs the columns that the other addons add to it.
+#[erp_sdk::migration(addon = "base", version = "1.39", stage = end)]
+async fn give_users_contacts(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    let users = tx
+        .env()
+        .records("res.users")?
+        .search(tx, &Domain::TRUE)
+        .await?;
+    crate::res_users_partner::give_contacts(&users, tx).await
 }

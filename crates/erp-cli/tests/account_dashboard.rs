@@ -290,6 +290,67 @@ async fn books(tx: &mut Transaction, company: i64) -> Books {
 }
 
 #[test]
+fn bank_transactions_to_reconcile_are_in_the_currency_of_their_journal() {
+    big_stack(foreign_bank_card);
+}
+
+async fn foreign_bank_card() {
+    let (db, orm) = install().await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let main = xml_id(&mut tx, "base", "main_company").await;
+    let own = id_of(
+        &mut tx,
+        &format!("SELECT currency_id::int8 FROM res_company WHERE id = {main}"),
+    )
+    .await;
+    let foreign = id_of(
+        &mut tx,
+        &format!("SELECT min(id)::int8 FROM res_currency WHERE id <> {own}"),
+    )
+    .await;
+    for (name, code, currency) in [
+        ("Home bank", "HOMEBANK", None),
+        ("Foreign bank", "FOREIGNBANK", Some(foreign)),
+    ] {
+        let cash = account(&mut tx, main, code, "asset_cash").await;
+        let id = journal(&mut tx, main, name, "bank", Some(cash)).await;
+        if let Some(currency) = currency {
+            records(&tx, main, "account.journal")
+                .browse(vec![id])
+                .unwrap()
+                .write(
+                    &mut tx,
+                    RawVals::new().set_cell("currency_id", Cell::Id(currency)),
+                )
+                .await
+                .unwrap();
+        }
+        let rows = [12_000, 500]
+            .map(|amount| {
+                RawVals::new()
+                    .set_cell("journal_id", Cell::Id(id))
+                    .set_cell("payment_ref", text("Transfer"))
+                    .set_cell("amount", dec(amount))
+            })
+            .to_vec();
+        create(
+            &records(&tx, main, "account.bank.statement.line"),
+            &mut tx,
+            rows,
+        )
+        .await;
+        let card = card(&mut tx, main, id).await.unwrap();
+        let open = stat(&card, "To Reconcile");
+        assert_eq!(open["count"], 2);
+        assert_eq!(amount(&open["amount"]), Decimal::from(12_500));
+        assert_eq!(open["currency_id"], currency.unwrap_or(own), "{card}");
+        assert_eq!(stat(&card, "Balance")["currency_id"], own, "{card}");
+    }
+    tx.rollback().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[test]
 fn cards_per_journal_type_with_drafts() {
     big_stack(cards_per_journal_type_with_drafts_body);
 }

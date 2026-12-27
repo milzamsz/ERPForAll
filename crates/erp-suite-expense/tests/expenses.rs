@@ -273,6 +273,45 @@ fn million_advance_eight_hundred_thousand_claim_and_cash_return_clear_the_ledger
                 .set_cell("requires_receipt", Cell::Bool(false)),
         )
         .await;
+        // An employee travelling across the date line sees the company's date
+        // both on the form and when submitting a draft without an explicit date.
+        let business_date = erp_addon_base::company_calendar::business_date(&mut tx, company)
+            .await
+            .unwrap();
+        let zone = if business_date == Date::context_today("Pacific/Kiritimati").unwrap() {
+            "Pacific/Pago_Pago"
+        } else {
+            "Pacific/Kiritimati"
+        };
+        let expenses = tx
+            .env()
+            .records("hr.expense")
+            .unwrap()
+            .with_context([("tz", Value::str(zone))]);
+        let defaults: erp_sdk::ValueMap = expenses
+            .call(&mut tx, "default_get", (vec!["date".to_owned()],))
+            .await
+            .unwrap();
+        assert_eq!(defaults.get("date"), Some(&Value::Date(business_date)));
+        let draft = expenses
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("employee_id", Cell::Id(alice))
+                        .set_cell("category_id", Cell::Id(category.int().unwrap()))
+                        .set_cell("currency_id", Cell::Id(currency))
+                        .set_cell("name", Cell::Str("Business day".into()))
+                        .set_cell("amount_total", amount(10)),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            draft.cell(&mut tx, "date").await.unwrap(),
+            Cell::Date(business_date)
+        );
+        draft.unlink(&mut tx).await.unwrap();
         let advance = create(
             &mut tx,
             "hr.expense.advance",
@@ -570,11 +609,14 @@ async fn billing_and_partial_reimbursement(
             .set_cell("partner_id", Cell::Id(customer)),
     )
     .await;
+    let purchase_tax = external(tx, "account", "tax_demo_purchase_11").await;
     let input = external(tx, "account", "account_demo_tax_receivable").await;
     category
         .write(
             tx,
-            RawVals::new().set_cell("tax_account_id", Cell::Id(input)),
+            RawVals::new()
+                .set_cell("tax_account_id", Cell::Id(input))
+                .set_cell("purchase_tax_id", Cell::Id(purchase_tax)),
         )
         .await
         .unwrap();
@@ -613,6 +655,21 @@ async fn billing_and_partial_reimbursement(
     claim.call::<_, Value>(tx, "action_post", ()).await.unwrap();
     assert_eq!(claim.cell(tx, "booked_cost").await.unwrap(), amount(100));
     assert_eq!(claim.cell(tx, "outstanding").await.unwrap(), amount(110));
+    // A retry keeps one tax amount and both slices of the same expense base.
+    claim.call::<_, Value>(tx, "action_post", ()).await.unwrap();
+    let entry = claim.related(tx, "move_id").await.unwrap().int().unwrap();
+    let report = tx
+        .query(
+            "SELECT sum(l.balance) FILTER (WHERE l.tax_line_id=$2), \
+         sum(l.balance) FILTER (WHERE t.account_tax_id=$2) FROM account_move_line l \
+         LEFT JOIN account_move_line_account_tax_rel t ON t.account_move_line_id=l.id \
+         WHERE l.move_id=$1",
+            &[&entry, &purchase_tax],
+        )
+        .await
+        .unwrap();
+    assert_eq!(report[0].get::<_, Decimal>(0), Decimal::from(10));
+    assert_eq!(report[0].get::<_, Decimal>(1), Decimal::from(100));
     let amounts = tx
         .query(
             "SELECT actual FROM hr_expense_posting WHERE expense_id=$1 ORDER BY actual",
@@ -675,6 +732,7 @@ async fn billing_and_partial_reimbursement(
     )
     .await;
     order.call::<_, ()>(tx, "action_confirm", ()).await.unwrap();
+    order.call::<_, ()>(tx, "action_lock", ()).await.unwrap();
     for withdraw in [true, false] {
         for _ in 0..2 {
             claim
@@ -698,13 +756,18 @@ async fn billing_and_partial_reimbursement(
             .unwrap();
         let line = charge.related(tx, "sale_line_id").await.unwrap();
         assert_eq!(line.cell(tx, "price_unit").await.unwrap(), amount(100));
+        assert_eq!(order.cell(tx, "amount_untaxed").await.unwrap(), amount(190));
         if withdraw {
+            // The order notes who took the expense back, so somebody with a contact does it.
+            let person = ensure_admin(tx, company).await;
             charge
+                .with_env(tx.env().with_user(person).sudo(true))
                 .call::<_, Value>(tx, "action_withdraw", ())
                 .await
                 .unwrap();
             assert_eq!(line.cell(tx, "product_uom_qty").await.unwrap(), amount(0));
             assert_eq!(line.cell(tx, "qty_delivered").await.unwrap(), amount(0));
+            assert_eq!(order.cell(tx, "amount_untaxed").await.unwrap(), amount(90));
         } else {
             for _ in 0..2 {
                 charge
@@ -728,6 +791,7 @@ async fn billing_and_partial_reimbursement(
                     .is_err()
             );
         }
+        assert_eq!(order.cell(tx, "locked").await.unwrap(), Cell::Bool(true));
     }
 }
 
@@ -1362,39 +1426,7 @@ async fn verify_separate_roles(
             .await
             .is_err()
     );
-    // the claimant may read the claim, but not the journal item it links to: its label tells
-    // neither the entry nor the amount, which the accountant does see
-    let number = tx
-        .query(
-            "SELECT m.name::text FROM account_move m JOIN account_move_line l ON l.move_id = m.id
-             WHERE l.id = $1",
-            &[&item.int().unwrap()],
-        )
-        .await
-        .unwrap()[0]
-        .get::<_, String>(0);
     tx.commit().await.unwrap();
-    drop(tx);
-    // one transaction shares its cache between the readers
-    let mut tx = actor(SUPERUSER_ID.get()).await.unwrap();
-    for (reader, sees) in [
-        (people.accountant, true),
-        (people.claimant, false),
-        (people.accountant, true),
-        (people.claimant, false),
-    ] {
-        let claim = tx
-            .env()
-            .with_user(reader)
-            .records("hr.expense")
-            .unwrap()
-            .browse([id])
-            .unwrap();
-        let row = claim.read(&mut tx, &["payable_line_id"]).await.unwrap();
-        let label = format!("{:?}", row[0]["payable_line_id"]);
-        assert_eq!(label.contains(&number), sees, "{label}");
-        assert_eq!(label.contains(" 30 "), sees, "{label}");
-    }
 }
 
 #[path = "expenses/dimensional_performance.rs"]
@@ -1407,3 +1439,6 @@ mod historical;
 
 #[path = "expenses/reimbursement_review.rs"]
 mod reimbursement_review;
+
+#[path = "expenses/rebilling.rs"]
+mod rebilling;

@@ -10,6 +10,7 @@ use erp_sdk::prelude::*;
 use erp_sdk::{Operation, ValueMap};
 
 use crate::counts::{as_field, count_by};
+use crate::version::{current_contracts, reopen_contracts};
 use crate::{HIERARCHY_DEPTH_KEY, ORG_CHART_ROWS_KEY, count_parameter};
 
 mod review;
@@ -19,6 +20,12 @@ fn too_deep(depth: usize) -> Error {
     Error::validation(format!(
         "The manager chain is deeper than {HIERARCHY_DEPTH_KEY} ({depth}) levels."
     ))
+}
+
+/// Whether the contract end on the employee is the one that the departure wrote.
+async fn ends_with_departure(tx: &mut Transaction, employee: &Records) -> Result<bool> {
+    let left = employee.cell(tx, "departure_date").await?;
+    Ok(left != Cell::Null && employee.cell(tx, "contract_date_end").await? == left)
 }
 
 /// Random codes tried before giving up on a company whose codes are nearly all taken.
@@ -273,7 +280,17 @@ pub struct HrEmployee {
         string = "Employee Type"
     )]
     pub employee_type_id: Option<RecId>,
-    /// Current contract start date.
+    /// The contract of Contract History that is in force today, else the next one, else the last
+    /// one. Its terms count; the three fields below are the terms agreed before the first contract.
+    #[field(
+        many2one,
+        comodel = "hr.employee.version",
+        compute = "_compute_current_version_id",
+        groups = "hr.group_hr_user",
+        string = "Current Contract"
+    )]
+    pub current_version_id: Option<RecId>,
+    /// Contract start date of an employee without a contract in Contract History.
     #[field(
         date,
         tracking = true,
@@ -281,7 +298,7 @@ pub struct HrEmployee {
         string = "Contract Start Date"
     )]
     pub contract_date_start: Option<Date>,
-    /// Current contract end date.
+    /// Contract end date of an employee without a contract in Contract History.
     #[field(
         date,
         tracking = true,
@@ -297,7 +314,8 @@ pub struct HrEmployee {
         string = "Contract Period"
     )]
     pub contract_period_label: Option<Arc<str>>,
-    /// Current monthly gross wage, restricted to compensation staff.
+    /// Monthly gross wage of an employee without a contract in Contract History, restricted to
+    /// compensation staff.
     #[field(
         monetary,
         currency_field = "currency_id",
@@ -544,6 +562,7 @@ pub struct HrEmployee {
         comodel = "res.users",
         ondelete = "set null",
         index = true,
+        tracking = true,
         string = "Related User"
     )]
     pub user_id: Option<RecId>,
@@ -637,7 +656,21 @@ impl HrEmployee {
             || vals.contains("parent_id")
             || vals.contains("user_id")
             || vals.contains("company_id");
+        let archiving = vals.contains("active");
         let employees = this.as_records();
+        let terms = ["contract_date_start", "contract_date_end", "wage"]
+            .iter()
+            .any(|field| vals.get(field).is_some_and(|value| *value != Cell::Null));
+        if terms && !this.env().su() {
+            employees.check_access(tx, Operation::Write).await?;
+            let system = this.with_env(this.env().sudo(true));
+            let current = system.mapped(tx, HrEmployee::CURRENT_VERSION_ID).await?;
+            if current.iter().any(Option::is_some) {
+                return Err(Error::validation(
+                    "Contract History holds the dates and the wage of this employee. Change the contract there, or add a new contract from the day the terms change.",
+                ));
+            }
+        }
         // A bulk assignment may ask to fill empty slots only. Check the values after
         // acquiring the write lock, using the caller's field and record permissions.
         if assigning
@@ -660,12 +693,34 @@ impl HrEmployee {
                 }
             }
         }
+        let saved = employees.rec_ids().iter().all(|id| !id.is_new());
+        let stays = saved && vals.get("departure_date") == Some(&Cell::Null);
+        let mut ended = Vec::new();
+        if stays && !vals.contains("contract_date_end") {
+            for employee in employees.iter() {
+                if ends_with_departure(tx, &employee).await? {
+                    ended.push(employee.int()?);
+                }
+            }
+        }
         let _: () = sup.call(tx, employees, (vals,)).await?;
-        if routes_changed && employees.rec_ids().iter().all(|id| !id.is_new()) {
+        if stays {
+            // Without a departure the contracts that it closed run on.
+            reopen_contracts(tx, employees).await?;
+            if !ended.is_empty() {
+                employees
+                    .browse(ended)?
+                    .write(tx, RawVals::new().set_cell("contract_date_end", Cell::Null))
+                    .await?;
+            }
+        }
+        if routes_changed && saved {
             tx.flush().await?;
             let _: () = employees
-                .call(tx, "_refresh_document_reviewers", ())
+                .call(tx, "_refresh_document_reviewers", (false,))
                 .await?;
+        } else if archiving && saved {
+            review::reroute_teams(tx, this.env(), &employees.ids(), &[]).await?;
         }
         Ok(())
     }
@@ -694,7 +749,7 @@ impl HrEmployee {
                 .env()
                 .records("hr.employee")?
                 .browse(remaining)?
-                .call(tx, "_refresh_document_reviewers", ())
+                .call(tx, "_refresh_document_reviewers", (false,))
                 .await?;
         }
         Ok(())
@@ -705,8 +760,9 @@ impl HrEmployee {
     async fn _refresh_document_reviewers(
         this: &RecordSet<HrEmployee>,
         tx: &mut Transaction,
+        team_only: bool,
     ) -> Result<()> {
-        let _ = (this, tx);
+        let _ = (this, tx, team_only);
         Ok(())
     }
 
@@ -785,16 +841,52 @@ impl HrEmployee {
         Ok(())
     }
 
-    #[compute(depends = ["contract_date_start", "contract_date_end"])]
+    #[compute(
+        depends = ["version_ids.state", "version_ids.date_start", "version_ids.date_end"],
+        depends_context = ["uid", "allowed_company_ids", "tz"]
+    )]
+    async fn _compute_current_version_id(
+        this: &RecordSet<HrEmployee>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, HrEmployee>,
+    ) -> Result<()> {
+        for (index, contract) in current_contracts(tx, this).await?.iter().enumerate() {
+            let id = contract
+                .as_ref()
+                .and_then(|contract| RecId::from_real(contract.id));
+            out.set(index, HrEmployee::CURRENT_VERSION_ID, id)?;
+        }
+        Ok(())
+    }
+
+    #[compute(
+        depends = [
+            "contract_date_start",
+            "contract_date_end",
+            "version_ids.state",
+            "version_ids.date_start",
+            "version_ids.date_end"
+        ],
+        depends_context = ["uid", "allowed_company_ids", "tz"]
+    )]
     async fn _compute_contract_period_label(
         this: &RecordSet<HrEmployee>,
         tx: &mut Transaction,
         out: &mut Assign<'_, HrEmployee>,
     ) -> Result<()> {
+        let contracts = current_contracts(tx, this).await?;
         let starts = this.mapped(tx, HrEmployee::CONTRACT_DATE_START).await?;
         let ends = this.mapped(tx, HrEmployee::CONTRACT_DATE_END).await?;
-        for (index, (start_opt, end_opt)) in starts.into_iter().zip(ends).enumerate() {
-            let label = match (start_opt, end_opt) {
+        for (index, (contract, dates)) in contracts
+            .iter()
+            .zip(starts.into_iter().zip(ends))
+            .enumerate()
+        {
+            let dates = match contract {
+                Some(contract) => (Some(contract.start), contract.end),
+                None => dates,
+            };
+            let label = match dates {
                 (Some(s), Some(e)) => Some(Arc::<str>::from(format!("{s} – {e}"))),
                 (Some(s), None) => Some(Arc::<str>::from(format!("Since {s}"))),
                 (None, Some(e)) => Some(Arc::<str>::from(format!("Until {e}"))),
@@ -902,6 +994,11 @@ impl HrEmployee {
             {
                 vals = vals.set_cell("department_id", Cell::Id(dept_id));
             }
+            if matches!(row.cell(tx, "employee_type_id").await?, Cell::Null)
+                && let kind @ Cell::Id(_) = job.cell(tx, "employee_type_id").await?
+            {
+                vals = vals.set_cell("employee_type_id", kind);
+            }
             if !vals.is_empty() {
                 row.write_base(tx, vals).await?;
             }
@@ -942,7 +1039,9 @@ impl HrEmployee {
         if let Cell::Id(uid) = row.cell(tx, "user_id").await? {
             let user = this.env().records("res.users")?.browse([uid])?;
             let mut vals = RawVals::new();
+            // HR links a colleague by name; only an administrator reads the account behind it
             if matches!(row.cell(tx, "work_email").await?, Cell::Null)
+                && user.has_access(tx, Operation::Read).await?
                 && let Cell::Str(email) = user.cell(tx, "email").await?
                 && !email.is_empty()
             {
@@ -1067,15 +1166,24 @@ impl HrEmployee {
         let rec = this.as_records();
         rec.ensure_one()?;
         rec.check_access(tx, Operation::Write).await?;
-        rec.write(
-            tx,
-            RawVals::new()
-                .set_cell("active", Cell::Bool(true))
-                .set_cell("departure_reason_id", Cell::Null)
-                .set_cell("departure_date", Cell::Null)
-                .set_cell("departure_description", Cell::Null),
-        )
-        .await?;
+        let vals = RawVals::new()
+            .set_cell("active", Cell::Bool(true))
+            .set_cell("departure_reason_id", Cell::Null)
+            .set_cell("departure_date", Cell::Null)
+            .set_cell("departure_description", Cell::Null);
+        let ended = ends_with_departure(tx, rec).await?;
+        let contracts = reopen_contracts(tx, rec).await?;
+        rec.write(tx, vals).await?;
+        let mut message = "Employee has been reactivated and departure details cleared.".to_owned();
+        if !contracts.is_empty() {
+            message.push_str(&format!(
+                " Contracts open again: {}. Check their end dates in Contract History.",
+                contracts.join(", ")
+            ));
+        }
+        if ended {
+            message.push_str(" The contract end date is empty again. Enter it if one was agreed.");
+        }
         Ok(Value::Map(Arc::new(ValueMap::from([
             ("type".into(), Value::str("ir.actions.client")),
             ("tag".into(), Value::str("display_notification")),
@@ -1083,10 +1191,7 @@ impl HrEmployee {
                 "params".into(),
                 Value::Map(Arc::new(ValueMap::from([
                     ("title".into(), Value::str("Collaboration Restored")),
-                    (
-                        "message".into(),
-                        Value::str("Employee has been reactivated and departure details cleared."),
-                    ),
+                    ("message".into(), Value::str(message)),
                     ("type".into(), Value::str("success")),
                 ]))),
             ),

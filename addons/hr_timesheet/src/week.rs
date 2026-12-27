@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Weekly submission boundary and cost snapshots. All writers serialize on the same employee.
-use crate::models::Week;
+use crate::{authority::Owner, models::Week, valuation};
 use erp_addon_hr::employee::{ReviewKind, fence_review_contacts, reviewer_for};
 use erp_sdk::prelude::*;
 use erp_sdk::{
-    Context, Operation, SearchOptions,
+    Context, ErrorKind, Operation, SearchOptions,
     serde_json::{Value as Json, json},
 };
 
@@ -83,12 +83,19 @@ pub(crate) async fn serialize(tx: &mut Transaction, uid: i64, employee: i64) -> 
             .map_err(|_| invalid())?,
     ))
 }
-async fn find_week(env: &Env, tx: &mut Transaction, employee: i64, start: Date) -> Result<Records> {
+async fn find_week(
+    env: &Env,
+    tx: &mut Transaction,
+    employee: i64,
+    company: i64,
+    start: Date,
+) -> Result<Records> {
     env.records("hr.timesheet.week")?
         .search_with(
             tx,
             &Domain::from_json(&json!([
                 ["employee_id", "=", employee],
+                ["company_id", "=", company],
                 ["week_start", "=", start.to_string()]
             ]))?,
             &SearchOptions::new().limit(1),
@@ -103,12 +110,20 @@ pub(crate) async fn open_week(
     date: Date,
 ) -> Result<Records> {
     let start = monday(date);
-    let week = find_week(env, tx, employee, start).await?;
+    let week = find_week(env, tx, employee, company, start).await?;
     if !week.is_empty() {
-        if week.cell(tx, "state").await? != Cell::Str("draft".into()) {
-            return Err(Error::user("This timesheet week is locked."));
-        }
-        return Ok(week);
+        let Cell::Str(state) = week.cell(tx, "state").await? else {
+            return Err(invalid());
+        };
+        return match state.as_ref() {
+            "draft" => Ok(week),
+            "submitted" => Err(Error::user(format!(
+                "The timesheet week of {start} waits for approval. Ask the reviewer to return it first."
+            ))),
+            _ => Err(Error::user(format!(
+                "The timesheet week of {start} is approved. Ask the reviewer to reopen it first."
+            ))),
+        };
     }
     env.records("hr.timesheet.week")?
         .create(
@@ -233,7 +248,9 @@ impl Week {
             let Cell::Date(start) = w.cell(tx, "week_start").await? else {
                 return Err(invalid());
             };
-            (w.related(tx, "employee_id").await?, w, start)
+            // The employee may work for another company by now.
+            let e = w.related(tx, "employee_id").await?;
+            (e.with_env(service(env, c)?), w, start)
         } else {
             // Internal users can open My Timesheet before HR links their account.
             let e = linked_employee(env, tx, c).await?;
@@ -250,7 +267,7 @@ impl Week {
             } else {
                 day(&date)?
             });
-            let w = find_week(env, tx, e.int()?, start).await?;
+            let w = find_week(env, tx, e.int()?, c, start).await?;
             (e, w, start)
         };
         let own = e.cell(tx, "user_id").await? == Cell::Id(env.uid());
@@ -263,9 +280,18 @@ impl Week {
                 _ => return Err(invalid()),
             }
         };
-        let manager = !own
-            && state == "submitted"
-            && reviewer_for(tx, e.int()?, c, ReviewKind::Timesheet).await? == Some(env.uid());
+        let (mut manager, mut gone) = (false, false);
+        if !own && wid != 0 {
+            let owner = Owner::read(tx, e.int()?, c).await?;
+            gone = owner.gone;
+            manager = match owner.decided_by(tx, env).await {
+                // A reviewer who cannot decide is a matter of the submitted week, not of reading it.
+                Err(error) if state != "submitted" && error.kind() == ErrorKind::Validation => {
+                    false
+                }
+                decided => decided?,
+            };
+        }
         // Read only this authorised employee/week. The hourly cost never enters the employee screen.
         let entries=tx.query("SELECT jsonb_build_object('id',l.id,'date',l.work_date,'name',l.name,
             'project',l.project_id,'task',l.task_id,'minutes',l.minutes,'billable',l.billable,
@@ -310,7 +336,7 @@ impl Week {
         Ok(result(
             json!({"week_id":wid,"start":start.to_string(),"end":Date::from_days(start.days()+6).to_string(),
             "date":Date::context_today_at(&employee_zone(tx,&e).await?,tx.now().unwrap_or_else(DateTime::now))?.to_string(),
-            "employee_id":e.int()?,"state":state,"owner":own,"manager":manager,"running":active,"reason":reason,"entries":entries}),
+            "employee_id":e.int()?,"state":state,"owner":own,"manager":manager,"gone":gone,"running":active,"reason":reason,"entries":entries}),
         ))
     }
 
@@ -343,6 +369,11 @@ impl Week {
                 ),
             )
             .await
+    }
+    /// An addon that used the approved time refuses to open the week again.
+    #[method]
+    async fn _check_reopen(_this: &RecordSet<Week>, _tx: &mut Transaction) -> Result<()> {
+        Ok(())
     }
     #[method]
     async fn _timesheet_capacity(
@@ -418,32 +449,56 @@ async fn decide_week(
 ) -> Result<()> {
     tx.savepoint(async |tx| {
         let w = visible_week(env, tx, id).await?;
-        let emp = w.related(tx, "employee_id").await?;
-        let own = emp.cell(tx, "user_id").await? == Cell::Id(env.uid());
+        let employee = w.related(tx, "employee_id").await?.int()?;
         let c = w.related(tx, "company_id").await?.int()?;
+        let owner = Owner::read(tx, employee, c).await?;
+        let own = owner.user == Some(env.uid());
         if decision == "submit" && own {
-            fence_review_contacts(tx, emp.int()?).await?;
+            fence_review_contacts(tx, employee).await?;
         }
-        let assigned = reviewer_for(tx, emp.int()?, c, ReviewKind::Timesheet).await?;
-        let manager = !own && assigned == Some(env.uid());
-        let (expected, state, label) = match decision {
-            "submit" if own => ("draft", "submitted", "Submitted"),
-            "approve" if manager => ("submitted", "approved", "Approved"),
-            "return" if manager && !reason.trim().is_empty() => ("submitted", "draft", "Returned"),
-            "return" if manager => {
-                return Err(Error::validation("Explain what needs correcting."));
-            }
+        let decides = owner.decided_by(tx, env).await?;
+        // Nobody can submit for an employee who left, so the open week is approved in one step.
+        let behalf = owner.gone && w.cell(tx, "state").await? == Cell::Str("draft".into());
+        let (expected, state, label, unexplained) = match decision {
+            "submit" if own => ("draft", "submitted", "Submitted", None),
+            "approve" if decides && behalf => (
+                "draft",
+                "approved",
+                "Approved on behalf",
+                Some("Explain why you approve this week for the employee."),
+            ),
+            "approve" if decides => ("submitted", "approved", "Approved", None),
+            "return" if decides => (
+                "submitted",
+                "draft",
+                "Returned",
+                Some("Explain what needs correcting."),
+            ),
+            "reopen" if decides => (
+                "approved",
+                "draft",
+                "Reopened",
+                Some("Explain why the week is opened again."),
+            ),
             _ => {
                 return Err(Error::access(
                     "Only the owner can submit. The assigned reviewer decides the week.",
                 ));
             }
         };
+        if let Some(message) = unexplained
+            && reason.trim().is_empty()
+        {
+            return Err(Error::validation(message));
+        }
         let reviewer = if decision == "submit" {
-            Some(assigned.filter(|user| *user != env.uid()).ok_or_else(|| {
-                Error::user(
-                    "Ask HR to assign a timesheet reviewer or a manager with a user account.",
-                )
+            let assigned = owner.reviewer(tx).await?.filter(|user| *user != env.uid());
+            Some(assigned.ok_or_else(|| {
+                Error::user(if owner.gone {
+                    "Ask an HR administrator of this company to approve your open week."
+                } else {
+                    "Ask HR to assign a timesheet reviewer or a manager with a user account."
+                })
             })?)
         } else {
             None
@@ -453,7 +508,7 @@ async fn decide_week(
                 "Keep the review reason within 2000 bytes.",
             ));
         }
-        serialize(tx, env.uid(), emp.int()?).await?;
+        serialize(tx, env.uid(), employee).await?;
         w.lock_for_update(tx, true).await?;
         if w.cell(tx, "state").await? != Cell::Str(expected.into()) {
             return Err(Error::user(
@@ -469,7 +524,7 @@ async fn decide_week(
             return Err(Error::user("Log time before submitting the week."));
         }
         if lines.cells(tx, "minutes").await?.contains(&Cell::Int(0)) {
-            return Err(Error::user("Stop the active timer first."));
+            return Err(Error::user("Stop or discard the active timer first."));
         }
         if let Some(user) = reviewer
             && env.registry().model("approval.workflow").is_some()
@@ -490,50 +545,15 @@ async fn decide_week(
                 .await?;
         }
         if state == "approved" {
-            let rate = match emp
-                .with_env(elevated.clone())
-                .cell(tx, "hourly_cost")
-                .await?
-            {
-                Cell::Decimal(r) if r >= Decimal::ZERO => r,
-                Cell::Null => Decimal::ZERO,
-                _ => return Err(invalid()),
-            };
-            let currency = emp.related(tx, "currency_id").await?;
-            let Cell::Decimal(rounding) = currency.cell(tx, "rounding").await? else {
+            let Cell::Date(start) = w.cell(tx, "week_start").await? else {
                 return Err(invalid());
             };
-            for entry in lines.iter() {
-                let Cell::Int(minutes) = entry.cell(tx, "minutes").await? else {
-                    return Err(invalid());
-                };
-                let original = entry.related(tx, "correction_id").await?;
-                let hourly = if original.is_empty() {
-                    rate
-                } else {
-                    match original.cell(tx, "hourly_cost").await? {
-                        Cell::Decimal(v) => v,
-                        _ => return Err(invalid()),
-                    }
-                };
-                let cost = crate::valuation::publish(
-                    tx,
-                    &entry,
-                    original.ids().first().copied(),
-                    minutes,
-                    hourly,
-                    rounding,
-                )
-                .await?;
-                entry
-                    .write(
-                        tx,
-                        RawVals::new()
-                            .set_cell("hourly_cost", Cell::Decimal(hourly))
-                            .set_cell("labour_cost", Cell::Decimal(cost)),
-                    )
-                    .await?;
-            }
+            let end = Date::from_days(start.days() + 6);
+            let (rate, rounding) = valuation::present_rate(tx, &elevated, employee, c, end).await?;
+            valuation::value(tx, &lines, rate, rounding).await?;
+        }
+        if decision == "reopen" {
+            reopen(tx, &w, &lines).await?;
         }
         w.with_env(elevated.clone())
             .write(
@@ -562,6 +582,48 @@ async fn decide_week(
     .await
 }
 
+/// Take the approval of `lines` back: their labour cost goes, and is recorded again with the next
+/// approval. Corrections in other weeks build on approved time, so that time stays approved.
+async fn reopen(tx: &mut Transaction, week: &Records, lines: &Records) -> Result<()> {
+    tx.flush().await?;
+    let id = week.int()?;
+    let corrected = tx
+        .query(
+            "SELECT l.name, x.work_date::text FROM hr_timesheet_entry l
+             JOIN hr_timesheet_entry x ON x.correction_id=l.id
+             WHERE l.week_id=$1 AND x.week_id<>$1 ORDER BY x.id LIMIT 1",
+            &[&id],
+        )
+        .await?;
+    if let Some(row) = corrected.first() {
+        let name: String = row.try_get(0).map_err(|_| invalid())?;
+        let date: String = row.try_get(1).map_err(|_| invalid())?;
+        return Err(Error::user(format!(
+            "\"{name}\" was corrected on {date}. Keep this week approved and correct its time instead."
+        )));
+    }
+    let relied = tx
+        .query(
+            "SELECT l.name FROM hr_timesheet_entry l
+             WHERE l.week_id=$1 AND l.correction_id IS NOT NULL AND l.minutes>0 AND 0>(
+                SELECT SUM(o.minutes) FROM hr_timesheet_entry o
+                JOIN hr_timesheet_week w ON w.id=o.week_id
+                WHERE (o.id=l.correction_id OR o.correction_id=l.correction_id)
+                  AND (o.minutes<0 OR (w.state='approved' AND w.id<>$1)))
+             ORDER BY l.id LIMIT 1",
+            &[&id],
+        )
+        .await?;
+    if let Some(row) = relied.first() {
+        let name: String = row.try_get(0).map_err(|_| invalid())?;
+        return Err(Error::user(format!(
+            "A later correction takes back time that \"{name}\" added. Keep this week approved and correct its time instead."
+        )));
+    }
+    week.call::<_, ()>(tx, "_check_reopen", ()).await?;
+    valuation::clear(tx, lines).await
+}
+
 erp_sdk::model_ref!(Employee = "hr.employee");
 #[extend(Employee, addon = "hr_timesheet")]
 struct TimesheetReviewRoutes {}
@@ -571,21 +633,24 @@ impl TimesheetReviewRoutes {
     async fn _refresh_document_reviewers(
         this: &RecordSet<Employee>,
         tx: &mut Transaction,
+        team_only: bool,
         sup: Super,
     ) -> Result<()> {
-        let _: () = sup.call(tx, this.as_records(), ()).await?;
+        let _: () = sup.call(tx, this.as_records(), (team_only,)).await?;
         let shared = this.env().registry().model("approval.workflow").is_some();
         let rows = tx
             .query(
                 "SELECT w.id,w.company_id,e.user_id,e.id,
                     EXISTS(SELECT FROM ir_approval_request r
                            WHERE r.target_model='hr.timesheet.week' AND r.document_id=w.id
-                           AND r.state='pending' AND r.document_policy_id IS NULL)
+                           AND r.state='pending' AND r.document_policy_id IS NULL),
+                    e.company_id IS DISTINCT FROM w.company_id, w.week_start::text
              FROM hr_timesheet_week w JOIN hr_employee e ON e.id=w.employee_id
              WHERE w.state='submitted'
-               AND (e.id=ANY($1) OR (e.timesheet_reviewer_id IS NULL AND e.parent_id=ANY($1)))
+               AND ((NOT $2 AND e.id=ANY($1)) OR (e.timesheet_reviewer_id IS NULL AND e.parent_id=ANY($1)))
+               AND (NOT $2 OR e.company_id=w.company_id)
              ORDER BY w.id",
-                &[&this.as_records().ids()],
+                &[&this.as_records().ids(), &team_only],
             )
             .await?;
         for row in rows {
@@ -597,6 +662,12 @@ impl TimesheetReviewRoutes {
                 .unwrap_or_default();
             let employee: i64 = row.try_get(3).map_err(|_| invalid())?;
             let pending: bool = row.try_get(4).map_err(|_| invalid())?;
+            if row.try_get(5).map_err(|_| invalid())? {
+                let start: String = row.try_get(6).map_err(|_| invalid())?;
+                return Err(Error::user(format!(
+                    "The timesheet week of {start} waits for approval in the present company. Approve or return it before the employee changes company."
+                )));
+            }
             let reviewer = reviewer_for(tx, employee, company, ReviewKind::Timesheet).await?;
             let elevated = service(this.env(), company)?;
             let week = elevated.records("hr.timesheet.week")?.browse([id])?;

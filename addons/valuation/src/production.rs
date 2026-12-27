@@ -40,6 +40,18 @@ impl ProductionSource {
     ) -> Result<Option<Decimal>> {
         Ok(None)
     }
+    /// The part of a correction of this receipt that would leave again through these issues.
+    #[method]
+    async fn _production_returned_cost(
+        this: &RecordSet<Distribution>,
+        tx: &mut Transaction,
+        issues: Vec<i64>,
+        amount: Decimal,
+        increment: Decimal,
+    ) -> Result<Decimal> {
+        let receipt = this.ensure_one()?.as_records().int()?;
+        crate::adjustment::attribution::returned(tx, receipt, &issues, amount, increment).await
+    }
     #[method]
     async fn _production_conversion_source(
         this: &RecordSet<Distribution>,

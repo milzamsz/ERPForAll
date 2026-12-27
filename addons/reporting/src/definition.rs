@@ -99,11 +99,39 @@ enum Engine {
 }
 
 impl Engine {
-    fn drill_source(&self) -> Option<(&Agg, Option<&str>)> {
+    fn drill_source<'a>(&'a self, line: &'a LineDef) -> Option<(&'a Agg, Option<&'a str>)> {
         match self {
             Self::Aggregate(agg) => Some((agg, None)),
             Self::Native { function, agg } => Some((agg, Some(function.as_str()))),
-            Self::Formula { .. } => None,
+            Self::Formula { term, .. } => {
+                // Flipping the sign of one aggregate changes the presentation only.
+                // Sums, ratios and references to other lines have no single local domain.
+                let source = match term {
+                    Term::Neg(value) => value,
+                    Term::Bin(b'-', left, right) if matches!(left.as_ref(), Term::Num(n) if n.is_zero()) => {
+                        right
+                    }
+                    _ => return None,
+                };
+                let Term::Ref(reference) = source.as_ref() else {
+                    return None;
+                };
+                if reference
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code != &line.code)
+                {
+                    return None;
+                }
+                let expr = line
+                    .exprs
+                    .iter()
+                    .find(|expr| expr.label == reference.label)?;
+                match &expr.engine {
+                    Self::Aggregate(agg) => Some((agg, None)),
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -190,6 +218,41 @@ impl ReportDef {
             }
         }
         Ok(scoped)
+    }
+
+    /// Replace a required top-level condition in every aggregate of this loaded report.
+    /// A customized definition with another model, a native source, a compound domain or
+    /// a missing condition cannot safely support this filter and is refused.
+    pub fn replace_source_condition(
+        &mut self,
+        model: &str,
+        condition: &Json,
+        replacement: &Domain,
+    ) -> Result<()> {
+        let invalid = || {
+            bad(format!(
+                "This report filter requires a single {condition} condition in every {model} source."
+            ))
+        };
+        for line in &mut self.lines {
+            for expr in &mut line.exprs {
+                let agg = match &mut expr.engine {
+                    Engine::Aggregate(agg) if agg.model == model => agg,
+                    Engine::Formula { .. } => continue,
+                    _ => return Err(invalid()),
+                };
+                let mut terms = rollup::terms(agg).ok_or_else(invalid)?;
+                let count = terms.len();
+                terms.retain(|term| term != condition);
+                if terms.len() + 1 != count {
+                    return Err(invalid());
+                }
+                // Keep the stored source text intact so a runtime filter never takes
+                // the unmodified definition's rollup path.
+                agg.domain = Domain::from_json(&Json::Array(terms))? & replacement.clone();
+            }
+        }
+        Ok(())
     }
 
     /// Whether every grouped line can order this column before it pages its results.
@@ -795,19 +858,34 @@ fn check_line(
                     .model(&first.model)
                     .ok_or_else(|| format!("model '{}' does not exist.", first.model))?;
                 for name in &line.groupby {
-                    let ty = &spec
-                        .field(name)
-                        .ok_or_else(|| {
-                            format!(
-                                "line {code}: {} has no field {name} to group by.",
-                                first.model
-                            )
-                        })?
-                        .ty;
+                    // The ORM groups a related value through a many2one, and a
+                    // many2many by each linked record. Keep a multi-valued key at
+                    // one level so a second join cannot multiply contributions.
+                    let field = match name.split_once('.') {
+                        None => spec.field(name),
+                        Some((link, leaf)) => spec
+                            .field(link)
+                            .filter(|f| f.ty.type_name() == "many2one")
+                            .and_then(|f| f.ty.comodel())
+                            .and_then(|model| env.registry().model(model))
+                            .and_then(|model| model.field(leaf))
+                            .filter(|f| f.ty.type_name() == "many2one"),
+                    }
+                    .ok_or_else(|| {
+                        format!(
+                            "line {code}: {} has no field {name} to group by.",
+                            first.model
+                        )
+                    })?;
+                    let ty = &field.ty;
                     let kind = ty.type_name();
-                    if !matches!(kind, "many2one" | "char" | "selection" | "integer") {
+                    if !matches!(kind, "many2one" | "char" | "selection" | "integer")
+                        && !(kind == "many2many"
+                            && line.groupby.len() == 1
+                            && natives(line).next().is_none())
+                    {
                         return Err(format!(
-                            "line {code}: {name} is a {kind} field; groups are by many2one, char, selection or integer fields."
+                            "line {code}: {name} is a {kind} field. Use a many2one, char, selection, integer or a single many2many grouping on aggregate expressions."
                         ));
                     }
                     group.push(GroupField {
@@ -1194,27 +1272,21 @@ fn scope(env: &Env, agg: &Agg, options: &Options, group: usize) -> Result<Domain
         .ok_or_else(|| Error::internal("reporting: a column group out of range"))?;
     let mut items = Vec::new();
     if let Some((field, datetime)) = &agg.date {
+        // a plain day against a datetime field is that day in the caller's time zone
         let day = |d: Date| crate::options::text(d);
-        let start = |d: Date| {
-            if *datetime {
-                format!("{} 00:00:00", day(d))
-            } else {
-                day(d)
-            }
-        };
         if agg.date_scope == DateScope::BeforePeriod {
             let from = period.from.ok_or_else(|| {
                 bad("The before_period date scope requires a date range with a start date.")
             })?;
-            items.push(json!([field, "<", start(from)]));
+            items.push(json!([field, "<", day(from)]));
         } else {
             items.push(if *datetime {
-                json!([field, "<", start(next_day(period.to)?)])
+                json!([field, "<", day(next_day(period.to)?)])
             } else {
                 json!([field, "<=", day(period.to)])
             });
             if let (Some(from), DateScope::StrictRange) = (period.from, agg.date_scope) {
-                items.push(json!([field, ">=", start(from)]));
+                items.push(json!([field, ">=", day(from)]));
             }
         }
     }
@@ -1378,9 +1450,9 @@ fn cells(
         .iter()
         .map(|column| {
             line.is_some_and(|line| {
-                line.exprs
-                    .iter()
-                    .any(|expr| expr.label == column.label && expr.engine.drill_source().is_some())
+                line.exprs.iter().any(|expr| {
+                    expr.label == column.label && expr.engine.drill_source(line).is_some()
+                })
             })
         })
         .collect();
@@ -2034,7 +2106,7 @@ async fn drill(
                         line.code
                     ))
                 })?;
-            let Some((agg, native_function)) = expr.engine.drill_source() else {
+            let Some((agg, native_function)) = expr.engine.drill_source(line) else {
                 return Err(bad(format!(
                     "The {label} cell of line {} is a formula; no records are behind it.",
                     line.code

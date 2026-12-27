@@ -8,7 +8,7 @@ kind: "task"
 module: "product"
 version: "next"
 lang: "id"
-source_hash: "4ff01cff0e32440f4a594c50b959fb3d91a9d3718ae2b6c48ce0bcd1b2f835fb"
+source_hash: "80b3829104372af1055bf3dd169ffa698293fba65862102f77da9ded95c21e63"
 models: []
 rpc: []
 spec_ids: []
@@ -54,7 +54,7 @@ Daftar produk dapat dibuka melalui **Sales → Products → Products**, **Purcha
 4. Gunakan tab khusus komersial, pengadaan, gudang, dan pajak pada form produk:
    * **Sales**: Mengatur **Invoicing Policy** (berdasarkan kuantitas dipesan vs terkirim) serta opsi penjualan.
    * **Purchase**: Mengatur kontrol penagihan pemasok (**Purchase Method**), daftar harga pemasok, dan peringatan pembelian.
-   * **Inventory**: Mengatur **Traceability** (`No Tracking`, `By Lots`, `By Unique Serial Number`), **Expiration Date** (bila aktif), rute (`Buy`, `Manufacture`, `Replenish on Order`), serta berat/volume logistik.
+   * Di **Inventory**, atur **Traceability** (`No Tracking`, `By Lots`, `By Unique Serial Number`), **Expiration Date** jika aktif, rute **Buy** untuk pengisian ulang lewat pesanan pembelian, serta berat dan volume.
    * **Accounting**: Menetapkan **Customer Taxes** dan **Vendor Taxes** bawaan yang otomatis terpasang pada pesanan dan faktur.
 5. Gunakan tombol pintar di bagian atas (**On Hand**, **Forecasted**, **Moves**, **Reordering**) untuk memeriksa posisi stok gudang langsung dari kartu produk.
 
@@ -66,7 +66,7 @@ Daftar produk dapat dibuka melalui **Sales → Products → Products**, **Purcha
 Administrator mengelola tabel referensi bersama di **Settings → Reference Data**:
 
 * **Units of Measure**: Mendefinisikan kategori satuan (Unit, Berat, Panjang, Volume, Waktu) beserta rasio konversinya (misalnya `1 Lusin = 12 Unit` atau `1 Dus = 24 Unit`) sehingga pembelian per dus otomatis dikonversi menjadi unit saat masuk gudang.
-* **Currencies**: Mengaktifkan mata uang asing, mengatur simbol/pembulatan, serta mencatat kurs harian untuk daftar harga multi-mata uang, faktur, tagihan pemasok, dan konsolidasi grup.
+* **Currencies**: Mengaktifkan mata uang asing, mengatur simbol/pembulatan, serta mencatat kurs harian untuk daftar harga multi-mata uang, faktur, tagihan pemasok, dan konsolidasi grup. Manajer akuntansi juga bisa memasukkan kurs biasa perusahaan melalui **Accounting → More → Configuration → Exchange Rates**.
 * **Languages**: Mengaktifkan bahasa antarmuka dan dokumen (seperti Inggris dan Indonesia) agar pengguna dapat mengganti bahasa UI maupun mencetak dokumen sesuai bahasa mitra.
 * **Barcode Rules**: Mengatur nomenklatur barcode (termasuk GS1) untuk pembacaan otomatis saat pemindaian di gudang.
 
@@ -74,5 +74,7 @@ Administrator mengelola tabel referensi bersama di **Settings → Reference Data
 ## Praktik Terbaik Kebersihan Data Master
 
 * **Hindari Duplikasi Mitra**: Selalu cari berdasarkan nama atau Tax ID sebelum membuat kontak baru agar saldo piutang dan utang tetap terkonsolidasi pada satu buku pembantu mitra.
-* **Tetapkan Pelacakan Sebelum Pergerakan Stok Pertama**: Tentukan apakah produk dilacak **By Lots** atau **By Unique Serial Number** sebelum menerima stok awal; mengubah mode pelacakan setelah ada pergerakan stok memerlukan penyesuaian stok on-hand terlebih dahulu.
+* Pilih pelacakan **By Lots** atau **By Unique Serial Number** sebelum penerimaan pertama. Stok yang sudah ada mempertahankan pelacakan lama sehingga tidak bisa dipesan atau dikirim. Formulir menampilkan peringatan. Untuk memperbaikinya, Inventory Administrator menghitung baris itu menjadi nol di **Physical Inventory**, lalu mencatat jumlah yang sama melalui **Record Stock Count** dengan lot atau nomor seri yang sesuai, atau tanpa nomor bila pelacakan dimatikan.
+* Pilih satuan utama sebelum pergerakan stok pertama. Stok, perpindahan dan aturan pengisian ulang menyimpan kuantitas dalam satuan utama sehingga Anda tidak dapat mengubahnya setelah data itu ada. Tambahkan satuan lain di **Additional Units** atau arsipkan produk dan buat produk baru dengan satuan yang benar.
+* Aktifkan **Track Inventory** sebelum transfer pertama. Opsi ini terkunci selama produk masih berada dalam transfer terbuka atau memiliki stok. Pesan yang muncul menjelaskan apa yang perlu diselesaikan dahulu.
 * **Selaraskan Kategori Produk dengan Akuntansi**: Kelompokkan produk ke kategori yang jelas (misalnya *Bahan Baku*, *Barang Jadi*, *Perlengkapan Kantor*, *Jasa*) agar laporan Penjualan, Valuasi Stok, dan Laba Rugi tetap rapi.

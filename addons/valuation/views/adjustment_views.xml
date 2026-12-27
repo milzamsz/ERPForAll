@@ -1,6 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 <erp>
+  <record id="action_prepare_inventory_closes" model="ir.actions.server">
+    <field name="name">Prepare Inventory Closes</field>
+    <field name="model_id" ref="account.model_account_fiscal_period"/>
+    <field name="binding_model_id" ref="account.model_account_fiscal_period"/>
+    <field name="binding_view_types">list</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_user'))]"/>
+    <field name="state">valuation_prepare_closes</field>
+  </record>
+  <record id="action_submit_inventory" model="ir.actions.server">
+    <field name="name">Submit Openings and Closes</field>
+    <field name="model_id" ref="model_stock_cost_adjustment"/>
+    <field name="binding_model_id" ref="model_stock_cost_adjustment"/>
+    <field name="binding_view_types">list</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_user'))]"/>
+    <field name="state">valuation_submit</field>
+  </record>
+  <record id="action_approve_inventory" model="ir.actions.server">
+    <field name="name">Approve Openings and Closes</field>
+    <field name="model_id" ref="model_stock_cost_adjustment"/>
+    <field name="binding_model_id" ref="model_stock_cost_adjustment"/>
+    <field name="binding_view_types">list</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_manager'))]"/>
+    <field name="state">valuation_approve</field>
+  </record>
   <record id="view_cost_adjustment_list" model="ir.ui.view">
     <field name="name">stock.cost.adjustment.list</field>
     <field name="model">stock.cost.adjustment</field>
@@ -18,14 +42,15 @@
       <form string="Inventory Cost Adjustment">
         <header>
           <button name="action_preview_close" type="object" string="Preview Closing" invisible="kind != 'period_close' or state not in ('draft','submitted')"/>
-          <button name="action_submit" type="object" string="Submit" class="btn-primary" invisible="state != 'draft'"/>
+          <button name="action_submit" type="object" string="Submit" class="btn-primary" invisible="state != 'draft' or from_landed_cost"/>
           <button name="action_open_review" type="object" string="Review history" invisible="not approval_visible"/>
           <button name="action_approve" type="object" string="Approve and Post" groups="account.group_account_manager" class="btn-primary" invisible="state != 'submitted'" confirm="Post this inventory adjustment to the book?"/>
-          <button name="action_withdraw" type="object" string="Withdraw" invisible="state != 'submitted'"/>
+          <button name="action_withdraw" type="object" string="Withdraw" invisible="state != 'submitted' or from_landed_cost"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,submitted,posted"/>
         </header>
         <sheet>
           <field name="approval_visible" invisible="1"/>
+          <field name="from_landed_cost" invisible="1"/>
           <group>
             <group>
               <field name="name" readonly="state != 'draft'"/>

@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One clearing item for every financial event. Finance posts both companies in one transaction.
-use crate::{ledger::*, models::Settlement};
+use crate::{
+    ledger::*,
+    models::{PostSettlements, Settlement},
+};
 use erp_sdk::prelude::*;
 use erp_sdk::{Command, Operation};
+
+/// Settlements posted by one click, each with up to two journal entries.
+const BATCH: u64 = 200;
 
 pub(crate) async fn record(tx: &mut Transaction, entry: &Records, program: &Records) -> Result<()> {
     let amount = num(tx, entry, "settlement_value").await?;
@@ -188,7 +194,9 @@ impl Settlement {
                 Cell::Str(kind) => match kind.as_ref() {
                     "refund_voucher" | "voucher_restore" | "voucher_spend" => "voucher_clearing_id",
                     "expiry" | "voucher_expiry" => "breakage_id",
-                    "earn" | "refund" | "refund_expiry" | "reward" => "benefit_id",
+                    "earn" | "refund" | "refund_expiry" | "reward" | "reward_cancel" => {
+                        "benefit_id"
+                    }
                     _ => return Err(Error::validation("Unknown settlement event.")),
                 },
                 _ => return Err(Error::invariant("Settlement has no event kind.")),
@@ -279,5 +287,70 @@ impl Settlement {
                 .await?;
         }
         Ok(())
+    }
+}
+#[methods(PostSettlements, addon = "membership")]
+impl PostSettlements {
+    #[method(override)]
+    async fn default_get(
+        this: &RecordSet<PostSettlements>,
+        tx: &mut Transaction,
+        fields: Vec<String>,
+        sup: Super,
+    ) -> Result<erp_sdk::ValueMap> {
+        let wants = |name: &str| fields.iter().any(|field| field == name);
+        let (company, date) = (wants("company_id"), wants("date_to"));
+        let mut vals: erp_sdk::ValueMap = sup.call(tx, this.as_records(), (fields,)).await?;
+        if company && let Some(id) = this.env().company_id()? {
+            vals.entry("company_id".into()).or_insert(Value::Int(id));
+        }
+        if date {
+            let now = tx.now().unwrap_or_else(DateTime::now);
+            let today = Date::context_today_at(this.env().tz(), now)?;
+            vals.entry("date_to".into()).or_insert(Value::Date(today));
+        }
+        Ok(vals)
+    }
+    /// Post the oldest pending settlements of one company up to a date.
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_post_pending(
+        this: &RecordSet<PostSettlements>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let wizard = this.as_records();
+        wizard.ensure_one()?;
+        wizard.check_access(tx, Operation::Write).await?;
+        let Cell::Date(until) = wizard.cell(tx, "date_to").await? else {
+            return Err(Error::validation("Choose the last settlement date."));
+        };
+        let mut due = Domain::field("operator_move_id")?.eq(false)
+            & Domain::field("company_id")?.eq(id(tx, wizard, "company_id").await?)
+            & Domain::field("date")?.le(until.to_string());
+        if let Cell::Id(program) = wizard.cell(tx, "program_id").await? {
+            due = due & Domain::field("program_id")?.eq(program);
+        }
+        let settlements = this.env().records("membership.settlement")?;
+        let waiting = settlements.search_count(tx, &due, None).await?;
+        let batch = settlements
+            .search_with(
+                tx,
+                &due,
+                &erp_sdk::SearchOptions::new().order("date, id").limit(BATCH),
+            )
+            .await?;
+        batch.call::<_, ()>(tx, "action_post", ()).await?;
+        let posted = batch.len() as u64;
+        let mut params = erp_sdk::serde_json::json!({
+            "type": "success", "title": "Settlements",
+            "message": format!("Posted: {posted}. Still waiting up to {until}: {}.", waiting - posted),
+        });
+        // The dialog stays open while there is more to post.
+        if waiting == posted {
+            params["next"] = erp_sdk::serde_json::json!({"type": "ir.actions.act_window_close"});
+        }
+        Ok(Value::Json(Arc::new(erp_sdk::serde_json::json!({
+            "type": "ir.actions.client", "tag": "display_notification", "params": params
+        }))))
     }
 }

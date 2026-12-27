@@ -1,6 +1,6 @@
 name = "Manufacturing Subcontracting"
 category = "Manufacturing"
-version = "1.0.0"
+version = "1.1.0"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 depends = ["base", "mrp", "purchase_stock"]

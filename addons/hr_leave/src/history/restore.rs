@@ -406,8 +406,9 @@ async fn consumption(
     elevated: &Env,
     s: &Scope,
     activation: i64,
+    at: Date,
     input: Consumption,
-) -> Result<Date> {
+) -> Result<()> {
     let model = "hr.leave.history.request";
     let row = env.records(model)?.browse([input.request_id])?;
     row.check_access(tx, Operation::Read).await?;
@@ -435,6 +436,11 @@ async fn consumption(
     let mut values = Vec::new();
     for item in input.days {
         let day = parse_date(&item.day)?;
+        if day > at {
+            return Err(Error::validation(format!(
+                "The leave on {day} is after the reconciliation date {at}. Charge only the days up to {at} and enter the later days as a live leave request, so that they block other leave and reach the calendar and payroll.",
+            )));
+        }
         require(&[&item.evidence])?;
         if !days.insert(day) || day < start || day > end || item.minutes <= 0 || item.minutes > 1440
         {
@@ -451,10 +457,11 @@ async fn consumption(
                 .set_cell("evidence", txt(&item.evidence)),
         );
     }
-    if total != i64::from(original) {
-        return Err(Error::validation(
-            "Daily original debits must add up to the archived approved duration.",
-        ));
+    let original = i64::from(original);
+    if total != original && !(end > at && (1..original).contains(&total)) {
+        return Err(Error::validation(format!(
+            "Daily original debits must add up to the archived approved duration. Only leave that continues after {at} is charged in part; enter its later days as a live leave request.",
+        )));
     }
     if !values.is_empty() {
         elevated
@@ -470,7 +477,7 @@ async fn consumption(
             RawVals::new().set_cell("activation_id", Cell::Id(activation)),
         )
         .await?;
-    Ok(end)
+    Ok(())
 }
 
 pub(super) async fn activate(tx: &mut Transaction, env: &Env, input: String) -> Result<i64> {
@@ -516,9 +523,8 @@ pub(super) async fn activate(tx: &mut Transaction, env: &Env, input: String) -> 
     for g in data.grants {
         grant(tx, env, &elevated, s, &data.source, id, g).await?;
     }
-    let mut last = at;
     for request in data.requests {
-        last = last.max(consumption(tx, env, &elevated, s, id, request).await?);
+        consumption(tx, env, &elevated, s, id, at, request).await?;
     }
     // The balance projection uses SQL and must see the receipt links written above.
     tx.flush_model(elevated.records("hr.leave.history.request")?.model_id())
@@ -531,9 +537,10 @@ pub(super) async fn activate(tx: &mut Transaction, env: &Env, input: String) -> 
             data.remaining_minutes
         )));
     }
-    if last > at {
-        crate::entitlement::projected(tx, s.employee_id, s.company_id, s.type_id, last, &[])
-            .await?;
-    }
+    // The balance stays readable while leave is uncovered. An original debit still needs its grant.
+    let mut short =
+        crate::entitlement::shortages(tx, s.employee_id, s.company_id, s.type_id, at).await?;
+    short.retain(|day, _| *day <= at);
+    crate::entitlement::refuse_shortage(&Default::default(), &short)?;
     Ok(id)
 }

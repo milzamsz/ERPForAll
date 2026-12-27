@@ -11,7 +11,7 @@ use tokio::{
     net::TcpListener,
 };
 
-fn relay(port: u16) -> Relay {
+pub(crate) fn relay(port: u16) -> Relay {
     configured_relay(port, "tls='loopback'")
 }
 fn configured_relay(port: u16, security: &str) -> Relay {
@@ -45,6 +45,7 @@ fn configured_relay(port: u16, security: &str) -> Relay {
 fn fixture_message() -> Message {
     Message {
         html: None,
+        unsubscribe: None,
         reply_to: None,
         to: "reader@example.test".into(),
         subject: "Your quotation".into(),

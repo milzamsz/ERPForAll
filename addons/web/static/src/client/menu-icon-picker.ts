@@ -9,9 +9,9 @@ let pickerCount = 0;
  *  `lucide:<name>` text value; an empty value means the default icon.
  *
  *  The field is a labelled group of native buttons (no listbox semantics): each icon choice is a
- *  toggle button with `aria-pressed`. A choice and "Use default" hand focus back to "Choose icon"
- *  once the form has re-rendered (`data-focus-return`, honoured by the form). Escape in the search
- *  box closes the panel and returns focus to the toggle. */
+ *  toggle button with `aria-pressed`. A choice, like Escape, closes the panel and returns focus to
+ *  "Choose icon"; "Use default" does so once the form has re-rendered (`data-focus-return`, honoured
+ *  by the form). */
 export function menuIconPicker(environment: WidgetEnvironment): WidgetHandle {
   const { field, value, change } = environment;
   const current = typeof value === "string" && value !== "" ? value : null;
@@ -41,11 +41,14 @@ export function menuIconPicker(environment: WidgetEnvironment): WidgetHandle {
   if (!field.readonly) {
     const panel = el("div", undefined, "menu-icon-panel");
     panel.id = `${id}-panel`;
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Choose icon");
     panel.hidden = true;
 
     const toggle = el("button", "Choose icon", "menu-icon-toggle");
     toggle.type = "button";
     toggle.dataset["focusKey"] = toggleKey;
+    toggle.setAttribute("aria-haspopup", "dialog");
     toggle.setAttribute("aria-expanded", "false");
     toggle.setAttribute("aria-controls", panel.id);
     const reset = el("button", "Use default", "menu-icon-reset");
@@ -69,9 +72,8 @@ export function menuIconPicker(environment: WidgetEnvironment): WidgetHandle {
       choice.setAttribute("aria-label", name);
       choice.setAttribute("aria-pressed", String(name === known));
       choice.dataset["iconChoice"] = name;
-      choice.dataset["focusReturn"] = toggleKey;
       choice.append(icon(name));
-      choice.addEventListener("click", () => change(menuIconValue(name)));
+      choice.addEventListener("click", () => { close(); change(menuIconValue(name)); });
       grid.append(choice);
       return { name, choice };
     });
@@ -90,12 +92,12 @@ export function menuIconPicker(environment: WidgetEnvironment): WidgetHandle {
       panel.hidden = !open;
       toggle.setAttribute("aria-expanded", String(open));
     };
+    const close = (): void => { setOpen(false); toggle.focus(); };
     panel.addEventListener("keydown", event => {
       if (event.key !== "Escape" || panel.hidden) return;
       event.preventDefault();
       event.stopPropagation();
-      setOpen(false);
-      toggle.focus();
+      close();
     });
     panel.append(search, grid, empty);
     toggle.addEventListener("click", () => {

@@ -562,3 +562,78 @@ fn paid_deposit_is_counted_once_and_never_matched_as_goods() {
         }
     });
 }
+
+#[test]
+fn a_service_matches_its_order_without_any_receipt() {
+    run(async {
+        let (_db, orm) = with_purchase_match().await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        let company = xmlid(&mut tx, "base", "main_company").await;
+        books(&mut tx, company).await;
+        let vendor = create(
+            &mut tx,
+            company,
+            "res.partner",
+            RawVals::new().set_cell("name", text("Installer")),
+        )
+        .await;
+        let unit = xmlid(&mut tx, "uom", "product_uom_unit").await;
+        let mut lines = Vec::new();
+        for (name, kind) in [("Installation", "service"), ("Bolts", "consu")] {
+            let product = create(
+                &mut tx,
+                company,
+                "product.product",
+                RawVals::new()
+                    .set_cell("name", text(name))
+                    .set_cell("type", text(kind))
+                    .set_cell("uom_id", Cell::Id(unit)),
+            )
+            .await;
+            lines.push(Command::create(
+                RawVals::new()
+                    .set_cell("product_id", Cell::Id(product))
+                    .set_cell("name", text(name))
+                    .set_cell("product_qty", Cell::Decimal(Decimal::ONE))
+                    .set_cell("price_unit", Cell::Decimal(Decimal::from(5_000_000))),
+            ));
+        }
+        let order = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("purchase.order")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("partner_id", Cell::Id(vendor))
+                        .set_commands("order_line", lines),
+                ],
+            )
+            .await
+            .unwrap();
+        order
+            .call::<(), ()>(&mut tx, "button_confirm", ())
+            .await
+            .unwrap();
+        // the goods are not in yet: the bill holds the service alone
+        let bill = open(&mut tx, &order, "action_create_vendor_bill", "account.move").await;
+        let id = bill.ids()[0];
+        let item = product_item(&mut tx, id).await;
+        assert_eq!(item_status(&mut tx, company, item).await, text("Matched"));
+        assert_eq!(bill_status(&mut tx, company, id).await, text("Matched"));
+        set_quantity(&mut tx, item, 2).await;
+        assert_eq!(
+            item_status(&mut tx, company, item).await,
+            text("Billed above ordered quantity")
+        );
+        assert_eq!(
+            bill_status(&mut tx, company, id).await,
+            text("Review purchase items")
+        );
+    });
+}

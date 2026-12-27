@@ -4,7 +4,12 @@ erp_sdk::addon!(
     name = "sale_expense",
     depends = ["base", "hr_expense", "sale"]
 );
-use erp_sdk::{Operation, ValueMap, prelude::*};
+use erp_addon_sale::order_ops::{swap_lock, take_back};
+use erp_sdk::{
+    Operation, ValueMap,
+    money::{Increment, RoundingMode},
+    prelude::*,
+};
 erp_sdk::model_ref!(Expense = "hr.expense");
 erp_sdk::model_ref!(OrderLine = "sale.order.line");
 
@@ -129,6 +134,26 @@ async fn existing(tx: &mut Transaction, r: &Records) -> Result<Records> {
 }
 #[methods(Expense, addon = "sale_expense")]
 impl Rebilling {
+    /// The claimant can still add the project; after posting nobody can.
+    #[method(override)]
+    async fn action_submit(
+        this: &RecordSet<Expense>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let r = this.as_records().ensure_one()?;
+        r.check_access(tx, Operation::Write).await?;
+        r.lock_for_update(tx, true).await?;
+        if r.cell(tx, "state").await? == Cell::Str("draft".into())
+            && r.cell(tx, "billable").await? == Cell::Bool(true)
+            && r.cell(tx, "project_id").await? == Cell::Null
+        {
+            return Err(Error::user(
+                "Choose the customer project, or clear Bill customer, before submitting.",
+            ));
+        }
+        sup.call(tx, r, ()).await
+    }
     #[method]
     #[rpc(effect=write)]
     async fn action_release_to_sales(
@@ -156,10 +181,15 @@ impl Rebilling {
         if !charge.is_empty() {
             return Ok(form("sale.expense.charge", charge.int()?));
         }
-        let project = r.related(tx, "project_id").await?;
+        // The accountant bills a project that only its followers may open.
+        let elevated = r.env().without_default_overrides().sudo(true);
+        let project = r
+            .with_env(elevated.clone())
+            .related(tx, "project_id")
+            .await?;
         if project.is_empty() {
             return Err(Error::user(
-                "Attach this expense to the customer's project before approval.",
+                "This expense has no customer project. Reverse it and enter a new claim with the project to bill the customer.",
             ));
         }
         let customer = project.related(tx, "partner_id").await?;
@@ -173,11 +203,7 @@ impl Rebilling {
             .set_cell("project_id", Cell::Id(project.int()?))
             .set_cell("customer_id", Cell::Id(customer.int()?))
             .set_cell("cost", r.cell(tx, "booked_cost").await?);
-        let target = r
-            .env()
-            .without_default_overrides()
-            .sudo(true)
-            .records("sale.expense.charge")?;
+        let target = elevated.records("sale.expense.charge")?;
         tx.extension::<Publishing>().0 = true;
         let created = target.create(tx, vec![vals]).await;
         tx.extension::<Publishing>().0 = false;
@@ -239,7 +265,7 @@ impl Charge {
                 r.lock_for_update(tx, true).await?;
                 if !r.related(tx, "sale_line_id").await?.is_empty() {
                     return Err(Error::user(
-                        "This expense has already been released to its order.",
+                        "This expense is already on its order. Withdraw the charge, then Finance can release it again for another order or service.",
                     ));
                 }
                 if let Some(Cell::Id(id)) = vals.get("order_id") {
@@ -298,7 +324,6 @@ async fn withdraw(tx: &mut Transaction, record: &Records) -> Result<Value> {
     let r = record.ensure_one()?;
     r.check_access(tx, Operation::Write).await?;
     r.lock_for_update(tx, true).await?;
-    // A billing document must be corrected using Sales/Accounting before its commercial source can disappear.
     let line = r.related(tx, "sale_line_id").await?;
     if !line.is_empty() {
         line.check_access(tx, Operation::Write).await?;
@@ -306,15 +331,23 @@ async fn withdraw(tx: &mut Transaction, record: &Records) -> Result<Value> {
         order.check_access(tx, Operation::Write).await?;
         order.lock_for_update(tx, true).await?;
         line.lock_for_update(tx, true).await?;
+        tx.flush().await?;
+        // A draft can still be posted. A price correction takes back an amount without its unit.
         let billed = tx
             .query(
-                "SELECT 1 FROM sale_invoice_item WHERE sale_line_id=$1 LIMIT 1",
+                "SELECT 1 FROM (
+                   SELECT m.state, i.quantity, i.price_subtotal,
+                          CASE m.move_type WHEN 'out_refund' THEN -1 ELSE 1 END AS sign
+                     FROM sale_invoice_item k JOIN account_move_line i ON i.id=k.invoice_item_id
+                     JOIN account_move m ON m.id=i.move_id
+                    WHERE k.sale_line_id=$1 AND m.state<>'cancel') item
+                 HAVING bool_or(state='draft') OR sum(sign*quantity)<>0 OR sum(sign*price_subtotal)<>0",
                 &[&line.int()?],
             )
             .await?;
         if !billed.is_empty() {
             return Err(Error::user(
-                "This charge has invoice history. Keep the source and use a customer credit note for a commercial correction.",
+                "This charge is still on a customer invoice. Cancel or delete the draft, or post a credit note for the full charge, then withdraw it.",
             ));
         }
         tx.extension::<Publishing>().0 = true;
@@ -325,17 +358,7 @@ async fn withdraw(tx: &mut Transaction, record: &Records) -> Result<Value> {
         tx.extension::<Publishing>().0 = false;
         detached?;
         tx.flush().await?;
-        // Sales checks the previous delivered quantity before allowing the ordered quantity to decrease.
-        line.write(
-            tx,
-            RawVals::new().set_cell("qty_delivered", Cell::Decimal(Decimal::ZERO)),
-        )
-        .await?;
-        line.write(
-            tx,
-            RawVals::new().set_cell("product_uom_qty", Cell::Decimal(Decimal::ZERO)),
-        )
-        .await?;
+        take_back(tx, &line).await?;
     }
     r.with_env(r.env().sudo(true)).unlink(tx).await?;
     Ok(Value::Map(
@@ -433,10 +456,13 @@ async fn sale_line(tx: &mut Transaction, charge: &Records) -> Result<Records> {
         .set_cell("qty_delivered", Cell::Decimal(Decimal::ONE))
         .set_cell("price_unit", Cell::Decimal(price))
         .set_cell("discount", Cell::Decimal(Decimal::ZERO));
+    let locked = swap_lock(tx, &order, false).await?;
     let line = env
         .records("sale.order.line")?
         .create(tx, vec![vals])
         .await?;
+    bill_net(tx, &line, price, &currency).await?;
+    swap_lock(tx, &order, locked).await?;
     tx.extension::<Publishing>().0 = true;
     let saved = charge
         .with_env(env.sudo(true))
@@ -448,6 +474,40 @@ async fn sale_line(tx: &mut Transaction, charge: &Records) -> Result<Records> {
     tx.extension::<Publishing>().0 = false;
     saved?;
     Ok(line)
+}
+/// The cost is net. A service whose sales tax is included in its price needs the price that leaves
+/// exactly this cost before tax.
+async fn bill_net(
+    tx: &mut Transaction,
+    line: &Records,
+    cost: Decimal,
+    currency: &Records,
+) -> Result<()> {
+    let Cell::Decimal(rounding) = currency.cell(tx, "rounding").await? else {
+        return Err(Error::invariant("Missing currency rounding."));
+    };
+    let step = Increment::new(rounding)?;
+    let mut price = cost;
+    for _ in 0..8 {
+        let Cell::Decimal(net) = line.cell(tx, "price_subtotal").await? else {
+            return Err(Error::invariant("Missing order line subtotal."));
+        };
+        if net == cost {
+            return Ok(());
+        }
+        if net <= Decimal::ZERO {
+            break;
+        }
+        price = step.quantize(price * (cost / net), RoundingMode::HalfAwayFromZero)?;
+        line.write(
+            tx,
+            RawVals::new().set_cell("price_unit", Cell::Decimal(price)),
+        )
+        .await?;
+    }
+    Err(Error::validation(
+        "The sales tax in the price of this service leaves no price that bills the exact cost. Choose a service whose sales tax is not included in the price.",
+    ))
 }
 
 #[extend(OrderLine, addon = "sale_expense")]

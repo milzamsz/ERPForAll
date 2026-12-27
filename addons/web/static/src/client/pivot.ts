@@ -274,6 +274,8 @@ export function decodePivotAnswer(raw: unknown, plans: readonly SetPlan[], axes:
 /** `domain` is the search the table on screen was built from (captured when its base read started), narrowed by a header's own domain
  *  for a partial read; never the search at the moment of the call. */
 export type PivotCall = (request: { groupingSets: string[][]; aggregates: string[]; domain: unknown[] }) => Promise<unknown>;
+/** A dashboard may compare a validated full reading. Undefined invalidates the old display. */
+export type AggregateObserver = (value?: { request: Parameters<PivotCall>[0]; result: unknown }) => void;
 
 export interface RowHeader { path: string[]; label: string; depth: number; open: boolean }
 export interface ColHeader { path: string[]; label: string; depth: number; open: boolean; /** Leaf columns under it. */ span: number; rowSpan: number }
@@ -324,7 +326,7 @@ export class PivotModel {
 
   /** `currentDomain` is the search as it is now; the model reads it only when a base read starts. `accept` may refuse a state before anything is read
    *  (the address cannot hold it). */
-  constructor(readonly config: PivotConfig, private readonly call: PivotCall, private readonly currentDomain: () => unknown[], private readonly limits: PivotLimits, initial: PivotInitial = archState(config), private readonly accept: (snapshot: PivotSnapshot) => void = () => undefined) {
+  constructor(readonly config: PivotConfig, private readonly call: PivotCall, private readonly currentDomain: () => unknown[], private readonly limits: PivotLimits, initial: PivotInitial = archState(config), private readonly accept: (snapshot: PivotSnapshot) => void = () => undefined, private readonly observe?: AggregateObserver) {
     if (initial.rows.length > PIVOT_MAX_LEVELS || initial.cols.length > PIVOT_MAX_LEVELS) refuse(`The pivot groups by at most ${PIVOT_MAX_LEVELS} fields on an axis.`);
     if (initial.active.length > PIVOT_MAX_MEASURES) refuse(`The pivot shows at most ${PIVOT_MAX_MEASURES} measures.`);
     refuseRepeated(initial.rows, "row", declaredTwice); refuseRepeated(initial.cols, "col", declaredTwice);
@@ -391,11 +393,14 @@ export class PivotModel {
     return plans;
   }
 
-  private async read(plans: readonly SetPlan[], axes: [Axis, Axis], aggregates: string[], domain: unknown[]): Promise<Part> {
+  private async read(plans: readonly SetPlan[], axes: [Axis, Axis], aggregates: string[], domain: unknown[], stage?: AggregateObserver): Promise<Part> {
     const levels: [readonly PivotField[], readonly PivotField[]] = [axes[0].levels, axes[1].levels];
     const groupingSets = plans.map(plan => [...levels[0].slice(0, plan.r), ...levels[1].slice(0, plan.c)].map(specOf));
-    const answer = await this.call({ groupingSets, aggregates, domain });
-    return decodePivotAnswer(answer, plans, levels, aggregates, this.limits);
+    const request = { groupingSets, aggregates, domain };
+    const answer = await this.call(request);
+    const part = decodePivotAnswer(answer, plans, levels, aggregates, this.limits);
+    stage?.({ request, result: answer });
+    return part;
   }
 
   private merge(held: Held, part: Part, axes: [Axis, Axis], res: Restriction | null): void {
@@ -422,12 +427,14 @@ export class PivotModel {
   }
 
   private async reload(next: State, fresh = false): Promise<void> {
+    this.observe?.();
     const state = cloneState(next);
     const aggregates = this.aggregatesOf(state.active, state.sort);
     const domain = this.currentDomain(); // captured when the base read starts, as the list does
     const plans = this.plans(used(state.axes[0]), used(state.axes[1]));
     let part: Part;
-    try { part = await this.read(plans, state.axes, aggregates, domain); }
+    let reading: Parameters<AggregateObserver>[0];
+    try { part = await this.read(plans, state.axes, aggregates, domain, this.observe ? value => { reading = value; } : undefined); }
     catch (error) { if (!this.dead) this.stale = true; throw error; }
     if (this.dead) return;
     try {
@@ -440,6 +447,11 @@ export class PivotModel {
       if (held.cells.size > this.limits.maxCells) refuse(`The table would have more than ${this.limits.maxCells} cells, the most the pivot view holds (set in Settings: Pivot view, most cells). Group by fewer fields or narrow the search.`);
       this.accept(this.snapshotOf(state)); // Expand all fills the open set from the data: it must still fit the address
       this.held = held; this.heldDomain = domain; this.state = state; this.stale = false;
+      if (reading && state.active.length) {
+        // A hidden sort measure still occurs in the RPC. Only request visible measures for comparison.
+        reading.request = { ...reading.request, aggregates: this.aggregatesOf(state.active, null) };
+        this.observe?.(reading);
+      }
     } catch (error) {
       // A new search refused after its read must not leave the old search's figures on screen (also when it arrives as a refused Group By); a refused change under the same search keeps its table.
       if (fresh || JSON.stringify(domain) !== JSON.stringify(this.heldDomain)) this.stale = true;
@@ -486,6 +498,10 @@ export class PivotModel {
     for (const { part } of fetched) for (const key of part.cells.keys()) if (!this.held.cells.has(key)) added++;
     if (this.held.cells.size + added > this.limits.maxCells) refuse(`The table would have more than ${this.limits.maxCells} cells, the most the pivot view holds (set in Settings: Pivot view, most cells). Collapse some headers or narrow the search.`);
     for (const { part, res } of fetched) this.merge(this.held, part, next.axes, res);
+    // Incremental reads are scoped to a header. A local collapse or a hidden measure can
+    // also change the display without a new call. Never treat a fragment as the full table.
+    if (this.observe && (fetched.length || next.active.join() !== this.state.active.join() ||
+      next.axes.some((axis, index) => axis.open.size !== this.state.axes[index]!.open.size))) this.observe();
     this.state = next;
   }
 

@@ -35,7 +35,8 @@
               <field name="barcode"/>
             </group>
             <group>
-              <field name="lst_price"/>
+              <field name="product_variant_count" invisible="1"/>
+              <field name="lst_price" readonly="product_variant_count &gt; 1"/>
               <field name="price_extra" readonly="1"/>
               <field name="standard_price"/>
               <field name="uom_id" readonly="1"/>

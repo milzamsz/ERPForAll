@@ -102,9 +102,11 @@ pub const CANCELLED_PICKING_WRITABLE: [&str; 7] = [
     "batch_id",
 ];
 
-/// The transfers of `$1` with their state, move count and backorder policy, locked first.
+/// The transfers of `$1` with their state, move count and backorder policy, locked first. A return
+/// has no backorder ([`crate::backorder`]), so an operation type that always creates one asks.
 const READ_PICKINGS: &str = "SELECT p.id, p.state, p.move_count, \
-       t.create_backorder \
+       CASE WHEN p.return_id IS NOT NULL AND t.create_backorder = 'always' THEN 'ask' \
+         ELSE t.create_backorder END \
      FROM stock_picking p LEFT JOIN stock_picking_type t ON t.id = p.picking_type_id \
      WHERE p.id = ANY($1) ORDER BY p.id";
 
@@ -112,7 +114,11 @@ const READ_PICKINGS: &str = "SELECT p.id, p.state, p.move_count, \
 const READ_MOVES: &str = "SELECT m.id, m.picking_id, m.picked, m.quantity, m.product_uom_qty, \
        m.product_id, EXISTS (SELECT 1 FROM stock_move_move_rel r \
          JOIN stock_move d ON d.id = r.move_dest_id \
-         WHERE r.move_orig_id = m.id AND d.state NOT IN ('done', 'cancel') AND NOT EXISTS (SELECT 1 FROM stock_warehouse_transfer_stage s WHERE s.picking_id=m.picking_id)) \
+         WHERE r.move_orig_id = m.id AND d.state NOT IN ('done', 'cancel') AND NOT EXISTS (SELECT 1 FROM stock_warehouse_transfer_stage s WHERE s.picking_id=m.picking_id)), \
+       EXISTS (SELECT 1 FROM stock_warehouse_transfer_stage s \
+         JOIN stock_move_move_rel r ON r.move_dest_id = m.id \
+         JOIN stock_move o ON o.id = r.move_orig_id AND o.state NOT IN ('done', 'cancel') \
+         WHERE s.picking_id = m.picking_id) \
      FROM stock_move m WHERE m.picking_id = ANY($1) AND m.state NOT IN ('done', 'cancel') \
      ORDER BY m.id";
 
@@ -404,6 +410,8 @@ struct OpenMove {
     demand: Decimal,
     product: i64,
     feeds_open: bool,
+    /// The preceding warehouse step still works on goods for this move.
+    fed_open: bool,
 }
 
 async fn product_name(tx: &mut Transaction, product: i64) -> Result<String> {
@@ -459,7 +467,8 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
     if todo_pickings.is_empty() {
         return Err(StockError::AlreadyDone.into());
     }
-    crate::trade_steps::guard_ready(tx, &todo_pickings).await?;
+    crate::trade_steps::guard_ready(tx, crate::trade_steps::WAITING_TRANSFERS, &todo_pickings)
+        .await?;
     crate::package_transfer::verify_package_work(tx, &todo_pickings).await?;
     let scanned: Vec<i64> = records.call(tx, "_picked_line_pickings", ()).await?;
     // a draft transfer is confirmed on the way (without the early reservation: this unit makes one
@@ -491,6 +500,7 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
             demand: row.try_get(4).map_err(decode)?,
             product: row.try_get(5).map_err(decode)?,
             feeds_open: row.try_get(6).map_err(decode)?,
+            fed_open: row.try_get(7).map_err(decode)?,
         });
     }
     // A confirmed reservation contributes to availability but only physically picked lines
@@ -563,6 +573,11 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
             .map(|(_, keep)| keep);
         applied_choice |= explicit.is_some();
         let never = policy == "never" || explicit == Some(false);
+        if short && never && m.fed_open {
+            return Err(Error::user(
+                "The preceding warehouse transfer still brings goods for this step. Keep a backorder for them, or finish or cancel that transfer first.",
+            ));
+        }
         if todo && (m.quantity >= m.demand || never) {
             done_moves.push(m.id);
         } else if !todo && (m.demand.is_zero() || never) {
@@ -632,15 +647,35 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
     touched.extend(done_lines.iter().filter(|id| !fresh.contains(id)));
     reservation_changes(tx, &touched, Decimal::NEGATIVE_ONE, &mut released).await?;
 
-    // Propagate transfer consignment owner to lines that have no explicit owner set.
+    // before the placement: a line without goods could hold the open-line key another line takes
+    if !deleted.is_empty() {
+        let lines = records.env().records("stock.move.line")?.browse(deleted)?;
+        tx.extension::<DeferSettle>().active = true;
+        let result = lines.unlink(tx).await;
+        tx.extension::<DeferSettle>().active = false;
+        result?;
+    }
+
+    // Propagate transfer consignment owner to lines that have no explicit owner set. Goods that
+    // come back from outside go to the owner they left, when the original lines name only one.
     if !done_lines.is_empty() {
         let mut lines_by_owner = BTreeMap::<i64, Vec<i64>>::new();
         for row in tx
             .query(
-                "SELECT l.id::bigint, p.owner_id::bigint FROM stock_move_line l
-             JOIN stock_picking p ON l.picking_id=p.id
-             WHERE l.id=ANY($1) AND l.owner_id IS NULL AND p.owner_id IS NOT NULL",
-                &[&done_lines],
+                "SELECT id, owner FROM (
+             SELECT l.id::bigint, COALESCE(p.owner_id, (
+                    SELECT CASE WHEN count(DISTINCT o.owner_id)=1 AND bool_and(o.owner_id IS NOT NULL)
+                                THEN min(o.owner_id) END
+                      FROM stock_move_line o
+                     WHERE o.move_id=m.origin_returned_move_id AND o.membership='done'
+                       AND s.usage=ANY($2) AND (l.lot_id IS NULL OR o.lot_id=l.lot_id)
+                    ))::bigint AS owner
+               FROM stock_move_line l
+               JOIN stock_move m ON m.id=l.move_id
+               JOIN stock_location s ON s.id=l.location_id
+               JOIN stock_picking p ON l.picking_id=p.id
+              WHERE l.id=ANY($1) AND l.owner_id IS NULL) t WHERE owner IS NOT NULL",
+                &[&done_lines, &crate::quant_engine::BYPASS_USAGES.as_slice()],
             )
             .await?
         {
@@ -650,7 +685,9 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
         }
         crate::move_lines::write_completion_field(records, tx, "owner_id", lines_by_owner).await?;
     }
-    crate::putaway::complete(records, tx, &done_lines).await?;
+    let joined = crate::putaway::complete(records, tx, &done_lines).await?;
+    done_lines.retain(|id| !joined.contains(id));
+    original_lines.retain(|id| !joined.contains(id));
     resolve_and_check_lots(records, tx, &done_lines).await?;
     crate::trade_steps::guard_lines(tx, &move_ids, &done_lines).await?;
     crate::returns::guard_completion(records, tx, &origins, &done_lines).await?;
@@ -702,14 +739,6 @@ async fn validate(records: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
         crate::negative_stock::check(records, tx, &changes, &balances).await?;
     }
 
-    let env = records.env();
-    if !deleted.is_empty() {
-        let lines = env.records("stock.move.line")?.browse(deleted)?;
-        tx.extension::<DeferSettle>().active = true;
-        let result = lines.unlink(tx).await;
-        tx.extension::<DeferSettle>().active = false;
-        result?;
-    }
     stamp_completion(
         records,
         tx,
@@ -927,10 +956,16 @@ async fn resolve_and_check_lots(
                          this operation type only allows existing lots."
                     )));
                 }
-                let mut vals = RawVals::new();
-                vals.insert("name".into(), Cell::Str(raw_name.into()));
-                vals.insert("product_id".into(), Cell::Id(product_id));
-                vals.insert("company_id".into(), Cell::Id(company_id));
+                let vals = RawVals::new()
+                    .set_cell("name", Cell::Str(raw_name.into()))
+                    .set_cell("product_id", Cell::Id(product_id))
+                    .set_cell("company_id", Cell::Id(company_id));
+                let vals: RawVals = records
+                    .env()
+                    .records("stock.move.line")?
+                    .browse([line_id])?
+                    .call(tx, "_new_lot_values", (vals,))
+                    .await?;
                 let created = lot_model.create(tx, vec![vals]).await?;
                 tx.flush().await?;
                 created
@@ -1149,6 +1184,16 @@ impl StockPicking {
 
 #[methods(StockMoveLine, addon = "stock")]
 impl StockMoveLine {
+    /// The values of the lot that this line creates from its lot name when it is completed.
+    #[method]
+    async fn _new_lot_values(
+        _this: &RecordSet<StockMoveLine>,
+        _tx: &mut Transaction,
+        vals: RawVals,
+    ) -> Result<RawVals> {
+        Ok(vals)
+    }
+
     /// Runs under the validating caller in the same savepoint as the physical transfer. Only
     /// original lines just moved to done are included. A corrected or reopened line has its own
     /// original date and is outside this hook. Observers must establish any earlier lock class

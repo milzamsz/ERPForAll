@@ -36,8 +36,7 @@ fn partial_receipt_backorder_bills_only_the_next_delivery() {
 
 fn short_receipt(always: bool) {
     run(async move {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_modules(&db, &["purchase_stock", "purchase_three_way_match"]).await;
+        let (db, orm) = installed(&["purchase_stock", "purchase_three_way_match"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -568,10 +567,9 @@ fn short_receipt(always: bool) {
 }
 
 #[test]
-fn only_purchase_users_see_match_evidence_and_manual_items_stay_unlinked() {
+fn accounting_sees_the_match_beside_purchase_and_manual_items_stay_unlinked() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install_module(&db, "purchase_three_way_match").await;
+        let (_db, orm) = installed(&["purchase_three_way_match"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -589,6 +587,25 @@ fn only_purchase_users_see_match_evidence_and_manual_items_stay_unlinked() {
         .await;
         let accountant = user(&mut tx, "payables-only", &[accounting], &[company]).await;
         let books = bill_books::books(&mut tx, company).await;
+        let unit = xmlid(&mut tx, "uom", "product_uom_unit").await;
+        let installation = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("product.product")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", text("Installation"))
+                        .set_cell("type", text("service"))
+                        .set_cell("uom_id", Cell::Id(unit)),
+                ],
+            )
+            .await
+            .unwrap()
+            .ids()[0];
         tx.commit().await.unwrap();
         drop(tx);
         bill_books::periods(&orm, company).await;
@@ -644,17 +661,88 @@ fn only_purchase_users_see_match_evidence_and_manual_items_stay_unlinked() {
             Cell::Null
         );
         let manual_id = manual.ids()[0];
+        // one unit more than ordered on the bill of an order
+        let po = order(
+            &mut tx,
+            &[company],
+            RawVals::new()
+                .set_cell("partner_id", Cell::Id(books.vendor))
+                .set_commands(
+                    "order_line",
+                    [Command::Create(
+                        line_vals(installation)
+                            .set_cell("product_qty", Cell::Decimal(dec("10")))
+                            .set_cell("price_unit", Cell::Decimal(dec("1000000"))),
+                    )],
+                ),
+        )
+        .await;
+        act(&mut tx, &po, "button_confirm").await.unwrap();
+        let billed = bill_id(&mut tx, &po, "action_create_vendor_bill").await;
+        let billed_item: i64 = tx
+            .query(
+                "SELECT id FROM account_move_line WHERE move_id=$1 AND display_type='product'",
+                &[&billed],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        let items = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("account.move.line")
+            .unwrap()
+            .browse([billed_item])
+            .unwrap();
+        items
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("quantity", Cell::Decimal(dec("12"))),
+            )
+            .await
+            .unwrap();
+        let form = xmlid(&mut tx, "account", "view_invoice_form").await;
         tx.commit().await.unwrap();
         drop(tx);
         let mut tx = orm.begin(accountant).await.unwrap();
         let doc = bill_books::moves(&tx, company).browse([manual_id]).unwrap();
         assert_eq!(doc.cell(&mut tx, "state").await.unwrap(), text("posted"));
         assert_eq!(
-            doc.cell(&mut tx, "purchase_match_status")
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Access
+            doc.cell(&mut tx, "purchase_match_status").await.unwrap(),
+            text("Review purchase items")
+        );
+        // Accounts Payable sees the exception before the payment, without any Purchase role
+        let doc = bill_books::moves(&tx, company).browse([billed]).unwrap();
+        assert_eq!(
+            doc.cell(&mut tx, "purchase_match_status").await.unwrap(),
+            text("Review purchase items")
+        );
+        let item = doc.env().records("account.move.line").unwrap();
+        let item = item.browse([billed_item]).unwrap();
+        assert_eq!(
+            item.cell(&mut tx, "purchase_match_status").await.unwrap(),
+            text("Billed above ordered quantity")
+        );
+        let refused = item.cell(&mut tx, "purchase_agreed_price").await;
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::Access);
+        let env = tx.env();
+        let views = erp_addon_web::metadata_test_support::test_get_views(
+            &env,
+            &mut tx,
+            "account.move",
+            vec![Value::list([Value::Int(form), Value::str("form")])],
+            32 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let views = serde_json::to_value(views).unwrap();
+        assert!(
+            views["views"][0]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["field"]["name"] == "purchase_match_status")
         );
     })
 }

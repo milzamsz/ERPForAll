@@ -1288,6 +1288,77 @@ impl Transaction {
     }
 }
 
+/// The environment that reads the lines of x2many `field` when `wanted` asks for their names only.
+/// A `bypass_search_access` field links records the caller may not read, and shows their names as
+/// a many2one shows the name of its target. The keys of the client's context stay out: a name that
+/// follows them (`show_email`, `show_address`) tells more than the name. `None`: the lines are
+/// read with the caller's own rights.
+pub(crate) fn names_env(
+    env: &Env,
+    field: &FieldSpec,
+    comodel: &ModelSpec,
+    wanted: &crate::web::Spec,
+) -> Option<Env> {
+    let names_only = wanted
+        .iter()
+        .all(|(name, item)| shown_by_link(comodel, name) && item.fields.is_none());
+    if !field.bypass_search_access || !names_only {
+        return None;
+    }
+    let mut context = env.context().clone();
+    for key in env.context().extra().keys() {
+        context.remove(key);
+    }
+    Some(
+        env.with_context_replaced(context)
+            .engine_sudo()
+            .with_label_reader(env),
+    )
+}
+
+/// Whether `field` of `comodel` is what a link shows of its target, the id or the name.
+fn shown_by_link(comodel: &ModelSpec, field: &str) -> bool {
+    matches!(field, "id" | "display_name")
+        || comodel
+            .rec_name
+            .is_some_and(|f| comodel.field_by_id(f).name == field)
+}
+
+/// Whether `order` sorts records of `comodel` by nothing but what a link shows, their ids and
+/// names. The place of a line tells the reader about any other value it is sorted by.
+pub(crate) fn orders_by_name(comodel: &ModelSpec, order: &str) -> bool {
+    erp_sql::order::parse_order(order).is_some_and(|terms| {
+        terms.iter().all(|term| {
+            term.property.is_none() && term.func.is_none() && shown_by_link(comodel, term.field)
+        })
+    })
+}
+
+/// Whether a condition on the targets of `field` looks past the caller's access to them. A
+/// delegate link always does: its target is a part of the record. Another `bypass_search_access`
+/// link does so for what it shows, the ids and names of its targets. A condition on anything else
+/// would answer about values the caller may not read.
+pub(crate) fn condition_bypasses(field: &FieldSpec, comodel: &ModelSpec, sub: &Domain) -> bool {
+    let named = comodel.rec_name.map(|f| comodel.field_by_id(f).name);
+    // a name search may look at more than the name, at the email address of a contact for one
+    let searched_by_name = comodel
+        .rec_names_search
+        .as_ref()
+        .is_none_or(|fields| fields.iter().all(|field| Some(*field) == named));
+    field.delegate
+        || (field.bypass_search_access
+            && sub
+                .iter_conditions()
+                .filter_map(Domain::as_condition)
+                .all(|condition| {
+                    let expr = condition.field_expr();
+                    (expr == "id"
+                        || Some(expr) == named
+                        || (expr == "display_name" && searched_by_name))
+                        && !matches!(condition.value(), DValue::Domain(_))
+                }))
+}
+
 impl Records {
     /// The records reached through a relational field (`records.partner_id`, `records.line_ids`):
     /// for several records the union of their values, without duplicates, in first-seen order,

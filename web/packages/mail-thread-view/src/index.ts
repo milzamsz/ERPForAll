@@ -19,7 +19,7 @@ export {
   partnerName,
   readMessage,
 } from "./contract";
-export type { AttachmentData, Capabilities, MessageData, ReactionGroup, TrackingChange } from "./contract";
+export type { AttachmentData, Capabilities, EmailDelivery, MessageData, ReactionGroup, TrackingChange } from "./contract";
 export { OWNING_TASK, ThreadViewError, unavailable } from "./errors";
 export type { ThreadViewErrorCode } from "./errors";
 export { MAX_BODY_BYTES, MAX_MENTIONS, reconcileMentions, toSpans, utf8Length } from "./mentions";

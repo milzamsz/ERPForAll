@@ -28,8 +28,11 @@ interface Currency { symbol: string; position: "before" | "after"; digits: numbe
 /** Ephemeral per-view authorized currency reads, bounded and shared across its field occurrences. */
 export class CurrencyDisplayCache {
   private readonly values = new Map<string, Promise<Currency>>();
+  private readonly read = new Map<string, Currency>();
   /** A successful record reload/discard starts a fresh presentation snapshot. */
-  clear(): void { this.values.clear(); }
+  clear(): void { this.values.clear(); this.read.clear(); }
+  /** A currency that was read before: its amount is drawn at once, so a form drawn again finds the control that had the focus. */
+  known(id: number, context: Record<string, unknown>): Currency | undefined { return this.read.get(`${id} ${JSON.stringify(context)}`); }
   get(id: number, rpc: RpcClient, context: Record<string, unknown>, signal?: AbortSignal): Promise<Currency> {
     const serialized = JSON.stringify(context);
     if (serialized.length > 4096) throw new ClientError("validation", "Currency context exceeds 4096 characters.");
@@ -43,7 +46,9 @@ export class CurrencyDisplayCache {
       const position = row["position"]; if (position !== "before" && position !== "after") throw new ClientError("server", "Invalid currency symbol position.");
       const symbol = text(row["symbol"], "currency symbol"); if (new TextEncoder().encode(symbol).length > 256) throw new ClientError("server", "Currency symbol exceeds 256 bytes.");
       const digits = integer(row["decimal_places"], "currency decimal places"); if (digits > 20) throw new ClientError("server", "Invalid currency decimal places.");
-      return { symbol, position, digits };
+      const currency: Currency = { symbol, position, digits };
+      if (this.values.get(key) === pending) this.read.set(key, currency);
+      return currency;
     }).catch(error => { if (this.values.get(key) === pending) this.values.delete(key); throw error; });
     this.values.set(key, pending); return pending;
   }
@@ -81,7 +86,7 @@ export function monetaryControl(options: FieldControlOptions): FieldControl {
     }
     const cache = options.currencies ?? new CurrencyDisplayCache();
     // Shared cache requests use the outer owner, so disposing one occurrence cannot abort siblings.
-    void cache.get(id, options.rpc, options.context, parentSignal).then(currency => {
+    const show = (currency: Currency): void => {
       if (!live || scope.signal.aborted) return;
       const amount = options.value === null || options.value === undefined ? false : options.value;
       if (amount !== false && typeof amount !== "number") throw new ClientError("server", "Invalid monetary amount.");
@@ -100,7 +105,9 @@ export function monetaryControl(options: FieldControlOptions): FieldControl {
       }
       if (restored) { child.restoreDraft?.(restored); restored = undefined; }
       host.replaceChildren(child.node);
-    }).catch(fail);
+    };
+    const known = cache.known(id, options.context);
+    if (known) show(known); else void cache.get(id, options.rpc, options.context, parentSignal).then(show).catch(fail);
   } catch (error) { fail(error); }
   return { node: host, captureDraft: () => child ? child.captureDraft?.() : restored, restoreDraft: draft => { if (child) child.restoreDraft?.(draft); else restored = draft; }, dispose: () => { if (!live) return; live = false; scope.abort(); parentSignal?.removeEventListener("abort", abort); child?.dispose(); } };
 }

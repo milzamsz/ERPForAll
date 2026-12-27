@@ -46,7 +46,8 @@ pub(super) async fn remaining_by_order(
         "SELECT l.id::int8, l.order_id::int8, o.currency_id::int8,
                 l.price_unit, l.discount, l.product_uom_qty, l.qty_delivered, l.price_subtotal,
                 l.bundle_snapshot, ARRAY(SELECT r.account_tax_id::int8 FROM account_tax_sale_order_line_rel r
-                                         WHERE r.sale_order_line_id=l.id)
+                                         WHERE r.sale_order_line_id=l.id),
+                COALESCE(l.qty_invoiced+l.qty_to_invoice,l.product_uom_qty)
            FROM sale_order_line l JOIN sale_order o ON o.id=l.order_id WHERE l.id=ANY($1)",
         &[&lines.ids()],
     ).await?;
@@ -70,8 +71,9 @@ pub(super) async fn remaining_by_order(
         let discount: Option<Decimal> = row.try_get(4).map_err(decode)?;
         let discount = discount.unwrap_or_default();
         let ordered: Decimal = row.try_get(5).map_err(decode)?;
-        let quantity = match policy {
-            "order" => ordered,
+        let quantity: Decimal = match policy {
+            // The stored billing base excludes returned and credited ordered units.
+            "order" => row.try_get(10).map_err(decode)?,
             "delivery" => row.try_get(6).map_err(decode)?,
             _ => {
                 return Err(Error::validation(

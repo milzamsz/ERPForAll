@@ -6,6 +6,8 @@
     reason = "integration fixtures and assertions"
 )]
 
+#[path = "support/office.rs"]
+mod office;
 #[path = "support/relation_views.rs"]
 mod relation_views;
 
@@ -20,7 +22,7 @@ use erp_orm::{
     jobs::JobRunner,
 };
 use erp_sdk::blob::{AttachmentLimits, AttachmentRuntime, MemoryStore};
-use erp_sdk::{BoxFuture, Cell, RawVals, RecId, Result, Transaction, attachments};
+use erp_sdk::{BoxFuture, Cell, Error, RawVals, RecId, Result, Transaction, attachments};
 use erp_testkit::TestDb;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
@@ -28,7 +30,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 #[test]
@@ -91,30 +96,33 @@ fn run_scenario(bridge: bool) {
                 RawVals::new().set_cell("name",Cell::Str("Selected Sign Company".into())).set_cell("currency_id",Cell::Id(currency)),
             ]).await.unwrap().ensure_one().unwrap().int().unwrap();
             let system_group:i64=client.query_one("SELECT res_id::bigint FROM ir_model_data WHERE module='base' AND name='group_system'",&[]).await.unwrap().get(0);
-            bootstrap.env().records("res.users").unwrap().create(&mut bootstrap,vec![
-                RawVals::new().set_cell("name",Cell::Str("Signing Administrator".into()))
-                    .set_cell("login",Cell::Str("signing.administrator".into()))
+            let person = |name: &str, companies: &[i64], group: i64| {
+                let companies = companies.iter().map(|id| RecId::from_real(*id).unwrap()).collect();
+                let login = name.to_lowercase().replace(' ',".");
+                RawVals::new().set_cell("name",Cell::Str(name.into()))
+                    .set_cell("email",Cell::Str(format!("{login}@example.invalid").into()))
+                    .set_cell("login",Cell::Str(login.into()))
                     .set_cell("company_id",Cell::Id(home))
-                    .set_commands("company_ids",[Command::Set(vec![RecId::from_real(home).unwrap()])])
-                    .set_commands("group_ids",[Command::Set(vec![RecId::from_real(system_group).unwrap()])]),
-            ]).await.unwrap();
-            let sender = bootstrap.env().records("res.users").unwrap().create(&mut bootstrap,vec![
-                RawVals::new().set_cell("name",Cell::Str("Signing Staff".into()))
-                    .set_cell("login",Cell::Str("signing.staff".into()))
-                    .set_cell("company_id",Cell::Id(home))
-                    .set_commands("company_ids",[Command::Set(vec![RecId::from_real(home).unwrap(),RecId::from_real(company).unwrap()])])
-                    .set_commands("group_ids",[Command::Set(vec![RecId::from_real(group).unwrap()])]),
-            ]).await.unwrap().ensure_one().unwrap().int().unwrap();
+                    .set_commands("company_ids",[Command::Set(companies)])
+                    .set_commands("group_ids",[Command::Set(vec![RecId::from_real(group).unwrap()])])
+            };
+            let people = bootstrap.env().records("res.users").unwrap().create(&mut bootstrap,vec![
+                person("Signing Administrator",&[home,company],system_group),
+                person("Signing Staff",&[home,company],group),
+                person("Signing Clerk",&[home,company],group),
+                person("Home Clerk",&[home],group),
+            ]).await.unwrap().ids();
+            let [admin, sender, clerk, outsider] = people[..].try_into().unwrap();
             bootstrap.commit().await.unwrap();
             drop(bootstrap);
 
-            let signer = Arc::new(SignRuntime::new("https://example.invalid".to_owned(),KEY,Arc::new(FixtureSealer(company))).unwrap());
+            let outside = Arc::new(Outside::default());
+            let signer = Arc::new(SignRuntime::new("https://example.invalid".to_owned(),KEY,Arc::new(FixtureSealer { company, outside: Arc::clone(&outside) })).unwrap());
             let registry = Arc::clone(outcome.orm.registry());
             let policy = erp_security::source::PolicySource::build(Arc::clone(&registry),db.pool().clone()).await.unwrap();
             let store = Arc::new(AttachmentRuntime::single("main",Arc::new(MemoryStore::new()),AttachmentLimits::default()));
-            let mailbox = Arc::new(Mutex::new(Vec::new()));
             let transport = Arc::new(TransportService(Arc::new(FakeRelay {
-                company,mailbox:Arc::clone(&mailbox),
+                company,outside:Arc::clone(&outside),
             })));
             let published = outcome.orm.env(SUPERUSER_ID, Context::new())
                 .generation_attachment::<erp_sdk::views::PublishedViewTypes>().unwrap();
@@ -183,9 +191,28 @@ fn run_scenario(bridge: bool) {
                 assert!(Box::pin(execute(&mut tx,session,PublicAction::Detail)).await.is_err());
                 tx.rollback().await.unwrap();
                 drop(tx);
+                while job_runner(&orm).tick().await.unwrap().claimed > 0 {}
+                let told = std::mem::take(&mut *outside.mailbox.lock().unwrap());
+                assert_eq!(told.len(),1);
+                assert_eq!(told[0].recipient,"signing.staff@example.invalid");
+                assert_eq!(told[0].subject,"Your signing request was declined");
+                assert_eq!(told[0].body,"Recipient declined to sign \"Contract\".\n\nReason: Terms need correcting");
                 Box::pin(quick_upload(&orm, company, sender, home)).await;
             }
-            Box::pin(delivery_and_completion(&orm,company,sender,&mailbox,bridge)).await;
+            Box::pin(delivery_and_completion(&orm,company,sender,home,&outside.mailbox,bridge)).await;
+            let office = office::Office { db: &db, orm: &orm, outside: &outside, runner: job_runner(&orm), company, home, sender, admin, clerk, outsider };
+            if !bridge {
+                Box::pin(office::refusals_come_before_the_last_signature(&office)).await;
+                Box::pin(office::mail_leaves_for_the_second_company(&office)).await;
+                Box::pin(office::sealing_ends_or_goes_on(&office)).await;
+                Box::pin(office::a_busy_mail_server_is_asked_less_often(&office)).await;
+                Box::pin(office::a_wrong_pdf_leaves_a_draft_and_a_template(&office)).await;
+                Box::pin(office::a_request_starts_again_as_a_copy(&office)).await;
+                Box::pin(office::a_colleague_takes_a_request_over(&office)).await;
+            } else {
+                Box::pin(office::filing_waits_for_its_folder(&office)).await;
+            }
+            drop(office);
             drop(orm);
             drop(outcome);
             drop(init);
@@ -215,23 +242,70 @@ fn json(reply: PublicReply) -> Value {
 }
 
 const ORIGINAL_PDF: &[u8] = b"%PDF-1.7\nsource fixture\n%%EOF";
+const REFUSED_PDF: &[u8] = b"%PDF-1.7\ncommented fixture\n%%EOF";
+/// Like PDF/A: it can be sealed, but nothing may be written into it.
+const ARCHIVE_PDF: &[u8] = b"%PDF-1.7\narchive fixture\n%%EOF";
 const SEALED_PDF: &[u8] = b"%PDF-1.7\nsealed fixture\n%%EOF";
 const CERTIFICATE: &str = "b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5";
 
-struct FixtureSealer(i64);
+/// What reached the services outside the database.
+#[derive(Default)]
+struct Outside {
+    mailbox: Mutex<Vec<Envelope>>,
+    /// What sealing answers instead of a sealed PDF.
+    seal_failure: Mutex<Option<fn() -> Error>>,
+    seals: AtomicUsize,
+    /// The mail server asks to try again later.
+    busy: AtomicBool,
+    mails: AtomicUsize,
+}
+
+struct FixtureSealer {
+    company: i64,
+    outside: Arc<Outside>,
+}
+
+/// The fixture fields take 64 characters.
+fn fits<'t>(mut texts: impl Iterator<Item = &'t String>) -> Result<()> {
+    if texts.any(|text| text.len() > 64) {
+        return Err(Error::validation("The text of a field does not fit."));
+    }
+    Ok(())
+}
+
+fn texts(marks: &[Mark]) -> impl Iterator<Item = &String> {
+    marks
+        .iter()
+        .filter(|mark| mark.placement.kind == FieldKind::Text)
+        .map(|mark| &mark.value)
+}
 
 impl Sealer for FixtureSealer {
     fn profile(&self, company: i64) -> Result<String> {
-        assert_eq!(company, self.0);
+        assert_eq!(company, self.company);
         Ok("test_profile".to_owned())
     }
 
-    fn validate<'a>(&'a self, pdf: Vec<u8>, fields: Vec<Placement>) -> BoxFuture<'a, Result<()>> {
+    fn validate<'a>(
+        &'a self,
+        pdf: Vec<u8>,
+        fields: Vec<Placement>,
+        marks: Vec<Mark>,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if pdf == REFUSED_PDF {
+                return Err(Error::validation("This PDF has comments."));
+            }
+            if pdf == ARCHIVE_PDF {
+                return if fields.is_empty() && marks.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Error::validation("This PDF is an archive file."))
+                };
+            }
             assert_eq!(pdf, ORIGINAL_PDF);
-            assert_eq!(fields.len(), 1);
-            assert_eq!(fields[0].key, "signature");
-            Ok(())
+            fits(fields.iter().flat_map(|field| &field.options))?;
+            fits(texts(&marks))
         })
     }
 
@@ -243,12 +317,20 @@ impl Sealer for FixtureSealer {
         marks: Vec<Mark>,
     ) -> BoxFuture<'a, Result<SealedPdf>> {
         Box::pin(async move {
-            assert_eq!(company, self.0);
+            assert_eq!(company, self.company);
             assert_eq!(profile, "test_profile");
-            assert_eq!(pdf, ORIGINAL_PDF);
-            assert_eq!(marks.len(), 1);
-            assert_eq!(marks[0].placement.key, "signature");
-            assert!(marks[0].value.starts_with("data:image/png;base64,"));
+            self.outside.seals.fetch_add(1, Ordering::Relaxed);
+            if let Some(failure) = *self.outside.seal_failure.lock().unwrap() {
+                return Err(failure());
+            }
+            if pdf == ARCHIVE_PDF {
+                assert!(marks.is_empty());
+            } else {
+                assert_eq!(pdf, ORIGINAL_PDF);
+                assert_eq!(marks[0].placement.kind, FieldKind::Signature);
+                assert!(marks[0].value.starts_with("data:image/png;base64,"));
+            }
+            fits(texts(&marks))?;
             Ok(SealedPdf {
                 bytes: SEALED_PDF.to_vec(),
                 certificate_sha256: CERTIFICATE.to_owned(),
@@ -259,7 +341,7 @@ impl Sealer for FixtureSealer {
 
 struct FakeRelay {
     company: i64,
-    mailbox: Arc<Mutex<Vec<Envelope>>>,
+    outside: Arc<Outside>,
 }
 
 impl Transport for FakeRelay {
@@ -271,17 +353,21 @@ impl Transport for FakeRelay {
         Box::pin(async move {
             assert_eq!(company, self.company);
             assert_eq!(tx.env().company_id()?, Some(company));
-            Ok(Box::new(Spool(Arc::clone(&self.mailbox))) as Box<dyn PreparedSender>)
+            Ok(Box::new(Spool(Arc::clone(&self.outside))) as Box<dyn PreparedSender>)
         })
     }
 }
 
-struct Spool(Arc<Mutex<Vec<Envelope>>>);
+struct Spool(Arc<Outside>);
 
 impl PreparedSender for Spool {
     fn send(self: Box<Self>, email: Envelope) -> BoxFuture<'static, Delivery> {
         Box::pin(async move {
-            self.0.lock().unwrap().push(email);
+            self.0.mails.fetch_add(1, Ordering::Relaxed);
+            if self.0.busy.load(Ordering::Relaxed) {
+                return Delivery::Temporary("too many logins");
+            }
+            self.0.mailbox.lock().unwrap().push(email);
             Delivery::Accepted
         })
     }
@@ -424,25 +510,34 @@ async fn upload_counts(tx: &mut Transaction) -> [i64; 3] {
     [rows[0].get(0), rows[0].get(1), rows[0].get(2)]
 }
 
+fn job_runner(orm: &Orm) -> JobRunner {
+    JobRunner::builder(
+        orm.clone(),
+        erp_security::jobs::SecurityJobPrincipalResolver,
+    )
+    .only_caller_kinds(&[
+        "sign.deliver".into(),
+        "sign.expire".into(),
+        "sign.finalize".into(),
+    ])
+    .unwrap()
+    .build()
+    .unwrap()
+}
+
 async fn delivery_and_completion(
     orm: &Orm,
     company: i64,
     sender: i64,
+    home: i64,
     mailbox: &Mutex<Vec<Envelope>>,
     bridge: bool,
 ) {
-    let runner = JobRunner::builder(
-        orm.clone(),
-        erp_security::jobs::SecurityJobPrincipalResolver,
-    )
-    .only_caller_kinds(&["sign.deliver".into(), "sign.finalize".into()])
-    .unwrap()
-    .build()
-    .unwrap();
+    let runner = job_runner(orm);
     let upload = stage_pdf(orm, company, sender, ORIGINAL_PDF).await;
     let mut tx = orm.begin_opts(caller(sender, company)).await.unwrap();
     let (request, document, source) = if bridge {
-        prepare_bridge_request(&mut tx, &upload).await
+        prepare_bridge_request(&mut tx, &upload, "Legal Archive", company, home).await
     } else {
         let draft = tx
             .env()
@@ -584,7 +679,25 @@ async fn delivery_and_completion(
     drop(tx);
 
     assert_eq!(runner.tick().await.unwrap().claimed, 1);
-    assert_eq!(runner.tick().await.unwrap().claimed, 1);
+    while runner.tick().await.unwrap().claimed > 0 {}
+    let mut told = mailbox.lock().unwrap()[2..]
+        .iter()
+        .map(|mail| (mail.recipient.clone(), mail.subject.clone()))
+        .collect::<Vec<_>>();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            (
+                "customer@example.invalid".into(),
+                "Your signed documents are ready".into()
+            ),
+            (
+                "signing.staff@example.invalid".into(),
+                "Your signing request is completed".into()
+            )
+        ]
+    );
     let mut tx = orm.begin_opts(caller(sender, company)).await.unwrap();
     let displayed = json(
         Box::pin(execute(&mut tx, &session, PublicAction::Detail))
@@ -656,14 +769,20 @@ async fn stage_pdf(orm: &Orm, company: i64, sender: i64, mut bytes: &[u8]) -> St
     upload.id.as_str().to_owned()
 }
 
-async fn prepare_bridge_request(tx: &mut Transaction, upload: &str) -> (i64, i64, Option<Source>) {
+async fn prepare_bridge_request(
+    tx: &mut Transaction,
+    upload: &str,
+    folder: &str,
+    company: i64,
+    home: i64,
+) -> (i64, i64, Option<Source>) {
     let env = tx.env();
     let folder = env
         .records("documents.folder")
         .unwrap()
         .create(
             tx,
-            vec![RawVals::new().set_cell("name", Cell::Str("Legal Archive".into()))],
+            vec![RawVals::new().set_cell("name", Cell::Str(folder.into()))],
         )
         .await
         .unwrap()
@@ -672,7 +791,10 @@ async fn prepare_bridge_request(tx: &mut Transaction, upload: &str) -> (i64, i64
     let receipt = erp_addon_documents::create_file(tx, &env, folder, "contract.pdf", upload)
         .await
         .unwrap();
+    // The user has another company selected first. The company of the document signs.
     let action = env
+        .with_company(home)
+        .unwrap()
         .records("documents.version")
         .unwrap()
         .browse([receipt.version_id])
@@ -684,6 +806,14 @@ async fn prepare_bridge_request(tx: &mut Transaction, upload: &str) -> (i64, i64
         panic!("expected the new Sign request action");
     };
     let request = action["res_id"].as_i64().unwrap();
+    let owner = tx
+        .query(
+            "SELECT company_id FROM sign_request WHERE id=$1",
+            &[&request],
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner[0].get::<_, i64>(0), company);
     let sign_document = tx
         .query(
             "SELECT id,source_attachment_id,source_sha256 FROM sign_document WHERE request_id=$1",

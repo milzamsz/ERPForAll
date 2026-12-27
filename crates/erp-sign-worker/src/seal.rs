@@ -788,6 +788,8 @@ mod tests {
         let page = doc.add_object(dictionary! {
             "Type"=>"Page",
             "Parent"=>tree,
+            // Common in office files; the seal adds its own annotation to this list.
+            "Annots"=>vec![Object::Dictionary(dictionary! {"Type"=>"Annot","Subtype"=>"Link"})],
             "MediaBox"=>vec![Object::Integer(0),Object::Integer(0),Object::Integer(200),Object::Integer(300)]
         });
         doc.objects.insert(

@@ -11,7 +11,7 @@ WITH delivered AS (
 SELECT l.id, CASE
     WHEN l.display_type IN ('line_note','line_section') AND l.product_qty=0 AND l.product_id IS NULL THEN 'layout'
     WHEN l.display_type IS NULL AND pt.type='service' AND l.qty_received_method='manual' THEN 'service'
-    WHEN l.display_type IS NULL AND pt.type='consu' AND d.matches THEN 'goods'
+    WHEN l.display_type IS NULL AND pt.type='consu' AND d.matches IS NOT FALSE THEN 'goods'
     ELSE 'unsupported'
 END, d.quantity
 FROM purchase_order_line l

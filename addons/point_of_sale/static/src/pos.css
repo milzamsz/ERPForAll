@@ -1231,6 +1231,11 @@ html[data-pos-standalone="true"] [data-client-content] {
   gap: 0.3rem;
 }
 
+.pos-form-grid[hidden],
+.pos-field[hidden] {
+  display: none;
+}
+
 .pos-field label {
   font-size: 0.8125rem;
   color: var(--label, var(--muted));

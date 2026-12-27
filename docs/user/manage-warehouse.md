@@ -23,9 +23,9 @@ The **Inventory** application gives warehouse operators real-time visibility int
 <a id="before-starting"></a>
 ## Prerequisites and Roles
 
-* **Inventory User**: Processes receipts, deliveries, stock counts, scrap orders, and views stock reports.
-* **Inventory Administrator**: Configures Inventory Settings, Operation Types, Locations, Routes, Rules, Putaway Rules, Storage Categories, Package Types, Quality Control Points, and Landed Costs.
-* **Replenishment (Buy Route)**: Generating draft RFQs from reordering rules requires the **Purchase Stock** addon and Purchase User access.
+* **Inventory User**: Processes receipts, deliveries, and scrap orders, enters counted quantities in Physical Inventory, and views stock reports.
+* **Inventory Administrator**: Reviews and applies stock counts, records counts directly, and configures Inventory Settings, Operation Types, Locations, Routes, Rules, Putaway Rules, Storage Categories, Package Types, Quality Control Points, and Landed Costs.
+* **Replenishment (Buy Route)**: Generating draft RFQs from reordering rules requires the **Purchase Stock** addon and Purchase User access. The hourly run needs no user.
 
 <a id="choose-transfer-and-track-lots"></a>
 ## Opening Transfers from the Inventory Overview
@@ -35,7 +35,8 @@ The **Inventory** application gives warehouse operators real-time visibility int
 3. Open a transfer in **Ready** status and review:
    * **Operations** tab: Planned products, initial demand, and units of measure.
    * **Detailed Operations** tab: Move lines showing source/destination locations, lot/serial numbers, expiration dates, and done quantities.
-4. Click **Validate** once quantities are verified to transition the transfer to **Done** and update warehouse on-hand quants immediately. On completed transfers, clicking **Return** offers a one-click **Return All** action to prefill all original quantities.
+4. To use another location, contact, operation type or date, change it at the top of the transfer and save. The open products follow: stock reserved at the old source is released and reserved at the new one, and goods arrive at the new destination. Lines of one product that were split over several bins are joined when they end up at the same place. If something was already picked from the old source, remove its lines in **Detailed Operations** first.
+5. Click **Validate** once quantities are verified to transition the transfer to **Done** and update warehouse on-hand quants immediately. On completed transfers, clicking **Return** offers a one-click **Return All** action to prefill all original quantities.
 
 <a id="receive-less-than-planned"></a>
 ## Receiving Less Than Planned and Handling Backorders
@@ -44,18 +45,25 @@ The **Inventory** application gives warehouse operators real-time visibility int
 2. Click **Validate**.
 3. Depending on the operation type's **Create Backorder** setting:
    * **Ask**: Choose **Create Backorder** to generate a linked open transfer for the remaining `2` units, or **Close Remaining Demand** if no balance will arrive.
-   * **Always**: Automatically creates the backorder transfer without prompting.
+   * **Always**: Automatically creates the backorder transfer without prompting. A return has no backorder: it asks you to close the remaining demand, and you can return the rest later with a new return.
    * **Never**: Closes the transfer at the received count with no backorder.
+
+In a warehouse that receives or ships in two or three steps, the next transfer can work with what the step before it finished. With `6` of `10` units received or picked, use **Check Availability** on the next transfer, validate the `6` and create a backorder. That backorder waits for the other `4`. While they are still on their way, the next transfer cannot close its remaining demand: finish or cancel the transfer that brings them first. Cancelling it also closes what waits for it.
 
 <a id="physical-inventory-and-scrap"></a>
 ## Physical Inventory Counts and Scrap Orders
 
 <a id="physical-stock-count"></a>
 ### Recording a Physical Stock Count
-1. Open **Inventory → Operations → Record Stock Count** (guided cycle-count wizard) to adjust stock quantities:
+One person counts and another posts the correction: an **Inventory User** enters the counted quantity, and only an **Inventory Administrator** can apply it.
+
+1. An Inventory User opens **Inventory → Operations → Physical Inventory**, opens the row of the product and location, enters the **Counted Quantity** (updating **Difference** live), and saves. For a location that was found empty, leave the quantity at zero and tick **Counted**.
+2. An Inventory Administrator opens the same list with the **Counted** filter, reviews the difference, and clicks **Apply Count** on the row. If goods moved in or out after the count was entered, Apply Count refuses it: click **Clear Count** and count again.
+3. An Inventory Administrator can also record a count in one step with **Inventory → Operations → Record Stock Count**, for example for a product that has no row in the location yet:
    * Select the **Location**, **Product**, optional **Lot/Serial Number**, and **Counted Quantity**.
    * Enter a descriptive **Adjustment Note** (for example, `Monthly Cycle Count`) and apply the count.
-2. Alternatively, open **Inventory → Operations → Physical Inventory**, open any quant row, enter the **Counted Quantity** (updating **Difference** live), and click **Apply Count** directly. Inspect updated **On Hand**, **Reserved**, and **Available** quantities per location and lot.
+   * With packages or consignment stock, a count covers one package and one owner. If the location holds other packed or consigned goods of the product, the count is refused. Select the package and owner that you counted, or tick **Count Only the Selected Package and Owner** when you left the other goods out.
+4. Inspect the updated **On Hand**, **Reserved**, and **Available** quantities per location and lot in **Physical Inventory**.
 
 ![Physical Inventory displays live On Hand, Reserved, and Available quantities per product, warehouse location, and lot.](../assets/user-manual/inventory/physical-inventory.webp)
 
@@ -69,10 +77,15 @@ The **Inventory** application gives warehouse operators real-time visibility int
 ## Replenishment with Reordering Rules (Buy Route)
 
 1. Open **Inventory → Operations → Replenishment** (or **More → Configuration → Replenishment**).
-2. Review or create a reordering rule specifying **Product**, **Location**, **Min Quantity**, **Max Quantity**, and the **Buy** route (make sure the product has an active Vendor Pricelist).
-3. Click **Request Quotation** (or let scheduled replenishment evaluate forecasted stock):
-   * When forecasted stock (on-hand + incoming − outgoing) drops below **Min Quantity**, ERPForAll drafts a Request for Quotation for the quantity required to restore stock to **Max Quantity**.
-   * If forecasted stock is already at or above **Min Quantity**, ERPForAll avoids unnecessary duplicate RFQs unless you specify a manual override quantity.
+2. Review or create a reordering rule specifying **Product**, **Location**, **Min Quantity** and **Max Quantity** (make sure the product has an active Vendor Pricelist). A rule without a route buys. **On Hand** and **Forecast** include the shelves and bins below the location.
+3. Click **Request Quotation** or **Order Once**. ERPForAll drafts a Request for Quotation for the quantity shown in **To Order**, or opens the rule's pending one:
+   * When forecasted stock (on-hand + incoming − outgoing) drops below **Min Quantity**, **To Order** is the quantity required to restore stock to **Max Quantity**, rounded up to whole units of the **Multiple**.
+   * If forecasted stock is already at or above **Min Quantity**, nothing is ordered unless you enter a quantity in **To Order Manual**. That quantity is ordered once and then cleared.
+   * **Forecast** looks as many days ahead as **Replenishment horizon (days)** in the Inventory settings. When the goods of the rule's last order are due after that, the button opens this order instead of a second quotation. Enter a quantity in **To Order Manual** to order more.
+4. Leave **Trigger** on **Auto** to have the quotation drafted for you. An hourly run handles every active rule that buys when **Forecast** is below **Min Quantity**. It leaves out products that are archived, cannot be purchased or do not track inventory. A quantity in **To Order Manual** above the minimum waits for the button. A buyer still reviews and confirms each quotation. Choose **Manual** for a rule that you order yourself, or **Snooze 7 Days** to pause it.
+5. When the hourly run cannot order a rule, for example because the product has no vendor price, the rule shows the reason under **Not Ordered**. The filter with the same name lists these rules.
+
+Without the **Purchase Stock** addon, and for a rule whose route does not buy, **Order Once** creates a receipt instead. It follows the receiving steps of the warehouse. The hourly run leaves these rules alone.
 
 <a id="verify-stock-records"></a>
 ## Auditing Stock Position and Moves History

@@ -5,7 +5,8 @@
 //! superuser, an elevated call and an accountant; a draft in a locked period stays editable; the
 //! tax lock date binds taxed entries only; matched items and reconciliation rows cannot be changed
 //! through the ORM; unmatching is subject to the lock dates an administrator can lower (not the hard
-//! lock) and refuses a date without a fiscal period; the Reset to Draft flag of an entry.
+//! lock) and refuses a date without a fiscal period; the Reset to Draft flag of an entry; the count
+//! of documents still open in the closed months; a new fiscal year end on existing periods.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -17,12 +18,14 @@
 mod accounting;
 
 use accounting::*;
+use erp_addon_account::fiscal::ensure_periods;
 use erp_addon_account::fiscal::status::{
     LockOutcome, PeriodSet, hard_lock_begin, hard_lock_complete, sync_lock_dates,
 };
+use erp_addon_account::locking::{LockField, LockPatch, change_lock_dates};
 use erp_data::impex::ImpexExt;
 use erp_sdk::prelude::*;
-use erp_sdk::{Command, ErrorKind, SUPERUSER_ID};
+use erp_sdk::{BeginOptions, Command, ErrorKind, SUPERUSER_ID};
 
 async fn try_write(record: &Records, tx: &mut Transaction, vals: RawVals) -> Result<()> {
     let record = record.clone();
@@ -1075,4 +1078,267 @@ async fn hard_body() {
     tx.rollback().await.unwrap();
     drop(orm);
     db.cleanup().await.unwrap();
+}
+
+/// A branch of `parent`.
+async fn branch(tx: &mut Transaction, parent: i64) -> i64 {
+    let company = tx.env().records("res.company").unwrap();
+    company
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Branch"))
+                    .set_cell("parent_id", Cell::Id(parent)),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0]
+}
+
+fn company_record(tx: &Transaction, company: i64) -> Records {
+    tx.env()
+        .records("res.company")
+        .unwrap()
+        .browse([company])
+        .unwrap()
+}
+
+#[test]
+fn the_company_form_counts_what_a_close_leaves_open_and_the_hard_lock_refuses_it() {
+    big_stack(open_items_body);
+}
+
+async fn open_items_body() {
+    let (_db, orm) = install().await;
+    let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let company = main_company(&mut tx).await;
+    let branch = branch(&mut tx, company).await;
+    let b = books(&mut tx, company).await;
+    let bank = journal(&mut tx, branch, "BNK", "bank", Some(b.bank)).await;
+    let days = [d(2024, 1, 20), d(2024, 2, 10)];
+    let drafts = moves(&tx, company)
+        .create(
+            &mut tx,
+            days.map(|day| RawVals::new().set_cell("date", Cell::Date(day)))
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+    // a line of zero cannot be reconciled, so it neither counts nor holds up the hard lock
+    let line = tx
+        .env()
+        .with_company(branch)
+        .unwrap()
+        .records("account.bank.statement.line")
+        .unwrap()
+        .create(
+            &mut tx,
+            [("Deposit", "12"), ("Balance carried forward", "0")]
+                .map(|(label, amount)| {
+                    RawVals::new()
+                        .set_cell("journal_id", Cell::Id(bank))
+                        .set_cell("date", Cell::Date(d(2024, 1, 30)))
+                        .set_cell("payment_ref", text(label))
+                        .set_cell("amount", dec(amount))
+                })
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+    let line = line.browse([line.ids()[0]]).unwrap();
+    let record = company_record(&tx, company);
+    for (date, count) in [
+        (None, 0),
+        (Some(d(2023, 12, 31)), 0),
+        (Some(d(2024, 1, 31)), 1),
+    ] {
+        if let Some(date) = date {
+            // the close itself stays possible with open documents
+            record
+                .write(
+                    &mut tx,
+                    RawVals::new().set_cell("fiscalyear_lock_date", Cell::Date(date)),
+                )
+                .await
+                .unwrap();
+        }
+        for field in ["lock_draft_count", "lock_bank_line_count"] {
+            assert_eq!(
+                record.cell(&mut tx, field).await.unwrap(),
+                Cell::Int(count),
+                "{field} at {date:?}"
+            );
+        }
+    }
+    let draft = drafts.ids()[0];
+    for (method, model, found) in [
+        ("action_open_lock_drafts", "account.move", draft),
+        (
+            "action_open_lock_bank_lines",
+            "account.bank.statement.line",
+            line.ids()[0],
+        ),
+    ] {
+        let Value::Map(action) = record.call::<_, Value>(&mut tx, method, ()).await.unwrap() else {
+            panic!("{method} returns no action");
+        };
+        assert_eq!(action["res_model"], Value::str(model));
+        let domain = erp_sdk::web::domain_from_value(&action["domain"]).unwrap();
+        let listed = tx
+            .env()
+            .records(model)
+            .unwrap()
+            .search(&mut tx, &domain)
+            .await
+            .unwrap();
+        assert_eq!(listed.ids(), [found], "{method}");
+    }
+
+    // the hard lock date is final, so it waits for both
+    let hard = LockPatch::new().set(LockField::Hard, Some(d(2024, 1, 31)));
+    let error = change_lock_dates(&mut tx, company, &hard)
+        .await
+        .unwrap_err();
+    assert!(
+        error.message().contains("1 draft journal"),
+        "{}",
+        error.message()
+    );
+    drafts
+        .browse([draft])
+        .unwrap()
+        .unlink(&mut tx)
+        .await
+        .unwrap();
+    let error = change_lock_dates(&mut tx, company, &hard)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UserError, "{}", error.message());
+    assert!(
+        error.message().contains("1 bank transaction"),
+        "{}",
+        error.message()
+    );
+    line.unlink(&mut tx).await.unwrap();
+    change_lock_dates(&mut tx, company, &hard).await.unwrap();
+}
+
+/// The regular periods of the companies: company, first day, fiscal year, number, name, id and
+/// status.
+async fn period_rows(
+    tx: &mut Transaction,
+    companies: &[i64],
+) -> Vec<(i64, Date, i32, i32, String, i64, String)> {
+    tx.query(
+        "SELECT company_id::int8, date_from, fiscal_year, number, name, id::int8, status \
+         FROM account_fiscal_period WHERE company_id = ANY($1::int8[]) \
+         ORDER BY company_id, date_from",
+        &[&companies],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| {
+        (
+            r.get(0),
+            r.get(1),
+            r.get(2),
+            r.get(3),
+            r.get(4),
+            r.get(5),
+            r.get(6),
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn a_new_fiscal_year_end_renumbers_the_existing_periods_or_is_refused() {
+    big_stack(year_end_body);
+}
+
+async fn year_end_body() {
+    let (_db, orm) = install().await;
+    let caller = || BeginOptions::new(SUPERUSER_ID);
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let company = main_company(&mut tx).await;
+    let branch = branch(&mut tx, company).await;
+    let unrelated = other_company(&mut tx, company).await;
+    // nothing to renumber yet: any year end is accepted
+    fiscal_year_end(&mut tx, company, 15, 6).await.unwrap();
+    fiscal_year_end(&mut tx, company, 31, 3).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    for id in [company, unrelated] {
+        ensure_periods(&orm, caller(), id, d(2024, 4, 1), d(2024, 12, 31))
+            .await
+            .unwrap();
+    }
+    let tree = [company, branch];
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    set_lock(
+        &mut tx,
+        company,
+        "fiscalyear_lock_date",
+        Some(d(2024, 4, 30)),
+    )
+    .await;
+    sync_lock_dates(&mut tx, company).await.unwrap();
+    let before = period_rows(&mut tx, &tree).await;
+    let others = period_rows(&mut tx, &[unrelated]).await;
+    assert_eq!(before.len(), 18);
+    assert_eq!(
+        (before[0].2, before[0].3, before[0].4.as_str()),
+        (2025, 1, "2024-25/01")
+    );
+    assert_eq!(before[0].6, "closed");
+
+    // the setting of a branch is not used, so it changes nothing
+    fiscal_year_end(&mut tx, branch, 31, 5).await.unwrap();
+    assert_eq!(period_rows(&mut tx, &tree).await, before);
+
+    fiscal_year_end(&mut tx, company, 31, 12).await.unwrap();
+    let after = period_rows(&mut tx, &tree).await;
+    assert_eq!(after.len(), before.len());
+    for (old, new) in before.iter().zip(&after) {
+        let month = i32::try_from(new.1.ymd().1).unwrap();
+        assert_eq!(
+            (new.2, new.3, new.4.clone()),
+            (2024, month, format!("2024/{month:02}"))
+        );
+        assert_eq!((old.0, old.1, old.5, &old.6), (new.0, new.1, new.5, &new.6));
+    }
+    assert_eq!(period_rows(&mut tx, &[unrelated]).await, others);
+
+    // a year end that would move the periods is refused and leaves the setting alone
+    let error = tx
+        .savepoint(async move |tx| fiscal_year_end(tx, company, 15, 12).await)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Validation);
+    assert!(
+        error.message().contains("2024-04-01") && error.message().contains("2024-12-31"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(period_rows(&mut tx, &tree).await, after);
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // with the old numbers, these months would find their places taken
+    ensure_periods(&orm, caller(), company, d(2024, 1, 1), d(2025, 9, 30))
+        .await
+        .unwrap();
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let rows = period_rows(&mut tx, &[company]).await;
+    let keys: Vec<_> = rows.iter().map(|r| (r.2, r.3)).collect();
+    let expected: Vec<_> = (1..=12)
+        .map(|n| (2024, n))
+        .chain((1..=9).map(|n| (2025, n)))
+        .collect();
+    assert_eq!(keys, expected);
 }

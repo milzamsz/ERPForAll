@@ -855,6 +855,120 @@ async fn spec_grp_027_web_read_filters_inaccessible_x2many_records() {
     h.cleanup().await.unwrap();
 }
 
+/// A `bypass_search_access` many2many shows and takes links to records the reader may not read. The
+/// names come with the links; every other value of the target still asks for the right to read it.
+#[tokio::test]
+async fn a_bypassing_x2many_shows_the_links_and_names_of_unreadable_targets_only() {
+    use erp_orm::ir_default::json_to_value;
+    use serde_json::json;
+
+    let h = harness(read_positive()).await;
+    let (container, allowed, blocked) = linked(&h).await;
+    let mut tx = begin_as(&h, DEMO).await;
+    let containers = tx.env().records("test_access.container").unwrap();
+    let boxed = containers.browse([container]).unwrap();
+    let read = |fields: serde_json::Value| json_to_value(&json!({"specification": fields}));
+    let first = |rows: Value| -> serde_json::Value {
+        let rows = erp_fields::convert::value_to_json(&rows).unwrap();
+        rows[0].clone()
+    };
+
+    let names = json!({
+        "bypass_ids": {"fields": {"display_name": {}}},
+        "some_ids": {"fields": {"display_name": {}}},
+    });
+    let shown = first(
+        boxed
+            .web_call(&mut tx, "web_read", &read(names))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        shown,
+        json!({
+            "id": container,
+            "bypass_ids": [
+                {"id": allowed, "display_name": "allowed"},
+                {"id": blocked, "display_name": "blocked"},
+            ],
+            "some_ids": [{"id": allowed, "display_name": "allowed"}],
+        })
+    );
+    let more = read(json!({"bypass_ids": {"fields": {"display_name": {}, "val": {}}}}));
+    let refused = tx
+        .savepoint(async |tx| boxed.web_call(tx, "web_read", &more).await)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
+
+    // the place of a line tells the value it is sorted by, so that takes the same right
+    let sorted =
+        |order: &str| read(json!({"bypass_ids": {"fields": {"display_name": {}}, "order": order}}));
+    let by_name = sorted("name desc");
+    let shown = first(boxed.web_call(&mut tx, "web_read", &by_name).await.unwrap());
+    assert_eq!(shown["bypass_ids"][0]["id"], json!(blocked));
+    assert_eq!(shown["bypass_ids"][1]["id"], json!(allowed));
+    for order in ["val", "name, val desc"] {
+        let refused = tx
+            .savepoint(async |tx| boxed.web_call(tx, "web_read", &sorted(order)).await)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Access, "{order}: {refused}");
+    }
+
+    // a search answers on the ids and names behind the link, and not on another value
+    let asked = [
+        (cond("bypass_ids", Operator::In, vec![blocked]), true),
+        (cond("bypass_ids", Operator::ILike, "blocked"), true),
+        (cond("bypass_ids.name", Operator::Eq, "blocked"), true),
+        (cond("bypass_ids.val", Operator::Eq, 1), true),
+        (cond("bypass_ids.val", Operator::Eq, -1), false),
+        (cond("some_ids", Operator::ILike, "blocked"), false),
+    ];
+    for (domain, matches) in asked {
+        let expected = if matches { set(&[container]) } else { set(&[]) };
+        assert_eq!(
+            search(&mut tx, &containers, &domain).await,
+            expected,
+            "{domain:?}"
+        );
+        // and in memory as in SQL
+        let kept = boxed.filtered_domain(&mut tx, &domain).await.unwrap();
+        assert_eq!(set(&kept.ids()), expected, "{domain:?}");
+    }
+
+    // linking a record the caller may not read, and copying the links
+    let made = containers
+        .create_values(&mut tx, &[links("bypass_ids", blocked)])
+        .await
+        .unwrap();
+    assert_eq!(
+        made.related(&mut tx, "bypass_ids").await.unwrap().ids(),
+        [blocked]
+    );
+    let copied = boxed.copy(&mut tx, None).await.unwrap();
+    assert_eq!(
+        copied.related(&mut tx, "bypass_ids").await.unwrap().ids(),
+        [allowed, blocked]
+    );
+    let refused = tx
+        .savepoint(async |tx| {
+            containers
+                .create_values(tx, &[links("some_ids", blocked)])
+                .await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Access, "{refused}");
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// The values of a container whose `field` links `target`.
+fn links(field: &str, target: i64) -> BTreeMap<String, Value> {
+    row(&[(field, Value::list([Value::Int(target)]))])
+}
+
 /// Engine half with the testkit's `DomainPolicy`: access predicates are bound and
 /// evaluated without the caller's context (timezone, language, active test). The whole case,
 /// with `user.env[...].search()` rule strings from `ir_access` rows, is

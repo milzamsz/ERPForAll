@@ -42,7 +42,7 @@
     <record id="cc_rep_col_budget" model="reporting.report.column">
       <field name="report_id" ref="report_cost_center_performance"/>
       <field name="sequence">50</field>
-      <field name="name">Budget Released</field>
+      <field name="name">Budget Released (Full Period)</field>
       <field name="label">budget</field>
       <field name="kind">monetary</field>
     </record>

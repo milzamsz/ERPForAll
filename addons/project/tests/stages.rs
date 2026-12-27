@@ -487,6 +487,16 @@ async fn a_copied_project_copies_its_own_stages() {
     .await
     .unwrap();
     stage(&mut tx, "Review", 25, false, Some(website)).await;
+    try_write(
+        &mut tx,
+        "project.project",
+        &[website],
+        RawVals::new()
+            .set_cell("last_update_status", text("off_track"))
+            .set_cell("last_update_progress", Cell::Int(80)),
+    )
+    .await
+    .unwrap();
     let before = stages_of(&mut tx, website).await;
     let copy: Records = projects(&tx)
         .browse([website])
@@ -502,6 +512,17 @@ async fn a_copied_project_copies_its_own_stages() {
         before,
         "the original keeps its stages"
     );
+    // the health of the original comes from its updates, and the copy has none
+    for (id, status, progress) in [(website, "off_track", 80), (copy, "to_define", 0)] {
+        assert_eq!(
+            cell(&mut tx, "project.project", id, "last_update_status").await,
+            text(status)
+        );
+        assert_eq!(
+            cell(&mut tx, "project.project", id, "last_update_progress").await,
+            Cell::Int(progress)
+        );
+    }
     let copies = stage_ids_of(&mut tx, copy).await;
     assert!(
         copies.iter().all(|id| !own.contains(id)),

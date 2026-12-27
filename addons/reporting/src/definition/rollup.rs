@@ -68,7 +68,7 @@ type Rollup = BTreeMap<usize, Node>;
 
 // Restrict this plan to flat conjunctions. In particular never lose a runtime
 // restriction added by ReportDef::restricted_to, even when the XML is unchanged.
-fn terms(agg: &Agg) -> Option<Vec<Json>> {
+pub(super) fn terms(agg: &Agg) -> Option<Vec<Json>> {
     let input: Json = serde_json::from_str(&agg.domain_text).ok()?;
     if Domain::from_json(&input).ok()? != agg.domain {
         return None;
@@ -124,7 +124,27 @@ pub(super) async fn prepare(cx: &mut ReportCx<'_>, def: &ReportDef, o: &Options)
         return Ok(Rollup::new());
     }
     let result = if line.group.len() == 1 {
-        categories(cx, o, line, &parts).await?
+        // An as-of statement may split one class between current and prior years.
+        // Keep one grouped read per scope, independent of the number of sections.
+        let mut merged = Rollup::new();
+        for scope in [
+            DateScope::FromBeginning,
+            DateScope::StrictRange,
+            DateScope::BeforePeriod,
+        ] {
+            let batch: Vec<_> = parts
+                .iter()
+                .filter(|(_, agg, _)| agg.date_scope == scope)
+                .cloned()
+                .collect();
+            if !batch.is_empty() {
+                let Some(rows) = categories(cx, o, line, &batch).await? else {
+                    return Ok(Rollup::new());
+                };
+                merged.extend(rows);
+            }
+        }
+        Some(merged)
     } else {
         relations(cx, o, line, &parts).await?
     };

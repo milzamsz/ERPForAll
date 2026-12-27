@@ -64,7 +64,6 @@ mod product_accounts;
 pub mod reconcile;
 pub mod recurring;
 mod res_groups;
-pub mod revaluation;
 
 mod settings_migration;
 pub mod smart_buttons;

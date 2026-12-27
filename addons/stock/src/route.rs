@@ -256,16 +256,18 @@ pub struct StockRule {
     )]
     pub warehouse_id: Option<RecId>,
     /// A push either adds a step or only changes the destination.
+    // Not copied, like the next field: a new rule may not use it, an older one can have it.
     #[field(
         selection,
         selection = [("manual", "Manual Operation"), ("transparent", "Automatic No Step Added")],
         default = "manual",
         required = true,
+        copy = false,
         string = "Automatic Move"
     )]
     pub auto: Option<Arc<str>>,
     /// Push applicability, a domain on moves stored as text.
-    #[field(char, string = "Push Applicability")]
+    #[field(char, copy = false, string = "Push Applicability")]
     pub push_domain: Option<Arc<str>>,
     /// Warehouse whose generated role this rule fills (topology ADR D9).
     #[field(

@@ -3,11 +3,15 @@
 //! "Purchase Order" on the receipt. Both show only documents the caller may read; backorders of
 //! the linked receipt count with it.
 
+use std::collections::BTreeSet;
+
 use erp_addon_purchase::order::PurchaseOrder;
 use erp_addon_purchase::{counts, flat, readable_links, window};
 use erp_addon_stock::StockPicking;
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
+
+use super::received_quantity::{order_lines, unreceived};
 
 /// Order id, receipt id: the linked receipt and its backorders.
 const ORDER_PICKINGS: &str = "SELECT l.order_id::int8, l.picking_id::int8 FROM purchase_stock_receipt_link l \
@@ -40,6 +44,13 @@ pub struct PurchaseOrderReceipts {
     /// How many readable receipts the order has, backorders included.
     #[field(integer, compute = "_compute_receipt_count", string = "Receipt Count")]
     pub receipt_count: i32,
+    /// Goods of the confirmed order are neither received nor on an open receipt.
+    #[field(
+        boolean,
+        compute = "_compute_receipt_missing",
+        string = "Goods Without Receipt"
+    )]
+    pub receipt_missing: bool,
 }
 
 #[methods(PurchaseOrder, addon = "purchase_stock")]
@@ -58,6 +69,49 @@ impl PurchaseOrderReceipts {
             out.set(index, PurchaseOrderReceipts::RECEIPT_COUNT, count)?;
         }
         Ok(())
+    }
+
+    #[compute(depends = ["state", "company_id", "warehouse_id", "order_line.product_id", "order_line.product_qty", "order_line.qty_received"])]
+    async fn _compute_receipt_missing(
+        this: &RecordSet<PurchaseOrder>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, PurchaseOrder>,
+    ) -> Result<()> {
+        let records = this.as_records();
+        let lines = order_lines(tx, &records.origin().ids()).await?;
+        let missing: BTreeSet<i64> = unreceived(tx, &lines).await?.into_values().collect();
+        for (index, id) in records.rec_ids().iter().enumerate() {
+            let found = id
+                .as_real()
+                .or(id.origin())
+                .is_some_and(|id| missing.contains(&id.get()));
+            out.set(index, PurchaseOrderReceipts::RECEIPT_MISSING, found)?;
+        }
+        Ok(())
+    }
+
+    /// Create the receipt of ordered goods that are neither received nor on an open receipt, for
+    /// example after the warehouse cancelled a receipt or closed the remainder.
+    #[method]
+    #[rpc(effect = write)]
+    async fn action_create_receipt(
+        this: &RecordSet<PurchaseOrder>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let orders = this.as_records();
+        orders.check_access(tx, Operation::Write).await?;
+        tx.flush().await?;
+        let lines = order_lines(tx, &orders.ids()).await?;
+        let missing = unreceived(tx, &lines).await?;
+        if missing.is_empty() {
+            return Err(Error::user(
+                "All goods of this order are received or on an open receipt. Raise a quantity to receive more.",
+            ));
+        }
+        let orders = orders.browse(missing.values().copied().collect::<BTreeSet<_>>())?;
+        let lines: Vec<i64> = missing.into_keys().collect();
+        tx.savepoint(async |tx| crate::receipt::receive_missing(tx, &orders, &lines).await)
+            .await
     }
 
     /// Open the order's receipts in the receipt list and form.

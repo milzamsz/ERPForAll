@@ -124,56 +124,34 @@ pub(super) async fn receive(
         .with_context_replaced(Context::new())
         .with_company(company)?
         .sudo(true);
-    let mut ticket = None;
-    let mut reason = d.reason;
-    let disposition = if d.review {
-        "review"
-    } else if d.references.is_empty() {
-        // A From header is not proof of ownership of a contact. Agents associate a verified
-        // reporter before any existing customer can see or receive updates about this ticket.
-        let record = create_ticket(tx, &env, team, &d.subject, &d.body).await?;
-        let update = crate::portal::append_public(tx, &record, "customer", &d.body, None).await?;
-        for (name, content) in d.attachments {
-            crate::portal::attach_public(tx, &record, update, &name, content).await?;
-        }
-        ticket = Some(record.ids()[0]);
-        reason = "Verify the sender before assigning a customer.".into();
-        "new"
-    } else if !d.sender_verified {
-        reason = "The receiving mail server did not verify the sender. Review the message before routing.".into();
-        "review"
-    } else {
-        // Accept replies only to a message we sent to this reporter, still on this ticket and team.
-        let rows = tx
-            .query(
-                "SELECT t.id::bigint FROM helpdesk_ticket t JOIN res_partner p ON p.id=t.partner_id
-             WHERE t.company_id=$1 AND t.team_id=$2 AND t.active AND NOT COALESCE(t.portal_named_only,false) AND lower(p.email)=lower($4::text)
-             AND EXISTS (SELECT FROM mail_outgoing m WHERE m.source_model='helpdesk.ticket'
-                 AND m.source_id=t.id AND m.company_id=$1 AND m.state='accepted'
-                 AND m.smtp_message_id=ANY($3::text[]) AND lower(m.recipient)=lower($4::text))
-             ORDER BY t.id LIMIT 2 FOR UPDATE OF t FOR SHARE OF p",
-                &[&company, &team, &d.references, &d.sender],
-            )
-            .await?;
-        if let [r] = &rows[..] {
-            let tid: i64 = r.try_get(0).map_err(|_| bad())?;
-            let record = env.records("helpdesk.ticket")?.browse([tid])?;
-            if record.cell(tx, "state").await? == Cell::Str("resolved".into()) {
-                record.call::<_, ()>(tx, "action_reopen", ()).await?;
-            }
-            let update =
-                crate::portal::append_public(tx, &record, "customer", &d.body, None).await?;
-            for (name, content) in d.attachments {
-                crate::portal::attach_public(tx, &record, update, &name, content).await?;
-            }
-            crate::workflow::public_reply(tx, &record, false).await?;
-            ticket = Some(tid);
-            "reply"
-        } else {
-            reason = "Email thread or sender could not be matched to one ticket.".into();
-            "review"
-        }
+    // The worker imports a mailbox in order. A message that cannot become a ticket, for example
+    // because the team was archived, waits for review and does not hold back the mail behind it.
+    // Any other error passes on, and the worker tries the message again.
+    let routed = tx
+        .savepoint(async |tx| route(tx, &env, team, company, &d).await)
+        .await;
+    let (disposition, ticket, reason) = match routed {
+        Err(refused) if matches!(refused.kind(), ErrorKind::Validation | ErrorKind::UserError) => (
+            "review",
+            None,
+            format!(
+                "Helpdesk could not take this message. {}",
+                refused.message()
+            ),
+        ),
+        routed => routed?,
     };
+    let mut reason = reason;
+    let mut files = Cell::Null;
+    if disposition == "review" && !d.attachments.is_empty() {
+        let names: Vec<_> = d
+            .attachments
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        reason = format!("{reason} Files that go with it: {}.", names.join(", "));
+        files = Cell::Json(Arc::new(d.attachments.iter().map(file).collect()));
+    }
     let mut vals = RawVals::new()
         .set_cell("mailbox_id", Cell::Id(id))
         .set_cell("delivery_key", Cell::Str(d.key.into()))
@@ -189,6 +167,7 @@ pub(super) async fn receive(
         .set_cell("sender", Cell::Str(d.sender.into()))
         .set_cell("body", Cell::Str(d.body.into()))
         .set_cell("reason", Cell::Str(reason.into()))
+        .set_cell("files", files)
         .set_cell("disposition", Cell::Str(disposition.into()));
     if let Some(ticket) = ticket {
         vals = vals.set_cell("ticket_id", Cell::Id(ticket));
@@ -196,5 +175,68 @@ pub(super) async fn receive(
     env.records("helpdesk.incoming")?
         .create(tx, vec![vals])
         .await?;
+    Ok(())
+}
+
+fn file((name, content): &(String, String)) -> Json {
+    erp_sdk::serde_json::json!({"filename": name, "content": content})
+}
+
+/// Bring a message to its ticket. Returns the disposition, the ticket and the reason to show.
+async fn route(
+    tx: &mut Transaction,
+    env: &Env,
+    team: i64,
+    company: i64,
+    d: &Delivery,
+) -> Result<(&'static str, Option<i64>, String)> {
+    let review = |reason: &str| Ok(("review", None, reason.to_owned()));
+    if d.review {
+        return review(&d.reason);
+    }
+    if d.references.is_empty() {
+        // A From header is not proof of ownership of a contact. Agents associate a verified
+        // reporter before any existing customer can see or receive updates about this ticket.
+        let record = create_ticket(tx, env, team, &d.subject, &d.body, &d.sender).await?;
+        publish(tx, &record, d).await?;
+        let reason = "Verify the sender before assigning a customer.".to_owned();
+        return Ok(("new", Some(record.int()?), reason));
+    }
+    if !d.sender_verified {
+        return review(
+            "The receiving mail server did not verify the sender. Review the message before routing.",
+        );
+    }
+    // Accept replies only to a message we sent to this reporter, still on this ticket. The
+    // ticket may have moved to another team since then.
+    let rows = tx
+        .query(
+            "SELECT t.id::bigint FROM helpdesk_ticket t JOIN res_partner p ON p.id=t.partner_id
+             WHERE t.company_id=$1 AND t.active AND NOT COALESCE(t.portal_named_only,false) AND lower(p.email)=lower($3::text)
+             AND EXISTS (SELECT FROM mail_outgoing m WHERE m.source_model='helpdesk.ticket'
+                 AND m.source_id=t.id AND m.company_id=$1 AND m.state='accepted'
+                 AND m.smtp_message_id=ANY($2::text[]) AND lower(m.recipient)=lower($3::text))
+             ORDER BY t.id LIMIT 2 FOR UPDATE OF t FOR SHARE OF p",
+            &[&company, &d.references, &d.sender],
+        )
+        .await?;
+    let [r] = &rows[..] else {
+        return review("Email thread or sender could not be matched to one ticket.");
+    };
+    let tid: i64 = r.try_get(0).map_err(|_| bad())?;
+    let record = env.records("helpdesk.ticket")?.browse([tid])?;
+    if record.cell(tx, "state").await? == Cell::Str("resolved".into()) {
+        record.call::<_, ()>(tx, "action_reopen", ()).await?;
+    }
+    publish(tx, &record, d).await?;
+    crate::workflow::public_reply(tx, &record, false).await?;
+    Ok(("reply", Some(tid), d.reason.clone()))
+}
+
+async fn publish(tx: &mut Transaction, ticket: &Records, d: &Delivery) -> Result<()> {
+    let update = crate::portal::append_public(tx, ticket, "customer", &d.body, None).await?;
+    for (name, content) in &d.attachments {
+        crate::portal::attach_public(tx, ticket, update, name, content.clone()).await?;
+    }
     Ok(())
 }

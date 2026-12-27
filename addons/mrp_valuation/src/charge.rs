@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Allocate posted WIP debits to the actual finished receipts. A posted GL source cannot be
 //! consumed twice: the valuation engine reserves the debit atomically at independent approval.
-use super::{Output, Production, arithmetic, budgets, db, share};
+use super::{Output, Production, arithmetic, budgets, db, run_all, share, today};
 use erp_sdk::{Operation, prelude::*, serde_json::json};
+use std::collections::BTreeMap;
 
 erp_sdk::model_ref!(Adjustment = "stock.cost.adjustment");
 
@@ -60,6 +61,14 @@ struct Charge {
         string = "Receipt allocations"
     )]
     adjustment_ids: Vec<RecId>,
+    #[field(
+        selection,
+        selection=[("open","To allocate"),("draft","Draft"),("submitted","Awaiting approval"),("posted","Posted")],
+        compute = "_compute_allocation_state",
+        compute_sudo = false,
+        string = "Allocation"
+    )]
+    allocation_state: Option<Arc<str>>,
 }
 #[extend(Adjustment, addon = "mrp_valuation")]
 struct ChargedAdjustment {
@@ -121,24 +130,72 @@ impl ChargedAdjustment {
 async fn is_allocation(r: &Records, tx: &mut Transaction) -> Result<bool> {
     Ok(!tx.query("SELECT 1 FROM stock_cost_adjustment WHERE id=ANY($1) AND mrp_charge_id IS NOT NULL LIMIT 1",&[&r.ids()]).await?.is_empty())
 }
-async fn ensure_editable(r: &Records, tx: &mut Transaction) -> Result<()> {
+/// A posted allocation fixes the order, book and debit of its charge. The reference, date and
+/// amount still apply to the part that is not posted.
+async fn ensure_editable(r: &Records, tx: &mut Transaction, vals: Option<&RawVals>) -> Result<()> {
     tx.query(
         "SELECT id FROM mrp_cost_charge WHERE id=ANY($1) ORDER BY id FOR UPDATE",
         &[&r.ids()],
     )
     .await?;
-    if !tx
+    let rows = tx
         .query(
-            "SELECT 1 FROM stock_cost_adjustment WHERE mrp_charge_id=ANY($1) LIMIT 1",
+            "SELECT DISTINCT state IN ('draft','submitted') FROM stock_cost_adjustment WHERE mrp_charge_id=ANY($1)",
             &[&r.ids()],
         )
-        .await?
-        .is_empty()
+        .await?;
+    for row in &rows {
+        if row.try_get(0).map_err(db)? {
+            return Err(Error::validation(
+                "Withdraw the submitted allocations and reset the drafts before you change or delete this charge.",
+            ));
+        }
+    }
+    if !rows.is_empty()
+        && !vals.is_some_and(|v| {
+            v.iter()
+                .all(|(k, _)| matches!(k, "name" | "date" | "amount"))
+                && v.iter_commands().next().is_none()
+        })
     {
         return Err(Error::validation(
-            "Reset all draft allocations before editing this charge. Submitted and posted costs are retained.",
+            "Part of this charge is posted. You can still change its reference, date and amount.",
         ));
     }
+    Ok(())
+}
+async fn covers_posted(r: &Records, tx: &mut Transaction) -> Result<()> {
+    tx.flush().await?;
+    if tx.query("SELECT 1 FROM mrp_cost_charge c WHERE c.id=ANY($1) AND c.amount<(SELECT SUM(a.amount) FROM stock_cost_adjustment a WHERE a.mrp_charge_id=c.id AND a.state='posted')",&[&r.ids()]).await?.is_empty() {
+        return Ok(());
+    }
+    Err(Error::validation(
+        "The amount of the charge cannot be less than its posted allocations.",
+    ))
+}
+/// The allocations of one charge in this state, oldest first. The order is locked before them,
+/// as the shop floor does when it posts.
+async fn allocated(r: &Records, tx: &mut Transaction, state: &str) -> Result<Vec<i64>> {
+    r.check_access(tx, Operation::Read).await?;
+    tx.flush().await?;
+    let id = r.int()?;
+    tx.query("SELECT o.id FROM mrp_production o JOIN mrp_cost_charge c ON c.production_id=o.id WHERE c.id=$1 FOR UPDATE OF o",&[&id]).await?;
+    tx.query(
+        "SELECT id FROM stock_cost_adjustment WHERE mrp_charge_id=$1 AND state=$2 ORDER BY id",
+        &[&id, &state],
+    )
+    .await?
+    .iter()
+    .map(|row| row.try_get(0).map_err(db))
+    .collect()
+}
+/// Writing the row makes a second click that started earlier read again what this one created.
+async fn claim_charge(tx: &mut Transaction, id: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE mrp_cost_charge SET write_date=now() AT TIME ZONE 'UTC' WHERE id=$1",
+        &[&id],
+    )
+    .await?;
     Ok(())
 }
 async fn open_order(r: &Records, tx: &mut Transaction) -> Result<()> {
@@ -152,19 +209,44 @@ async fn open_order(r: &Records, tx: &mut Transaction) -> Result<()> {
                 &[&id],
             )
             .await?;
-        if !matches!(
-            state[0].try_get::<_, &str>(0).map_err(db)?,
-            "released" | "progress" | "produced"
-        ) {
-            return Err(Error::validation(
-                "Record conversion charges on a released, open production order.",
-            ));
+        match state[0].try_get::<_, &str>(0).map_err(db)? {
+            "draft" => {
+                return Err(Error::validation(
+                    "Release the production order before you record conversion charges.",
+                ));
+            }
+            "cancel" => {
+                return Err(Error::validation(
+                    "A cancelled production order cannot take conversion charges.",
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
 }
 #[methods(Charge, addon = "mrp_valuation")]
 impl Charge {
+    #[compute(depends=["amount","adjustment_ids.state","adjustment_ids.amount"])]
+    async fn _compute_allocation_state(
+        this: &RecordSet<Charge>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Charge>,
+    ) -> Result<()> {
+        let states = tx.query("SELECT c.id,CASE WHEN BOOL_OR(a.state='submitted') THEN 'submitted' WHEN BOOL_OR(a.state='draft') THEN 'draft'
+                WHEN SUM(a.amount)=c.amount THEN 'posted' ELSE 'open' END
+            FROM mrp_cost_charge c LEFT JOIN stock_cost_adjustment a ON a.mrp_charge_id=c.id WHERE c.id=ANY($1) GROUP BY c.id",&[&this.ids()]).await?
+            .iter().map(|row| Ok((row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?))).collect::<Result<BTreeMap<i64, String>>>()?;
+        for (i, id) in this.rec_ids().iter().enumerate() {
+            let state = id.as_real().and_then(|id| states.get(&id.get()));
+            out.set(
+                i,
+                Charge::ALLOCATION_STATE,
+                Some(state.map_or("open", String::as_str).into()),
+            )?;
+        }
+        Ok(())
+    }
     #[method(override)]
     async fn create(
         this: &RecordSet<Charge>,
@@ -189,8 +271,9 @@ impl Charge {
         let r = this.as_records();
         r.check_access(tx, Operation::Write).await?;
         tx.savepoint(async |tx| {
-            ensure_editable(r, tx).await?;
+            ensure_editable(r, tx, Some(&vals)).await?;
             let (): () = sup.call(tx, r, (vals,)).await?;
+            covers_posted(r, tx).await?;
             open_order(r, tx).await
         })
         .await
@@ -199,7 +282,7 @@ impl Charge {
     async fn unlink(this: &RecordSet<Charge>, tx: &mut Transaction, sup: Super) -> Result<()> {
         let r = this.as_records();
         r.check_access(tx, Operation::Unlink).await?;
-        ensure_editable(r, tx).await?;
+        ensure_editable(r, tx, None).await?;
         sup.call(tx, r, ()).await
     }
     #[method]
@@ -207,34 +290,61 @@ impl Charge {
     async fn action_allocate(this: &RecordSet<Charge>, tx: &mut Transaction) -> Result<Value> {
         let r = this.ensure_one()?.as_records();
         r.check_access(tx, Operation::Write).await?;
-        let ids = tx
-            .savepoint(async |tx| {
-                let old = std::mem::replace(&mut tx.extension::<Allocating>().0, true);
-                let result = allocate(r, tx).await;
-                tx.extension::<Allocating>().0 = old;
-                result
-            })
-            .await?;
+        tx.savepoint(async |tx| {
+            let old = std::mem::replace(&mut tx.extension::<Allocating>().0, true);
+            let result = allocate(r, tx).await;
+            tx.extension::<Allocating>().0 = old;
+            result
+        })
+        .await?;
         Ok(Value::Json(Arc::new(
-            json!({"type":"ir.actions.act_window","name":"Production charge allocations","res_model":"stock.cost.adjustment","views":[[false,"list"],[false,"form"]],"domain":[["id","in",ids]],"target":"current"}),
+            json!({"type":"ir.actions.act_window","name":"Production charge allocations","res_model":"stock.cost.adjustment","views":[[false,"list"],[false,"form"]],"domain":[["mrp_charge_id","=",r.int()?]],"target":"current"}),
         )))
+    }
+    /// Submit every draft allocation of the charge, or none of them.
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_submit_allocations(
+        this: &RecordSet<Charge>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let r = this.ensure_one()?.as_records();
+        let ids = allocated(r, tx, "draft").await?;
+        run_all(r, tx, ids, "action_submit").await
+    }
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_withdraw_allocations(
+        this: &RecordSet<Charge>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let r = this.ensure_one()?.as_records();
+        let ids = allocated(r, tx, "submitted").await?;
+        run_all(r, tx, ids, "action_withdraw").await
+    }
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_approve_allocations(
+        this: &RecordSet<Charge>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let r = this.ensure_one()?.as_records();
+        let ids = allocated(r, tx, "submitted").await?;
+        run_all(r, tx, ids, "action_approve").await
     }
     #[method]
     #[rpc(effect=write)]
     async fn action_reset(this: &RecordSet<Charge>, tx: &mut Transaction) -> Result<()> {
         let r = this.ensure_one()?.as_records();
         r.check_access(tx, Operation::Write).await?;
-        tx.query(
-            "SELECT id FROM mrp_cost_charge WHERE id=$1 FOR UPDATE",
-            &[&r.int()?],
-        )
-        .await?;
-        let rows=tx.query("SELECT id,state FROM stock_cost_adjustment WHERE mrp_charge_id=$1 ORDER BY id FOR UPDATE",&[&r.int()?]).await?;
+        tx.flush().await?;
+        claim_charge(tx, r.int()?).await?;
+        let rows=tx.query("SELECT id,state FROM stock_cost_adjustment WHERE mrp_charge_id=$1 AND state IN ('draft','submitted') ORDER BY id FOR UPDATE",&[&r.int()?]).await?;
         let mut ids = Vec::<i64>::new();
         for row in rows {
-            if row.try_get::<_, &str>(1).map_err(db)? != "draft" {
+            if row.try_get::<_, &str>(1).map_err(db)? == "submitted" {
                 return Err(Error::validation(
-                    "Only a completely draft charge can be reset.",
+                    "Withdraw the submitted allocations before you reset this charge.",
                 ));
             }
             ids.push(row.try_get(0).map_err(db)?);
@@ -246,7 +356,8 @@ impl Charge {
         result
     }
 }
-async fn allocate(r: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
+/// Spread the part of the charge that is not posted over the receipts that have none of it.
+async fn allocate(r: &Records, tx: &mut Transaction) -> Result<()> {
     let order = r.related(tx, "production_id").await?;
     order.check_access(tx, Operation::Read).await?;
     let oid = order.int()?;
@@ -258,21 +369,27 @@ async fn allocate(r: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
             &[&oid],
         )
         .await?;
-    tx.query(
-        "SELECT id FROM mrp_cost_charge WHERE id=$1 FOR UPDATE",
-        &[&id],
-    )
-    .await?;
-    let existing = tx
+    claim_charge(tx, id).await?;
+    let mut paid = BTreeMap::<i64, Decimal>::new();
+    for row in tx
         .query(
-            "SELECT id FROM stock_cost_adjustment WHERE mrp_charge_id=$1 ORDER BY id",
+            "SELECT receipt_id,amount,state IN ('draft','submitted') FROM stock_cost_adjustment WHERE mrp_charge_id=$1",
             &[&id],
         )
-        .await?;
-    if !existing.is_empty() {
-        return existing.iter().map(|x| x.try_get(0).map_err(db)).collect();
+        .await?
+    {
+        if row.try_get(2).map_err(db)? {
+            return Ok(());
+        }
+        let total = paid.entry(row.try_get(0).map_err(db)?).or_default();
+        *total = total
+            .checked_add(row.try_get(1).map_err(db)?)
+            .ok_or_else(arithmetic)?;
     }
-    if state[0].try_get::<_, &str>(0).map_err(db)? != "produced" {
+    if !matches!(
+        state[0].try_get::<_, &str>(0).map_err(db)?,
+        "produced" | "closed"
+    ) {
         return Err(Error::user(
             "Finish production before allocating charges to actual receipts.",
         ));
@@ -338,26 +455,94 @@ async fn allocate(r: &Records, tx: &mut Transaction) -> Result<Vec<i64>> {
             },
         });
     }
+    let posted = paid
+        .values()
+        .try_fold(Decimal::ZERO, |sum, value| sum.checked_add(*value))
+        .ok_or_else(arithmetic)?;
+    let open = amount.checked_sub(posted).ok_or_else(arithmetic)?;
+    if open.is_zero() {
+        return Ok(());
+    }
+    let free:Decimal=tx.query("SELECT l.balance
+        -COALESCE((SELECT u.used_value FROM stock_cost_opening_claim u WHERE u.book_id=b.id AND u.line_id=l.id),0)
+        -COALESCE((SELECT SUM(a.amount) FROM stock_cost_adjustment a WHERE a.opening_line_id=l.id AND a.state IN ('draft','submitted')
+            AND (a.target_book_id=b.id OR (a.target_book_id IS NULL AND b.purpose='primary'))),0)
+        FROM account_move_line l JOIN stock_posting_book b ON b.id=$2 WHERE l.id=$1",&[&source.int()?,&book]).await?[0].try_get(0).map_err(db)?;
+    if open > free {
+        return Err(Error::validation(format!(
+            "The posted debit has {} left for this charge, which still needs {open}. Lower the charge or choose another debit.",
+            free.max(Decimal::ZERO)
+        )));
+    }
     let portions = budgets(&outputs, amount, inc, true)?;
-    let mut result = Vec::new();
-    let docs = r.env().records("stock.cost.adjustment")?;
+    let mut targets = Vec::new();
     for (out, (_, pool)) in outputs.iter().zip(portions) {
         if pool.is_zero() {
             continue;
         }
         let mut units = Decimal::ZERO;
-        let mut paid = Decimal::ZERO;
+        let mut accrued = Decimal::ZERO;
         for row in tx.query("SELECT d.id,d.product_id,d.site_id,d.quantity FROM mrp_event e JOIN stock_cost_distribution d ON d.move_id=e.move_id WHERE e.material_id=$1 AND e.kind='produce' AND d.book_id=$2 AND d.event='production_receipt' ORDER BY d.id",&[&out.key,&book]).await?{
             units=units.checked_add(row.try_get(3).map_err(db)?).ok_or_else(arithmetic)?;
-            let accrued=share(pool,units,out.quantity,inc)?;let value=accrued.checked_sub(paid).ok_or_else(arithmetic)?;paid=accrued;
-            if value.is_zero(){continue;}
-            let receipt:i64=row.try_get(0).map_err(db)?;
-            let mut vals=RawVals::new().set_cell("name",r.cell(tx,"name").await?).set_cell("reason",Cell::Str(format!("Production charge #{id} on order #{oid}").into())).set_cell("kind",Cell::Str("conversion_cost".into())).set_cell("product_id",Cell::Id(row.try_get(1).map_err(db)?)).set_cell("company_id",Cell::Id(company)).set_cell("target_book_id",Cell::Id(book)).set_cell("receipt_id",Cell::Id(receipt)).set_cell("amount",Cell::Decimal(value)).set_cell("date",Cell::Date(date)).set_cell("opening_line_id",Cell::Id(source.int()?)).set_cell("mrp_charge_id",Cell::Id(id));
-            if let Some(site)=row.try_get::<_,Option<i64>>(2).map_err(db)?{vals.insert("site_id".into(),Cell::Id(site));}
-            result.push(docs.create(tx,vec![vals]).await?.int()?);
+            let next=share(pool,units,out.quantity,inc)?;
+            targets.push(Target {
+                receipt: row.try_get(0).map_err(db)?,
+                product: row.try_get(1).map_err(db)?,
+                site: row.try_get(2).map_err(db)?,
+                weight: next.checked_sub(accrued).ok_or_else(arithmetic)?,
+            });
+            accrued=next;
         }
     }
-    Ok(result)
+    // A raised charge can leave every receipt with a posted share. It then goes to all of them.
+    if targets
+        .iter()
+        .any(|t| !t.weight.is_zero() && !paid.contains_key(&t.receipt))
+    {
+        targets.retain(|t| !paid.contains_key(&t.receipt));
+    }
+    let weights = targets
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, t| sum.checked_add(t.weight))
+        .ok_or_else(arithmetic)?;
+    let docs = r.env().records("stock.cost.adjustment")?;
+    let mut weight = Decimal::ZERO;
+    let mut given = Decimal::ZERO;
+    for target in targets {
+        weight = weight.checked_add(target.weight).ok_or_else(arithmetic)?;
+        let next = share(open, weight, weights, inc)?;
+        let value = next.checked_sub(given).ok_or_else(arithmetic)?;
+        given = next;
+        if value.is_zero() {
+            continue;
+        }
+        let mut vals = RawVals::new()
+            .set_cell("name", r.cell(tx, "name").await?)
+            .set_cell(
+                "reason",
+                Cell::Str(format!("Production charge #{id} on order #{oid}").into()),
+            )
+            .set_cell("kind", Cell::Str("conversion_cost".into()))
+            .set_cell("product_id", Cell::Id(target.product))
+            .set_cell("company_id", Cell::Id(company))
+            .set_cell("target_book_id", Cell::Id(book))
+            .set_cell("receipt_id", Cell::Id(target.receipt))
+            .set_cell("amount", Cell::Decimal(value))
+            .set_cell("date", Cell::Date(date))
+            .set_cell("opening_line_id", Cell::Id(source.int()?))
+            .set_cell("mrp_charge_id", Cell::Id(id));
+        if let Some(site) = target.site {
+            vals.insert("site_id".into(), Cell::Id(site));
+        }
+        docs.create(tx, vec![vals]).await?;
+    }
+    Ok(())
+}
+struct Target {
+    receipt: i64,
+    product: i64,
+    site: Option<i64>,
+    weight: Decimal,
 }
 #[extend(Production, addon = "mrp_valuation")]
 struct ChargeOrder {
@@ -383,8 +568,10 @@ impl ChargeOrder {
             .records("mrp.cost.charge")?
             .check_access(tx, Operation::Create)
             .await?;
+        let company = r.related(tx, "company_id").await?.int()?;
+        let date = today(tx, company).await?.to_string();
         Ok(Value::Json(Arc::new(
-            json!({"type":"ir.actions.act_window","name":"Production conversion charge","res_model":"mrp.cost.charge","views":[[false,"form"]],"context":{"default_production_id":r.int()?,"default_date":r.env().context_today()?.to_string()},"target":"current"}),
+            json!({"type":"ir.actions.act_window","name":"Production conversion charge","res_model":"mrp.cost.charge","views":[[false,"form"]],"context":{"default_production_id":r.int()?,"default_date":date},"target":"current"}),
         )))
     }
 }

@@ -2,8 +2,9 @@
 //! Product packaging availability and contextual barcode relations.
 use crate::{ProductProduct, ProductTemplate, ProductUom, UomUomPackagings};
 use erp_addon_uom::Uom;
+use erp_sdk::money::{Increment, RoundingMode};
 use erp_sdk::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Extract a relation without silently treating a wrong field type as empty.
 pub(crate) fn relation_ids(cell: Cell, field: &str) -> Result<Vec<i64>> {
@@ -350,6 +351,74 @@ impl OrderUnits {
         }
         Ok(())
     }
+}
+
+/// Per line of `lines`, the quantity `quantity` in the product's own unit instead of the line's
+/// `unit`, rounded up at the Product Unit precision as an ordered quantity in another unit is. A
+/// line without product or unit keeps its number, and so does one from an old catalog whose unit
+/// does not convert to the product's.
+///
+/// # Errors
+/// Unit metadata read failures and quantities out of range.
+pub async fn product_quantities(
+    tx: &mut Transaction,
+    lines: &Records,
+    unit: &str,
+    quantity: &str,
+) -> Result<Vec<Decimal>> {
+    let env = lines.env().clone();
+    let products = lines.cells(tx, "product_id").await?;
+    let units = lines.cells(tx, unit).await?;
+    let quantities = lines.cells(tx, quantity).await?;
+    let ids: BTreeSet<i64> = products
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Id(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mains = env
+        .records("product.product")?
+        .browse(ids.iter().copied())?
+        .cells(tx, "uom_id")
+        .await?;
+    let mains: BTreeMap<i64, Cell> = ids.into_iter().zip(mains).collect();
+    let digits = erp_addon_base::decimal_precision::precision_get(&env, tx, "Product Unit").await?;
+    let precision = Increment::from_places(digits)?;
+    let mut loaded = BTreeMap::new();
+    let mut converted = Vec::with_capacity(lines.len());
+    for ((product, unit), quantity) in products.iter().zip(units).zip(quantities) {
+        let quantity = match quantity {
+            Cell::Decimal(quantity) => quantity,
+            _ => Decimal::ZERO,
+        };
+        let main = match product {
+            Cell::Id(product) => mains.get(product),
+            _ => None,
+        };
+        let (Cell::Id(unit), Some(Cell::Id(main))) = (unit, main) else {
+            converted.push(quantity);
+            continue;
+        };
+        for id in [unit, *main] {
+            if unit != *main && !loaded.contains_key(&id) {
+                loaded.insert(id, erp_addon_uom::models::load_unit(&env, tx, id).await?);
+            }
+        }
+        converted.push(match (loaded.get(&unit), loaded.get(main)) {
+            (Some(source), Some(target)) if unit != *main && source.root() == target.root() => {
+                erp_addon_uom::conversion::quantity_rounded(
+                    source,
+                    target,
+                    quantity,
+                    &precision,
+                    RoundingMode::AwayFromZero,
+                )?
+            }
+            _ => quantity,
+        });
+    }
+    Ok(converted)
 }
 
 #[methods(ProductUom, addon = "product")]

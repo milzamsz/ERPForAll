@@ -3,7 +3,7 @@ import { button, el, labelled } from "./dom.js";
 import type { RpcClient } from "./transport.js";
 
 export const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
-interface Mapping { header: string[]; fields: (string | null)[]; separator: string; sheet: string | null }
+interface Mapping { header: string[]; fields: (string | null)[]; separator: string; decimal: string; sheet: string | null }
 const states = ["queued", "running", "successful", "failed"] as const;
 type State = typeof states[number];
 interface Attempt {
@@ -11,7 +11,7 @@ interface Attempt {
   error: string | null; row: number | null; field: string | null;
 }
 interface Item { name: string; source: string; profile: string; state: State; count: number; attempts: Attempt[] }
-interface Snapshot { profiles: (Mapping & { name: string })[]; files: Item[] }
+interface Snapshot { profiles: { name: string }[]; files: Item[] }
 
 /** Files stay in the picker until submitted. A retry requires corrected files with
  * the original logical names. Nothing from a spreadsheet is kept in web storage. */
@@ -68,7 +68,7 @@ export function importBatch(options: { rpc: RpcClient; csrf: string; model: stri
       for (const attempt of item.attempts) history.append(el("p", [attempt.state, attempt.started_at, attempt.finished_at,
         attempt.row !== null && "Row " + attempt.row, attempt.field, attempt.error].filter(Boolean).join(" · ")));
       const last = item.attempts.at(-1);
-      if (last?.state === "failed") history.open = true;
+      if (last?.state === "failed" || last?.error) history.open = true;
       row.insertCell().append(history);
     }
     profiles.replaceChildren(...data.profiles.map(profile => new Option(profile.name, profile.name)));

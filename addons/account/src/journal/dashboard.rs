@@ -4,7 +4,8 @@
 //! rights (record rules and company scope apply inside each statement). A stat is always shown, at
 //! zero when it counts nothing, and opens the list it counts. Amounts are company currency:
 //! remaining installments on posted sales and purchase documents, draft balances, and the default
-//! account's posted balance for bank, cash and credit card journals.
+//! account's posted balance for bank, cash and credit card journals. Only the bank transactions
+//! to reconcile are in the currency of the journal, as on the statement.
 //!
 //! The months of the sales and purchase chart and the days of the balance chart are declared
 //! settings ([`GRAPH_MONTHS`], [`BALANCE_DAYS`]). User-visible labels are kept in [`labels`]: the
@@ -171,6 +172,8 @@ struct Journal {
     kind: Kind,
     company: i64,
     currency: Option<i64>,
+    /// The currency of its bank transactions.
+    statement_currency: Option<i64>,
     default_account: Option<i64>,
 }
 
@@ -220,14 +223,16 @@ async fn journals(tx: &mut Transaction, records: &Records) -> Result<Vec<Journal
     let types = records.cells(tx, "type").await?;
     let companies = records.cells(tx, "company_id").await?;
     let accounts = records.cells(tx, "default_account_id").await?;
+    let own_currencies = records.cells(tx, "currency_id").await?;
     let mut out = Vec::with_capacity(types.len());
     let rows = records
         .ids()
         .into_iter()
         .zip(types)
         .zip(companies)
-        .zip(accounts);
-    for (((id, journal_type), company), account) in rows {
+        .zip(accounts)
+        .zip(own_currencies);
+    for ((((id, journal_type), company), account), currency) in rows {
         let kind = match &journal_type {
             Cell::Str(t) => match &**t {
                 "sale" => Kind::Sale,
@@ -255,6 +260,7 @@ async fn journals(tx: &mut Transaction, records: &Records) -> Result<Vec<Journal
             kind,
             company,
             currency: None,
+            statement_currency: id_cell(&currency, "currency_id")?,
             default_account: id_cell(&account, "default_account_id")?,
         });
     }
@@ -279,6 +285,7 @@ async fn journals(tx: &mut Transaction, records: &Records) -> Result<Vec<Journal
         .collect::<Result<_>>()?;
     for journal in &mut out {
         journal.currency = currencies.get(&journal.company).copied().flatten();
+        journal.statement_currency = journal.statement_currency.or(journal.currency);
     }
     Ok(out)
 }
@@ -787,7 +794,10 @@ fn card(journal: &Journal, f: &Figures, today: Date, settings: DashboardSettings
                     "neutral",
                 ),
                 stat(
-                    journal,
+                    &Journal {
+                        currency: journal.statement_currency,
+                        ..*journal
+                    },
                     labels::TO_RECONCILE,
                     to_reconcile,
                     true,
@@ -961,6 +971,7 @@ mod tests {
             kind: Kind::Sale,
             company: 1,
             currency: Some(3),
+            statement_currency: Some(3),
             default_account: None,
         };
         let target = || Target {
@@ -997,6 +1008,7 @@ mod tests {
             kind,
             company: 1,
             currency: Some(3),
+            statement_currency: Some(3),
             default_account: None,
         }
     }

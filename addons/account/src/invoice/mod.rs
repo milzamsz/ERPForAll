@@ -14,14 +14,14 @@ mod header;
 mod issued_schedule;
 pub(crate) mod issued_tax;
 mod onchange;
-pub mod payment_request;
 pub mod post;
 mod settings;
 mod sync;
-pub mod tax_rate;
 
 pub(crate) use header::{clear_salesperson_on_type_change, fill_create_salesperson};
-pub(crate) use sync::{ancestor_path, company_with_parents, fallback_account as partner_account};
+pub(crate) use sync::{
+    ancestor_path, company_line, company_with_parents, fallback_account as partner_account,
+};
 pub use sync::{sync_lines, sync_lines_redated};
 
 use erp_sdk::Command;
@@ -248,9 +248,15 @@ pub(crate) async fn prepare_write(
         let context = write_tax_context(tx, records, vals).await?;
         fill_taxes(tx, records.env(), vals, &context).await?;
     }
-    // a new partner brings its payment terms, when the invoices agree on kind and company
+    // another partner brings its payment terms, or none, when the invoices agree on kind and
+    // company; a write that repeats the partner keeps the terms chosen by hand
     if !vals.contains("invoice_payment_term_id")
         && let Some(partner) = id_cell(vals.get("partner_id"), "partner_id")?
+        && records
+            .cells(tx, "partner_id")
+            .await?
+            .iter()
+            .any(|old| *old != Cell::Id(partner))
     {
         let kinds: Vec<bool> = records
             .cells(tx, "move_type")
@@ -267,12 +273,62 @@ pub(crate) async fn prepare_write(
         companies.dedup();
         if let (Some(&sale), [company]) = (kinds.first(), companies.as_slice())
             && kinds.iter().all(|k| *k == sale)
-            && let Some(term) = partner_terms(tx, records.env(), *company, sale, partner).await?
         {
-            vals.insert("invoice_payment_term_id".into(), Cell::Id(term));
+            let term = partner_terms(tx, records.env(), *company, sale, partner).await?;
+            vals.insert(
+                "invoice_payment_term_id".into(),
+                term.map_or(Cell::Null, Cell::Id),
+            );
         }
     }
     Ok(true)
+}
+
+/// The invoices among `records` whose due date is no longer right after a write of `vals`: it came
+/// from payment terms that the write removes, or it was the invoice date that the write moves. The
+/// caller empties it, and the line sync derives it again. A due date set by hand stays.
+pub(crate) async fn outdated_due_dates(
+    tx: &mut Transaction,
+    records: &Records,
+    vals: &RawVals,
+) -> Result<Vec<i64>> {
+    if vals.contains("invoice_date_due")
+        || !["invoice_payment_term_id", "invoice_date", "date"]
+            .iter()
+            .any(|field| vals.contains(field))
+    {
+        return Ok(Vec::new());
+    }
+    let terms = records.cells(tx, "invoice_payment_term_id").await?;
+    let invoice_dates = records.cells(tx, "invoice_date").await?;
+    let dates = records.cells(tx, "date").await?;
+    let dues = records.cells(tx, "invoice_date_due").await?;
+    let day = |cell: &Cell| match cell {
+        Cell::Date(day) => Some(*day),
+        _ => None,
+    };
+    let mut outdated = Vec::new();
+    for ((((id, term), invoice_date), date), due) in records
+        .ids()
+        .into_iter()
+        .zip(&terms)
+        .zip(&invoice_dates)
+        .zip(&dates)
+        .zip(&dues)
+    {
+        let had_terms = id_cell(Some(term), "invoice_payment_term_id")?.is_some();
+        let new_term = vals.get("invoice_payment_term_id").unwrap_or(term);
+        if id_cell(Some(new_term), "invoice_payment_term_id")?.is_some() {
+            continue; // the terms decide
+        }
+        let old = day(invoice_date).or(day(date));
+        let new = day(vals.get("invoice_date").unwrap_or(invoice_date))
+            .or(day(vals.get("date").unwrap_or(date)));
+        if had_terms || (old != new && day(due) == old) {
+            outdated.push(id);
+        }
+    }
+    Ok(outdated)
 }
 
 /// The accounting date follows the invoice date when only the invoice date is given
@@ -302,6 +358,23 @@ async fn invoice_journal(
     currency: Option<i64>,
 ) -> Result<i64> {
     let kind = journal_type(move_type);
+    find_journal(tx, env, company, kind, currency)
+        .await?
+        .ok_or_else(|| {
+            Error::user(format!(
+                "No {kind} journal is available for company {company}: create one in Accounting, \
+                 Configuration, Journals."
+            ))
+        })
+}
+
+pub(crate) async fn find_journal(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    kind: &str,
+    currency: Option<i64>,
+) -> Result<Option<i64>> {
     let journals = env.records("account.journal")?;
     let eligible = Domain::and([
         Domain::condition("type", Operator::Eq, kind)?,
@@ -325,17 +398,12 @@ async fn invoice_journal(
                 .ids()
                 .first()
             {
-                return Ok(journal);
+                return Ok(Some(journal));
             }
         }
     }
     let found = journals.search_with(tx, &eligible, &first).await?;
-    found.ids().first().copied().ok_or_else(|| {
-        Error::user(format!(
-            "No {kind} journal is available for company {company}: create one in Accounting, \
-             Configuration, Journals."
-        ))
-    })
+    Ok(found.ids().first().copied())
 }
 
 /// What decides the default taxes of a line: the entry's company and whether it is a sale

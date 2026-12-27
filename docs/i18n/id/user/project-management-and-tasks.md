@@ -8,7 +8,7 @@ kind: "task"
 module: "project"
 version: "next"
 lang: "id"
-source_hash: "b395fcbfd050d73c7bbba1e0a65adce709dde2d6fdfe05c14c2329ad6dba9140"
+source_hash: "23a14fb72abe51ab09f589c065366542df23ed9fb0c80fbd9b02510db47f9397"
 models: []
 rpc: []
 spec_ids: []
@@ -34,6 +34,8 @@ Mengklik **Project** di peluncur aplikasi langsung membuka **Project Overview** 
 2. Klik kartu indikator mana saja untuk menyaring tabel tugas secara instan; klik kembali kartu yang sama untuk menghapus saringan.
 3. Buka kelompok proyek mana pun (misalnya *Website Redesign* atau *Warehouse Move*) untuk memeriksa kolom **Priority**, **Title**, **Project**, **Assignees**, **Customer**, **Deadline**, **Tags**, **Stage**, dan **Status**, atau klik **+ New** untuk langsung membuat tugas baru.
 
+Tugas proyek yang diarsipkan tidak muncul di ikhtisar, **Tasks**, **My Tasks** atau **Planning**. Anda tetap dapat membukanya lewat tombol **Tasks** pada proyek tersebut.
+
 ![Project Overview menyatukan kartu indikator tugas terbuka, terlambat, belum ditugaskan, dan prioritas tinggi dengan tabel tugas yang dikelompokkan per proyek.](../../../assets/user-manual/project/project-overview.webp)
 
 <a id="projects-and-stages"></a>
@@ -55,11 +57,13 @@ Mengklik **Project** di peluncur aplikasi langsung membuka **Project Overview** 
    * ERPForAll mencatat waktu perpindahan pada **Last Stage Update** secara otomatis.
    * Memindahkan tugas yang masih terbuka ke tahap baru mengembalikan statusnya ke **In Progress**, sedangkan tugas berstatus **Done** dan **Cancelled** mempertahankan status akhirnya.
    * Setiap tugas yang terikat ke suatu proyek wajib berada di salah satu tahap milik proyek tersebut; mengosongkan tahap atau memilih tahap milik proyek lain akan ditolak sistem.
+   * Memindahkan tugas ke proyek lain menempatkannya di tahap terbuka pertama proyek tujuan dan menghapus kaitan dengan tonggak proyek lama. Satu tonggak hanya berlaku untuk satu proyek dan dapat dipindahkan jika tidak ada tugasnya yang tertinggal.
 
 ![Papan Kanban Project Tasks mengelompokkan tugas berdasarkan tahap alur kerja masing-masing proyek lengkap dengan penghitung status langsung dan tombol aksi kolom.](../../../assets/user-manual/project/project-tasks-kanban.webp)
 
 4. Buka formulir tugas mana pun (misalnya *Draw the page wireframes*) untuk mengelola detail lengkap serta daftar **Subtasks**:
    * Atur **Priority** (ikon bintang untuk tugas penting), **Assignees**, **Customer**, **Deadline**, **Tags**, **Stage**, **Status**, dan **Description**.
+   * Di tab **Blocked By**, cantumkan tugas yang harus selesai lebih dahulu. Selama ada yang terbuka, kartu, daftar dan formulir menampilkan tanda merah **Blocked**. Gunakan filter **Blocked** untuk menemukannya. Tanda ini hanya memberi informasi. Anda tetap bisa memindahkan atau menyelesaikan tugas.
    * Buka tab **Subtasks** untuk memecah pekerjaan menjadi subtugas. Subtugas baru yang tidak diisi proyeknya secara eksplisit otomatis mewarisi proyek dan perusahaan dari tugas induk, dimulai pada tahap pertama yang terbuka di proyek tersebut, serta mewarisi pelanggan dari tugas induk atau proyeknya. Rantai induk-anak yang saling melingkar otomatis dicegah oleh sistem.
 
 ![Formulir tugas memadukan tahap, status, penanggung jawab, tenggat waktu, tag, riwayat percakapan, serta tab Subtasks untuk memecah rincian pekerjaan.](../../../assets/user-manual/project/project-task-form.webp)
@@ -69,6 +73,7 @@ Mengklik **Project** di peluncur aplikasi langsung membuka **Project Overview** 
 
 * **Kalender Tenggat**: Beralih ke tampilan **Calendar** dari **Project → Tasks** untuk memantau jadwal tenggat tugas dalam rentang harian, mingguan, maupun bulanan.
 * **Percakapan & Aktivitas**: Proyek maupun tugas dilengkapi panel percakapan untuk pesan tim, pengikut, jadwal aktivitas tindak lanjut, lampiran berkas, dan catatan perubahan otomatis (mencatat perubahan pada proyek, tahap, penanggung jawab, pelanggan, prioritas, status, dan tenggat waktu).
+* **Proyek terbatas**. Jika **Visibility** diatur ke **Invited followers**, hanya pengikut dan manajer proyek yang dapat membuka proyek. Tambahkan **Project Manager** yang ditunjuk dan setiap orang yang memperbarui tugas sebagai pengikut. Penerima tugas yang tidak mengikuti proyek bisa membaca tugasnya dan mencatat waktu, tetapi tidak bisa mengubah tugas.
 * **Visibilitas Multi-Perusahaan**:
   * Proyek atau tugas tanpa **Company** dapat dilihat lintas seluruh perusahaan.
   * Proyek yang memiliki **Company**—beserta seluruh tugas di bawahnya—hanya tampil pada perusahaan tersebut. Mengubah perusahaan suatu proyek otomatis menyelaraskan seluruh tugas di dalamnya ke perusahaan yang sama.

@@ -2,7 +2,7 @@
 <erp>
   <record id="run_list" model="ir.ui.view">
     <field name="name">hr.payslip.run.list</field><field name="model">hr.payslip.run</field>
-    <field name="arch" type="xml"><list string="Payroll batches"><field name="name"/><field name="company_id"/><field name="date_from"/><field name="date_to"/><field name="kind"/><field name="state"/></list></field>
+    <field name="arch" type="xml"><list string="Payroll batches"><field name="name"/><field name="company_id"/><field name="date_from"/><field name="date_to"/><field name="kind"/><field name="state"/><field name="compute_failed_at"/></list></field>
   </record>
   <record id="run_form" model="ir.ui.view">
     <field name="name">hr.payslip.run.form</field><field name="model">hr.payslip.run</field>
@@ -17,7 +17,7 @@
         </header>
         <sheet>
           <field name="approval_visible" invisible="1"/>
-          <group><field name="id" invisible="1"/><field name="name" readonly="state != 'draft'"/><field name="company_id" readonly="id"/><field name="kind" readonly="state != 'draft'"/><field name="structure_id" readonly="state != 'draft'"/><field name="date_from" readonly="state != 'draft'"/><field name="date_to" readonly="state != 'draft'"/><field name="approved_by" readonly="1" invisible="state != 'approved'"/></group>
+          <group><field name="id" invisible="1"/><field name="compute_failed_at" readonly="1" invisible="not compute_failed_at or state != 'draft'" help="Press Compute payslips to see the reason."/><field name="name" readonly="state != 'draft'"/><field name="company_id" readonly="id"/><field name="kind" readonly="state != 'draft'" help="Regular payroll pays the contract wage and the fixed amounts. The other kinds pay inputs and what a formula decides. An adjustment pays only the employees with an input."/><field name="structure_id" readonly="state != 'draft'"/><field name="employee_ids" widget="many2many_tags" readonly="state != 'draft'" domain="[('active','in',[True,False])]" help="Leave empty to pay everybody. Choose employees to pay somebody who was missing from an approved batch of the same dates."/><field name="date_from" readonly="state != 'draft'"/><field name="date_to" readonly="state != 'draft'"/><field name="approved_by" readonly="1" invisible="state != 'approved'"/></group>
           <notebook>
             <page string="Payslips"><field name="slip_ids" readonly="1" context="{'list_view_ref':'hr_payroll.slip_ids_sublist'}"/></page>
             <page string="Inputs"><field name="input_ids" context="{'list_view_ref':'hr_payroll.input_ids_sublist','default_company_id':company_id}" readonly="state != 'draft'"/></page>
@@ -136,7 +136,7 @@ return {type="ir.actions.client",tag="display_notification",params={title="Payro
   <menuitem id="menu_my_payslips" name="My Payslips" parent="hr.hr_menu_root" action="action_my_payslips" groups="base.group_user" sequence="24"/>
   <record id="menu_my_payslips" model="ir.ui.menu"><field name="web_icon">lucide:receipt</field></record>
   <record id="slip_ids_sublist" model="ir.ui.view"><field name="name">hr.payslip.slip_ids.list</field><field name="model">hr.payslip</field><field name="priority">32</field><field name="arch" type="xml"><list><field name="name"/><field name="employee_id"/><field name="date_from"/><field name="date_to"/><field name="net_amount"/><field name="state"/></list></field></record>
-  <record id="input_ids_sublist" model="ir.ui.view"><field name="name">hr.payslip.input.input_ids.list</field><field name="model">hr.payslip.input</field><field name="priority">32</field><field name="arch" type="xml"><list><field name="company_id" invisible="1"/><field name="employee_id"/><field name="contract_id"/><field name="code"/><field name="amount"/></list></field></record>
+  <record id="input_ids_sublist" model="ir.ui.view"><field name="name">hr.payslip.input.input_ids.list</field><field name="model">hr.payslip.input</field><field name="priority">32</field><field name="arch" type="xml"><list><field name="company_id" invisible="1"/><field name="employee_id" domain="[('active','in',[True,False])]"/><field name="contract_id"/><field name="code"/><field name="amount"/></list></field></record>
   <record id="input_form" model="ir.ui.view">
     <field name="name">hr.payslip.input.form</field>
     <field name="model">hr.payslip.input</field>
@@ -146,7 +146,7 @@ return {type="ir.actions.client",tag="display_notification",params={title="Payro
           <field name="company_id" invisible="1"/>
           <group>
             <group>
-              <field name="employee_id"/>
+              <field name="employee_id" domain="[('active','in',[True,False])]"/>
               <field name="contract_id"/>
             </group>
             <group>

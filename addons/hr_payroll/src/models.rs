@@ -116,6 +116,23 @@ pub struct Run {
         check_company
     )]
     pub structure_id: Option<RecId>,
+    /// Empty means everybody. Archived people stay in the choice, because somebody who left can
+    /// still have a last payslip due, and an unseen choice would pay everybody.
+    #[field(
+        many2many,
+        comodel = "hr.employee",
+        relation = "hr_payslip_run_employee_rel",
+        column1 = "run_id",
+        column2 = "employee_id",
+        context = [("active_test", false)],
+        check_company,
+        string = "Only these employees"
+    )]
+    pub employee_ids: Vec<RecId>,
+    /// Says only that a queued calculation was refused. The reason can hold pay, and this column
+    /// is readable in the database of a sealed payroll.
+    #[field(datetime, copy = false, readonly, string = "Queued calculation failed")]
+    pub compute_failed_at: Option<DateTime>,
     #[field(selection, selection = [("draft","Draft"),("computed","Computed"),("approved","Approved")], required, default = "draft")]
     pub state: Option<Arc<str>>,
     #[field(one2many, comodel = "hr.payslip.input", inverse_name = "run_id")]
@@ -361,7 +378,7 @@ pub struct ContractParameter {
     pub amount: Decimal,
 }
 
-erp_sdk::model_ref!(Contract = "hr.employee.version");
+erp_sdk::model_ref!(pub(crate) Contract = "hr.employee.version");
 erp_sdk::model_ref!(pub(crate) Employee = "hr.employee");
 
 #[extend(Contract, addon = "hr_payroll")]

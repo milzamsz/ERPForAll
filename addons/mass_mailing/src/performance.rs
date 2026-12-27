@@ -58,8 +58,8 @@ pub struct DailyPerformance {
 
 pub(crate) async fn count(tx: &mut Transaction, mailing: i64, event: &'static str) -> Result<()> {
     tx.execute("INSERT INTO mailing_performance (mailing_id,date,name,company_id,campaign_id,team_id,sent_count,opened_count,clicked_count,unsubscribed_count)
-        SELECT id,(now() AT TIME ZONE 'UTC')::date,name,company_id,campaign_id,team_id,($2='sent')::int,($2='opened')::int,($2='clicked')::int,($2='unsubscribed')::int
-        FROM mailing_mailing WHERE id=$1 ON CONFLICT(mailing_id,date) DO UPDATE SET sent_count=mailing_performance.sent_count+EXCLUDED.sent_count,
+        SELECT m.id,(now() AT TIME ZONE COALESCE(NULLIF(c.tz,''),'UTC'))::date,m.name,m.company_id,m.campaign_id,m.team_id,($2='sent')::int,($2='opened')::int,($2='clicked')::int,($2='unsubscribed')::int
+        FROM mailing_mailing m JOIN res_company c ON c.id=m.company_id WHERE m.id=$1 ON CONFLICT(mailing_id,date) DO UPDATE SET sent_count=mailing_performance.sent_count+EXCLUDED.sent_count,
         opened_count=mailing_performance.opened_count+EXCLUDED.opened_count,clicked_count=mailing_performance.clicked_count+EXCLUDED.clicked_count,
         unsubscribed_count=mailing_performance.unsubscribed_count+EXCLUDED.unsubscribed_count",&[&mailing,&event]).await?;
     Ok(())

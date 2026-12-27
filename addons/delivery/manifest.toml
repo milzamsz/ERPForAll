@@ -3,7 +3,7 @@ summary = "Shipping carriers and delivery methods"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.1.0"
+version = "1.2.0"
 depends = ["base", "product"]
 data = [
     "security/ir.access.csv",

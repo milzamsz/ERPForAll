@@ -25,6 +25,21 @@ test("invalid numeric draft survives an unrelated represented change", () => {
   expect(restored.value).toBe("invalid"); expect(restored.validity.valid).toBe(false); expect(surface.valid(false)).toBe(false);
   expect(state.values["amount"]).toBe(2); state.discard(); surface.render(); expect(form.querySelector<HTMLInputElement>('[name="amount"]')?.value).not.toBe("invalid"); surface.dispose();
 });
+test("a widget that stays on the page reads its record as it is now", async () => {
+  const { fieldWidgets } = await import("../src/client/registry.js");
+  let seen!: { value: unknown; values?: Readonly<Record<string, unknown>> };
+  fieldWidgets.add("live_test", { kinds: ["char"], render: env => { seen = env; return { node: document.createElement("span"), dispose() {} }; } });
+  try {
+    const watched = { ...base("name", "char"), widget: "live_test" }, fields = [watched, base("note", "char")];
+    const rpc = new RpcClient(async () => { throw new Error("Unexpected RPC"); }, () => {});
+    const state = new RecordState(rpc, "fixture.record", fields, {}); state.values = { name: "Before", note: "" };
+    const form = document.createElement("form"); document.body.append(form);
+    const surface = new RecordForm({ form, state, view: view(fields), rpc, context: {}, run: job => { void job(); }, report: error => { throw error; }, openRecord: async () => {}, change: () => {}, button: () => {} });
+    surface.render(); state.changeMany({ name: "After", note: "Later" });
+    expect(seen.value).toBe("After"); expect(seen.values).toMatchObject({ name: "After", note: "Later" });
+    surface.dispose();
+  } finally { fieldWidgets.remove("live_test"); }
+});
 /// (partial: parent serialization respects dynamic line policy in the line value scope)
 test("parent line writes use effective readonly and required policy", () => {
   const locked = base("locked", "boolean"), title = { ...base("title", "char"), modifiers: { readonly: nameExpression, required: null, invisible: null } };

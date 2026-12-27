@@ -26,6 +26,13 @@ import {
   type SubmitResponse,
 } from "./wire.js";
 
+export interface IssuedVoucher {
+  readonly name: string;
+  readonly code: string;
+  readonly value: string;
+  readonly expires: string;
+}
+
 export interface PosRegisterRecord {
   readonly id: number;
   readonly name: string;
@@ -48,10 +55,11 @@ export interface PosSessionRecord {
   readonly company_id: [number, string];
   readonly cashier_id: [number, string];
   readonly currency_id: [number, string];
-  readonly state: "scheduled" | "open" | "closed";
+  readonly state: "scheduled" | "open" | "closed" | "cancelled";
   readonly starts_at: string;
   readonly ends_at: string;
   readonly opening_cash: string;
+  readonly expected_opening: string;
   readonly counted_cash: string;
   readonly expected_cash: string;
   readonly cash_difference: string;
@@ -59,6 +67,7 @@ export interface PosSessionRecord {
   readonly refunds: string;
   readonly closing_note: string;
   readonly closing_journal_id: [number, string] | null;
+  readonly earlier_entry_ids: readonly number[];
 }
 
 export interface PosCashEventRecord {
@@ -147,6 +156,43 @@ function strOrEmpty(raw: unknown): string {
   return typeof raw === "string" ? raw : "";
 }
 
+function shiftState(raw: unknown): PosSessionRecord["state"] {
+  if (raw === "scheduled" || raw === "open" || raw === "closed" || raw === "cancelled") return raw;
+  throw new Error(`Invalid pos.session state "${strOrEmpty(raw)}".`);
+}
+
+const SESSION_FIELDS = [
+  "id", "name", "config_id", "company_id", "cashier_id", "currency_id", "state",
+  "starts_at", "ends_at", "opening_cash", "expected_opening", "counted_cash", "expected_cash",
+  "cash_difference", "sales", "refunds", "closing_note", "closing_journal_id", "earlier_entry_ids",
+];
+
+function sessionRecord(raw: unknown, path: string): PosSessionRecord {
+  const r = asObject(raw, path);
+  return {
+    id: asPositiveId(r["id"], `${path}.id`),
+    name: asNonEmptyString(r["name"], `${path}.name`),
+    config_id: requiredM2o(r["config_id"], `${path}.config_id`),
+    company_id: requiredM2o(r["company_id"], `${path}.company_id`),
+    cashier_id: requiredM2o(r["cashier_id"], `${path}.cashier_id`),
+    currency_id: requiredM2o(r["currency_id"], `${path}.currency_id`),
+    state: shiftState(r["state"]),
+    starts_at: strOrEmpty(r["starts_at"]),
+    ends_at: strOrEmpty(r["ends_at"]),
+    opening_cash: numStr(r["opening_cash"]),
+    expected_opening: numStr(r["expected_opening"]),
+    counted_cash: numStr(r["counted_cash"]),
+    expected_cash: numStr(r["expected_cash"]),
+    cash_difference: numStr(r["cash_difference"]),
+    sales: numStr(r["sales"]),
+    refunds: numStr(r["refunds"]),
+    closing_note: strOrEmpty(r["closing_note"]),
+    closing_journal_id: m2o(r["closing_journal_id"]),
+    earlier_entry_ids: asArray(r["earlier_entry_ids"] ?? [], `${path}.earlier_entry_ids`, 366)
+      .map(id => asPositiveId(id, `${path}.earlier_entry_ids`)),
+  };
+}
+
 const SESSION_PAGE_SIZE = 50;
 
 export class PosApi {
@@ -221,43 +267,14 @@ export class PosApi {
       "search_read",
       {
         domain,
-        fields: [
-          "id", "name", "config_id", "company_id", "cashier_id", "currency_id", "state",
-          "starts_at", "ends_at", "opening_cash", "counted_cash", "expected_cash",
-          "cash_difference", "sales", "refunds", "closing_note", "closing_journal_id",
-        ],
+        fields: SESSION_FIELDS,
         order: activeOnly ? "state asc, starts_at asc, id asc" : "starts_at desc, id desc",
         limit: SESSION_PAGE_SIZE,
         context: this.ctx(companyId),
       },
       { ...(signal ? { signal } : {}) },
     );
-    return asArray(raw, "pos.session", 100).map((item, i) => {
-      const r = asObject(item, `pos.session[${i}]`);
-      const st = strOrEmpty(r["state"]);
-      if (st !== "scheduled" && st !== "open" && st !== "closed") {
-        throw new Error(`Invalid pos.session state "${st}".`);
-      }
-      return {
-        id: asPositiveId(r["id"], `pos.session[${i}].id`),
-        name: asNonEmptyString(r["name"], `pos.session[${i}].name`),
-        config_id: requiredM2o(r["config_id"], `pos.session[${i}].config_id`),
-        company_id: requiredM2o(r["company_id"], `pos.session[${i}].company_id`),
-        cashier_id: requiredM2o(r["cashier_id"], `pos.session[${i}].cashier_id`),
-        currency_id: requiredM2o(r["currency_id"], `pos.session[${i}].currency_id`),
-        state: st,
-        starts_at: strOrEmpty(r["starts_at"]),
-        ends_at: strOrEmpty(r["ends_at"]),
-        opening_cash: numStr(r["opening_cash"]),
-        counted_cash: numStr(r["counted_cash"]),
-        expected_cash: numStr(r["expected_cash"]),
-        cash_difference: numStr(r["cash_difference"]),
-        sales: numStr(r["sales"]),
-        refunds: numStr(r["refunds"]),
-        closing_note: strOrEmpty(r["closing_note"]),
-        closing_journal_id: m2o(r["closing_journal_id"]),
-      };
-    });
+    return asArray(raw, "pos.session", 100).map((item, i) => sessionRecord(item, `pos.session[${i}]`));
   }
 
   async readSession(sessionId: number, companyId: number, signal?: AbortSignal): Promise<PosSessionRecord> {
@@ -266,46 +283,27 @@ export class PosApi {
       "read",
       {
         ids: [sessionId],
-        fields: [
-          "id", "name", "config_id", "company_id", "cashier_id", "currency_id", "state",
-          "starts_at", "ends_at", "opening_cash", "counted_cash", "expected_cash",
-          "cash_difference", "sales", "refunds", "closing_note", "closing_journal_id",
-        ],
+        fields: SESSION_FIELDS,
         context: this.ctx(companyId),
       },
       { ...(signal ? { signal } : {}) },
     );
     const rows = asArray(raw, "pos.session.read", 1);
     if (rows.length === 0) throw new Error(`Shift ${sessionId} not found.`);
-    const r = asObject(rows[0], "pos.session");
-    const st = strOrEmpty(r["state"]);
-    if (st !== "scheduled" && st !== "open" && st !== "closed") throw new Error(`Invalid pos.session state "${st}".`);
-    return {
-      id: asPositiveId(r["id"], "pos.session.id"),
-      name: asNonEmptyString(r["name"], "pos.session.name"),
-      config_id: requiredM2o(r["config_id"], "pos.session.config_id"),
-      company_id: requiredM2o(r["company_id"], "pos.session.company_id"),
-      cashier_id: requiredM2o(r["cashier_id"], "pos.session.cashier_id"),
-      currency_id: requiredM2o(r["currency_id"], "pos.session.currency_id"),
-      state: st,
-      starts_at: strOrEmpty(r["starts_at"]),
-      ends_at: strOrEmpty(r["ends_at"]),
-      opening_cash: numStr(r["opening_cash"]),
-      counted_cash: numStr(r["counted_cash"]),
-      expected_cash: numStr(r["expected_cash"]),
-      cash_difference: numStr(r["cash_difference"]),
-      sales: numStr(r["sales"]),
-      refunds: numStr(r["refunds"]),
-      closing_note: strOrEmpty(r["closing_note"]),
-      closing_journal_id: m2o(r["closing_journal_id"]),
-    };
+    return sessionRecord(rows[0], "pos.session");
   }
 
-  async openSession(sessionId: number, companyId: number, idempotencyKey = newRequestId()): Promise<PosSessionRecord> {
+  async openSession(
+    sessionId: number,
+    companyId: number,
+    counted: string,
+    reason: string,
+    idempotencyKey = newRequestId(),
+  ): Promise<PosSessionRecord> {
     await this.rpc.call(
       "pos.session",
-      "action_open",
-      { ids: [sessionId], context: this.ctx(companyId) },
+      "open_v1",
+      { ids: [sessionId], counted, reason, context: this.ctx(companyId) },
       { write: true, idempotencyKey },
     );
     return this.readSession(sessionId, companyId);
@@ -399,6 +397,13 @@ export class PosApi {
     });
   }
 
+  /** What the drawer of an open shift must hold. ERP answers a Retail Manager only. */
+  async expectedCash(sessionId: number, companyId: number): Promise<string> {
+    return numStr(await this.rpc.call(
+      "pos.session", "expected_cash_v1", { ids: [sessionId], context: this.ctx(companyId) },
+    ));
+  }
+
   async closeSession(
     sessionId: number,
     companyId: number,
@@ -417,10 +422,9 @@ export class PosApi {
 
   async listOrders(
     companyId: number,
-    options: { sessionId?: number; state?: "paid" | "refund" | "review"; query?: string; limit?: number } = {},
+    options: { state?: "paid" | "refund" | "review"; query?: string; limit?: number } = {},
   ): Promise<PosOrderSummary[]> {
     const domain: unknown[][] = [["company_id", "=", companyId]];
-    if (options.sessionId !== undefined) domain.push(["session_id", "=", options.sessionId]);
     if (options.state !== undefined) domain.push(["state", "=", options.state]);
     if (options.query && options.query.trim()) domain.push(["name", "ilike", options.query.trim()]);
     const raw = await this.rpc.call("pos.order", "search_read", {
@@ -590,6 +594,24 @@ export class PosApi {
       { write: true, idempotencyKey },
     );
     return asPositiveId(raw, "redeem_voucher_v1");
+  }
+
+  /** The voucher that a redemption issued. Its code is readable for member services only. */
+  async readIssuedVoucher(entryId: number, companyId: number): Promise<IssuedVoucher> {
+    const context = this.ctx(companyId);
+    const entries = await this.rpc.call("membership.entry", "read", { ids: [entryId], fields: ["voucher_id"], context });
+    const entry = asObject(asArray(entries, "membership.entry.read", 1)[0], `membership.entry(${entryId})`);
+    const [voucherId] = requiredM2o(entry["voucher_id"], "membership.entry.voucher_id");
+    const vouchers = await this.rpc.call("membership.voucher", "read", {
+      ids: [voucherId], fields: ["name", "bearer_code", "issued", "expires"], context,
+    });
+    const voucher = asObject(asArray(vouchers, "membership.voucher.read", 1)[0], `membership.voucher(${voucherId})`);
+    return {
+      name: strOrEmpty(voucher["name"]),
+      code: asNonEmptyString(voucher["bearer_code"], "membership.voucher.bearer_code"),
+      value: numStr(voucher["issued"]),
+      expires: strOrEmpty(voucher["expires"]),
+    };
   }
 
   async redeemReward(

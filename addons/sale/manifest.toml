@@ -3,10 +3,14 @@ summary = "Quotations and sales orders"
 category = "Sales/Sales"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.23.4"
+version = "1.24.0"
 required_migrations = [
     "migrations/1.13/post-backfill-line-order-date.sql",
     "migrations/1.17.1/post-reconcile_invoiced_quantities.sql",
+    "migrations/1.24/post-a_drop_replaced_taxes.sql",
+    "migrations/1.24/end-bill_discounts_with_goods.sql",
+    "migrations/1.24/post-correct_sales_by_product.sql",
+    "migrations/1.24/post-complete_order_rates.sql",
 ]
 depends = ["base", "web", "reporting", "sales_team", "product", "mail", "account"]
 exact_only = true

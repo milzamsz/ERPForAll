@@ -77,9 +77,6 @@
                 </group>
               </group>
             </page>
-            <page string="Resupply From" name="resupply" groups="stock.group_stock_multi_warehouses">
-              <field name="resupply_wh_ids"/>
-            </page>
           </notebook>
         </sheet>
       </form>

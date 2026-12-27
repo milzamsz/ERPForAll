@@ -258,8 +258,8 @@ export const RESTAURANT_QUOTE_BILLS_FIXTURE: RestaurantQuoteBillsResponse = {
     promotion: { applications: [], rejected: [], total: "100000", discount: "0" },
   },
   bills: [
-    { items: { "item-41": "1" }, total: "50000", tax: "0", net: "50000", discount: "0" },
-    { items: { "item-41": "1" }, total: "50000", tax: "0", net: "50000", discount: "0" },
+    { items: { "item-41": "1" }, lines: { "item-41": { qty: "1", total: "50000", tax: "0", discount: "0" } }, total: "50000", tax: "0", net: "50000", discount: "0" },
+    { items: { "item-41": "1" }, lines: { "item-41": { qty: "1", total: "50000", tax: "0", discount: "0" } }, total: "50000", tax: "0", net: "50000", discount: "0" },
   ],
 };
 

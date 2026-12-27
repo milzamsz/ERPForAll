@@ -98,6 +98,7 @@ pub const LINKED: &[&str] = &[
     "account_approvals",
     "documents_business",
     "documents_hr",
+    "documents_mail",
     "documents_sign",
     "web_grid",
     "mrp",

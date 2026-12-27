@@ -22,6 +22,7 @@ export interface Capabilities {
   readonly internal: boolean;
   readonly parent: boolean;
   readonly tracking: boolean;
+  readonly delivery: boolean;
   readonly attachments: boolean;
   readonly reactions: boolean;
   readonly bookmark: boolean;
@@ -41,6 +42,13 @@ export interface TrackingChange {
   readonly new: unknown;
   readonly oldDisplay: string | null;
   readonly newDisplay: string | null;
+}
+
+/** One email the viewer sent with a message: its state is `pending`, `sending`, `accepted`, `failed` or `uncertain`. */
+export interface EmailDelivery {
+  readonly recipient: string;
+  readonly state: string;
+  readonly reason: string | null;
 }
 
 /** One emoji with the partners that used it. */
@@ -75,6 +83,7 @@ export interface MessageData {
   readonly isInternal: boolean;
   readonly parentId: number | null;
   readonly tracking: readonly TrackingChange[];
+  readonly delivery: readonly EmailDelivery[];
   readonly attachments: readonly AttachmentData[];
   readonly reactions: readonly ReactionGroup[];
   readonly starred: boolean;
@@ -112,6 +121,7 @@ export function capabilitiesOf(store: MessagingStore): Capabilities {
     internal: has("is_internal"),
     parent: has("parent_id"),
     tracking: has("tracking"),
+    delivery: has("delivery"),
     attachments: attachmentField !== null && declares(store, ATTACHMENT_MODEL, "name"),
     reactions: has("reactions") && declares(store, REACTION_MODEL, "content") && declares(store, REACTION_MODEL, "partner_id"),
     bookmark: has("starred"),
@@ -212,6 +222,24 @@ export function parseTracking(text: string, where: string): TrackingChange[] {
   });
 }
 
+/** Parse the JSON text of the viewer's own emails (`[{recipient, state, reason}]`). */
+function parseDelivery(text: string, where: string): EmailDelivery[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new ThreadViewError("data", `${where} is not valid JSON: ${(error as Error).message}`);
+  }
+  if (!Array.isArray(value)) throw new ThreadViewError("data", `${where} must be a JSON array of emails`);
+  return value.map((entry: unknown, index): EmailDelivery => {
+    const { recipient, state, reason } = (entry ?? {}) as Record<string, unknown>;
+    if (typeof recipient !== "string" || typeof state !== "string" || (reason !== null && typeof reason !== "string")) {
+      throw new ThreadViewError("data", `${where}[${index}] must name the recipient, the state and the reason`);
+    }
+    return { recipient, state, reason };
+  });
+}
+
 function stringField(handle: RecordHandle<string>, field: string, where: string): string {
   const value = handle.get(field);
   if (typeof value !== "string") throw new ThreadViewError("data", `${where}.${field} must be text, got ${JSON.stringify(value)}`);
@@ -271,6 +299,8 @@ export function readMessage(store: MessagingStore, id: number, selfPartnerId: nu
       throw new ThreadViewError("data", `${where}.tracking must be the JSON text of the changes, got ${JSON.stringify(raw)}`);
     }
   }
+  const sent = caps.delivery ? handle.get("delivery") : null;
+  const delivery = typeof sent === "string" && sent !== "" ? parseDelivery(sent, `${where}.delivery`) : [];
   const attachmentField = declares(store, model, "attachment_ids")
     ? "attachment_ids"
     : declares(store, model, "attachments")
@@ -337,6 +367,7 @@ export function readMessage(store: MessagingStore, id: number, selfPartnerId: nu
     isInternal: (caps.internal && handle.get("is_internal") === true) || isNoteSubtype(store, handle, messageType),
     parentId: typeof parent === "number" ? parent : null,
     tracking,
+    delivery,
     attachments,
     reactions,
     starred: caps.bookmark && handle.get("starred") === true,

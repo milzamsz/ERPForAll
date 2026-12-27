@@ -235,5 +235,6 @@ no ordinary permission rows, which means refusal rather than unrestricted access
 Group and privilege defaults are editable records. The inventory light-group override composes
 with the inherited classification; its manifest invokes reclassification after loading the
 feature identities. Normal upgrades preserve group customization. The privilege category field
-is not available in the base model yet. Package permissions are intentionally withheld until
-the package model supplies a company declaration.
+is not available in the base model yet. A package belongs to one company: a new one takes the
+company of its transfer or of the user, and goods of another company cannot go into it. A package
+without a company is shared, which older unused packages are.

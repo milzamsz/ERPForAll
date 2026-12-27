@@ -12,7 +12,7 @@ mod requests;
 mod rules;
 
 pub use models::{Document, Folder, Tag, Version};
-pub use operations::{VersionReceipt, append_file, create_file};
+pub use operations::{FilingCopy, VersionReceipt, append_file, create_file};
 pub use processing::job_kinds;
 pub use requests::FileRequest;
 

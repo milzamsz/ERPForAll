@@ -3,6 +3,7 @@
 //! No portal user gets access to internal requests or reviewer identities.
 
 mod automation;
+mod changes;
 
 use erp_addon_approvals::{
     documents,
@@ -56,6 +57,7 @@ fn db(e: impl std::fmt::Display) -> Error {
 }
 
 const CONFIRM: &str = "action_confirm";
+const MANAGER_GROUP: &str = "sales_team.group_sale_manager";
 
 #[extend(SaleOrder, addon = "sale_approvals", inherit = [erp_addon_approvals::documents::DocumentMixin])]
 struct QuotationReview {
@@ -152,21 +154,7 @@ impl QuotationReview {
     ) -> Result<()> {
         let orders = this.as_records().origin();
         let visible = documents::visible_sources(tx, &orders).await?;
-        let mut own = std::collections::BTreeSet::new();
-        if !visible.is_empty() {
-            let ids: Vec<_> = visible.iter().copied().collect();
-            let rows = tx
-                .query(
-                    "SELECT document_id FROM ir_approval_request
-                     WHERE target_model='sale.order' AND document_id=ANY($1)
-                     AND requester_id=$2 AND state IN ('pending','approved')",
-                    &[&ids, &this.env().uid()],
-                )
-                .await?;
-            for row in rows {
-                own.insert(row.try_get::<_, i64>(0).map_err(db)?);
-            }
-        }
+        let open = routing::withdrawable(tx, &orders, MANAGER_GROUP).await?;
         for (i, record) in this.as_records().rec_ids().iter().enumerate() {
             let id = record.as_real().map(|id| id.get());
             out.set(
@@ -177,7 +165,7 @@ impl QuotationReview {
             out.set(
                 i,
                 Self::CAN_WITHDRAW_REVIEW,
-                id.is_some_and(|id| own.contains(&id)),
+                id.is_some_and(|id| open.contains(&id)),
             )?;
         }
         Ok(())
@@ -198,7 +186,7 @@ impl QuotationReview {
         this: &RecordSet<SaleOrder>,
         tx: &mut Transaction,
     ) -> Result<()> {
-        routing::withdraw(tx, this.as_records()).await
+        routing::withdraw(tx, this.as_records(), MANAGER_GROUP).await
     }
 
     #[method]
@@ -233,6 +221,38 @@ async fn ensure_closed(tx: &mut Transaction, orders: &Records, op: Operation) ->
     Ok(())
 }
 
+const DISCOUNT: &str = "greatest(0,max(l.discount),100 - sum(l.price_unit*l.product_uom_qty*(100-coalesce(l.discount,0)))
+                    / nullif(sum(greatest(0,l.price_unit*l.product_uom_qty)),0))";
+
+// Existing discount-only workflows retain their original fingerprint and avoid repricing.
+async fn reduction(
+    tx: &mut Transaction,
+    source: &Records,
+    company: i64,
+) -> Result<Option<Decimal>> {
+    if !routing::uses_fact(tx, source, CONFIRM, company, "price_reduction").await? {
+        return Ok(None);
+    }
+    Ok(Some(
+        erp_addon_sale::discount::price_reduction(tx, source).await?,
+    ))
+}
+
+fn facts(
+    total: Decimal,
+    currency: i64,
+    partner: i64,
+    discount: &str,
+    reduction: Option<Decimal>,
+) -> erp_sdk::serde_json::Value {
+    let mut values = json!({"amount_total":total.abs().to_string(),"currency_id":currency,
+        "partner_id":partner,"discount":discount});
+    if let Some(pct) = reduction {
+        values["price_reduction"] = json!(pct.to_string());
+    }
+    values
+}
+
 async fn ready(
     tx: &mut Transaction,
     order: &RecordSet<SaleOrder>,
@@ -241,24 +261,26 @@ async fn ready(
 ) -> Result<bool> {
     let source = order.as_records();
     tx.flush().await?;
-    // Exclude only the signature being taken and audit stamps it updates. Every
-    // commercial field, line, linked tax and sent/draft state belongs to the review.
+    let reduction = reduction(tx, source, company).await?;
+    let basis = reduction.map_or_else(|| json!([]), |pct| json!([pct.to_string()]));
+    // Exclude only the signature being taken, the sent/draft state and the audit stamps they
+    // update: sending an approved offer unchanged keeps its approval, and the portal itself
+    // requires a sent quotation. Every commercial field, line and linked tax belongs to the review.
     let rows = tx.query(
-        "SELECT o.name, c.name, c.id, o.partner_id,
-              encode(sha256(convert_to(jsonb_build_array(
-                to_jsonb(o) - ARRAY['signed_by','signed_on','write_date','write_uid'], lines.body
-              )::text,'UTF8')),'hex'), lines.discount::text
+        &format!("SELECT o.name, c.name, c.id, o.partner_id,
+              encode(sha256(convert_to((jsonb_build_array(
+                to_jsonb(o) - ARRAY['signed_by','signed_on','state','write_date','write_uid'], lines.body
+              ) || $3::jsonb)::text,'UTF8')),'hex'), lines.discount::text
          FROM sale_order o JOIN res_currency c ON c.id=o.currency_id
          CROSS JOIN LATERAL (
-             SELECT jsonb_agg(jsonb_build_array(to_jsonb(l),
+             SELECT jsonb_agg(jsonb_build_array(to_jsonb(l) - ARRAY['state','write_date','write_uid'],
                   (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM account_tax_sale_order_line_rel a
                    JOIN account_tax t ON t.id=a.account_tax_id WHERE a.sale_order_line_id=l.id))
                   ORDER BY l.id) AS body,
-                  greatest(0,max(l.discount),100 - sum(l.price_unit*l.product_uom_qty*(100-coalesce(l.discount,0)))
-                    / nullif(sum(greatest(0,l.price_unit*l.product_uom_qty)),0)) AS discount
+                  {DISCOUNT} AS discount
              FROM sale_order_line l WHERE l.order_id=o.id
-         ) lines WHERE o.id=$1 AND o.company_id=$2",
-        &[&source.int()?, &company],
+         ) lines WHERE o.id=$1 AND o.company_id=$2"),
+        &[&source.int()?, &company, &basis],
     ).await?;
     let row = rows
         .first()
@@ -271,8 +293,7 @@ async fn ready(
     let discount: &str = row.try_get(5).map_err(db)?;
     let total = order.get(tx, SaleOrder::AMOUNT_TOTAL).await?;
     let title = format!("Quotation {name} · {total} {code}");
-    let facts = json!({"amount_total":total.abs().to_string(),"currency_id":currency,
-        "partner_id":partner,"discount":discount});
+    let facts = facts(total, currency, partner, discount, reduction);
     let review = Review {
         method: CONFIRM,
         company,

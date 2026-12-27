@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tax definition foundation. Calculation, children and reference probes are separate slices.
-mod company;
+pub(crate) mod company;
 pub mod compute;
 pub(crate) use company::reject_effective as reject_effective_company_defaults;
 mod defaults;
+mod exchange_rate;
 mod group;
 mod lifecycle;
 mod product;
@@ -12,12 +13,14 @@ pub mod settings;
 pub(crate) use settings::repartition_lines_parameter;
 mod uniqueness;
 mod validation;
+pub(crate) use validation::check_inventory_accounts;
 
 use erp_sdk::Operation;
 use erp_sdk::ValueMap;
 use erp_sdk::prelude::*;
 pub use group::AccountTaxGroup;
 pub use repartition::AccountTaxRepartitionLine;
+use std::collections::BTreeSet;
 
 /// The refusal of a duplicate tax name (K2), our own wording. The index message in the
 /// model attribute below repeats it word for word; the pre-check adds one line per duplicate.
@@ -79,25 +82,6 @@ pub struct AccountTax {
     /// Exact decimal configuration amount (not binary floating point).
     #[field(float, digits = (16,4), default = 0, required = true, tracking = true)]
     pub amount: Decimal,
-    /// Which exchange rate converts the tax on a document in another currency.
-    #[field(
-        selection,
-        selection = [("document", "Rate of the document"), ("tax", "Tax rate")],
-        default = "document",
-        tracking = true,
-        string = "Exchange Rate",
-        help = "Tax rate: the rate of type Tax that is valid on the tax date of the document, such as a rate set by the tax authority. The difference to the rate of the document is an exchange result."
-    )]
-    pub exchange_rate: Option<Arc<str>>,
-    /// The rate on the tax invoice when the law taxes a part of the price at a higher rate.
-    #[field(
-        float,
-        digits = (16, 4),
-        tracking = true,
-        string = "Rate on Tax Invoice (%)",
-        help = "For a tax on a part of the price, such as 12% on 11/12 of it, entered as an amount of 11%. The tax base of the document is then 11/12 of the price. Leave empty when the base is the whole price."
-    )]
-    pub statutory_rate: Decimal,
     /// Sanitized rich description.
     #[field(html, translate = true)]
     pub description: Option<Arc<str>>,
@@ -122,6 +106,26 @@ pub struct AccountTax {
     /// Whether an earlier tax may enlarge this tax's base.
     #[field(boolean, default = true, tracking = true)]
     pub is_base_affected: bool,
+    /// The rate that brings the tax into company currency on a document in another currency: the one
+    /// of the document, or the rate of type `tax` on its tax date (`invoice::sync::tax_rate`).
+    #[field(
+        selection,
+        selection = [("document", "Rate of the document"), ("tax", "Tax rate")],
+        default = "document",
+        tracking = true,
+        string = "Exchange Rate",
+        help = "Documents in another currency book this tax at the rate of the document, or at the rate of type Tax that is valid on the tax date."
+    )]
+    pub exchange_rate: Option<Arc<str>>,
+    /// Include the full non-recoverable tax when valuing purchased stock.
+    #[field(
+        boolean,
+        default = false,
+        tracking = true,
+        string = "Include in Inventory Cost",
+        help = "For a fully non-recoverable purchase tax. With perpetual posting, include it in the receipt cost and clear it with the goods on the vendor bill. Do not add it again as a landed cost."
+    )]
+    pub capitalize_stock_tax: bool,
     /// Propagate analytic information to tax lines.
     #[field(boolean)]
     pub analytic: bool,
@@ -144,11 +148,12 @@ pub struct AccountTax {
     /// Jurisdiction code.
     #[field(char, related = "country_id.code")]
     pub country_code: Option<Arc<str>>,
-    /// Canonical owned lines for both document kinds.
+    /// Canonical owned lines for both document kinds; a copy of the tax repeats them.
     #[field(
         one2many,
         comodel = "account.tax.repartition.line",
-        inverse_name = "tax_id"
+        inverse_name = "tax_id",
+        copy = true
     )]
     pub repartition_line_ids: Vec<RecId>,
     /// Invoice distribution.
@@ -180,7 +185,7 @@ pub struct AccountTax {
     #[field(boolean, compute = "_compute_is_used")]
     pub is_used: bool,
     /// Internal row-version fence for concurrent distribution edits; not operator configuration.
-    #[field(integer, readonly = true)]
+    #[field(integer, readonly = true, copy = false)]
     pub repartition_serial: i32,
     /// Positions in which this tax is available.
     #[field(
@@ -191,13 +196,14 @@ pub struct AccountTax {
         column2 = "account_fiscal_position_id"
     )]
     pub fiscal_position_ids: Vec<RecId>,
-    /// Source taxes replaced by this tax.
+    /// Source taxes replaced by this tax. A copy replaces nothing until somebody says so.
     #[field(
         many2many,
         comodel = "account.tax",
         relation = "account_tax_alternatives",
         column1 = "dest_tax_id",
-        column2 = "src_tax_id"
+        column2 = "src_tax_id",
+        copy = false
     )]
     pub original_tax_ids: Vec<RecId>,
     /// Inverse replacement relation, derived from the same relation table.
@@ -207,7 +213,8 @@ pub struct AccountTax {
         relation = "account_tax_alternatives",
         column1 = "src_tax_id",
         column2 = "dest_tax_id",
-        readonly = true
+        readonly = true,
+        copy = false
     )]
     pub replacing_tax_ids: Vec<RecId>,
     /// A global tax or a tax belonging to its company's domestic position.
@@ -263,7 +270,39 @@ impl AccountTax {
         admit(records, tx, std::slice::from_ref(&vals), Operation::Write).await?;
         reject_internal(&vals)?;
         repartition::admit_size(&vals, tx).await?;
+        if matches!(vals.get("active"), Some(Cell::Bool(false))) {
+            tx.flush().await?;
+            if !tx
+                .query(
+                    "SELECT 1 FROM res_company WHERE account_sale_tax_id = ANY($1::int8[]) \
+                 OR account_purchase_tax_id = ANY($1::int8[]) LIMIT 1",
+                    &[&records.ids()],
+                )
+                .await?
+                .is_empty()
+            {
+                return Err(Error::validation(
+                    "Choose another default tax for the company before archiving this tax.",
+                ));
+            }
+        }
         let guard = lifecycle::Guard::enter(tx, &records.ids()).await?;
+        // The purchase bridge counts orders here, including receipts awaiting a bill.
+        // Their frozen receipt costs and the later credits must use the same tax policy.
+        if let Some(value) = vals.get("capitalize_stock_tax") {
+            let include = matches!(value, Cell::Bool(true));
+            let flags = records.cells(tx, "capitalize_stock_tax").await?;
+            let used: Vec<bool> = records.call(tx, "_is_used", ()).await?;
+            if flags
+                .into_iter()
+                .zip(used)
+                .any(|(old, used)| used && matches!(old, Cell::Bool(true)) != include)
+            {
+                return Err(Error::validation(
+                    "The inventory cost setting of a tax in use cannot change. Duplicate the tax for new purchases.",
+                ));
+            }
+        }
         let mut proposed = vals;
         // a new company moves only the derived root; country and tax group stay as they are
         if proposed.contains("company_id") {
@@ -283,6 +322,57 @@ impl AccountTax {
             crate::fpos::tax_line::validate(tx, &[], &records.ids()).await?;
         }
         guard.validate(tx, records.env()).await
+    }
+    /// A copy gets a name of its own, because active taxes of one kind may not share a name.
+    #[method(override)]
+    async fn copy_data(
+        this: &RecordSet<AccountTax>,
+        tx: &mut Transaction,
+        defaults: Option<ValueMap>,
+        sup: Super,
+    ) -> Result<Vec<Option<ValueMap>>> {
+        let named = defaults.as_ref().is_some_and(|v| v.contains_key("name"));
+        let mut copies: Vec<Option<ValueMap>> =
+            sup.call(tx, this.as_records(), (defaults,)).await?;
+        if named {
+            return Ok(copies);
+        }
+        tx.flush().await?;
+        for values in copies.iter_mut().flatten() {
+            let Some(Value::Map(names)) = values.get("name") else {
+                return Err(Error::invariant("A copied tax has no translated name."));
+            };
+            let source = match names.get("en_US") {
+                Some(Value::Str(name)) => name.to_string(),
+                other => return Err(Error::invariant(format!("Invalid tax name: {other:?}"))),
+            };
+            let taken = tx
+                .query(
+                    "SELECT name->>'en_US' FROM account_tax WHERE starts_with(name->>'en_US', $1)",
+                    &[&format!("{source} (copy")],
+                )
+                .await?
+                .iter()
+                .map(|row| row.try_get(0))
+                .collect::<std::result::Result<BTreeSet<String>, _>>()
+                .map_err(|error| Error::db(format!("Naming a copied tax: {error}")))?;
+            let suffix = std::iter::once(" (copy)".to_owned())
+                .chain((2..).map(|n: u32| format!(" (copy {n})")))
+                .find(|suffix| !taken.contains(&format!("{source}{suffix}")))
+                .ok_or_else(|| Error::validation("No free name is left for a copied tax."))?;
+            let copied: ValueMap = names
+                .iter()
+                .map(|(language, name)| match name {
+                    Value::Str(name) => (
+                        language.clone(),
+                        Value::Str(format!("{name}{suffix}").into()),
+                    ),
+                    other => (language.clone(), other.clone()),
+                })
+                .collect();
+            values.insert("name".into(), Value::Map(Arc::new(copied)));
+        }
+        Ok(copies)
     }
     #[method(override)]
     async fn unlink(this: &RecordSet<AccountTax>, tx: &mut Transaction, sup: Super) -> Result<()> {
@@ -305,9 +395,18 @@ impl AccountTax {
         sup.call(tx, this.as_records(), ()).await
     }
     /// Extend this batch probe when introducing a relation that makes a tax used.
+    /// Here: the taxes of journal items, and the taxes that made a tax item.
     #[method]
-    async fn _is_used(this: &RecordSet<AccountTax>, _tx: &mut Transaction) -> Result<Vec<bool>> {
-        Ok(vec![false; this.len()])
+    async fn _is_used(this: &RecordSet<AccountTax>, tx: &mut Transaction) -> Result<Vec<bool>> {
+        used_by(
+            this.as_records(),
+            tx,
+            "EXISTS (SELECT 1 FROM account_move_line_account_tax_rel r WHERE r.account_tax_id=t.id) \
+             OR EXISTS (SELECT 1 FROM account_tax_repartition_line d \
+                        JOIN account_move_line l ON l.tax_repartition_line_id=d.id \
+                        WHERE d.tax_id=t.id)",
+        )
+        .await
     }
     #[compute(depends = [])]
     async fn _compute_is_used(
@@ -433,6 +532,111 @@ impl AccountTax {
         }
         Ok(OnchangeResult::none())
     }
+}
+
+/// The taxes selected for inventory cost, shared by purchase orders and vendor bills.
+///
+/// # Errors
+///
+/// Returns the access or read error of the selected taxes.
+pub async fn inventory_taxes(
+    env: &Env,
+    tx: &mut Transaction,
+    ids: &BTreeSet<i64>,
+) -> Result<BTreeSet<i64>> {
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let taxes = env.records("account.tax")?.browse(ids.iter().copied())?;
+    let flags = taxes.cells(tx, "capitalize_stock_tax").await?;
+    Ok(taxes
+        .ids()
+        .into_iter()
+        .zip(flags)
+        .filter_map(|(id, flag)| matches!(flag, Cell::Bool(true)).then_some(id))
+        .collect())
+}
+
+/// Which of `taxes` meet `condition`, SQL on the tax `t`, for an implementation of `_is_used`.
+///
+/// # Errors
+///
+/// The errors of the statement.
+pub async fn used_by(taxes: &Records, tx: &mut Transaction, condition: &str) -> Result<Vec<bool>> {
+    tx.flush().await?;
+    let ids = taxes.ids();
+    let used = tx
+        .query(
+            &format!(
+                "SELECT t.id::int8 FROM account_tax t WHERE t.id=ANY($1::int8[]) AND ({condition})"
+            ),
+            &[&ids],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get::<_, i64>(0))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| Error::db(format!("Reading the use of the taxes: {error}")))?;
+    Ok(ids.iter().map(|id| used.contains(id)).collect())
+}
+
+/// Before 1.51 a line did not show its archived taxes, and a tax that somebody chose instead was
+/// added beside the hidden one. Such a line would now calculate both. This removes the archived
+/// link where the stored amounts prove that they were made without it; other lines keep theirs.
+///
+/// `links` is the relation table, `column` its line, and `lines` selects the id, untaxed amount,
+/// tax amount and rounding of each line, and whether its amounts are final.
+///
+/// # Errors
+///
+/// The errors of the statement.
+pub async fn drop_replaced(
+    tx: &mut Transaction,
+    links: &str,
+    column: &str,
+    lines: &str,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            "WITH stale AS (
+                 SELECT l.id FROM ({lines}) l(id, net, tax, step, booked)
+                 JOIN {links} r ON r.{column}=l.id JOIN account_tax t ON t.id=r.account_tax_id
+                 WHERE l.id IN (SELECT a.{column} FROM {links} a
+                                JOIN account_tax h ON h.id=a.account_tax_id AND NOT h.active)
+                 GROUP BY l.id, l.net, l.tax, l.step, l.booked
+                 HAVING (l.booked OR bool_or(t.active))
+                    AND bool_and(t.amount_type='percent' AND 100=(
+                        SELECT SUM(d.factor_percent) FROM account_tax_repartition_line d
+                        WHERE d.tax_id=t.id AND d.document_type='invoice' AND d.repartition_type='tax'))
+                    AND abs(l.tax-l.net*COALESCE(SUM(t.amount) FILTER (WHERE t.active),0)/100)<=2*l.step
+                    AND abs(l.tax-l.net*SUM(t.amount)/100)>2*l.step
+             )
+             DELETE FROM {links} r USING stale, account_tax t
+             WHERE r.{column}=stale.id AND t.id=r.account_tax_id AND NOT t.active AND t.amount<>0"
+        ),
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The journal items of [`drop_replaced`]. A posted item without any tax amount was booked without
+/// its archived tax, also when nobody chose another one, and its credit note has to repeat that.
+#[erp_sdk::migration(addon = "account", version = "1.51", stage = post)]
+pub async fn drop_replaced_taxes(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    drop_replaced(
+        tx,
+        "account_move_line_account_tax_rel",
+        "account_move_line_id",
+        "SELECT i.id, i.price_subtotal, i.price_total-i.price_subtotal, c.rounding, m.state='posted'
+         FROM account_move_line i JOIN account_move m ON m.id=i.move_id
+         JOIN res_currency c ON c.id=m.currency_id
+         WHERE i.display_type='product' AND m.move_type<>'entry'",
+    )
+    .await
 }
 
 fn reject_internal(vals: &RawVals) -> Result<()> {

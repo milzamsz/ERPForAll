@@ -125,6 +125,7 @@ pub(super) fn admit_field<'a>(
             if !matches!(kind, "integer" | "float" | "monetary")
                 || !has_column(field)
                 || field.name == "sequence"
+                || field.aggregator != "sum"
             {
                 return Err(invalid(format!(
                     "Graph measure '{}.{}' must be a stored integer, float or monetary field that adds up.",

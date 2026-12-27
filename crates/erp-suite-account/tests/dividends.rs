@@ -178,9 +178,30 @@ async fn workflow() {
         &mut tx,
         main,
         1,
-        vec![owner(p1, Some(parent), 70, 0), owner(p2, None, 30, 10)],
+        vec![owner(p1, Some(parent), 70, 0), owner(p2, None, 30, 15)],
     )
     .await;
+    action(&mut tx, &old, "action_confirm").await.unwrap();
+    // The withholding rate was confirmed with a mistake, and no resolution uses it yet.
+    action(&mut tx, &old, "action_return").await.unwrap();
+    assert_eq!(old.cell(&mut tx, "state").await.unwrap(), text("draft"));
+    assert_eq!(
+        old.cell(&mut tx, "confirmed_by_id").await.unwrap(),
+        Cell::Null
+    );
+    let shares = old.related(&mut tx, "holding_ids").await.unwrap().ids();
+    old.write(
+        &mut tx,
+        RawVals::new().set_commands(
+            "holding_ids",
+            [Command::update(
+                rec(shares[1]),
+                RawVals::new().set_cell("withholding_pct", Cell::Decimal(Decimal::from(10))),
+            )],
+        ),
+    )
+    .await
+    .unwrap();
     action(&mut tx, &old, "action_confirm").await.unwrap();
     let future = register(&mut tx, main, 9, vec![owner(p2, None, 100, 0)]).await;
     action(&mut tx, &future, "action_confirm").await.unwrap();
@@ -196,6 +217,37 @@ async fn workflow() {
             .await
             .is_err()
     );
+    // An owner may be a contact person of the issuer, but not of another group company.
+    let own = tx
+        .query(
+            "SELECT partner_id::int8 FROM res_company WHERE id = $1",
+            &[&main],
+        )
+        .await
+        .unwrap()[0]
+        .get::<_, i64>(0);
+    for (firm, accepted) in [(own, true), (p1, false)] {
+        let checked = tx
+            .savepoint(async |tx| {
+                let person = partner(tx, "Owner C", None).await;
+                let parent = RawVals::new().set_cell("parent_id", Cell::Id(firm));
+                let env = tx.env().with_company(main).unwrap();
+                let contacts = env.records("res.partner").unwrap();
+                let person_record = contacts.browse([person]).unwrap();
+                person_record.write(tx, parent).await.unwrap();
+                let register = register(tx, main, 11, vec![owner(person, None, 100, 0)]).await;
+                action(tx, &register, "action_confirm").await?;
+                Err::<(), _>(Error::user("confirmed"))
+            })
+            .await
+            .unwrap_err();
+        let expected = if accepted {
+            "confirmed"
+        } else {
+            "holds the shares privately"
+        };
+        assert!(checked.message().contains(expected), "{checked}");
+    }
     let holding = old.related(&mut tx, "holding_ids").await.unwrap();
     assert!(
         tx.savepoint(async |tx| holding
@@ -257,6 +309,15 @@ async fn workflow() {
     assert!(
         trace.contains("Owner A · 42% · 420") && trace.contains("Owner B · 28% · 280"),
         "{trace}"
+    );
+    let used = tx
+        .savepoint(async |tx| action(tx, &old, "action_return").await)
+        .await
+        .unwrap_err();
+    assert!(
+        used.message()
+            .contains("Return that resolution to draft first"),
+        "{used}"
     );
     let retro = register(&mut tx, main, 2, vec![owner(p2, None, 100, 0)]).await;
     assert!(
@@ -369,6 +430,20 @@ async fn workflow() {
         proposal.cell(&mut tx, "submitted_by_id").await.unwrap(),
         Cell::Id(officer)
     );
+    // An officer returns a resolution in review only: the server refuses an approved one.
+    assert_eq!(return_buttons(&mut tx, "account.dividend").await, 1);
+    assert_eq!(return_buttons(&mut tx, "account.share.register").await, 0);
+    let basis = tx
+        .env()
+        .records("account.share.register")
+        .unwrap()
+        .browse(old.ids())
+        .unwrap();
+    let refused = tx
+        .savepoint(async |tx| action(tx, &basis, "action_return").await)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), erp_sdk::ErrorKind::Access, "{refused}");
     tx.commit().await.unwrap();
 
     let mut tx = policy
@@ -381,6 +456,8 @@ async fn workflow() {
         .unwrap()
         .browse([id])
         .unwrap();
+    assert_eq!(return_buttons(&mut tx, "account.dividend").await, 2);
+    assert_eq!(return_buttons(&mut tx, "account.share.register").await, 1);
     let Cell::Str(trace) = doc.cell(&mut tx, "exposure").await.unwrap() else {
         panic!("missing access notice")
     };
@@ -450,7 +527,32 @@ async fn workflow() {
         Cell::Id(reversal)
     );
     assert!(tx.query("SELECT account_id FROM account_move_line WHERE move_id IN ($1,$2) GROUP BY account_id HAVING sum(balance)<>0",&[&entry.int().unwrap(),&reversal]).await.unwrap().is_empty());
+    // The reversed distribution keeps its own lines, so the register can be corrected again.
+    let basis = doc.related(&mut tx, "register_id").await.unwrap();
+    action(&mut tx, &basis, "action_return").await.unwrap();
+    assert_eq!(basis.cell(&mut tx, "state").await.unwrap(), text("draft"));
+    assert_eq!(
+        doc.related(&mut tx, "line_ids").await.unwrap().ids().len(),
+        2
+    );
     tx.commit().await.unwrap();
+}
+
+/// How many "Return to Draft" buttons the form of `model` offers this reader.
+async fn return_buttons(tx: &mut Transaction, model: &str) -> usize {
+    let views = erp_addon_web::metadata_test_support::test_get_views(
+        &tx.env(),
+        tx,
+        model,
+        vec![Value::list([Value::False, Value::str("form")])],
+        32 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    json!(views.views[0].nodes)
+        .to_string()
+        .matches("\"action_return\"")
+        .count()
 }
 
 async fn resolution(

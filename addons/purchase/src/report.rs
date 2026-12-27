@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Purchase Report provider (`purchase.purchase_report`): vendor -> purchase orders, read through
 //! the ORM as the caller (record rules and field groups apply), one company and one period,
-//! confirmed orders only (requests for quotation and cancelled orders are left out), amounts in
-//! the company currency at each order's stored rate, orders paged per vendor. An expected arrival before the caller's
-//! today with quantities still to receive carries the danger tone.
+//! confirmed orders only (requests for quotation, orders waiting for approval and cancelled orders
+//! are left out), amounts in the company currency at each order's stored rate, orders paged per
+//! vendor. An expected arrival before the caller's today with quantities still to receive carries
+//! the danger tone. Also the line amounts and quantities that "Purchases by Product" and the
+//! analysis views add up.
 //!
 //! Period: `date_order` is a datetime; the period's days are compared as dates, which the domain
 //! layer turns into midnight of the caller's timezone (`env.tz`), the ORM's own convention.
@@ -12,6 +14,7 @@ use std::collections::BTreeMap;
 
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, CurrencyRounding, RoundingTable};
 use erp_addon_reporting::{
+    company_currency::company_amounts,
     definition::ReportDef,
     line::{
         Cell as ReportCell, CellKind, DrillTarget, ExpandPage, Expansion, Line, LineId, LineKind,
@@ -25,12 +28,11 @@ use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{Value as Json, json};
 use erp_sdk::{BoxFuture, Load, SearchOptions};
 
+use crate::line::PurchaseOrderLine;
+
 pub(crate) struct PurchaseReport;
-const SPEC: ProviderSpec = ProviderSpec::new("purchase.purchase_report", 3);
+const SPEC: ProviderSpec = ProviderSpec::new("purchase.purchase_report", 4);
 const ORDER: &str = "purchase.order";
-/// The states the report leaves out: requests for quotation and cancelled orders (the same
-/// condition as "Purchases by Product").
-const EXCLUDED_STATES: [&str; 3] = ["draft", "sent", "cancel"];
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::validation(msg.into())
@@ -132,11 +134,12 @@ fn scope(options: &Options) -> Result<Scope> {
     })
 }
 
-/// The orders of the report (company, period, confirmed), as a JSON domain.
+/// The orders of the report (company, period, confirmed as in "Purchases by Product"), as a JSON
+/// domain.
 fn orders_json(s: &Scope) -> Json {
     json!([
         ["company_id", "=", s.company],
-        ["state", "not in", EXCLUDED_STATES],
+        ["state", "=", "purchase"],
         ["date_order", ">=", day(s.from)],
         ["date_order", "<=", day(s.to)]
     ])
@@ -340,7 +343,11 @@ impl Layout {
     }
 }
 
-const LINE_AGGREGATES: [&str; 3] = ["product_qty:sum", "qty_received:sum", "qty_invoiced:sum"];
+const LINE_AGGREGATES: [&str; 3] = [
+    "product_uom_qty:sum",
+    "product_qty_received:sum",
+    "product_qty_invoiced:sum",
+];
 
 fn set_quantities(sums: &mut Sums, row: &[GroupValue]) -> Result<()> {
     sums.ordered = num(row.get(1))?;
@@ -781,6 +788,65 @@ impl ReportProvider for PurchaseReport {
 }
 
 erp_addon_reporting::provider_declarations!(PurchaseReport);
+
+#[methods(PurchaseOrderLine, addon = "purchase")]
+impl PurchaseOrderLine {
+    #[compute(depends = ["product_id", "uom_id", "qty_received", "qty_invoiced"])]
+    async fn _compute_product_quantities(
+        this: &RecordSet<PurchaseOrderLine>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, PurchaseOrderLine>,
+    ) -> Result<()> {
+        use erp_addon_product::packaging::product_quantities;
+        let lines = this.as_records();
+        let received = product_quantities(tx, lines, "uom_id", "qty_received").await?;
+        let billed = product_quantities(tx, lines, "uom_id", "qty_invoiced").await?;
+        for (index, (received, billed)) in received.into_iter().zip(billed).enumerate() {
+            out.set(index, PurchaseOrderLine::PRODUCT_QTY_RECEIVED, received)?;
+            out.set(index, PurchaseOrderLine::PRODUCT_QTY_INVOICED, billed)?;
+        }
+        Ok(())
+    }
+
+    #[compute(depends = ["price_subtotal", "company_id", "order_id.currency_id", "order_id.currency_rate"])]
+    async fn _compute_price_subtotal_cc(
+        this: &RecordSet<PurchaseOrderLine>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, PurchaseOrderLine>,
+    ) -> Result<()> {
+        let amounts = company_amounts(tx, this.as_records(), "price_subtotal").await?;
+        for (index, amount) in amounts.into_iter().enumerate() {
+            out.set(index, PurchaseOrderLine::PRICE_SUBTOTAL_CC, amount)?;
+        }
+        Ok(())
+    }
+}
+
+/// "Purchases by Product" of databases that installed it before counted orders that wait for
+/// approval, amounts in the order currency and quantities in the unit of each line. A choice an
+/// administrator made instead stays.
+#[erp_sdk::migration(addon = "purchase", version = "1.23", stage = post)]
+async fn correct_purchases_by_product(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE reporting_report_expression e
+         SET domain = replace(e.domain, '[\"state\",\"not in\",[\"draft\",\"sent\",\"cancel\"]]',
+                              '[\"state\",\"=\",\"purchase\"]'),
+             field = CASE e.field WHEN 'product_qty' THEN 'product_uom_qty'
+                                  WHEN 'qty_received' THEN 'product_qty_received'
+                                  WHEN 'qty_invoiced' THEN 'product_qty_invoiced'
+                                  WHEN 'price_subtotal' THEN 'price_subtotal_cc' ELSE e.field END
+         FROM ir_model_data d
+         WHERE d.module = 'purchase' AND d.model = 'reporting.report.expression' AND d.res_id = e.id
+           AND e.model = 'purchase.order.line'
+           AND d.name IN ('pur_prod_ord', 'pur_prod_rec', 'pur_prod_bil', 'pur_prod_unt')",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
 
 /// The report definitions are `noupdate` data: a database that installed "Purchases by Product"
 /// before it left out requests for quotation and cancelled orders gets the condition here, dated

@@ -1,7 +1,8 @@
 name = "CRM and Sales"
 summary = "Quotation creation, bookings and opportunity outcomes from Sales"
 category = "Sales/CRM"
-version = "1.0.1"
+version = "1.1.0"
+required_migrations = ["migrations/1.1/post-value_foreign_bookings.sql"]
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 depends = ["base", "crm", "mail", "reporting", "sale", "sales_team", "web"]

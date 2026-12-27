@@ -55,6 +55,8 @@ async fn existing_schema_is_backfilled_once_and_later_deltas_survive_resync() {
 
 mod attachment_support;
 use attachment_support::*;
+use erp_addon_base::attachments::{self, AttachmentContent, NewAttachment};
+use erp_blob::{ContentKey, Namespace, Op, When};
 
 #[tokio::test]
 async fn referenced_bytes_survive_failed_and_successful_quota_upgrade() {
@@ -417,4 +419,169 @@ async fn candidate_version_two_advances_without_losing_external_staging() {
     tx.rollback().await.unwrap();
     drop(tx);
     h.cleanup().await.unwrap();
+}
+
+/// Upload `bytes` and leave the upload waiting.
+async fn upload(f: &Fixture, bytes: &[u8]) -> attachments::UploadId {
+    let mut tx = f.h.begin().await.unwrap();
+    let env = tx.env();
+    tx.rollback().await.unwrap();
+    drop(tx);
+    stage(f, &env, "file.txt", bytes).await.id
+}
+
+async fn attach(f: &Fixture, upload: attachments::UploadId) -> i64 {
+    let mut tx = f.h.begin().await.unwrap();
+    let file = NewAttachment::new("file.txt", AttachmentContent::Upload(upload));
+    let ids = attachments::create(&mut tx, vec![file]).await.unwrap();
+    tx.commit().await.unwrap();
+    ids[0].get()
+}
+
+async fn read(f: &Fixture, id: i64) -> Vec<u8> {
+    let mut tx = f.h.begin().await.unwrap();
+    let handle = attachments::open(&mut tx, id).await.unwrap();
+    tx.rollback().await.unwrap();
+    handle.read_to_vec(100).await.unwrap()
+}
+
+/// One whole cleanup without a grace; how many objects it removed.
+async fn sweep(f: &Fixture) -> erp_sdk::Result<u64> {
+    use erp_addon_base::attachments::gc::{mark_unreferenced, sweep_mark, sweep_remove};
+    use erp_orm::{BeginOptions, Isolation};
+    let options = || BeginOptions::new(f.h.principal()).isolation(Isolation::ReadCommitted);
+    let mut tx = f.h.orm().begin_opts(options()).await.unwrap();
+    mark_unreferenced(&mut tx, 100).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = f.h.orm().begin_opts(options()).await.unwrap();
+    let ids = sweep_mark(&mut tx, 0, 100).await.unwrap().ids;
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = f.h.orm().begin_opts(options()).await.unwrap();
+    let env = tx.env();
+    let report = sweep_remove(&mut tx, &env, &ids, 0).await;
+    if report.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    report.map(|r| r.keys)
+}
+
+/// The address that the release before gave the object of `bytes`.
+async fn old_address(f: &Fixture, bytes: &[u8]) -> ContentKey {
+    let mut tx = f.h.begin().await.unwrap();
+    let rows = tx
+        .query("SELECT namespace::text FROM ir_blob_store", &[])
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let namespace = Namespace::parse(rows[0].get(0)).unwrap();
+    ContentKey::new(namespace, erp_blob::digests(bytes).0)
+}
+
+/// Give the tables the shape of the release before, then upgrade them, twice.
+async fn upgrade_from_the_release_before(f: &Fixture) {
+    let mut tx = f.h.begin().await.unwrap();
+    tx.batch(
+        "DROP INDEX ir_blob_usable, ir_blob_object; ALTER TABLE ir_blob DROP COLUMN object_id, \
+         ADD CONSTRAINT ir_blob_sha256_key UNIQUE (sha256); \
+         ALTER TABLE ir_blob RENAME COLUMN sweep_started_at TO sweep_attempted_at",
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        erp_orm::core_ddl_run(&mut tx, CorePhase::BeforeModels)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+/// A database and a store from before objects had an address of their own. Its file stays readable
+/// and shared at the old address; once a sweep started on it, the same file gets a new one.
+#[tokio::test]
+async fn files_from_before_objects_had_their_own_address_keep_working() {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let payload = b"attached before the upgrade";
+    let old = attach(&f, upload(&f, payload).await).await;
+    let key = old_address(&f, payload).await;
+    f.store.lose_content();
+    f.store.put_content(&key, payload.to_vec());
+    upgrade_from_the_release_before(&f).await;
+    assert_eq!(read(&f, old).await, payload);
+    let shared = attach(&f, upload(&f, payload).await).await;
+    assert_eq!(read(&f, shared).await, payload);
+    assert_eq!(f.store.content_keys(), [key.path()]);
+    let mut tx = f.h.begin().await.unwrap();
+    let files = tx.env().records("ir.attachment").unwrap();
+    let files = files.browse([old, shared]).unwrap();
+    files.unlink(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    f.store.faults().inject(Op::DeleteMany, When::Before, 0, 1);
+    sweep(&f).await.unwrap_err();
+    let new = attach(&f, upload(&f, payload).await).await;
+    f.store.repeat_deletes();
+    assert_eq!(read(&f, new).await, payload);
+    assert_eq!(
+        sweep(&f).await.unwrap(),
+        0,
+        "the late request removed it already"
+    );
+    let left = f.store.content_keys();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].starts_with(&format!("{}-", key.path())), "{left:?}");
+    assert_eq!(read(&f, new).await, payload);
+}
+
+/// In the release before, a link that was rolled back left its copy at the address that every copy
+/// of the file had. The sweep removes it, and the waiting upload can still be attached.
+#[tokio::test]
+async fn a_copy_that_a_rolled_back_link_left_before_the_upgrade_is_collected() {
+    let f = fixture(external_limits()).await;
+    admit_cleanup(f.h.orm()).await;
+    let payload = b"attached again after the upgrade";
+    let waiting = upload(&f, payload).await;
+    let left_behind = old_address(&f, payload).await;
+    f.store.put_content(&left_behind, payload.to_vec());
+    upgrade_from_the_release_before(&f).await;
+    let file = attach(&f, waiting).await;
+    assert_eq!(f.store.content_keys().len(), 2);
+    assert_eq!(sweep(&f).await.unwrap(), 1);
+    let kept = f.store.content_keys();
+    assert_eq!(kept.len(), 1);
+    assert_ne!(kept[0], left_behind.path());
+    assert_eq!(read(&f, file).await, payload);
+}
+
+/// The release before removes an object by the digest of its row alone, so on an upgraded database
+/// it could remove the object of another row. All its statements that lead there name this column.
+#[tokio::test]
+async fn the_release_before_cannot_clean_an_upgraded_database() {
+    let f = fixture(external_limits()).await;
+    upgrade_from_the_release_before(&f).await;
+    let mut tx = f.h.begin().await.unwrap();
+    let error = tx
+        .query("SELECT sweep_attempted_at FROM ir_blob", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), Some("42703"), "{error}");
+    tx.rollback().await.unwrap();
+}
+
+/// Every module operation runs these statements; downloads and uploads go on beside it.
+#[tokio::test]
+async fn a_later_module_operation_does_not_lock_readers_out() {
+    let f = fixture(external_limits()).await;
+    let mut tx = f.h.begin().await.unwrap();
+    erp_orm::core_ddl_run(&mut tx, CorePhase::BeforeModels)
+        .await
+        .unwrap();
+    let locks = "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() \
+                 AND relation = 'ir_blob'::regclass AND mode = 'AccessExclusiveLock'";
+    assert_eq!(count(&mut tx, locks).await, 0);
+    tx.rollback().await.unwrap();
 }

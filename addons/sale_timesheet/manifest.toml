@@ -1,7 +1,7 @@
 name = "Billable Timesheets"
 summary = "Bill approved time at the contract hourly rate"
 category = "Services/Timesheets"
-version = "1.2.2"
+version = "1.3.0"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 auto_install = true

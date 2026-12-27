@@ -45,7 +45,12 @@ pub fn allocate_settlement_amounts_scaled(
     let total_fixed: Decimal = rules.iter().map(|(_, _, fixed)| *fixed).sum();
     let total_pct: Decimal = rules.iter().map(|(_, pct, _)| *pct).sum();
 
-    if total_fixed > Decimal::ZERO && total_pct.is_zero() {
+    if total_fixed > Decimal::ZERO && total_pct > Decimal::ZERO {
+        return Err(Error::user(
+            "The settlement rules mix shares and fixed amounts. Set Share % to 0 on every rule to use the fixed amounts, or set every Fixed Amount to 0 to use the shares.",
+        ));
+    }
+    if total_fixed > Decimal::ZERO {
         if total_fixed.round_dp(scale) != settlement_total.round_dp(scale) {
             return Err(Error::user(format!(
                 "Fixed settlement rule amounts ({total_fixed}) must equal the total settlement amount ({settlement_total})."
@@ -130,14 +135,21 @@ pub struct AccountAssetSettlementRule {
     )]
     pub receiver_type: Option<Arc<str>>,
     /// Percentage share of settlement (all percentage rules must total 100%).
-    #[field(float, digits = (16, 4), default = 100, string = "Share %")]
+    #[field(
+        float,
+        digits = (16, 4),
+        default = 100,
+        string = "Share %",
+        help = "The shares of all rules add up to 100. Set the share of every rule to 0 to use fixed amounts."
+    )]
     pub percentage: Decimal,
     /// Optional exact fixed amount (used when percentages are 0).
     #[field(
         monetary,
         currency_field = "currency_id",
         default = 0,
-        string = "Fixed Amount"
+        string = "Fixed Amount",
+        help = "Used when the share of every rule is 0. The fixed amounts then add up to the settled amount."
     )]
     pub fixed_amount: Decimal,
     /// Asset class used when creating a new Fixed Asset (`receiver_type = 'new_asset'`).
@@ -249,7 +261,12 @@ pub struct AccountAssetSettlement {
     )]
     pub currency_id: Option<RecId>,
     /// Capitalization / settlement posting date.
-    #[field(date, required = true, string = "Settlement Date")]
+    #[field(
+        date,
+        required = true,
+        string = "Settlement Date",
+        help = "The settlement takes the costs up to this day. Later costs stay under construction."
+    )]
     pub settlement_date: Option<Date>,
     /// Full settlement zeroes remaining CIP balance; Partial settles an explicit amount.
     #[field(
@@ -291,6 +308,7 @@ pub struct AccountAssetSettlement {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Total Settled"
     )]
     pub total_settled: Decimal,
@@ -353,6 +371,22 @@ impl AccountAssetSettlement {
             values.insert("settlement_date".to_owned(), Value::Date(today));
         }
         Ok(values)
+    }
+
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountAssetSettlement>,
+        tx: &mut Transaction,
+        vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        super::refuse_engine_values(
+            this.env(),
+            &vals_list,
+            &["total_settled", "move_id", "reversal_move_id"],
+            "A new CIP settlement is a draft without a journal entry. Use Execute Settlement to post it.",
+        )?;
+        sup.call(tx, this.as_records(), (vals_list,)).await
     }
 
     #[method(override)]
@@ -485,18 +519,24 @@ impl AccountAssetSettlement {
         let unsettled: Decimal = tx
             .query(
                 "SELECT COALESCE(SUM(amount - settled_amount), 0) \
-                 FROM account_asset_cip_line WHERE asset_id = $1",
-                &[&cip_id],
+                 FROM account_asset_cip_line WHERE asset_id = $1 AND date <= $2",
+                &[&cip_id, &settlement_date],
             )
             .await?[0]
             .try_get(0)
             .map_err(db)?;
-        if unsettled <= Decimal::ZERO {
+        if unsettled.is_zero() {
             return Err(Error::user(format!(
-                "CIP asset '{cip_name}' has no unsettled accumulated costs to capitalize."
+                "CIP asset '{cip_name}' has no unsettled accumulated costs to capitalize up to {settlement_date}."
             )));
         }
         let target_total = match mode.as_str() {
+            "partial" if unsettled < Decimal::ZERO => {
+                return Err(Error::user(format!(
+                    "The open balance of CIP asset '{cip_name}' is a credit of {}. Choose Full Final Settlement to settle it.",
+                    -unsettled
+                )));
+            }
             "partial" => {
                 if partial_amount <= Decimal::ZERO || partial_amount > unsettled {
                     return Err(Error::user(format!(
@@ -558,7 +598,15 @@ impl AccountAssetSettlement {
             specs.push(s);
         }
 
-        let shares = allocate_settlement_amounts_scaled(target_total, &alloc_inputs, scale)?;
+        // A credit after the capitalization leaves a negative balance; it is distributed alike.
+        let credit = target_total < Decimal::ZERO;
+        let mut shares =
+            allocate_settlement_amounts_scaled(target_total.abs(), &alloc_inputs, scale)?;
+        if credit {
+            for (_, share) in &mut shares {
+                *share = -*share;
+            }
+        }
         let env = crate::moves::post::strip_default_context(doc.env());
 
         // Create settlement journal entry header.
@@ -583,7 +631,16 @@ impl AccountAssetSettlement {
             .await?[0]
             .try_get(0)
             .map_err(db)?;
-        let credits = components::consume(tx, cip_id, doc_id, uid, target_total, rounding).await?;
+        let credits = components::consume(
+            tx,
+            cip_id,
+            doc_id,
+            uid,
+            settlement_date,
+            target_total,
+            rounding,
+        )
+        .await?;
         for (accounts, amount) in credits {
             if amount.is_zero() {
                 continue;
@@ -624,6 +681,12 @@ impl AccountAssetSettlement {
                 .receiver_type
                 .as_str()
             {
+                "new_asset" if credit => {
+                    return Err(Error::user(format!(
+                        "The open balance of CIP asset '{cip_name}' is a credit, which cannot create a new asset. Change settlement rule '{}' to the existing asset or the cost center that takes the credit.",
+                        spec.name
+                    )));
+                }
                 "new_asset" => {
                     let cat_id = spec.target_category_id.ok_or_else(|| {
                         Error::validation(format!(
@@ -718,7 +781,8 @@ impl AccountAssetSettlement {
                     let tgt_rows = tx
                             .query(
                                 "SELECT account_asset_id::int8, COALESCE(original_value, 0), \
-                                        COALESCE(asset_type, 'normal')::text, COALESCE(state, 'draft')::text \
+                                        COALESCE(asset_type, 'normal')::text, COALESCE(state, 'draft')::text, \
+                                        COALESCE(salvage_value, 0) \
                                  FROM account_asset WHERE id = $1 FOR UPDATE",
                                 &[&tgt_id],
                             )
@@ -737,6 +801,18 @@ impl AccountAssetSettlement {
                         )));
                     }
                     let new_orig = cur_val + share;
+                    if credit {
+                        let salvage: Decimal = tgt.try_get(4).map_err(db)?;
+                        let taken = super::depreciated(tx, tgt_id).await?;
+                        if new_orig - salvage < taken {
+                            return Err(Error::user(format!(
+                                "The credit of {} on rule '{}' is more than the target asset has left to depreciate ({}). Use Undo Last Depreciation on that asset first, or settle the rest to a cost center.",
+                                -share,
+                                spec.name,
+                                cur_val - salvage - taken
+                            )));
+                        }
+                    }
                     tx.execute(
                         "UPDATE account_asset SET original_value = $2, \
                                     write_date = now() AT TIME ZONE 'UTC' WHERE id = $1",
@@ -747,7 +823,7 @@ impl AccountAssetSettlement {
                         env.records("account.asset")?.browse([tgt_id])?.try_into()?;
                     tx.invalidate_records(tgt_rec.as_records(), Some(&["original_value"]))
                         .await?;
-                    AccountAsset::action_compute_depreciation_board(&tgt_rec, tx).await?;
+                    super::rebuild_board(tx, &tgt_rec).await?;
                     (tgt_acc, None, Some(tgt_id), None)
                 }
                 "cost_center" => {
@@ -830,7 +906,9 @@ impl AccountAssetSettlement {
         post_moves(tx, &env.records("account.move")?.browse([move_id])?).await?;
 
         if !settle_line_vals.is_empty() {
-            env.records("account.asset.settlement.line")?
+            // the caller's right to change the settlement was checked above
+            env.sudo(true)
+                .records("account.asset.settlement.line")?
                 .create(tx, settle_line_vals)
                 .await?;
         }
@@ -845,25 +923,6 @@ impl AccountAssetSettlement {
         )
         .await?;
 
-        let rem_unsettled: Decimal = tx
-            .query(
-                "SELECT COALESCE(SUM(amount - settled_amount), 0) \
-                 FROM account_asset_cip_line WHERE asset_id = $1",
-                &[&cip_id],
-            )
-            .await?[0]
-            .try_get(0)
-            .map_err(db)?;
-        if rem_unsettled <= Decimal::ZERO {
-            tx.execute(
-                "UPDATE account_asset SET state = 'settled', write_uid = $2, \
-                        write_date = now() AT TIME ZONE 'UTC' \
-                 WHERE id = $1",
-                &[&cip_id, &uid],
-            )
-            .await?;
-        }
-
         tx.invalidate_records(
             doc.as_records(),
             Some(&[
@@ -875,17 +934,7 @@ impl AccountAssetSettlement {
             ]),
         )
         .await?;
-        tx.invalidate_model(
-            "account.asset",
-            Some(&[
-                "state",
-                "cip_accumulated_amount",
-                "cip_settled_amount",
-                "cip_unsettled_amount",
-                "value_residual",
-            ]),
-        )
-        .await
+        super::cip::refresh_projects(tx, &[cip_id]).await
     }
 
     /// Reverses a posted CIP settlement if none of the capitalized assets have posted incompatible
@@ -961,6 +1010,21 @@ impl AccountAssetSettlement {
             if rtype == "new_asset"
                 && let Some(aid) = created_id
             {
+                let later = tx
+                    .query(
+                        "SELECT s.name::text FROM account_asset_settlement_line l \
+                         JOIN account_asset_settlement s ON s.id = l.settlement_id \
+                         WHERE l.target_asset_id = $1 AND s.id <> $2 AND s.state = 'posted' \
+                         ORDER BY s.id DESC LIMIT 1",
+                        &[&aid, &doc_id],
+                    )
+                    .await?;
+                if let Some(row) = later.first() {
+                    let name: String = row.try_get(0).map_err(db)?;
+                    return Err(Error::user(format!(
+                        "CIP settlement '{name}' added cost to the Fixed Asset that this settlement created. Reverse '{name}' first."
+                    )));
+                }
                 let arow = tx
                     .query(
                         "SELECT COALESCE(state, 'draft')::text FROM account_asset WHERE id = $1",
@@ -971,7 +1035,7 @@ impl AccountAssetSettlement {
                     let st: String = r.try_get(0).map_err(db)?;
                     if st == "disposed" {
                         return Err(Error::user(
-                            "Cannot reverse this CIP settlement because a newly capitalized Fixed Asset has already been disposed.",
+                            "Cannot reverse this CIP settlement because a newly capitalized Fixed Asset has already been disposed. Use Undo Disposal on that asset first.",
                         ));
                     }
                 }
@@ -986,7 +1050,7 @@ impl AccountAssetSettlement {
                     .map_err(db)?;
                 if dep_posted > 0 {
                     return Err(Error::user(
-                        "Cannot reverse this CIP settlement because a capitalized Fixed Asset has already posted depreciation.",
+                        "Cannot reverse this CIP settlement because a capitalized Fixed Asset has already posted depreciation. Use Undo Last Depreciation on that asset first.",
                     ));
                 }
             } else if rtype == "existing_asset"
@@ -994,7 +1058,7 @@ impl AccountAssetSettlement {
             {
                 let arows = tx
                     .query(
-                        "SELECT COALESCE(state, 'draft')::text, original_value, salvage_value \
+                        "SELECT COALESCE(state, 'draft')::text, original_value, COALESCE(salvage_value, 0) \
                          FROM account_asset WHERE id = $1",
                         &[&tid],
                     )
@@ -1007,38 +1071,22 @@ impl AccountAssetSettlement {
                 let salvage: Decimal = arow.try_get(2).map_err(db)?;
                 if matches!(st.as_str(), "disposed" | "close") {
                     return Err(Error::user(
-                        "Cannot reverse this CIP settlement because the target existing Fixed Asset is already disposed or closed.",
+                        "Cannot reverse this CIP settlement because the target existing Fixed Asset is already disposed or closed. Use Undo Disposal, Reopen Asset or Undo Last Depreciation on that asset first.",
                     ));
                 }
-                let posted_dep: Decimal = tx
-                    .query(
-                        "SELECT COALESCE(SUM(amount), 0) FROM account_asset_depreciation_line \
-                         WHERE asset_id = $1 AND state = 'posted'",
-                        &[&tid],
-                    )
-                    .await?[0]
-                    .try_get(0)
-                    .map_err(db)?;
+                let taken = super::depreciated(tx, tid).await?;
                 let reduced_depreciable = cur_orig - amount - salvage;
-                if reduced_depreciable < posted_dep {
+                if reduced_depreciable < taken {
                     return Err(Error::user(format!(
-                        "Cannot reverse this CIP settlement: target asset has already posted {posted_dep} depreciation, exceeding its reduced depreciable value ({reduced_depreciable})."
+                        "Cannot reverse this CIP settlement: the target asset is already depreciated by {taken}, exceeding its reduced depreciable value ({reduced_depreciable}). Use Undo Last Depreciation on that asset first."
                     )));
                 }
             }
         }
 
         let env = crate::moves::post::strip_default_context(doc.env());
-        let src_move = env.records("account.move")?.browse([move_id])?;
-        let rev_id = crate::moves::post::reverse_move_with_options(
-            tx,
-            &src_move,
-            None,
-            None,
-            Some("CIP Settlement Reversal"),
-        )
-        .await?;
-        post_moves(tx, &env.records("account.move")?.browse([rev_id])?).await?;
+        let rev_id =
+            super::undo::reverse_entry(tx, &env, move_id, false, "CIP Settlement Reversal").await?;
 
         let uid = doc.env().uid();
         for sl in &slines {
@@ -1073,33 +1121,7 @@ impl AccountAssetSettlement {
                     env.records("account.asset")?.browse([tid])?.try_into()?;
                 tx.invalidate_records(tgt_rec.as_records(), Some(&["original_value"]))
                     .await?;
-                // Recompute draft schedule lines if remaining depreciable > 0; otherwise clear drafts.
-                let check_rows = tx
-                    .query(
-                        "SELECT original_value, salvage_value FROM account_asset WHERE id = $1",
-                        &[&tid],
-                    )
-                    .await?;
-                let new_orig: Decimal = check_rows[0].try_get(0).map_err(db)?;
-                let salvage: Decimal = check_rows[0].try_get(1).map_err(db)?;
-                let posted_dep: Decimal = tx
-                    .query(
-                        "SELECT COALESCE(SUM(amount), 0) FROM account_asset_depreciation_line \
-                         WHERE asset_id = $1 AND state = 'posted'",
-                        &[&tid],
-                    )
-                    .await?[0]
-                    .try_get(0)
-                    .map_err(db)?;
-                if new_orig - salvage - posted_dep > Decimal::ZERO {
-                    AccountAsset::action_compute_depreciation_board(&tgt_rec, tx).await?;
-                } else {
-                    tx.execute(
-                        "DELETE FROM account_asset_depreciation_line WHERE asset_id = $1 AND state = 'draft'",
-                        &[&tid],
-                    )
-                    .await?;
-                }
+                super::rebuild_board(tx, &tgt_rec).await?;
             }
         }
 
@@ -1263,5 +1285,24 @@ mod tests {
             (2, Decimal::from_str("30.00").unwrap(), Decimal::ZERO),
         ];
         assert!(allocate_settlement_amounts(cip_total, &rules).is_err());
+    }
+
+    #[test]
+    fn fixed_amounts_are_used_alone_or_refused() {
+        let d = Decimal::from;
+        let zero = Decimal::ZERO;
+        // a share of 100 is what a new rule starts with
+        for rules in [
+            [(1, zero, d(30)), (2, d(100), zero)],
+            [(1, d(100), d(30)), (2, zero, zero)],
+        ] {
+            let error = allocate_settlement_amounts(d(100), &rules).unwrap_err();
+            assert!(error.message().contains("Set Share % to 0"), "{error}");
+        }
+        let fixed = [(1, zero, d(30)), (2, zero, d(70))];
+        assert_eq!(
+            allocate_settlement_amounts(d(100), &fixed).unwrap(),
+            [(1, d(30)), (2, d(70))]
+        );
     }
 }

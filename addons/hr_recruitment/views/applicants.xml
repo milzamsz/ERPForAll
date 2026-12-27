@@ -65,6 +65,8 @@
                   confirm="Hire this applicant and start their onboarding?"/>
           <button name="action_reject" type="object" string="Reject" groups="hr.group_hr_user"
                   invisible="state in ('hired', 'rejected')" confirm="Reject this application?"/>
+          <button name="action_screen" type="object" string="Reopen" groups="hr.group_hr_user"
+                  invisible="state != 'rejected'" confirm="Reopen this application and continue with screening?"/>
           <button name="action_download_cv" type="object" string="Download submitted CV"
                   groups="hr.group_hr_user" invisible="not cv_attachment_id"/>
           <field name="state" widget="statusbar" readonly="1"/>
@@ -75,6 +77,8 @@
             <group string="Vacancy">
               <field name="company_id"/><field name="job_id"/><field name="recruiter_id"/>
               <field name="interviewer_id"/>
+              <field name="existing_employee_id" invisible="state != 'offer'"
+                     domain="[('company_id', '=', company_id), ('active', 'in', [True, False])]"/>
             </group>
             <group string="Follow-up">
               <field name="next_action"/><field name="next_action_date"/>

@@ -116,12 +116,13 @@ pub struct ProjectProject {
         ],
         default = "to_define",
         required = true,
+        copy = false,
         tracking = true,
         string = "Status"
     )]
     pub last_update_status: Option<Arc<str>>,
     /// Completion percentage mirrored from the latest project update (0 to 100).
-    #[field(integer, default = 0, string = "Progress (%)")]
+    #[field(integer, default = 0, copy = false, string = "Progress (%)")]
     pub last_update_progress: i32,
     /// Project milestones.
     #[field(
@@ -525,17 +526,7 @@ impl ProjectProject {
             fence(tx, &ids).await?;
             // Integrity, not access: a task, milestone or update of a project has the project's
             // company, also records a record rule hides from the caller, who was authorized above.
-            let tasks = env
-                .sudo(true)
-                .records("project.task")?
-                .with_context([("active_test", Value::Bool(false))])
-                .search(tx, &Domain::field("project_id")?.in_(ids.clone()))
-                .await?;
-            if !tasks.is_empty() {
-                tasks
-                    .write(tx, RawVals::new().set_cell("company_id", company.clone()))
-                    .await?;
-            }
+            // The milestones come first: a task and its milestone have the same company.
             for child_model in ["project.milestone", "project.update"] {
                 let children = env
                     .sudo(true)
@@ -547,6 +538,17 @@ impl ProjectProject {
                         .write(tx, RawVals::new().set_cell("company_id", company.clone()))
                         .await?;
                 }
+            }
+            let tasks = env
+                .sudo(true)
+                .records("project.task")?
+                .with_context([("active_test", Value::Bool(false))])
+                .search(tx, &Domain::field("project_id")?.in_(ids.clone()))
+                .await?;
+            if !tasks.is_empty() {
+                tasks
+                    .write(tx, RawVals::new().set_cell("company_id", company))
+                    .await?;
             }
             Ok(())
         })

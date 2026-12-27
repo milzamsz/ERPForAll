@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::beneficiary::{Destination, confirm, payments};
 use crate::file::{Channel, render};
+use crate::prepared::keep;
 use erp_sdk::{Operation, ValueMap, prelude::*};
 
 erp_sdk::model_ref!(Employee = "hr.employee");
@@ -29,6 +30,10 @@ struct Wizard {
     debit_account: Option<Arc<str>>,
     #[field(char, string = "CUZ File ID")]
     file_id: Option<Arc<str>>,
+    #[field(many2one, comodel = "hr.employee", string = "Only this employee")]
+    only_employee_id: Option<RecId>,
+    #[field(boolean, string = "Prepare again")]
+    again: bool,
     #[field(boolean, string = "Confirm a missing beneficiary")]
     confirm_missing: bool,
     #[field(many2one, comodel = "hr.employee", string = "Employee to confirm")]
@@ -45,6 +50,8 @@ struct Wizard {
     recipients: i32,
     #[field(float, digits = 0, readonly = true, string = "Total IDR")]
     total: Decimal,
+    #[field(text, readonly = true, string = "Not in this file (IDR)")]
+    left_out: Option<Arc<str>>,
     #[field(char, readonly = true)]
     filename: Option<Arc<str>>,
     #[field(binary, readonly = true, string = "Bank file")]
@@ -84,7 +91,7 @@ async fn input(tx: &mut Transaction, wizard: &Records, field: &str) -> Result<St
 
 #[derive(Default)]
 struct Generating(bool);
-const OUTPUTS: [&str; 4] = ["recipients", "total", "filename", "content"];
+const OUTPUTS: [&str; 5] = ["recipients", "total", "left_out", "filename", "content"];
 #[methods(Wizard, addon = "l10n_id_hr_payroll_bank")]
 impl Wizard {
     #[method(override)]
@@ -153,22 +160,40 @@ impl Wizard {
             Cell::Str(s) => s,
             _ => Arc::from(""),
         };
-        let payments = payments(tx, &run, &key).await?;
+        let only = match r.cell(tx, "only_employee_id").await? {
+            Cell::Id(id) => Some(id),
+            _ => None,
+        };
+        let again = r.cell(tx, "again").await? == Cell::Bool(true);
+        let (paid, payments, left_out) = payments(tx, &run, &key, only).await?;
         let (data, total) = render(channel, date, &file_id, &source, &payments)?;
         let name = format!("{}-{}-{}.{}", key, run.int()?, date, channel.extension());
+        let recipients = i32::try_from(payments.len())
+            .map_err(|_| Error::validation("Too many bank payment records."))?;
+        let file = RawVals::new()
+            .set_cell("channel", Cell::Str(key))
+            .set_cell("filename", Cell::Str(name.as_str().into()))
+            .set_cell("payment_date", Cell::Date(date))
+            .set_cell("recipients", Cell::Int(recipients))
+            .set_cell("total", Cell::Decimal(total));
+        keep(tx, &run, &paid, again, file).await?;
         tx.extension::<Generating>().0 = true;
         let res = r
             .write(
                 tx,
                 RawVals::new()
-                    .set_cell(
-                        "recipients",
-                        Cell::Int(
-                            i32::try_from(payments.len())
-                                .map_err(|_| Error::validation("Too many bank payment records."))?,
-                        ),
-                    )
+                    // the next file has to be asked for again
+                    .set_cell("again", Cell::Bool(false))
+                    .set_cell("recipients", Cell::Int(recipients))
                     .set_cell("total", Cell::Decimal(total))
+                    .set_cell(
+                        "left_out",
+                        if left_out.is_empty() {
+                            Cell::Null
+                        } else {
+                            Cell::Str(left_out.join("\n").into())
+                        },
+                    )
                     .set_cell("filename", Cell::Str(name.into()))
                     .set_cell("content", Cell::Bytes(data.into())),
             )

@@ -327,3 +327,81 @@ fn upgrading_legacy_tax_pairs_keeps_edits_local_to_each_position() {
         tx.rollback().await.unwrap();
     });
 }
+
+#[test]
+fn an_inventory_tax_keeps_its_expense_account_in_the_company_chart() {
+    big_stack(|| async {
+        let (_db, orm) = install("account").await;
+        let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+        let main = xml_id(&mut tx, "base", "main_company").await;
+        let country = xml_id(&mut tx, "base", "fr").await;
+        let other = company(&mut tx, main, "Other").await;
+        let expense = account(&mut tx, main, "613001", "expense").await;
+        let foreign = account(&mut tx, other, "613002", "expense").await;
+        let id = tax(&mut tx, main, country, "Inventory", "purchase").await;
+        let purchase = tx
+            .env()
+            .with_company(main)
+            .unwrap()
+            .records("account.tax")
+            .unwrap()
+            .browse([id])
+            .unwrap();
+        purchase
+            .write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("amount", Cell::Decimal(11.into()))
+                    .set_cell("capitalize_stock_tax", Cell::Bool(true)),
+            )
+            .await
+            .unwrap();
+        let lines = purchase
+            .related(&mut tx, "repartition_line_ids")
+            .await
+            .unwrap();
+        for line in lines.iter() {
+            if line.cell(&mut tx, "repartition_type").await.unwrap() == text("tax") {
+                let wrong = RawVals::new().set_cell("account_id", Cell::Id(foreign));
+                assert!(
+                    tx.savepoint(async |tx| line.write(tx, wrong).await)
+                        .await
+                        .is_err()
+                );
+                line.write(
+                    &mut tx,
+                    RawVals::new().set_cell("account_id", Cell::Id(expense)),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let local = purchase
+            .env()
+            .records("account.account")
+            .unwrap()
+            .browse([expense])
+            .unwrap();
+        for change in [
+            RawVals::new().set_cell("account_type", text("asset_current")),
+            RawVals::new().set_commands("company_ids", [Command::set([rec(other)])]),
+        ] {
+            assert!(
+                tx.savepoint(async |tx| local.write(tx, change).await)
+                    .await
+                    .is_err()
+            );
+        }
+        for change in [
+            RawVals::new().set_cell("type_tax_use", text("sale")),
+            RawVals::new().set_cell("amount", Cell::Decimal((-1).into())),
+        ] {
+            assert!(
+                tx.savepoint(async |tx| purchase.write(tx, change).await)
+                    .await
+                    .is_err()
+            );
+        }
+        tx.rollback().await.unwrap();
+    });
+}

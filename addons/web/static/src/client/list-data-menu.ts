@@ -31,6 +31,8 @@ export interface ListDataMenuOptions {
   readonly dialogs: DialogService;
   /** The list offers creating and changing records (its view's `create` and `edit`); Import also needs this. */
   readonly canImport: boolean;
+  /** The sign before the decimals in the user's language. */
+  readonly decimalPoint: string;
   readonly wrapRows: { active: boolean; change(active: boolean): void };
   readonly editLayout?: () => void;
   readonly deleteSelected?: () => void;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Purchase upgrade steps: backfill `purchase_order.currency_rate` before schema sync (1.11.0).
+//! Purchase upgrade steps: backfill `purchase_order.currency_rate` before schema sync (1.11.0) and
+//! keep the agreed prices of open RFQs (1.23).
 
 use std::collections::BTreeMap;
 
@@ -45,6 +46,25 @@ fn resolve_legacy_rate(
         return Ok(rate);
     }
     Err(Error::user(missing_rate_error))
+}
+
+/// Mark the prices that open RFQs took from an agreement or a purchase request as set by hand, as
+/// new ones are, so another quantity keeps them. A line already priced again is left alone.
+#[erp_sdk::migration(addon = "purchase", version = "1.23", stage = post)]
+async fn keep_agreed_prices(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.execute(
+        "UPDATE purchase_order_line l SET technical_price_unit=0 FROM purchase_order o
+         WHERE o.id=l.order_id AND o.state IN ('draft', 'sent', 'to approve')
+           AND l.price_unit>0 AND l.technical_price_unit=l.price_unit
+           AND (EXISTS (SELECT 1 FROM purchase_requisition_line a
+                        WHERE a.requisition_id=o.requisition_id AND a.product_id=l.product_id
+                          AND a.price_unit=l.price_unit)
+                OR EXISTS (SELECT 1 FROM purchase_request_line r
+                           WHERE r.id=l.request_line_id AND r.price_unit=l.price_unit))",
+        &[],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Backfill `purchase_order.currency_rate` before schema sync adds the stored computed column.
@@ -153,7 +173,6 @@ async fn backfill_order_currency_rate(tx: &mut Transaction, _from: &SemverVersio
                             tx,
                             company,
                             date.date(),
-                            // the rule these orders were taken under
                             RateDateRule::StrictlyBefore,
                             &[reference, currency],
                         )

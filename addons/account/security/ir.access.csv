@@ -19,6 +19,8 @@ access_account_tax_group_user,account.tax_group.user,model_account_tax_group,bas
 access_account_tax_group_manager,account.tax_group.manager,model_account_tax_group,account.group_account_manager,crud,
 access_account_tax_repartition_line_user,account.tax_repartition_line.user,model_account_tax_repartition_line,base.group_user,r,
 access_account_tax_repartition_line_manager,account.tax_repartition_line.manager,model_account_tax_repartition_line,account.group_account_manager,crud,
+access_currency_rate_tax_user,Enter tax exchange rates,base.model_res_currency_rate,account.group_account_user,crud,"[('rate_type_id.code', '=', 'tax'), ('company_id', '!=', False)]"
+access_currency_rate_spot_manager,Enter ordinary exchange rates,base.model_res_currency_rate,account.group_account_manager,cru,"[('rate_type_id.code', '=', 'spot'), ('company_id', '!=', False)]"
 access_account_fiscal_position_user,account.fiscal.position.user,model_account_fiscal_position,base.group_user,r,
 access_account_fiscal_position_manager,account.fiscal.position.manager,model_account_fiscal_position,account.group_account_manager,crud,
 access_account_fiscal_position_tax_user,account.fiscal.position.tax.user,model_account_fiscal_position_tax,base.group_user,r,
@@ -62,6 +64,7 @@ access_account_followup_level_readonly,account.followup.level.readonly,model_acc
 access_account_followup_level_manager,account.followup.level.manager,model_account_followup_level,account.group_account_manager,crud,
 access_account_followup_report_readonly,account.followup.report.readonly,model_account_followup_report,account.group_account_readonly,r,
 access_account_followup_report_user,account.followup.report.user,model_account_followup_report,account.group_account_user,crud,
+access_account_followup_refresh_user,account.followup.refresh.user,model_account_followup_refresh,account.group_account_user,crud,"[('create_uid', '=', user.id)]"
 access_account_budget_readonly,account.budget.readonly,model_account_budget,account.group_account_readonly,r,
 access_account_budget_user,account.budget.user,model_account_budget,account.group_account_user,crud,
 access_account_budget_line_readonly,account.budget.line.readonly,model_account_budget_line,account.group_account_readonly,r,
@@ -69,7 +72,7 @@ access_account_budget_line_user,account.budget.line.user,model_account_budget_li
 access_account_asset_readonly,account.asset.readonly,model_account_asset,account.group_account_readonly,r,
 access_account_asset_user,account.asset.user,model_account_asset,account.group_account_user,crud,
 access_account_asset_dep_line_readonly,account.asset.depreciation.line.readonly,model_account_asset_depreciation_line,account.group_account_readonly,r,
-access_account_asset_dep_line_user,account.asset.depreciation.line.user,model_account_asset_depreciation_line,account.group_account_user,crud,
+access_account_asset_dep_line_user,account.asset.depreciation.line.user,model_account_asset_depreciation_line,account.group_account_user,r,
 access_account_recurring_period_readonly,account.recurring.period.readonly,model_account_recurring_period,account.group_account_readonly,r,
 access_account_recurring_period_user,account.recurring.period.user,model_account_recurring_period,account.group_account_user,r,
 access_account_deferral_run_readonly,account.deferral.run.readonly,model_account_deferral_run,account.group_account_readonly,r,
@@ -93,14 +96,14 @@ access_account_cost_allocation_run_user,account.cost.allocation.run.user,analyti
 access_account_asset_category_readonly,account.asset.category.readonly,model_account_asset_category,account.group_account_readonly,r,
 access_account_asset_category_manager,account.asset.category.manager,model_account_asset_category,account.group_account_manager,crud,
 access_account_asset_cip_line_readonly,account.asset.cip.line.readonly,model_account_asset_cip_line,account.group_account_readonly,r,
-access_account_asset_cip_line_user,account.asset.cip.line.user,model_account_asset_cip_line,account.group_account_user,crud,
+access_account_asset_cip_line_user,account.asset.cip.line.user,model_account_asset_cip_line,account.group_account_user,r,
 access_account_asset_settlement_rule_readonly,account.asset.settlement.rule.readonly,model_account_asset_settlement_rule,account.group_account_readonly,r,
 access_account_asset_settlement_rule_user,account.asset.settlement.rule.user,model_account_asset_settlement_rule,account.group_account_user,crud,
 access_account_asset_settlement_readonly,account.asset.settlement.readonly,model_account_asset_settlement,account.group_account_readonly,r,
 access_account_asset_settlement_user,account.asset.settlement.user,model_account_asset_settlement,account.group_account_user,crud,
 access_account_asset_settlement_component_readonly,Read CIP settlement source portions,model_account_asset_settlement_component,account.group_account_readonly,r,
 access_account_asset_settlement_line_readonly,account.asset.settlement.line.readonly,model_account_asset_settlement_line,account.group_account_readonly,r,
-access_account_asset_settlement_line_user,account.asset.settlement.line.user,model_account_asset_settlement_line,account.group_account_user,crud,
+access_account_asset_settlement_line_user,account.asset.settlement.line.user,model_account_asset_settlement_line,account.group_account_user,r,
 access_account_asset_dep_run_readonly,account.asset.depreciation.run.readonly,model_account_asset_depreciation_run,account.group_account_readonly,r,
 access_account_asset_dep_run_user,account.asset.depreciation.run.user,model_account_asset_depreciation_run,account.group_account_user,crud,
 access_account_budget_account_group_read,account.budget.account.group.read,model_account_budget_account_group,account.group_account_readonly,r,
@@ -121,32 +124,18 @@ access_account_consolidation_account_readonly,account.consolidation.account.read
 access_account_consolidation_account_manager,account.consolidation.account.manager,model_account_consolidation_account,account.group_account_manager,crud,
 access_account_consolidation_account_map_readonly,account.consolidation.account.map.readonly,model_account_consolidation_account_map,account.group_account_readonly,r,
 access_account_consolidation_account_map_manager,account.consolidation.account.map.manager,model_account_consolidation_account_map,account.group_account_manager,crud,
-access_account_consolidation_fixed_amount_readonly,account.consolidation.fixed.amount.readonly,model_account_consolidation_fixed_amount,account.group_account_readonly,r,
-access_account_consolidation_fixed_amount_manager,account.consolidation.fixed.amount.manager,model_account_consolidation_fixed_amount,account.group_account_manager,crud,
-access_account_consolidation_run_readonly,account.consolidation.run.readonly,model_account_consolidation_run,account.group_account_readonly,r,"[('members_to_confirm', '!=', True)]"
-access_account_consolidation_run_user,account.consolidation.run.user,model_account_consolidation_run,account.group_account_user,crud,"[('members_to_confirm', '!=', True)]"
-access_account_consolidation_run_manager,account.consolidation.run.manager,model_account_consolidation_run,account.group_account_manager,crud,
+access_account_consolidation_run_readonly,account.consolidation.run.readonly,model_account_consolidation_run,account.group_account_readonly,r,
+access_account_consolidation_run_user,account.consolidation.run.user,model_account_consolidation_run,account.group_account_user,crud,
+consolidation_run_scope,account.consolidation.run.scope,model_account_consolidation_run,,crud,"[('group_id','any',[('unit_ids','not any',[('company_id','not in',company_ids)])]),('member_company_ids','not any',[('id','not in',company_ids)])]"
 access_account_consolidation_adjustment_readonly,account.consolidation.adjustment.readonly,model_account_consolidation_adjustment,account.group_account_readonly,r,
 access_account_consolidation_adjustment_user,account.consolidation.adjustment.user,model_account_consolidation_adjustment,account.group_account_user,crud,
+consolidation_adjustment_scope,account.consolidation.adjustment.scope,model_account_consolidation_adjustment,,crud,"[('run_id','access','read')]"
 access_account_consolidation_adjustment_line_readonly,account.consolidation.adjustment.line.readonly,model_account_consolidation_adjustment_line,account.group_account_readonly,r,
 access_account_consolidation_adjustment_line_user,account.consolidation.adjustment.line.user,model_account_consolidation_adjustment_line,account.group_account_user,crud,
+consolidation_adjustment_line_scope,account.consolidation.adjustment.line.scope,model_account_consolidation_adjustment_line,,crud,"[('adjustment_id','access','read')]"
 access_account_consolidation_line_readonly,account.consolidation.line.readonly,model_account_consolidation_line,account.group_account_readonly,r,
 access_account_consolidation_line_user,account.consolidation.line.user,model_account_consolidation_line,account.group_account_user,r,
-access_account_move_tax_amount_readonly,account.move.tax.amount.readonly,model_account_move_tax_amount,account.group_account_readonly,r,
-access_account_move_tax_amount_move,Only the taxes of readable documents,model_account_move_tax_amount,,crud,"[('move_id', 'access', 'read')]"
-access_account_consolidation_acquisition_readonly,account.consolidation.acquisition.readonly,model_account_consolidation_acquisition,account.group_account_readonly,r,
-access_account_consolidation_acquisition_user,account.consolidation.acquisition.user,model_account_consolidation_acquisition,account.group_account_user,r,
-access_account_consolidation_group_companies,Only groups of which the user may use every company,model_account_consolidation_group,,crud,"[('unit_ids', 'not any', [('company_id', 'not in', user.company_ids.ids)])]"
-access_account_consolidation_account_group,Only items of readable groups,model_account_consolidation_account,,crud,"[('group_id', 'access', 'read')]"
-access_account_consolidation_run_companies,Only runs of which the user may use every company,model_account_consolidation_run,,crud,"[('group_id', 'access', 'read'), ('member_company_ids', 'not any', [('id', 'not in', user.company_ids.ids)])]"
-access_account_consolidation_adjustment_run,Only adjustments of readable runs,model_account_consolidation_adjustment,,crud,"[('run_id', 'access', 'read')]"
-access_account_consolidation_adjustment_line_run,Only lines of readable adjustments,model_account_consolidation_adjustment_line,,crud,"[('adjustment_id', 'access', 'read')]"
-access_account_consolidation_line_run,Only lines of readable runs,model_account_consolidation_line,,crud,"[('run_id', 'access', 'read')]"
-access_account_consolidation_acquisition_run,Only acquisitions of readable runs,model_account_consolidation_acquisition,,crud,"[('run_id', 'access', 'read')]"
-access_account_currency_revaluation_readonly,account.currency.revaluation.readonly,model_account_currency_revaluation,account.group_account_readonly,r,
-access_account_currency_revaluation_user,account.currency.revaluation.user,model_account_currency_revaluation,account.group_account_user,crud,
-access_account_currency_revaluation_line_readonly,account.currency.revaluation.line.readonly,model_account_currency_revaluation_line,account.group_account_readonly,r,
-access_account_currency_revaluation_line_user,account.currency.revaluation.line.user,model_account_currency_revaluation_line,account.group_account_user,ru,
+consolidation_line_scope,account.consolidation.line.scope,model_account_consolidation_line,,crud,"[('run_id','access','read')]"
 access_account_budget_reservation_readonly,account.budget.reservation.readonly,model_account_budget_reservation,account.group_account_readonly,r,
 access_account_budget_reservation_user,account.budget.reservation.user,model_account_budget_reservation,account.group_account_user,r,
 access_res_partner_bank_account_user,res.partner.bank.account.user,base.model_res_partner_bank,account.group_account_user,cru,
@@ -157,9 +146,3 @@ access_account_dimension_set_readonly,account.dimension.set.readonly,model_accou
 access_account_dimension_set_user,account.dimension.set.user,model_account_dimension_set,account.group_account_user,r,
 access_account_dimension_member_readonly,account.dimension.member.readonly,model_account_dimension_member,account.group_account_readonly,r,
 access_account_dimension_member_user,account.dimension.member.user,model_account_dimension_member,account.group_account_user,r,
-access_account_payment_request_readonly,account.payment.request.readonly,model_account_payment_request,account.group_account_readonly,r,
-access_account_payment_request_user,account.payment.request.user,model_account_payment_request,account.group_account_user,ru,
-access_account_payment_request_line_readonly,account.payment.request.line.readonly,model_account_payment_request_line,account.group_account_readonly,r,
-access_account_payment_request_line_user,account.payment.request.line.user,model_account_payment_request_line,account.group_account_user,r,
-access_account_payment_request_prepare_user,account.payment.request.prepare.user,model_account_payment_request_prepare,account.group_account_user,crud,"[('create_uid', '=', user.id)]"
-access_account_payment_request_undo_user,account.payment.request.undo.user,model_account_payment_request_undo,account.group_account_user,crud,"[('create_uid', '=', user.id)]"

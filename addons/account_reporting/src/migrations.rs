@@ -1230,3 +1230,179 @@ async fn disable_matrix_unfold(tx: &mut Transaction, _from: &SemverVersion) -> R
     .await?;
     Ok(())
 }
+
+/// The totals of Invoice Analysis take the exchange difference of taxes at the tax rate, whose lines
+/// the data file has added, so that a total is what the document is worth.
+#[erp_sdk::migration(addon = "account_reporting", version = "1.26", stage = post)]
+async fn invoice_totals_with_tax_exchange(
+    tx: &mut Transaction,
+    _from: &SemverVersion,
+) -> Result<()> {
+    for (total, code) in [
+        ("inv_an_out_inv_tot", "OUT_INV"),
+        ("inv_an_out_ref_tot", "OUT_REF"),
+        ("inv_an_in_inv_tot", "IN_INV"),
+        ("inv_an_in_ref_tot", "IN_REF"),
+        ("inv_an_out_receipt_tot", "OUT_RECEIPT"),
+        ("inv_an_in_receipt_tot", "IN_RECEIPT"),
+    ] {
+        set_when(
+            tx,
+            EXPR,
+            total,
+            &[
+                ("engine", Some("formula")),
+                ("formula", Some("untaxed + tax")),
+            ],
+            "formula",
+            Some(&format!("untaxed + tax + {code}_FX.total")),
+        )
+        .await?;
+    }
+    check_definitions(tx).await
+}
+
+/// Both aged reports can now use dated matching evidence. Keep locally changed layouts.
+#[erp_sdk::migration(addon = "account_reporting", version = "1.27", stage = post)]
+async fn enable_historical_aging(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    for kind in ["receivable", "payable"] {
+        set_when(
+            tx,
+            REPORT,
+            &format!("report_aged_{kind}"),
+            &[
+                ("provider", Some(&format!("account_reporting.aged_{kind}"))),
+                ("current_only", Some("true")),
+                ("date_mode", Some("single")),
+                ("date_default", Some("today")),
+                ("comparison", Some("false")),
+            ],
+            "current_only",
+            Some("false"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Income follows its ledger account, including credits. Secondary allocations stay together
+/// under costs. Manual entries without a ledger account retain their sign convention.
+#[erp_sdk::migration(addon = "account_reporting", version = "1.27", stage = post)]
+async fn classify_analytic_postings(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    set_if(
+        tx,
+        COLUMN,
+        "cc_rep_col_budget",
+        "name",
+        Some("Budget Released"),
+        Some("Budget Released (Full Period)"),
+    )
+    .await?;
+    let sales = r#"[["active","=",true],"|",["general_account_id.internal_group","=","income"],"&","&",["general_account_id","=",false],["cost_kind","=","primary"],["amount",">",0]]"#;
+    let costs = r#"[["active","=",true],"!","|",["general_account_id.internal_group","=","income"],"&","&",["general_account_id","=",false],["cost_kind","=","primary"],["amount",">",0]]"#;
+    for (name, sign, current) in [
+        ("analytic_rep_rev_qty", ">", sales),
+        ("analytic_rep_rev_amt", ">", sales),
+        ("analytic_rep_cost_qty", "<", costs),
+        ("analytic_rep_cost_amt", "<", costs),
+    ] {
+        let old = format!(r#"[["active","=",true],["amount","{sign}",0]]"#);
+        set_if(tx, EXPR, name, "domain", Some(&old), Some(current)).await?;
+    }
+    Ok(())
+}
+
+/// Equity must include past performance only once. Refuse an incompatible customization
+/// rather than silently counting it again in the newly installed prior-years line.
+#[erp_sdk::migration(addon = "account_reporting", version = "1.27", stage = post)]
+async fn split_fiscal_earnings(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    if builtin(tx, EXPR, "position_prior_earnings_booked")
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let domain = r#"[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","in",["income","income_other","expense","expense_other","expense_depreciation","expense_direct_cost"]]]"#;
+    set_when(
+        tx,
+        EXPR,
+        "position_earnings_booked",
+        &[
+            ("date_scope", Some("from_beginning")),
+            ("field", Some("balance")),
+            ("domain", Some(domain)),
+            ("date_field", Some("date")),
+        ],
+        "date_scope",
+        Some("strict_range"),
+    )
+    .await?;
+    if shipped(
+        tx,
+        EXPR,
+        "position_earnings_booked",
+        &[("date_scope", Some("strict_range"))],
+    )
+    .await?
+    .is_none()
+    {
+        return Err(Error::validation(
+            "Review account_reporting.position_earnings_booked before upgrading. Set its date scope to Within the Period so prior earnings are counted only once.",
+        ));
+    }
+    set_if(
+        tx,
+        LINE,
+        "position_earnings",
+        "name",
+        Some("Unallocated Earnings"),
+        Some("Current Year Earnings"),
+    )
+    .await?;
+    set_if(
+        tx,
+        LINE,
+        "position_capital",
+        "sequence",
+        Some("32"),
+        Some("33"),
+    )
+    .await?;
+    check_definitions(tx).await
+}
+
+/// A transfer to retained earnings changes the balance sheet but does not reverse operations.
+#[erp_sdk::migration(addon = "account_reporting", version = "1.27", stage = post)]
+async fn exclude_earnings_transfers(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    for (key, previous) in [
+        (
+            "profit_loss_op_income_booked",
+            r#"[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","income"]]"#,
+        ),
+        (
+            "profit_loss_cogs_amount",
+            r#"[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","expense_direct_cost"]]"#,
+        ),
+        (
+            "profit_loss_other_income_booked",
+            r#"[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","income_other"]]"#,
+        ),
+        (
+            "profit_loss_op_expense_amount",
+            r#"[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","in",["expense","expense_other"]]]"#,
+        ),
+        (
+            "profit_loss_depreciation_amount",
+            r#"[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["account_id.account_type","=","expense_depreciation"]]"#,
+        ),
+        ("exec_sum_income_raw", PL_INCOME),
+        ("exec_sum_expense_amt", PL_EXPENSE),
+    ] {
+        let updated = previous.replace(
+            r#"["account_id.account_type""#,
+            r#"["move_id.is_closing_entry","!=",true],["account_id.account_type""#,
+        );
+        set_if(tx, EXPR, key, "domain", Some(previous), Some(&updated)).await?;
+    }
+    check_definitions(tx).await
+}

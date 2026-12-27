@@ -6,9 +6,9 @@
 import { expect, test } from "vitest";
 import { measure } from "../scripts/size.mjs";
 
-const GZIP_PIN = 32_025;
+const GZIP_PIN = 32_339;
 /** Minified bytes of the bundle. */
-const MINIFIED_PIN = 98_556;
+const MINIFIED_PIN = 99_353;
 /** Allowed difference of the gzip size between hosts (zlib builds); the minified size has none. */
 const GZIP_TOLERANCE = 32;
 

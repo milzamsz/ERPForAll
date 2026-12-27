@@ -17,3 +17,10 @@ WHERE m.move_type='out_invoice' AND m.state='posted' AND m.partner_id IS NOT DIS
   AND i.quantity=e.qty::numeric
   AND s.price_unit IS NOT DISTINCT FROM i.price_unit
   AND COALESCE(s.discount,0)=COALESCE(i.discount,0)
+  -- An open sale will issue another invoice. Keep its original tax treatment and
+  -- refuse credits that would change the outstanding quantities after adoption.
+  AND (NOT $6::boolean OR (t.is_storable
+       AND ARRAY(SELECT account_tax_id FROM account_tax_sale_order_line_rel WHERE sale_order_line_id=s.id ORDER BY 1)
+         = ARRAY(SELECT account_tax_id FROM account_move_line_account_tax_rel WHERE account_move_line_id=i.id ORDER BY 1)
+       AND NOT EXISTS (SELECT 1 FROM account_move_line r JOIN account_move credit ON credit.id=r.move_id
+                        WHERE r.analytic_reversal_line_id=i.id AND credit.state IN ('draft','posted'))))

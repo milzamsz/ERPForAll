@@ -3,7 +3,13 @@ summary = "Purchase orders, receipts, and vendor bills for stock"
 category = "Inventory"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.7.0"
+version = "1.8.0"
+required_migrations = [
+    "migrations/1.8/post-follow-up-receipts.sql",
+    "migrations/1.8/post-count_replacements.sql",
+    "migrations/1.8/post-release-reset-orders.sql",
+    "migrations/1.8/post-ordered-manual-quantities.sql",
+]
 depends = ["base", "stock", "stock_account", "purchase"]
 # An administrator enables this bridge for the configured direct-receipt workflow.
 auto_install = false

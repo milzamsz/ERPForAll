@@ -14,7 +14,7 @@ mod attachment_support;
 use attachment_support::*;
 use erp_addon_base::attachments::content::{self, ContentLookup, ContentOpenError};
 use erp_addon_base::attachments::{self, AttachmentContent, NewAttachment};
-use erp_blob::{AttachmentStore, ByteRange};
+use erp_blob::ByteRange;
 use tokio::io::AsyncReadExt;
 
 async fn read_all(mut stream: content::ContentStream) -> Vec<u8> {
@@ -91,13 +91,7 @@ async fn the_route_read_serves_ranges_holds_a_permit_and_types_missing_content()
     assert_eq!(read_all(part).await, stored[7..14]);
 
     // the object disappears behind the database's back
-    for key in f.store.content_keys() {
-        let ns = key.split('/').next().unwrap().to_owned();
-        let hex = key.rsplit('/').next().unwrap().to_owned();
-        let sha = erp_blob::from_hex::<32>(&hex).unwrap();
-        let ck = erp_blob::ContentKey::new(erp_blob::Namespace::parse(&ns).unwrap(), sha);
-        f.store.delete_many(&[ck]).await.unwrap();
-    }
+    f.store.lose_content();
     assert!(matches!(
         found.open(None).await,
         Err(ContentOpenError::Missing)

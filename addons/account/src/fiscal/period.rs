@@ -256,22 +256,23 @@ impl AccountFiscalPeriod {
     }
 }
 
-/// The company lock dates the period statuses are derived from. Their setters (for the
-/// fiscal-year and hard lock dates, for the stock lock date) write them and call
-/// [`super::status::sync_lock_dates`]; the hard and stock lock operations write them in their T2.
+/// The company lock dates the period statuses are derived from. A company write changes the first
+/// five through the lock policy (`locking/company.rs`), which calls
+/// [`super::status::sync_lock_dates`]; the hard and stock lock operations write theirs in their T2.
+/// The hard lock date is permanent, so forms only show it.
 #[extend(ResCompany, addon = "account")]
 struct AccountCompanyLockDates {
     /// Any entry up to and including that date is postponed to a later date.
-    #[field(date, readonly = true, copy = false, string = "Global Lock Date")]
+    #[field(date, copy = false, string = "Global Lock Date")]
     pub fiscalyear_lock_date: Option<Date>,
     /// Entries affecting tax reports up to and including this date are locked.
-    #[field(date, readonly = true, copy = false, string = "Tax Lock Date")]
+    #[field(date, copy = false, string = "Tax Lock Date")]
     pub tax_lock_date: Option<Date>,
     /// Sales journal entries up to and including this date are locked.
-    #[field(date, readonly = true, copy = false, string = "Sales Lock Date")]
+    #[field(date, copy = false, string = "Sales Lock Date")]
     pub sale_lock_date: Option<Date>,
     /// Purchase journal entries up to and including this date are locked.
-    #[field(date, readonly = true, copy = false, string = "Purchase Lock Date")]
+    #[field(date, copy = false, string = "Purchase Lock Date")]
     pub purchase_lock_date: Option<Date>,
     /// Irreversible lock date, without exceptions.
     #[field(date, readonly = true, copy = false, string = "Hard Lock Date")]

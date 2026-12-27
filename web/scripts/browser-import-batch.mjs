@@ -41,7 +41,7 @@ try {
       },
     };
     const batch = window.monitor.importBatch({ model: "sample.entry", rpc, context: {}, csrf: "" },
-      () => ({ header: ["Amount"], fields: ["amount"], separator: ",", sheet: null }), () => {});
+      () => ({ header: ["Amount"], fields: ["amount"], separator: ",", decimal: ".", sheet: null }), () => {});
     document.body.append(batch.area);
   });
   await page.getByText("Batch monitor").click();

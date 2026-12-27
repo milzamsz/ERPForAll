@@ -167,7 +167,8 @@
           <button name="action_budget_confirm" type="object" string="Confirm" class="btn-primary" invisible="state != 'draft'"/>
           <button name="action_budget_validate" type="object" string="Approve &amp; Activate AVC" class="btn-primary" invisible="state != 'confirm'"/>
           <button name="action_refresh_practical" type="object" string="Refresh Availability" invisible="state not in ('confirm', 'validate')"/>
-          <button name="action_budget_done" type="object" string="Close" invisible="state != 'validate'"/>
+          <button name="action_budget_done" type="object" string="Close" groups="account.group_account_manager" invisible="state != 'validate'"/>
+          <button name="action_budget_reopen" type="object" string="Reopen" groups="account.group_account_manager" invisible="state != 'done'"/>
           <button name="action_budget_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state not in ('draft', 'confirm')"/>
           <button name="action_budget_draft" type="object" string="Reset to Draft" invisible="state != 'cancel'"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,confirm,validate,done"/>
@@ -197,7 +198,7 @@
           </group>
           <notebook>
             <page string="Budget Lines" name="lines">
-              <field name="line_ids" readonly="state in ('done', 'cancel')"/>
+              <field name="line_ids" context="{'default_date_from': date_from, 'default_date_to': date_to}" readonly="state in ('validate', 'done', 'cancel')"/>
             </page>
           </notebook>
         </sheet>
@@ -293,7 +294,7 @@
             <group>
               <field name="amendment_type" readonly="state in ('approved', 'cancelled')"/>
               <field name="budget_id" readonly="state in ('approved', 'cancelled')"/>
-              <field name="target_budget_id" readonly="state in ('approved', 'cancelled')" invisible="amendment_type != 'carryforward'"/>
+              <field name="target_budget_id" domain="[('id', '!=', budget_id), ('state', 'in', ['draft', 'confirm', 'validate'])]" readonly="state in ('approved', 'cancelled')" invisible="amendment_type != 'carryforward'"/>
               <field name="date" readonly="state in ('approved', 'cancelled')"/>
             </group>
             <group>

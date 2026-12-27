@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
 use erp_addon_base::ResPartner;
+use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook};
 use erp_addon_mail::{MailActivityMixin, MailThread};
+use erp_sdk::money::{Increment, RateDateRule};
 use erp_sdk::prelude::*;
 use erp_sdk::{Inherits, Model, Operation, ValueMap};
 
@@ -34,8 +36,116 @@ const OPERATION_FIELDS: [&str; 8] = [
     "signed_on",
     "name",
 ];
+/// Fields whose change can give a quotation another pricelist, currency, date or fiscal position.
+const PRICING_FIELDS: [&str; 6] = [
+    "pricelist_id",
+    "company_id",
+    "date_order",
+    "fiscal_position_id",
+    "partner_id",
+    "partner_shipping_id",
+];
 /// The fields of `OPERATION_FIELDS` a create refuses.
 const CREATE_REFUSED: &[&str] = OPERATION_FIELDS.split_at(7).0;
+
+/// The rates of `currencies` in `company` for an order of `day`.
+async fn day_rates(
+    env: &Env,
+    tx: &mut Transaction,
+    company: RecId,
+    day: Date,
+    currencies: [RecId; 2],
+) -> Result<RateBook> {
+    let rule = RateDateRule::StrictlyBefore;
+    RateBook::load(env, tx, company, day, rule, &currencies).await
+}
+
+/// Orders kept six digits of their exchange rate before 1.24, up to one percent off where a unit of
+/// the company currency is worth little. The missing digits are added where the rate table still
+/// gives the recorded rate; another rate stays as recorded. In SQL, because the ORM would compute
+/// the costs on the lines again, also typed ones.
+#[erp_sdk::migration(addon = "sale", version = "1.24", stage = post)]
+async fn complete_order_rates(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    let decode =
+        |error| Error::db("Reading the exchange rates of sales orders failed.").with_source(error);
+    let id =
+        |id: i64| RecId::from_real(id).ok_or_else(|| Error::invariant(format!("record id {id}")));
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT o.id::int8, o.company_id::int8, c.currency_id::int8, o.currency_id::int8,
+                    o.date_order, o.currency_rate, p.tz::text
+             FROM sale_order o JOIN res_company c ON c.id = o.company_id
+             LEFT JOIN res_users u ON u.id = COALESCE(o.user_id, o.create_uid)
+             LEFT JOIN res_partner p ON p.id = u.partner_id
+             WHERE o.currency_id <> c.currency_id AND o.currency_rate IS NOT NULL",
+            &[],
+        )
+        .await?;
+    let (short, long) = (Increment::from_places(6)?, Increment::from_places(12)?);
+    let mut known = BTreeMap::new();
+    let mut found: BTreeMap<Decimal, Vec<i64>> = BTreeMap::new();
+    for row in rows {
+        let order: i64 = row.try_get(0).map_err(decode)?;
+        let company = id(row.try_get(1).map_err(decode)?)?;
+        let currencies = [
+            id(row.try_get(2).map_err(decode)?)?,
+            id(row.try_get(3).map_err(decode)?)?,
+        ];
+        let at: DateTime = row.try_get(4).map_err(decode)?;
+        let recorded: Decimal = row.try_get(5).map_err(decode)?;
+        let zone: Option<String> = row.try_get(6).map_err(decode)?;
+        // the day of the salesperson, else of a colleague further east or west
+        let day = zone
+            .and_then(|zone| Date::context_today_at(&zone, at).ok())
+            .unwrap_or(at.date())
+            .days();
+        for day in [day, day + 1, day - 1] {
+            let key = (company, currencies, day);
+            let rate = match known.get(&key) {
+                Some(rate) => *rate,
+                None => {
+                    let env = tx.env().with_company(company.get())?;
+                    let day = Date::from_days(day);
+                    let book = day_rates(&env, tx, company, day, currencies).await?;
+                    // a currency without any rate left has no digits to add
+                    let rate = match book.snapshot(currencies[0], currencies[1]) {
+                        Ok(rate) => Some(rate.factor()?),
+                        Err(_) => None,
+                    };
+                    let rate = rate
+                        .map(|rate| {
+                            Ok::<_, Error>((
+                                rate.quantize(&short, CURRENCY_ROUNDING_MODE)?,
+                                rate.quantize(&long, CURRENCY_ROUNDING_MODE)?,
+                            ))
+                        })
+                        .transpose()?;
+                    known.insert(key, rate);
+                    rate
+                }
+            };
+            if let Some((short, long)) = rate
+                && short == recorded
+            {
+                found.entry(long).or_default().push(order);
+                break;
+            }
+        }
+    }
+    for (rate, orders) in found {
+        tx.execute(
+            "UPDATE sale_order SET currency_rate = $1 WHERE id = ANY($2)",
+            &[&rate, &orders],
+        )
+        .await?;
+    }
+    tx.invalidate_model("sale.order", Some(&["currency_rate"]))
+        .await
+}
 
 /// Returns a copy of `env` with `default_*` keys removed while preserving `tz`, `lang`,
 /// `company_id`, `allowed_company_ids`, and all other caller context entries.
@@ -289,7 +399,7 @@ pub struct SaleOrder {
     /// Units of the order currency for one unit of the company currency on the order day.
     #[field(
         float,
-        digits = (12, 6),
+        digits = (28, 12),
         compute = "_compute_currency_rate",
         store = true,
         string = "Currency Rate"
@@ -342,22 +452,6 @@ pub struct SaleOrder {
         string = "Invoiced"
     )]
     pub advance_invoiced: Decimal,
-    /// What payment requests still ask for.
-    #[field(
-        monetary,
-        currency_field = "currency_id",
-        compute = "_compute_advance_amounts",
-        readonly = true,
-        string = "Requested"
-    )]
-    pub advance_requested: Decimal,
-    #[field(
-        integer,
-        compute = "_compute_advance_amounts",
-        readonly = true,
-        string = "Payment Requests"
-    )]
-    pub payment_request_count: i32,
     #[field(
         monetary,
         currency_field = "currency_id",
@@ -607,7 +701,7 @@ pub(crate) fn given(env: &Env, vals: &RawVals, field: &str) -> bool {
 ///
 /// # Errors
 /// `Validation` for a value that is not a record id.
-pub(crate) fn given_id(env: &Env, vals: &RawVals, field: &str) -> Result<Option<RecId>> {
+pub fn given_id(env: &Env, vals: &RawVals, field: &str) -> Result<Option<RecId>> {
     let id = match vals.get(field) {
         Some(Cell::Id(id)) => Some(*id),
         Some(Cell::Int(id)) => Some(i64::from(*id)),
@@ -956,13 +1050,11 @@ impl SaleOrder {
         tx: &mut Transaction,
         out: &mut Assign<'_, SaleOrder>,
     ) -> Result<()> {
-        use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RateBook};
-        use erp_sdk::money::{Increment, RateDateRule};
         let currencies = this.mapped(tx, SaleOrder::CURRENCY_ID).await?;
         let companies = this.mapped(tx, SaleOrder::COMPANY_ID).await?;
         let dates = this.mapped(tx, SaleOrder::DATE_ORDER).await?;
         let env = this.env().clone();
-        let places = Increment::from_places(6)?;
+        let places = Increment::from_places(12)?;
         for (index, ((currency, company), date)) in
             currencies.iter().zip(&companies).zip(&dates).enumerate()
         {
@@ -985,16 +1077,8 @@ impl SaleOrder {
                 }
             };
             let day = crate::amounts::order_day(&env, *date)?;
-            let book = RateBook::load(
-                &env,
-                tx,
-                *company,
-                day,
-                RateDateRule::OnOrBefore,
-                &[company_currency, *currency],
-            )
-            .await?;
-            let rate = book
+            let rate = day_rates(&env, tx, *company, day, [company_currency, *currency])
+                .await?
                 .snapshot(company_currency, *currency)?
                 .factor()?
                 .quantize(&places, CURRENCY_ROUNDING_MODE)?;
@@ -1062,14 +1146,24 @@ impl SaleOrder {
         crate::amounts::onchange_order_totals(tx, this.as_records()).await
     }
 
-    /// Live `onchange` when pricelist, currency, fiscal position or order date changes on a draft
-    /// quotation: remaps line taxes, reprices untouched lines, and refreshes order totals.
-    #[onchange("pricelist_id", "currency_id", "fiscal_position_id", "date_order")]
+    /// Live `onchange` when pricelist, currency or order date changes on a draft quotation: prices
+    /// its lines again as saving does, and refreshes order totals.
+    #[onchange("pricelist_id", "currency_id", "date_order")]
     async fn _onchange_order_pricing(
         this: &RecordSet<SaleOrder>,
         tx: &mut Transaction,
     ) -> Result<OnchangeResult> {
         crate::amounts::onchange_order_pricing(tx, this.as_records()).await
+    }
+
+    /// Live `onchange` when the fiscal position changes on a draft quotation: takes the taxes of
+    /// its lines again as saving does, and refreshes order totals.
+    #[onchange("fiscal_position_id")]
+    async fn _onchange_order_taxes(
+        this: &RecordSet<SaleOrder>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        crate::amounts::onchange_order_taxes(tx, this.as_records()).await
     }
 
     /// The header fields a locked order refuses to change: customer, invoice address, delivery
@@ -1193,12 +1287,13 @@ impl SaleOrder {
     /// The client-write rules of the header (B2): the operation fields are never
     /// written; a cancelled order is frozen; a locked order refuses its protected fields; a
     /// confirmed order refuses a new customer and a new company, a quotation with lines a new
-    /// company.
+    /// company. Lines and optional products of a quotation follow its header before their own
+    /// changes of the same write, so what those give stays.
     #[method(override)]
     async fn write(
         this: &RecordSet<SaleOrder>,
         tx: &mut Transaction,
-        vals: RawVals,
+        mut vals: RawVals,
         sup: Super,
     ) -> Result<()> {
         refuse_operation_fields(tx, &vals, &OPERATION_FIELDS)?;
@@ -1318,97 +1413,27 @@ impl SaleOrder {
                 )));
             }
         }
-        let recurrency = ["pricelist_id", "company_id"]
-            .iter()
-            .any(|field| written.contains(field));
-        let ids: BTreeSet<i64> = records.ids().into_iter().collect();
-        // Capture prior currencies and hand-set prices before writing the new pricelist:
-        // a same-currency pricelist change preserves hand-set prices; a currency change reprices all.
-        let pricelist_change = if written.contains("pricelist_id") {
-            let prior_currencies: BTreeMap<i64, Option<RecId>> = records
-                .ids()
-                .into_iter()
-                .zip(
-                    RecordSet::<SaleOrder>::try_from(records.clone())?
-                        .mapped(tx, SaleOrder::CURRENCY_ID)
-                        .await?,
-                )
-                .collect();
-            let lines = this
-                .env()
-                .records("sale.order.line")?
-                .search(
-                    tx,
-                    &Domain::condition(
-                        "order_id",
-                        Operator::In,
-                        ids.iter().copied().collect::<Vec<_>>(),
-                    )?,
-                )
-                .await?;
-            let manual = crate::amounts::manual_prices(tx, &lines).await?;
-            Some((prior_currencies, lines, manual))
-        } else {
-            None
-        };
-        let refresh_recipe = !written.contains("pricelist_id")
-            && ["company_id", "date_order", "fiscal_position_id"]
-                .iter()
-                .any(|f| written.contains(*f));
-        sup.call(tx, records, (vals,)).await?;
-        if let Some((prior_currencies, lines, mut manual)) = pricelist_change {
-            let new_currencies: BTreeMap<i64, Option<RecId>> = records
-                .ids()
-                .into_iter()
-                .zip(
-                    RecordSet::<SaleOrder>::try_from(records.clone())?
-                        .mapped(tx, SaleOrder::CURRENCY_ID)
-                        .await?,
-                )
-                .collect();
-            let currency_changed: BTreeSet<i64> = prior_currencies
-                .into_iter()
-                .filter(|(oid, old_cur)| new_currencies.get(oid) != Some(old_cur))
-                .map(|(oid, _)| oid)
-                .collect();
-            if !currency_changed.is_empty() {
-                let line_orders = lines.cells(tx, "order_id").await?;
-                for (lid, order_cell) in lines.ids().into_iter().zip(line_orders) {
-                    if let Cell::Id(oid) = order_cell
-                        && currency_changed.contains(&oid)
-                    {
-                        manual.remove(&lid);
-                    }
-                }
+        if !PRICING_FIELDS.iter().any(|field| written.contains(field)) {
+            return sup.call(tx, records, (vals,)).await;
+        }
+        let mut given = RawVals::new();
+        for field in ["order_line", "sale_order_option_ids"] {
+            if let Some(commands) = vals.remove_commands(field) {
+                given.insert_commands(field.into(), commands);
             }
-            crate::amounts::reprice(tx, this.env(), &lines, &manual, true, false).await?;
-            crate::bundle::update(tx, &lines).await?;
         }
-        if refresh_recipe {
-            let ids: Vec<_> = ids.iter().copied().collect();
-            let rows = tx.query("SELECT l.id FROM sale_order_line l JOIN sale_order o ON o.id=l.order_id WHERE l.order_id=ANY($1) AND l.bundle_snapshot IS NOT NULL AND o.state IN ('draft','sent') ORDER BY l.id",&[&ids]).await?;
-            let matched = rows
-                .iter()
-                .map(|r| {
-                    r.try_get(0).map_err(|e| {
-                        Error::db("Reading quotation package lines failed.").with_source(e)
-                    })
-                })
-                .collect::<Result<Vec<i64>>>()?;
-            let lines = this.env().records("sale.order.line")?.browse(matched)?;
-            lines.check_access(tx, Operation::Write).await?;
-            crate::bundle::update(tx, &lines).await?;
-            crate::amounts::sync_lines(tx, this.env(), &lines).await?;
+        let ids: BTreeSet<i64> = records.ids().into_iter().collect();
+        let former = crate::amounts::heads(tx, this.env(), &ids).await?;
+        sup.call(tx, records, (vals,)).await?;
+        crate::amounts::follow_heads(tx, this.env(), &former).await?;
+        if given.is_empty() {
+            return Ok(());
         }
-        if recurrency {
-            // a new currency rounds every line and total again
-            crate::amounts::resync_orders(tx, this.env(), &ids).await?;
-        }
-        Ok(())
+        records.write_base(tx, given).await
     }
 
-    /// Recomputes unit prices on all product lines of draft/sent quotations from the current
-    /// pricelist (including multi-currency conversion).
+    /// Recomputes unit prices on all product lines and on the optional products not added yet of
+    /// draft/sent quotations from the current pricelist (including multi-currency conversion).
     #[method]
     #[rpc(effect = write)]
     pub async fn action_update_prices(
@@ -1451,11 +1476,20 @@ impl SaleOrder {
             .await?;
         let empty_manual = BTreeSet::new();
         crate::amounts::reprice(tx, this.env(), &lines, &empty_manual, true, false).await?;
+        let heads = crate::amounts::heads(tx, this.env(), &ids).await?;
+        for (order, head) in records
+            .browse(ids.iter().copied())?
+            .iter()
+            .zip(heads.values())
+        {
+            crate::amounts::reprice_options(tx, &order, None, head).await?;
+        }
         crate::bundle::update(tx, &lines).await?;
         crate::amounts::resync_orders(tx, this.env(), &ids).await
     }
 
-    /// Only a draft quotation or a cancelled order can be deleted.
+    /// Only a draft quotation or a cancelled order can be deleted. The database deletes its lines
+    /// with it, so their coupons get their points back here.
     #[method(override)]
     async fn unlink(this: &RecordSet<SaleOrder>, tx: &mut Transaction, sup: Super) -> Result<()> {
         let refused: Vec<String> = headers(tx, this.as_records())
@@ -1470,6 +1504,11 @@ impl SaleOrder {
                 refused.join(", ")
             )));
         }
+        this.as_records()
+            .check_access(tx, Operation::Unlink)
+            .await?;
+        let coupons = crate::loyalty::card_lines(tx, this.as_records()).await?;
+        crate::loyalty::release(tx, &coupons).await?;
         sup.call(tx, this.as_records(), ()).await
     }
 }

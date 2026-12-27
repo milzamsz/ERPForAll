@@ -212,6 +212,9 @@ impl StockLocation {
         tx: &mut Transaction,
     ) -> Result<()> {
         let flags = this.mapped(tx, StockLocation::FORBID_NEGATIVE).await?;
+        // The insertion trigger adds the policy row of a new location behind the cache.
+        tx.invalidate_records(this.as_records(), Some(&["policy_ids"]))
+            .await?;
         for (location, enabled) in this.as_records().iter().zip(flags) {
             let policy = location.related(tx, "policy_ids").await?;
             policy.ensure_one()?;

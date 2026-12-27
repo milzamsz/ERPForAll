@@ -27,12 +27,12 @@ const ORDERS_IN_HORIZON: &str = "SELECT w.id,w.production_id,w.workcenter_id,w.s
             ORDER BY p.scheduled_date NULLS LAST,p.id,w.sequence,w.id FOR UPDATE OF w";
 
 const RESCHEDULED_OPERATIONS: &str = "SELECT w.id,w.workcenter_id,w.state,w.planned_start,w.planned_end,w.duration_minutes,
-                (SELECT max(s.planned_end) FROM mrp_workorder s WHERE s.production_id=w.production_id AND s.sequence < w.sequence),
+                (SELECT max(s.planned_end) FROM mrp_workorder s WHERE s.production_id=w.production_id AND s.sequence < w.sequence AND s.state<>'done'),
                 (SELECT min(s.planned_start) FROM mrp_workorder s WHERE s.production_id=w.production_id AND s.sequence > w.sequence),
                 EXISTS(SELECT 1 FROM mrp_workorder s WHERE s.production_id=w.production_id AND s.sequence < w.sequence AND s.state<>'done' AND s.planned_end IS NULL)
                 FROM mrp_workorder w WHERE w.company_id=$1 AND w.id=ANY($2) ORDER BY w.sequence,w.id";
 
-const READY_RESERVATIONS: &str = "SELECT w.id,w.production_id,w.workcenter_id,w.sequence,w.planned_start,w.planned_end
+const READY_RESERVATIONS: &str = "SELECT w.id,w.production_id,w.workcenter_id,w.duration_minutes,w.planned_start,w.planned_end
             FROM mrp_workorder w WHERE w.company_id=$1 AND w.state='ready' AND w.planned_start IS NOT NULL
             AND w.planned_end >= (now() AT TIME ZONE 'UTC') ORDER BY w.production_id,w.sequence,w.id";
 
@@ -51,22 +51,27 @@ struct Center {
     downtime: Vec<Interval>,
     booked: Vec<Interval>,
 }
+/// Part of a calendar in which the shifts, the downtime and the bookings stay the same.
+struct Stretch {
+    start: i64,
+    end: i64,
+    /// A shift runs and nothing stops the center.
+    open: bool,
+    /// Every place at the center is taken.
+    full: bool,
+}
 impl Center {
-    /// Sweep half-open intervals. Adjacent shifts may cover one continuous operation.
-    fn next(&self, earliest: i64, limit: i64, duration: i64) -> Option<Interval> {
-        if duration <= 0 || limit <= earliest || self.capacity <= 0 {
-            return None;
-        }
+    /// Sweep the half-open intervals between two moments.
+    fn stretches(&self, from: i64, to: i64) -> Vec<Stretch> {
         let mut changes = BTreeMap::<i64, [i32; 3]>::new();
-        changes.entry(earliest).or_default();
-        changes.entry(limit).or_default();
+        changes.entry(to).or_default();
         for (index, set) in [&self.shifts, &self.downtime, &self.booked]
             .into_iter()
             .enumerate()
         {
             for interval in set {
-                let start = interval.start.max(earliest);
-                let end = interval.end.min(limit);
+                let start = interval.start.max(from);
+                let end = interval.end.min(to);
                 if end <= start {
                     continue;
                 }
@@ -75,24 +80,74 @@ impl Center {
             }
         }
         let mut active = [0; 3];
-        let mut open: Option<i64> = None;
-        for (time, changes) in changes {
-            if let Some(start) = open
-                && let Some(end) = start.checked_add(duration)
-                && end <= time
-            {
-                return Some(Interval { start, end });
+        let mut start = from;
+        let mut result = Vec::new();
+        for (end, changes) in changes {
+            if end > start {
+                result.push(Stretch {
+                    start,
+                    end,
+                    open: active[0] > 0 && active[1] == 0,
+                    full: active[2] >= self.capacity,
+                });
             }
             for (count, delta) in active.iter_mut().zip(changes) {
                 *count += delta;
             }
-            if active[0] > 0 && active[1] == 0 && active[2] < self.capacity {
-                open.get_or_insert(time);
+            start = end;
+        }
+        result
+    }
+
+    /// The first place for an operation. It stays within one shift, or adjacent shifts, unless
+    /// it can be finished over several shifts before such a window opens. A longer operation
+    /// stops at the end of a shift and goes on in the next one; it keeps its place in between.
+    fn next(&self, earliest: i64, limit: i64, duration: i64) -> Option<Interval> {
+        if duration <= 0 || limit <= earliest {
+            return None;
+        }
+        // Start of the work and the time that is still to do.
+        let (mut whole, mut split) = (None, None);
+        let mut across: Option<Interval> = None;
+        let work = |run: &mut Option<(i64, i64)>, part: &Stretch| {
+            let (start, left) = run.unwrap_or((part.start, duration));
+            let length = part.end - part.start;
+            *run = Some((start, left - length));
+            (left <= length).then(|| Interval {
+                start,
+                end: part.start + left,
+            })
+        };
+        for part in self.stretches(earliest, limit) {
+            if part.full {
+                (whole, split) = (None, None);
+            } else if part.open {
+                if across.is_none() {
+                    across = work(&mut split, &part);
+                }
+                if let Some(slot) = work(&mut whole, &part) {
+                    return Some(across.filter(|a| a.end <= slot.start).unwrap_or(slot));
+                }
             } else {
-                open = None;
+                whole = None;
             }
         }
-        None
+        across
+    }
+
+    /// Whether an operation can keep these dates: they begin and end in working time, hold
+    /// enough of it, and leave the center within its capacity.
+    fn fits(&self, slot: Interval, duration: i64) -> bool {
+        let parts = self.stretches(slot.start, slot.end);
+        let open: i64 = parts
+            .iter()
+            .filter(|p| p.open)
+            .map(|p| p.end - p.start)
+            .sum();
+        parts.iter().all(|p| !p.full)
+            && parts.first().is_some_and(|p| p.open)
+            && parts.last().is_some_and(|p| p.open)
+            && open >= duration
     }
 }
 fn duration(minutes: Decimal) -> Result<i64> {
@@ -150,6 +205,7 @@ async fn centers(
     from: Option<DateTime>,
     through: Option<DateTime>,
 ) -> Result<BTreeMap<i64, Center>> {
+    let now = DateTime::now().micros();
     let mut centers = BTreeMap::new();
     for r in tx
         .query(
@@ -206,8 +262,9 @@ async fn centers(
                 planned,
                 r.try_get(5).map_err(decode)?,
                 r.try_get(6).map_err(decode)?,
-                DateTime::now().micros(),
-                through.map_or(i64::MAX, DateTime::micros),
+                now,
+                // Without a horizon an overrun holds only the time that it has used.
+                through.map_or(now, DateTime::micros),
             )?;
             Interval { start, end }
         } else {
@@ -243,6 +300,11 @@ impl MrpPlan {
             .micros()
             .max(DateTime::now().micros());
         let through = row.try_get::<_, DateTime>(3).map_err(decode)?.micros();
+        if through <= from {
+            return Err(Error::user(
+                "This plan has ended. Choose a later \"Through\" date, then schedule again.",
+            ));
+        }
         lock_capacity(tx, company).await?;
         let orders=tx.query(ORDERS_IN_HORIZON,&[&company,&warehouse,&DateTime::from_micros(through)]).await?;
         let eligible: Vec<i64> = orders
@@ -271,35 +333,52 @@ impl MrpPlan {
         .await?;
         let mut ends = BTreeMap::<i64, i64>::new();
         let mut changes = Vec::new();
+        let mut unplaced = Vec::new();
+        let mut names = Vec::new();
         for row in orders {
             let order: i64 = row.try_get(1).map_err(decode)?;
             let earliest = ends.entry(order).or_insert(from);
+            let center_data = availability
+                .get_mut(&row.try_get::<_, i64>(2).map_err(decode)?)
+                .ok_or_else(|| Error::invariant("Operation center is missing."))?;
+            let minutes = row.try_get::<_, Decimal>(5).map_err(decode)?;
             let state=row.try_get::<_,&str>(3).map_err(decode)?;
             if state!="ready" {
                 let planned=row.try_get::<_,Option<DateTime>>(4).map_err(decode)?.map(DateTime::micros);
+                let used:Decimal=row.try_get(9).map_err(decode)?;
                 let end=if state=="running"{
-                    Some(running_end(row.try_get::<_,DateTime>(8).map_err(decode)?.micros(),planned,row.try_get(5).map_err(decode)?,row.try_get(9).map_err(decode)?,DateTime::now().micros(),through)?)
-                }else if state=="paused" {
-                    Some(planned.filter(|end|*end>=from).unwrap_or(through))
-                }else{planned};
-                if let Some(end)=end{*earliest=(*earliest).max(end);}
+                    running_end(row.try_get::<_,DateTime>(8).map_err(decode)?.micros(),planned,minutes,used,DateTime::now().micros(),through)?
+                }else if state!="paused" || (minutes<=used && planned.is_none_or(|end|end<from)) {
+                    // A finished operation holds nothing back, whatever its old dates say. Nor
+                    // does a paused one that has used its time: how long it still needs is unknown.
+                    from
+                }else if let Some(end)=planned.filter(|end|*end>=from) {
+                    end
+                }else if let Some(slot)=center_data.next(from,through,duration(minutes-used)?) {
+                    // Its dates have passed: keep the rest of its time free for when it resumes.
+                    center_data.booked.push(slot);
+                    slot.end
+                }else{
+                    through
+                };
+                *earliest=(*earliest).max(end);
                 continue;
             }
-            let center: i64 = row.try_get(2).map_err(decode)?;
-            let center_data = availability
-                .get_mut(&center)
-                .ok_or_else(|| Error::invariant("Operation center is missing."))?;
             let earliest_start = row
                 .try_get::<_, Option<DateTime>>(6)
                 .map_err(decode)?
                 .map_or(*earliest, |d| (*earliest).max(d.micros()));
-            let minutes = row.try_get::<_, Decimal>(5).map_err(decode)?;
-            let name = row.try_get::<_, &str>(7).map_err(decode)?;
-            let slot=center_data.next(earliest_start,through,duration(minutes)?).ok_or_else(||Error::user(format!(
-                "Operation {name} has no {minutes}-minute slot at work center #{center} before {}. Extend the horizon, add a shift, or resolve downtime.",DateTime::from_micros(through-1).date())))?;
-            center_data.booked.push(slot);
-            *earliest = slot.end;
-            changes.push((row.try_get::<_, i64>(0).map_err(decode)?, slot));
+            let id = row.try_get::<_, i64>(0).map_err(decode)?;
+            if let Some(slot)=center_data.next(earliest_start,through,duration(minutes)?) {
+                center_data.booked.push(slot);
+                *earliest = slot.end;
+                changes.push((id, slot));
+            } else {
+                // The operations after it have to wait as well.
+                *earliest = through;
+                unplaced.push(id);
+                names.push(row.try_get::<_, String>(7).map_err(decode)?);
+            }
         }
         // All candidate changes are validated together above; avoiding per-row transient conflicts
         // is important when two existing slots exchange dates in the new schedule.
@@ -315,11 +394,29 @@ impl MrpPlan {
             )
             .await?;
         }
+        if !unplaced.is_empty() {
+            // Another operation may hold their old slots now.
+            tx.execute(CLEAR_SLOTS, &[&unplaced, &this.env().uid()]).await?;
+        }
         if !eligible.is_empty() {
             records
                 .browse(eligible)?
                 .modified_external(tx, &["planned_start", "planned_end"])
                 .await?;
+        }
+        if !names.is_empty() {
+            let more = names.len().saturating_sub(10);
+            names.truncate(10);
+            let mut listed = names.join(", ");
+            if more > 0 {
+                listed.push_str(&format!(" and {more} more"));
+            }
+            return Ok(Value::Json(Arc::new(erp_sdk::serde_json::json!({
+                "type":"ir.actions.client","tag":"display_notification",
+                "params":{"type":"warning","title":"Some operations are not scheduled","message":format!(
+                    "No free slot before {} for {listed}. These operations have no planned dates now; the others are scheduled. Finish or pause an operation that runs late, unblock its work center, add a shift or extend the plan. Then schedule again.",
+                    DateTime::from_micros(through-1).date())}
+            }))));
         }
         Ok(crate::planning::list_action("Work Center Schedule","mrp.workorder",&["gantt","calendar","list","form"],
                erp_sdk::serde_json::json!([["production_id.warehouse_id","=",warehouse],
@@ -379,12 +476,13 @@ impl ScheduledWorkorder {
                     return Err(Error::validation("The dates conflict with a preceding or following operation."));
                 }
                 let center=availability.get_mut(&r.try_get::<_,i64>(1).map_err(decode)?).ok_or_else(||Error::invariant("Operation center is missing."))?;
-                let length=end.micros().checked_sub(start.micros()).ok_or_else(|| Error::validation("Invalid operation window."))?;
-                if length < duration(r.try_get(5).map_err(decode)?)? || center.next(start.micros(),end.micros(),length).is_none() {
-                    let alt=center.next(start.micros(),i64::MAX,length).map(|v|DateTime::from_micros(v.start).to_string()).unwrap_or_else(||String::from("no available shift"));
+                let slot=Interval{start:start.micros(),end:end.micros()};
+                let needed=duration(r.try_get(5).map_err(decode)?)?;
+                if !center.fits(slot,needed) {
+                    let alt=center.next(slot.start,i64::MAX,needed).map_or_else(||String::from("no available shift"),|v|format!("{} to {}",DateTime::from_micros(v.start),DateTime::from_micros(v.end)));
                     return Err(Error::validation(format!("The selected window conflicts with duration, shift, downtime, or capacity. Next slot: {alt}.")));
                 }
-                center.booked.push(Interval{start:start.micros(),end:end.micros()});
+                center.booked.push(slot);
             }
         }
         Ok(())
@@ -392,41 +490,59 @@ impl ScheduledWorkorder {
     }
 }
 
-async fn window_companies(records: &Records, tx: &mut Transaction) -> Result<BTreeSet<i64>> {
+/// The company and the work center of each of these windows.
+async fn window_centers(records: &Records, tx: &mut Transaction) -> Result<BTreeSet<(i64, i64)>> {
     let ids = records.ids();
     tx.query(
-        "SELECT DISTINCT c.company_id FROM mrp_capacity_window w
+        "SELECT DISTINCT c.company_id,c.id FROM mrp_capacity_window w
               JOIN mrp_workcenter c ON c.id=w.workcenter_id WHERE w.id=ANY($1)",
         &[&ids],
     )
     .await?
     .into_iter()
-    .map(|r| r.try_get(0).map_err(decode))
+    .map(|r| Ok((r.try_get(0).map_err(decode)?, r.try_get(1).map_err(decode)?)))
     .collect()
 }
 
 // Calendar edits and Gantt edits participate in the same schedule lock. A change that
 // removes reserved working time invalidates the affected ready tasks and their successors.
-// Started tasks keep their execution history and are never moved.
-async fn refresh_slots(env: &Env, tx: &mut Transaction, companies: BTreeSet<i64>) -> Result<()> {
+// Tasks at other centers keep their dates. Started tasks keep their execution history and are
+// never moved.
+async fn refresh_slots(
+    env: &Env,
+    tx: &mut Transaction,
+    edited: BTreeSet<(i64, i64)>,
+) -> Result<()> {
+    let companies: BTreeSet<i64> = edited.iter().map(|(company, _)| *company).collect();
     for company in companies {
         lock_capacity(tx, company).await?;
-        let mut calendars = centers(tx, company, &[], Some(DateTime::now()), None).await?;
         let rows = tx.query(READY_RESERVATIONS, &[&company]).await?;
+        let mut first: Option<DateTime> = None;
+        for row in &rows {
+            let start = row.try_get::<_, DateTime>(4).map_err(decode)?;
+            first = Some(first.map_or(start, |f| f.min(start)));
+        }
+        // A slot may have begun in a shift that is over: read the calendar from its start.
+        let Some(first) = first else { continue };
+        let mut calendars = centers(tx, company, &[], Some(first), None).await?;
         let mut affected = BTreeSet::new();
         let mut invalid = Vec::new();
         for row in rows {
             let production: i64 = row.try_get(1).map_err(decode)?;
+            let center_id = row.try_get::<_, i64>(2).map_err(decode)?;
             let center = calendars
-                .get_mut(&row.try_get::<_, i64>(2).map_err(decode)?)
+                .get_mut(&center_id)
                 .ok_or_else(|| Error::invariant("Operation center is missing."))?;
+            let needed = duration(row.try_get(3).map_err(decode)?)?;
             let start = row.try_get::<_, DateTime>(4).map_err(decode)?.micros();
             let end = row.try_get::<_, DateTime>(5).map_err(decode)?.micros();
             let span = Interval { start, end };
             if let Some(position) = center.booked.iter().position(|b| *b == span) {
                 center.booked.swap_remove(position);
             }
-            if affected.contains(&production) || center.next(start, end, end - start).is_none() {
+            if affected.contains(&production)
+                || (edited.contains(&(company, center_id)) && !center.fits(span, needed))
+            {
                 affected.insert(production);
                 invalid.push(row.try_get::<_, i64>(0).map_err(decode)?);
             } else {
@@ -459,8 +575,8 @@ impl MrpCapacityWindow {
         tx.savepoint(async move |tx| {
             let rows: Records = sup.call(tx, this.as_records(), (vals,)).await?;
             tx.flush().await?;
-            let companies = window_companies(&rows, tx).await?;
-            refresh_slots(this.env(), tx, companies).await?;
+            let edited = window_centers(&rows, tx).await?;
+            refresh_slots(this.env(), tx, edited).await?;
             Ok(rows)
         })
         .await
@@ -473,11 +589,11 @@ impl MrpCapacityWindow {
         sup: Super,
     ) -> Result<()> {
         tx.savepoint(async move |tx| {
-            let mut companies = window_companies(this.as_records(), tx).await?;
+            let mut edited = window_centers(this.as_records(), tx).await?;
             let (): () = sup.call(tx, this.as_records(), (vals,)).await?;
             tx.flush().await?;
-            companies.extend(window_companies(this.as_records(), tx).await?);
-            refresh_slots(this.env(), tx, companies).await
+            edited.extend(window_centers(this.as_records(), tx).await?);
+            refresh_slots(this.env(), tx, edited).await
         })
         .await
     }
@@ -488,9 +604,9 @@ impl MrpCapacityWindow {
         sup: Super,
     ) -> Result<()> {
         tx.savepoint(async move |tx| {
-            let companies = window_companies(this.as_records(), tx).await?;
+            let edited = window_centers(this.as_records(), tx).await?;
             let (): () = sup.call(tx, this.as_records(), ()).await?;
-            refresh_slots(this.env(), tx, companies).await
+            refresh_slots(this.env(), tx, edited).await
         })
         .await
     }
@@ -539,15 +655,30 @@ mod tests {
         assert_eq!(center.next(9, 45, 6), Some(span(9, 15)));
     }
     #[test]
-    fn adjacent_shifts_join_but_breaks_and_blocked_centers_do_not() {
+    fn only_an_operation_longer_than_a_shift_goes_on_in_the_next_one() {
         let mut c = Center {
             capacity: 1,
-            shifts: vec![span(0, 6), span(6, 14), span(20, 28)],
+            shifts: vec![span(0, 6), span(6, 14), span(20, 28), span(40, 60)],
+            downtime: vec![span(24, 25)],
             ..Default::default()
         };
-        assert_eq!(c.next(4, 30, 9), Some(span(4, 13)));
-        assert_eq!(c.next(7, 30, 9), None);
+        // Adjacent shifts are one window.
+        assert_eq!(c.next(4, 60, 9), Some(span(4, 13)));
+        // Four units fit after the break, so they are not split over it.
+        assert_eq!(c.next(12, 60, 4), Some(span(20, 24)));
+        // Nine units are done by 22, long before a window of nine opens at 40.
+        assert_eq!(c.next(7, 60, 9), Some(span(7, 22)));
+        // The end of the horizon also ends the search.
+        assert_eq!(c.next(7, 21, 9), None);
+        assert!(c.fits(span(7, 22), 9));
+        assert!(!c.fits(span(7, 22), 10));
+        assert!(!c.fits(span(7, 18), 7));
+        // Its place stays taken during the break, and it does not make room for another.
+        c.booked.push(span(15, 16));
+        assert_eq!(c.next(7, 60, 9), Some(span(40, 49)));
+        assert!(!c.fits(span(7, 22), 9));
         c.capacity = 0;
-        assert_eq!(c.next(0, 30, 2), None);
+        assert_eq!(c.next(0, 60, 2), None);
+        assert!(!c.fits(span(0, 2), 2));
     }
 }

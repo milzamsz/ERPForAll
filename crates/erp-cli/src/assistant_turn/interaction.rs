@@ -23,6 +23,12 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum Input {
+    Dashboard {
+        company_id: i64,
+        #[serde(default)]
+        question: String,
+        task: super::dashboard::Task,
+    },
     Describe {
         company_id: i64,
         session_id: Option<i64>,
@@ -106,7 +112,8 @@ pub(super) async fn handle(
 ) -> Result<Json> {
     let input = decode(body)?;
     let company = CompanyId::new(match &input {
-        Input::Describe { company_id, .. }
+        Input::Dashboard { company_id, .. }
+        | Input::Describe { company_id, .. }
         | Input::Prepare { company_id, .. }
         | Input::Confirm { company_id, .. } => *company_id,
     })?;
@@ -121,7 +128,9 @@ pub(super) async fn handle(
         company,
         authority: None,
     };
-    let mut tx = business.begin().await?;
+    let begun = business.begin_session().await?;
+    let session = begun.session.id();
+    let mut tx = begun.tx;
     let env = tx.env();
     if env.company()? != Some(company) || !tx.has_group(&env, "base.group_user").await? {
         return Err(Error::access("An internal company session is required."));
@@ -129,6 +138,9 @@ pub(super) async fn handle(
     let authority = meter::Authority::capture(&tx);
     business.authority = Some(&authority);
     match input {
+        Input::Dashboard { question, task, .. } => {
+            super::dashboard::answer(assistant, &business, tx, session, question, task).await
+        }
         Input::Describe {
             name,
             session_id,

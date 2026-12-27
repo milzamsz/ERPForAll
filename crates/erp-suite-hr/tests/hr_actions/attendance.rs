@@ -255,6 +255,125 @@ fn corrections_preserve_receipts_and_audit_and_enforce_intervals() {
 }
 
 #[test]
+fn a_voided_interval_counts_nowhere_until_it_is_corrected() {
+    run(|| async {
+        const WIZARD: &str = "hr.attendance.correction";
+        let (db, orm) = cloned_installed().await;
+        let (_, user, officer, _, person) = people(&db, &orm).await;
+        let entered = punch(&orm, user, "in", IN).await.unwrap();
+        let id = entered["attendance_id"].as_i64().unwrap();
+        let at = entered["at_us"].as_i64().unwrap();
+        let time =
+            |hours: i64| Cell::DateTime(erp_sdk::DateTime::from_micros(at + hours * 3_600_000_000));
+        let begin = async |uid| orm.begin(erp_sdk::UserId::new(uid).unwrap()).await.unwrap();
+        // What the employee sees: whether a shift is open, and the number of intervals.
+        let seen = async || {
+            let mut tx = begin(user).await;
+            let clock = tx.env().records("hr.attendance").unwrap();
+            let Value::Json(status) = clock
+                .call::<(), Value>(&mut tx, "my_status", ())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a status")
+            };
+            let Value::Map(page) = clock
+                .call::<_, Value>(&mut tx, "my_history", (String::new(), 10_i64))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a page")
+            };
+            let Some(Value::List(rows)) = page.get("rows") else {
+                panic!("expected rows")
+            };
+            (!status["checked_in"].is_null(), rows.len())
+        };
+        assert_eq!(seen().await, (true, 1));
+
+        let dialog = |revision| {
+            RawVals::new()
+                .set_cell("attendance_id", Cell::Id(id))
+                .set_cell("employee_id", Cell::Id(person))
+                .set_cell("check_in", time(0))
+                .set_cell("expected_revision", Cell::Int(revision))
+                .set_cell("reason", Cell::Str("Wrong day".into()))
+        };
+        let mut tx = begin(officer).await;
+        for model in ["hr.attendance", WIZARD] {
+            leave::ui_views(&mut tx, model, &["form"]).await;
+        }
+        leave::ui_views(&mut tx, "hr.attendance", &["list", "search"]).await;
+        leave::ui_views(&mut tx, "hr.attendance.change", &["list"]).await;
+        let mut open = Vec::new();
+        for revision in [1, 1, 2] {
+            open.push(create(&mut tx, WIZARD, dialog(revision)).await);
+        }
+        call(&mut tx, WIZARD, open[0], "action_void").await.unwrap();
+        for (wizard, kind) in [
+            (open[1], ErrorKind::Conflict),
+            (open[2], ErrorKind::Validation),
+        ] {
+            let error = call(&mut tx, WIZARD, wizard, "action_void")
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
+        assert_eq!(
+            cell(&mut tx, "hr.attendance", id, "voided").await,
+            Cell::Bool(true)
+        );
+        let closed = cell(&mut tx, "hr.attendance", id, "check_out").await;
+        assert_ne!(closed, Cell::Null);
+        let audit = tx
+            .env()
+            .records("hr.attendance.change")
+            .unwrap()
+            .search(&mut tx, &erp_sdk::Domain::TRUE)
+            .await
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        for (field, expected) in [
+            ("voided", Cell::Bool(true)),
+            ("actor_id", Cell::Id(officer)),
+            ("previous_in", time(0)),
+            ("previous_out", Cell::Null),
+            ("corrected_in", time(0)),
+        ] {
+            assert_eq!(audit.cell(&mut tx, field).await.unwrap(), expected);
+        }
+        tx.commit().await.unwrap();
+
+        // The employee checks in again; the acknowledged request keeps its answer.
+        assert_eq!(seen().await, (false, 0));
+        assert_eq!(punch(&orm, user, "in", IN).await.unwrap(), entered);
+        punch(&orm, user, "in", OTHER).await.unwrap();
+        assert_eq!(seen().await, (true, 1));
+
+        let mut tx = begin(officer).await;
+        let add = RawVals::new()
+            .set_cell("employee_id", Cell::Id(person))
+            .set_cell("check_in", time(-1))
+            .set_cell("check_out", closed)
+            .set_cell("reason", Cell::Str("Missing".into()));
+        let add = create(&mut tx, WIZARD, add).await;
+        let error = call(&mut tx, WIZARD, add, "action_apply")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("correct it instead"), "{error}");
+        let restored = dialog(2)
+            .set_cell("check_in", time(-2))
+            .set_cell("check_out", time(-1));
+        let restored = create(&mut tx, WIZARD, restored).await;
+        call(&mut tx, WIZARD, restored, "action_apply")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(seen().await, (true, 2));
+    });
+}
+
+#[test]
 fn distinct_simultaneous_requests_create_one_shift_and_other_staff_cannot_correct_it() {
     run(|| async {
         let (db, orm) = cloned_installed().await;
@@ -393,5 +512,27 @@ fn dashboard_separates_personal_status_and_current_company_officer_metrics() {
             assert_eq!(stats[key]["count"], count);
         }
         tx.rollback().await.unwrap();
+
+        // with a contract its own end date counts, and not once the renewal is there
+        for (name, from, to, ending) in [("Now", -30, Some(20), 1), ("Renewal", 21, None, 0)] {
+            let day = |offset| {
+                Cell::Date(erp_sdk::Date::from_days(
+                    erp_sdk::Date::today().days() + offset,
+                ))
+            };
+            let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+            create(
+                &mut tx,
+                "hr.employee.version",
+                named(name)
+                    .set_cell("employee_id", Cell::Id(person))
+                    .set_cell("date_start", day(from))
+                    .set_cell("date_end", to.map_or(Cell::Null, day)),
+            )
+            .await;
+            tx.commit().await.unwrap();
+            let staff = overview(&orm, officer).await;
+            assert_eq!(staff["workforce"]["contracts"]["count"], ending, "{name}");
+        }
     });
 }

@@ -20,7 +20,8 @@ one of the project's stages, so it is always on the project's board: clearing it
 refused, and a project without stages takes no tasks until a stage is added.
 - Moving a task to another stage records when it entered the stage and puts an open task back to In \
 Progress; done and cancelled tasks keep their status. Moving a task to another project without a \
-stage, or with an empty one, puts it in that project's first unfolded stage. A stage never moves to another project, a task only uses \
+stage, or with an empty one, puts it in that project's first unfolded stage and clears a milestone \
+of the old project. A stage never moves to another project, a task only uses \
 its own project's stages, and a task cannot be its own subtask.
 - Projects show their number of active tasks and of active open tasks, and a button opens their \
 tasks.
@@ -47,7 +48,7 @@ deadlock rather than fail at once; the retry is the same.
 
 Project imports can start with an empty board by passing the boolean request context option `project_skip_default_stages`.
 """
-version = "1.4.0"
+version = "1.5.0"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 category = "Services/Project"

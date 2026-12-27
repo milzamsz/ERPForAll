@@ -86,7 +86,7 @@ The model then has three fields from the mixin:
 `res.partner`, `res.company`, and `res.users` inherit the mixin once `mail` is installed, and their standard form views carry `<chatter/>`. When `product` is installed alongside `mail`, the bridge addon `product_mail` (`erp-addon-product-mail`, `auto_install = true`) adds `mail.thread` inheritance and form view `<chatter/>` to `product.template` and `product.product`.
 
 The documents of the business applications get their thread the same way, from bridge addons that
-install with `mail` (each `auto_install = true`), so `account`, `purchase` and `stock` stay installable
+install with `mail` (each `auto_install = true`), so `account`, `purchase`, `stock` and `documents` stay installable
 without messaging:
 
 | Bridge | Model | Mixins | Forms with `<chatter/>` | Tracked fields | Posting needs |
@@ -94,6 +94,7 @@ without messaging:
 | `account_mail` | `account.move` | thread, activities | `account.view_invoice_form`, `account.view_move_form` | `name`, `ref`, `date`, `state`, `move_type`, `partner_id`, `currency_id`, `amount_untaxed`, `payment_state` | read |
 | `purchase_mail` | `purchase.order` | thread, activities | `purchase.purchase_order_form` | `partner_id`, `state`, `locked`, `amount_untaxed`, `user_id` | read |
 | `stock_mail` | `stock.picking` | thread, activities | `stock.view_picking_form` | `state`, `scheduled_date`, `date_done`, `picking_type_id`, `partner_id`, `user_id` | write (the thread's default) |
+| `documents_mail` | `documents.request` | thread, activities | `documents.request_form` | none | write (the thread's default) |
 
 A bridge re-declares a field with only `tracking = true` (`#[field(selection, tracking = true)]`); the
 registry merges it attribute by attribute, so every other attribute stays the defining addon's
@@ -103,7 +104,7 @@ the status operations themselves.
 
 An auto-install bridge installs when `mail` or the application is installed after the other. On a
 database that already has both, upgrading does not install it: an administrator installs it from
-Addons (Accounting Mail Bridge, Purchase Mail Bridge, Inventory Mail Bridge).
+Addons (Accounting Mail Bridge, Purchase Mail Bridge, Inventory Mail Bridge, Documents Mail Bridge).
 
 Deleting a record of the model deletes its messages and followers. They point at the record through
 `model`/`res_id`, which no foreign key covers, so the mixin's `unlink` override removes them after
@@ -461,9 +462,10 @@ What happens:
 - Access: the record must allow the operation that the method `_mail_post_access` returns: write by
   default, read on `res.partner`. Override it on your model to change it, as Odoo's
   `_mail_post_access` attribute. `_mail_flat_thread` (default true) is overridable the same way.
-- The author is the current user's partner. A user without a partner cannot post (an invariant
-  error). The superuser created with the database has no partner yet; its link to
-  `base.partner_root` is not available yet, and its error says so. The message reaches
+- The author is the current user's partner. `base` gives every active user one; a user who lost it
+  gets a `UserError` that sends them to an administrator, who sets `partner_id` again or archives and
+  unarchives the user. The superuser created with the database has none, as its link to
+  `base.partner_root` is not available yet: posting as it is an invariant error. The message reaches
   the active partners that follow the record with the message's subtype (an internal subtype reaches
   internal partners only), plus the active explicit and mentioned partners, never the author.
   `Posted.notified_partner_ids` lists them; the message keeps them in `notified_partner_ids`. Inbox
@@ -640,7 +642,13 @@ Read access to `mail.message` comes from the rows of `mail/security/ir.access.cs
 model that inherits `mail.thread`, decided in the same statement as the listing: the policy
 compiler adds one branch per such model, so a search over messages of many models is one query
 and a model that shows up only on a later page is never missed. Nothing to declare on your model:
-inherit the mixin and its read rules apply. Writing, posting and unlinking messages are not part
+inherit the mixin and its read rules apply.
+
+A model that more people read than its thread is meant for narrows the thread in its own addon. `hr`
+does this for `hr.employee`, because every colleague reads the directory: an `#[access_domain]` on
+`mail.message` and on `mail.activity` leaves an employee's messages and activities to HR and to the
+people they name, `erp_sdk::attachments::PRIVATE_FILES` keeps the files of the record to the people
+who may write it, and the form shows the chatter to HR only (`addons/hr/src/employee_thread.rs`). The same restrictions protect job applications in `hr_recruitment`. Writing, posting and unlinking messages are not part
 of these rows yet (they map to the document's operations in a later slice).
 
 An addon that ships its own message-like model declares its own operator the same way, see
@@ -793,7 +801,8 @@ created. `res.partner` does not have activities yet (the chatter integration add
 model) by sequence; without a summary, the type's summary or name; without a deadline, today in the
 environment's time zone plus the type's delay; without an assignee, the type's default user, else the
 current user. The assignee's partner follows the record. Creating needs the record's post access
-(`_mail_post_access`: write, read on partners).
+(`_mail_post_access`: write, read on partners). An assignee without that access can still hand on the
+activity; the next assignee then does not follow the record.
 
 **State.** `state` is `done` once archived, else the deadline compared with today in the assignee's time
 zone (UTC without one). Archiving stamps `date_done` with today's UTC date; unarchiving clears it.

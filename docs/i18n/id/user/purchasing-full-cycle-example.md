@@ -8,7 +8,7 @@ kind: "tutorial"
 module: "purchase"
 version: "next"
 lang: "id"
-source_hash: "2609bd05932b8f0c578ed5fd18f3530ff0958b0f348307a35a9d667dff7e06e9"
+source_hash: "5408ea310845e18f5853c70cd14033f03ffe3e17dcef5c616451264469d69bb5"
 models: []
 rpc: []
 spec_ids: []
@@ -80,7 +80,7 @@ Misalkan pada pengiriman pertama hanya tiba `6` dari `10` monitor:
 2. ERPForAll membuat draf Tagihan Pemasok yang tertaut via **`1 Purchase Orders`** berisi:
    * `10` unit × `$50.00` = **`$500.00`**
    * **Purchase Match: `Matched`** (Dipesan `10` = Diterima `10` = Ditagih `10` pada Three-Way Matching).
-3. Isi **Bill Date** sesuai faktur pemasok (misalnya `11/26/2026`), periksa referensi tagihan, lalu klik **Confirm** untuk memposting **`BILL/2026/11/0022`**.
+3. Isi **Bill Date** (misalnya `11/26/2026`) dan **Vendor Invoice Number** sesuai faktur pemasok, lalu klik **Confirm** untuk memposting **`BILL/2026/11/0022`**.
    * Akuntansi mencatat **Debit Persediaan / Pembelian `$500.00`** / **Kredit Utang Usaha `$500.00`**.
    * Pada `PO00023`, **Billed Qty = `10`** dan status menjadi **Fully Billed**.
 
@@ -90,10 +90,10 @@ Misalkan pada pengiriman pertama hanya tiba `6` dari `10` monitor:
 ## Langkah 5: Melunasi Tagihan Pemasok (`PBNK1/2026/00032`)
 
 1. Pada tagihan terposting **`BILL/2026/11/0022`**, klik **Register Payment**.
-2. Pilih **Journal**: `Main Bank`, pastikan **Amount**: `$500.00`, lalu klik **Create Payment**.
+2. Pilih `Main Bank` di **Journal**, pastikan **Amount** sebesar `$500.00`, lalu klik **Pay**.
 3. Verifikasi tagihan lunas:
    * Lencana status menunjukkan **PAID** dengan **Amount Due = `$0.00`**, tertaut ke **`PBNK1/2026/00032`**.
-   * Akuntansi mencatat **Debit Utang Usaha `$500.00`** / **Kredit Main Bank `$500.00`**.
+   * Akuntansi mencatat **Debit Utang Usaha `$500.00`** / **Kredit Outstanding Payments `$500.00`**. Dana keluar dari `Main Bank` saat Anda [mencocokkan pembayaran dengan baris mutasi bank](accounting-bank-reconciliation.md).
 
 ![Tagihan Pemasok BILL/2026/11/0022 berstatus PAID dengan Amount Due $0.00 dan tautan pembayaran PBNK1/2026/00032.](../../../assets/user-manual/purchasing/vendor-bill-paid.webp)
 
@@ -105,7 +105,7 @@ Jika `1` monitor dari kiriman kedua (`Main/IN/00027`) tidak lolos inspeksi:
 1. Buka dokumen penerimaan selesai **`Main/IN/00027`** (`Done`) lalu klik **Return**.
 2. ERPForAll membuat draf pengiriman balik **`Main/OUT/00024`** (`Return of Main/IN/00027`, `Main/Stock → Vendors`).
 3. Atur **Demand** pada baris perpindahan stok menjadi **`1`**, klik **Confirm**, lalu klik **Validate** untuk mengirim barang rusak kembali ke pemasok (`-1` unit dari `Main/Stock`).
-4. Buat **Vendor Refund** di **Accounting → Vendors → Refunds** apabila pemasok menerbitkan nota kredit pengembalian.
+4. Saat pemasok memberikan kredit, buka tagihan terposting **`BILL/2026/11/0022`**, klik **Credit Note**, lalu pilih **Partial Refund**. Sisakan **`1`** unit dan klik **Confirm**. Pesanan `PO00023` kini menampilkan **Billed Qty = `9`** dan **Fully Billed**. Pengembalian yang dibuat lewat `Accounting → Vendors → Refunds` tidak tertaut ke pesanan.
 
 <a id="full-cycle-audit-table"></a>
 ## Ringkasan Rantai Dokumen dan Dampak Stok/Keuangan
@@ -117,7 +117,7 @@ Jika `1` monitor dari kiriman kedua (`Main/IN/00027`) tidak lolos inspeksi:
 | 3a. Penerimaan Parsial | `Main/IN/00026` (Done) | Inventory | **`+6` unit** | Penerimaan persediaan |
 | 3b. Penerimaan Backorder | `Main/IN/00027` (Done) | Inventory | **`+4` unit** | Penerimaan persediaan |
 | 4. Tagihan Pemasok | `BILL/2026/11/0022` (Posted) | Accounting | `0` | Dr Pembelian/Stok `$500.00` / Cr Utang `$500.00` |
-| 5. Pembayaran Pemasok | `PBNK1/2026/00032` (Paid) | Accounting | `0` | Dr Utang `$500.00` / Cr Bank `$500.00` |
+| 5. Pembayaran Pemasok | `PBNK1/2026/00032` (Paid) | Accounting | `0` | Dr Utang Usaha `$500.00` / Cr Outstanding Payments `$500.00` |
 | 6. Pengiriman Retur | `Main/OUT/00024` (Done) | Inventory | **`-1` unit** | Pengeluaran retur persediaan |
 | **Posisi Akhir Bersih** | — | **Semua** | **`+9` unit bersih disimpan** | **`$500.00` lunas (menunggu refund pemasok `$50.00`)** |
 

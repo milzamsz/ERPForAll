@@ -11,6 +11,10 @@ fn unavailable() -> Error {
     Error::access("This quotation is unavailable.")
 }
 
+fn offline() -> Error {
+    Error::user("This quotation cannot be confirmed online. Contact your salesperson.")
+}
+
 struct Customer {
     company: i64,
     partner: i64,
@@ -199,9 +203,7 @@ impl SaleOrder {
                 || quote["locked"] == true
                 || quote["require_payment"] == true
             {
-                return Err(Error::user(
-                    "This quotation cannot be confirmed online. Contact your salesperson.",
-                ));
+                return Err(offline());
             }
             if !enabled {
                 return Err(Error::user("Online quotation signatures are disabled."));
@@ -213,6 +215,13 @@ impl SaleOrder {
                 .sudo(true)
                 .with_company(customer.company)?;
             let order = env.records("sale.order")?.browse([order_id])?;
+            // the reason tells the salesperson what to change
+            if crate::loyalty::confirmation_refusal(tx, &order)
+                .await?
+                .is_some()
+            {
+                return Err(offline());
+            }
             crate::send::sign_locked_order(tx, &order, customer.name.trim(), None).await
         })
         .await

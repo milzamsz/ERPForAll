@@ -72,8 +72,7 @@ async fn partner_at(
 
 /// The quotation, the confirmed order, the cancelled quotation and the pro-forma invoice print with
 /// their title, addresses, lines, a row per tax group and the closing blocks; sixty lines run over
-/// several pages with the table header repeated and the totals on the last page; both reports are in
-/// the Print menu of sales orders.
+/// several pages with the table header repeated and the totals on the last page.
 #[test]
 fn the_sales_documents_print_a_quotation_an_order_and_a_pro_forma() {
     run(async {
@@ -117,20 +116,6 @@ fn the_sales_documents_print_a_quotation_an_order_and_a_pro_forma() {
         let desk = product(&mut tx, "Desk", "100", &[ten]).await;
         let lamp = product(&mut tx, "Lamp", "100", &[fifteen]).await;
         let voucher = product(&mut tx, "Voucher", "10", &[]).await;
-
-        // The Print menu of sales orders lists both documents.
-        let listed = erp_addon_base::report_print::printable(&mut tx, "sale.order")
-            .await
-            .unwrap();
-        for entry in [
-            ("sale.report_saleorder", "Quotation / Order"),
-            ("sale.report_saleorder_pro_forma", "PRO-FORMA Invoice"),
-        ] {
-            assert!(
-                listed.contains(&(entry.0.to_owned(), entry.1.to_owned())),
-                "{listed:?}"
-            );
-        }
 
         // A company customer whose invoice and delivery contacts differ from it.
         let deco = partner_at(&mut tx, "Deco Interior", "Jalan Asia Afrika 8", None).await;
@@ -503,7 +488,7 @@ fn the_sales_documents_print_a_quotation_an_order_and_a_pro_forma() {
     });
 }
 
-/// A salesperson who sees own documents only prints an own quotation in both reports; another
+/// A salesperson sees both reports in the Print menu and can print their own quotation. Another
 /// salesperson's quotation and a quotation of another company are refused. A user of all documents
 /// prints a colleague's quotation with the colleague's name as salesperson.
 #[test]
@@ -604,8 +589,38 @@ fn a_salesperson_prints_own_quotations_only() {
         )
         .await
         .ids()[0];
+        let billing = xmlid(&mut tx, "sale", "action_invoice_selected_orders").await;
         tx.commit().await.unwrap();
         let users = report_access::policy_orm(&db, &orm).await;
+
+        // The Print and Action menus share a group check. A seller gets both reports
+        // without the accountant's combined invoice action.
+        let mut tx = users
+            .begin_with(
+                erp_orm::UserId::new(seller).unwrap(),
+                Context::new().with_company_id(world.company),
+            )
+            .await
+            .unwrap();
+        let listed = erp_addon_base::report_print::printable(&mut tx, "sale.order")
+            .await
+            .unwrap();
+        for entry in [
+            ("sale.report_saleorder", "Quotation / Order"),
+            ("sale.report_saleorder_pro_forma", "PRO-FORMA Invoice"),
+        ] {
+            assert!(
+                listed.contains(&(entry.0.to_owned(), entry.1.to_owned())),
+                "{listed:?}"
+            );
+        }
+        let env = tx.env();
+        let bindings = erp_addon_base::ir_actions::get_bindings(&mut tx, &env, "sale.order")
+            .await
+            .unwrap();
+        assert!(bindings.action().iter().all(|a| a.id().get() != billing));
+        tx.rollback().await.unwrap();
+
         for report in ["sale.report_saleorder", "sale.report_saleorder_pro_forma"] {
             let pages = report_access::print_as(&users, seller, world.company, report, &[own])
                 .await

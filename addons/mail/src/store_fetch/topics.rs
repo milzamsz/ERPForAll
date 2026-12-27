@@ -80,9 +80,7 @@ fn run_self<'a>(
         let partner = partner
             .and_then(|id| u64::try_from(id).ok())
             .filter(|id| *id > 0)
-            .ok_or_else(|| {
-                Error::invariant(format!("messaging.self: user {uid} has no partner"))
-            })?;
+            .ok_or_else(|| crate::post::missing_author(uid))?;
         let id = u64::try_from(uid).map_err(|_| {
             Error::invariant(format!("messaging.self: user id {uid} is not positive"))
         })?;

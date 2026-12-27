@@ -92,6 +92,41 @@ fn inventory_publication_reports_the_blocker_and_replays_only_pending_journals()
         )
         .await
         .ids()[0];
+        // A budget expects the expense account of a product, until its bills clear stock receipts.
+        let checked: Result<()> = setup
+            .savepoint(async |tx| {
+                let expense =
+                    create(tx, &env, "account.account", account("ST6100", "expense")).await;
+                env.records("product.product")?
+                    .browse([product])?
+                    .write(
+                        tx,
+                        RawVals::new()
+                            .set_cell("property_account_expense_id", Cell::Id(expense.ids()[0])),
+                    )
+                    .await?;
+                for (published, expected) in [(false, vec![expense.ids()[0]]), (true, Vec::new())] {
+                    tx.flush().await?;
+                    tx.execute(
+                        "UPDATE stock_posting_book SET published=$2,method='fifo',journal_id=$3,asset_id=$4,
+                                grni_id=$5,cogs_id=$6,adjustment_id=$6 WHERE id=$1",
+                        &[&book, &published, &journal, &asset, &normal, &expense.ids()[0]],
+                    )
+                    .await?;
+                    let found = erp_addon_account::budget::avc::expected_bill_accounts(
+                        tx,
+                        &env,
+                        co,
+                        today,
+                        &[product].into(),
+                    )
+                    .await?;
+                    assert_eq!(found.into_values().collect::<Vec<_>>(), expected);
+                }
+                Err(Error::validation("discard"))
+            })
+            .await;
+        assert_eq!(checked.unwrap_err().message(), "discard");
         let reader_group:i64=setup.query("SELECT res_id FROM ir_model_data WHERE module='account' AND name='group_account_readonly'",&[]).await.unwrap()[0].get(0);
         let currency = env
             .records("res.company")

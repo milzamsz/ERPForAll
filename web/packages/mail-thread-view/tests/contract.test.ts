@@ -16,12 +16,12 @@ test("a schema without a required message field refuses to mount a thread and na
 test("capabilities exist only where the schema declares their fields and follow a schema change", () => {
   const full = new Rig();
   expect(capabilitiesOf(full.store)).toEqual({
-    subject: true, internal: true, parent: true, tracking: true, attachments: true, reactions: true,
+    subject: true, internal: true, parent: true, tracking: true, delivery: true, attachments: true, reactions: true,
     bookmark: true, pin: true, edited: true, partnerNames: true,
   });
   const minimal = new Rig({ schema: SCHEMA_MIN });
   expect(capabilitiesOf(minimal.store)).toEqual({
-    subject: false, internal: false, parent: false, tracking: false, attachments: false, reactions: false,
+    subject: false, internal: false, parent: false, tracking: false, delivery: false, attachments: false, reactions: false,
     bookmark: false, pin: false, edited: false, partnerNames: true,
   });
   // The probe is cached per generation and recomputed when the generation changes.

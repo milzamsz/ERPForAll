@@ -65,6 +65,43 @@ impl SalesBooking {
     }
 }
 
+/// Bookings in another currency were divided by an exchange rate of six digits before 1.1; Sales 1.24
+/// completes the rate, but only in SQL, which computes nothing again.
+#[erp_sdk::migration(addon = "sale_crm", version = "1.1", stage = post)]
+async fn value_foreign_bookings(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT o.id::int8 FROM sale_order o JOIN res_company c ON c.id = o.company_id
+             WHERE o.state = 'sale' AND o.opportunity_id IS NOT NULL
+               AND o.currency_id <> c.currency_id AND o.currency_rate > 0 ORDER BY o.id",
+            &[],
+        )
+        .await?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| {
+            row.try_get(0)
+                .map_err(|error| Error::db("Reading booked orders failed.").with_source(error))
+        })
+        .collect::<Result<_>>()?;
+    let orders = tx.env().records("sale.order")?;
+    for batch in ids.chunks(512) {
+        let orders = orders.browse(batch.iter().copied())?;
+        // The previous SQL may leave this transaction holding the new booking in the cache
+        // while the table still contains the old one. Compare against the stored amount.
+        tx.invalidate_records(&orders, Some(&["crm_booking_amount"]))
+            .await?;
+        // Notify the scalar booking input. Notifying the rate would overwrite typed line costs.
+        orders.modified_external(tx, &["amount_untaxed"]).await?;
+        tx.flush().await?;
+    }
+    Ok(())
+}
+
 /// Sales stores foreign currency units per company currency unit on the order.
 fn booking_in_company_currency(
     amount: Decimal,

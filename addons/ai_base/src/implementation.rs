@@ -126,8 +126,10 @@ async fn assigned_owner(tx: &mut Transaction, record: &Records, scope: i64) -> R
     };
     let allowed = Domain::field("id")?.eq(owner)
         & (Domain::field("company_id")?.eq(scope) | Domain::field("company_ids")?.in_(vec![scope]));
+    // the caller picks a colleague by name and may not read the account behind it
     if record
         .env()
+        .sudo(true)
         .records("res.users")?
         .search_count(tx, &allowed, Some(1))
         .await?

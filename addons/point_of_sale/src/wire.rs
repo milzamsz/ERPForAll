@@ -165,6 +165,7 @@ impl Cart {
                 "invoice",
                 "catalog_id",
                 "expected_total",
+                "expected_cash_rounding",
             ],
         )?;
         key(&j["key"])?;

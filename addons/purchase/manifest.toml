@@ -3,7 +3,14 @@ summary = "Requests for quotation and purchase orders"
 category = "Supply Chain/Purchase"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.21.4"
+version = "1.23.0"
+required_migrations = [
+    "migrations/1.22/post-name_advance_sources.sql",
+    "migrations/1.23/post-drop_replaced_taxes.sql",
+    "migrations/1.23/post-correct_purchases_by_product.sql",
+    "migrations/1.23/post-keep_agreed_prices.sql",
+    "migrations/1.23/end-count_missed_purchases.sql",
+]
 depends = ["base", "web", "reporting", "account"]
 application = true
 exact_only = true
@@ -22,7 +29,6 @@ data = [
     "views/product_views.xml",
     "views/purchase_reports.xml",
     "views/bill_source_review.xml",
-    "views/budget_recount_views.xml",
     "security/ir.access.csv",
 ]
 demo = [

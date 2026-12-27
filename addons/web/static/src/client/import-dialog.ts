@@ -16,6 +16,8 @@ interface ImportDialogOptions {
   readonly context: Record<string, unknown>;
   readonly csrf: string;
   readonly dialogs: DialogService;
+  /** The sign before the decimals in the user's language, the first choice for a CSV file. */
+  readonly decimalPoint: string;
   readonly templateFields: readonly string[];
   readonly imported: (count: number) => Promise<void>;
   readonly notice: (message: string) => void;
@@ -148,10 +150,14 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
   upload.append(el("h3", "Upload a CSV or Excel file"), filePicker, el("p", "You can also drop a file here. Maximum file size is 10 MiB.", "muted"));
   const separator = el("select");
   for (const [label, value] of [["Comma", ","], ["Semicolon", ";"], ["Tab", "\t"]] as const) separator.append(new Option(label, value));
+  const decimal = el("select");
+  for (const [label, value] of [["Comma (1.234,56)", ","], ["Point (1,234.56)", "."]] as const) decimal.append(new Option(label, value));
+  const usualDecimal = options.decimalPoint === "," ? "," : ".";
+  decimal.value = usualDecimal;
   const sheet = el("select");
-  const separatorLabel = labelled("CSV delimiter", separator), sheetLabel = labelled("Worksheet", sheet);
+  const separatorLabel = labelled("CSV delimiter", separator), decimalLabel = labelled("Decimal separator", decimal), sheetLabel = labelled("Worksheet", sheet);
   const fileOptions = el("div", undefined, "impex-file-settings");
-  fileOptions.append(separatorLabel, sheetLabel);
+  fileOptions.append(separatorLabel, decimalLabel, sheetLabel);
   const preview = el("div", undefined, "impex-preview");
   const status = el("p", undefined, "import-dialog-status"); status.setAttribute("role", "status");
   const error = el("p", undefined, "impex-error"); error.setAttribute("role", "alert");
@@ -183,7 +189,7 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
     close.disabled = pending === "write";
     handle.dialog.querySelector<HTMLButtonElement>(".message-dialog-close")!.disabled = close.disabled;
     handle.dialog.setAttribute("aria-busy", String(!!pending));
-    separatorLabel.hidden = format !== "csv";
+    separatorLabel.hidden = decimalLabel.hidden = format !== "csv";
     sheetLabel.hidden = !(documentPreview?.sheets.length || sheet.options.length);
     preview.hidden = !documentPreview;
     test.disabled = !!pending || completed || !documentPreview?.row_count || mapping.includes(undefined) || !mapping.some(Boolean);
@@ -267,7 +273,7 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
     if (!files.length || pending || !fields || completed) return;
     const chosen = files.length === 1 ? files[0] : undefined;
     file = undefined; format = undefined; documentPreview = undefined; mapping = [];
-    sheet.replaceChildren(); separator.value = ","; preview.replaceChildren();
+    sheet.replaceChildren(); separator.value = ","; decimal.value = usualDecimal; preview.replaceChildren();
     fileSummary.textContent = chosen?.name ?? "No file selected";
     invalidate();
     if (!chosen) { show("", "Drop one file at a time."); return; }
@@ -282,6 +288,7 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
     if (input.files) choose(input.files);
   });
   separator.addEventListener("change", readFile);
+  decimal.addEventListener("change", invalidate);
   sheet.addEventListener("change", readFile);
   upload.addEventListener("dragover", event => {
     if (!event.dataTransfer?.types.includes("Files")) return;
@@ -371,7 +378,7 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
     const chosen = file;
     const settings = {
       ...base, format, fields: mapping.map(field => field ?? null),
-      ...(format === "csv" ? { separator: separator.value } : documentPreview.sheet ? { sheet: documentPreview.sheet } : {}),
+      ...(format === "csv" ? { separator: separator.value, decimal: decimal.value } : documentPreview.sheet ? { sheet: documentPreview.sheet } : {}),
     };
     await busy(async () => {
       show(testing ? "Testing import…" : "Importing records…");
@@ -407,7 +414,7 @@ export function importDialog(options: ImportDialogOptions): DialogHandle {
   const batch = importBatch(options, () => {
     if (!documentPreview || !mapping.some(Boolean) || mapping.includes(undefined)) return undefined;
     return { header: documentPreview.header, fields: mapping.map(field => field ?? null),
-      separator: separator.value, sheet: format === "xlsx" ? documentPreview.sheet ?? null : null };
+      separator: separator.value, decimal: decimal.value, sheet: format === "xlsx" ? documentPreview.sheet ?? null : null };
   }, active => { pending = active ? "write" : undefined; sync(); });
   controls.append(batch.area);
   handle = options.dialogs.open({ title: "Import records", body, footer, size: "lg", dismiss: () => pending !== "write", onClose: () => { dead = true; batch.dispose(); } });

@@ -8,7 +8,9 @@ A punch becomes effective when the server transaction commits. If the connection
 
 HR officers and HR managers can open **Attendance Records** to review check-ins, filter checked-in employees, and open **Correct attendance** on an interval. Use **Add Missing Attendance** when an entire interval is missing. A check-in without a check-out represents an open shift. A correction requires a reason. Each employee may have one open shift, overlapping shifts are refused, and one shift may begin when the preceding one ends. Corrections for a shift changed since the dialog opened must be reopened.
 
-**Correction History** shows who made each correction, when it was made, the reason, and the previous and corrected times. Employee punch receipts keep the original acknowledgement after corrections.
+An interval that never happened, for example one for the wrong employee or day, is voided: open **Correct attendance**, give the reason, and choose **Void attendance**. A voided interval stays in the records and in the history, but it counts neither as attendance nor in payroll, and employees do not see it in their own list. Voiding an open shift also closes it, so the employee can check in again. The records list hides voided intervals until you remove the **Without voided records** filter. To make a voided interval count again, or to record other times that overlap it, correct it.
+
+**Correction History** shows who made each correction, when it was made, the reason, the previous and corrected times, and whether the interval was voided. Employee punch receipts keep the original acknowledgement after corrections.
 
 ## Integration and operating limits
 

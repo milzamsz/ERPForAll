@@ -122,28 +122,31 @@ const SEARCH_LIMIT = 7;
 let relationInputIdentity = 0;
 interface RelationAutocompleteOptions {
   field: Field; input: HTMLInputElement; host: HTMLElement; rpc: RpcClient;
-  context: Record<string, unknown>; run(job: () => Promise<void>): void;
+  /** The domain and context of the search, from the record's values at that moment. */
+  relation(): ReturnType<typeof relationQuery>;
+  run(job: () => Promise<void>): void;
   exclude(): ReadonlySet<number>; pick(item: { id: number; display_name: string; [key: string]: unknown }): void;
   representedValue(): string;
   editor: EditorEnvironment | undefined;
-  values?: Readonly<Record<string, unknown>>;
-  fields?: readonly Field[];
   /** Opens the full picker with the typed text; a many2one finds its picker button instead. */
   searchMore?: (query: string) => void;
 }
 function relationAutocomplete(options: RelationAutocompleteOptions): ReturnType<typeof createAutocomplete> {
-  const { field, input, host, rpc, context, run, exclude, pick, editor, representedValue } = options;
+  const { field, input, host, rpc, relation, run, exclude, pick, editor, representedValue } = options;
   if (!editor) throw new ClientError("unsupported", "Editable relational fields require message services.");
   let disposed = false;
-  const effective = relationQuery(field, options.values ?? {}, context, options.fields);
+  relation(); // A domain that cannot be read fails when the field is drawn.
   // The bound is the server's integer option admission (0..=4096).
   const threshold = field.options?.search_threshold ?? 0, limit = SEARCH_LIMIT;
   if (!Number.isSafeInteger(threshold) || threshold < 0 || threshold > 4096) throw new ClientError("server", "Invalid relation search threshold.");
+  /** A tag joins the others, so the text that found it leaves the search with the choice: the next name may follow at once.
+   *  A many2one shows its choice in the same input. */
+  const choose = (act: () => void) => (): void => { if (field.kind === "many2many") input.value = ""; act(); };
   // The picker button is appended by withRelationPicker inside the many2one buttons; the typed text travels in
   // data-query, which its click handler reads once.
   const searchMoreOption = (query: string): AutocompleteOption | undefined => {
     const open = options.searchMore;
-    if (open) return { kind: "option", label: "Search more…", select: () => open(query) };
+    if (open) return { kind: "option", label: "Search more…", select: choose(() => open(query)) };
     const button = field.kind === "many2one" ? host.querySelector<HTMLButtonElement>(".relation-search-more") : null;
     return button ? { kind: "option", label: "Search more…", select: () => { button.dataset["query"] = query; button.click(); delete button.dataset["query"]; } } : undefined;
   };
@@ -151,9 +154,9 @@ function relationAutocomplete(options: RelationAutocompleteOptions): ReturnType<
     sources: [{ options: (query, signal) => new Promise<readonly AutocompleteOption[]>((resolve, reject) => {
       const typed = [...query].length;
       if (typed < threshold) { const more = searchMoreOption(query); resolve([{ kind: "status", label: `Start typing ${threshold - typed} more character${threshold - typed === 1 ? "" : "s"}…` }, ...(more ? [more] : [])]); return; }
-      run(async () => {
+      const search = async (): Promise<void> => {
         try {
-          const skip = exclude();
+          const skip = exclude(), effective = relation();
           const rows = array(await rpc.call(field.relation!, "web_name_search", {
             name: query, domain: effective.domain, specification: { display_name: {}, ...(field.options?.color_field ? { [field.options.color_field.name]: {} } : {}) }, limit: limit + 1 + skip.size, context: effective.context
           }, { signal }), "relation search");
@@ -161,21 +164,22 @@ function relationAutocomplete(options: RelationAutocompleteOptions): ReturnType<
           const items: AutocompleteOption[] = rows.map(row => {
             const record = object(row);
             return { ...readRelationChoice(record), ...(field.options?.color_field ? { [field.options.color_field.name]: record[field.options.color_field.name] } : {}) };
-          }).filter(item => !skip.has(item.id)).slice(0, limit).map(item => ({ kind: "option", label: item.display_name, select: () => pick(item) }));
+          }).filter(item => !skip.has(item.id)).slice(0, limit).map(item => ({ kind: "option", label: item.display_name, select: choose(() => pick(item)) }));
           if (items.length > 0) { const more = searchMoreOption(query); if (more) items.push(more); }
           const trimmedQuery = query.trim();
-          if (trimmedQuery !== "" && !field.options?.no_create && !field.options?.no_quick_create && field.options?.create !== false) items.push({ kind: "option", label: `Create "${trimmedQuery}"`, select: () => {
+          if (trimmedQuery !== "" && !field.options?.no_create && !field.options?.no_quick_create && field.options?.create !== false) items.push({ kind: "option", label: `Create "${trimmedQuery}"`, select: choose(() => {
             run(async () => {
-              const created = array(await rpc.call(field.relation!, "name_create", { name: trimmedQuery, context: effective.context }, { write: true }), "created record");
+              const created = array(await rpc.call(field.relation!, "name_create", { name: trimmedQuery, context: relation().context }, { write: true }), "created record");
               if (created.length !== 2) throw new ClientError("server", "Invalid quick-create response.");
-              // name_create returns only (id, name): a new tag has no colour until it is read back.
-              const choice = { id: integer(created[0], "created record id"), display_name: text(created[1], "created record name"), ...(field.options?.color_field ? { [field.options.color_field.name]: false } : {}) };
+              const choice = { id: integer(created[0], "created record id"), display_name: text(created[1], "created record name") };
               if (!disposed && !complete.isDisposed() && !editor.signal?.aborted && host.isConnected) pick(choice);
             });
-          } });
+          }) });
           resolve(items);
         } catch (error) { reject(error); }
-      });
+      };
+      // It starts behind the edits made before it, but a Save does not wait for its answer: a search changes nothing.
+      run(async () => { void search(); });
     }) }] });
   return { ...complete, dispose: () => { if (disposed) return; disposed = true; complete.dispose(); } };
 }
@@ -263,7 +267,8 @@ function avatarChip(name: string): HTMLElement {
   return chip;
 }
 
-function many2oneControl({ field, value, rpc, context, change: changed, run, openRecord, editor: owner, values, fields: authorizedFields, viewContext }: FieldControlOptions): FieldControl {
+function many2oneControl(options: FieldControlOptions): FieldControl {
+  const { field, value, rpc, context, change: changed, run, openRecord, editor: owner, fields: authorizedFields, viewContext } = options;
   const editor = owner && "messages" in owner ? owner : undefined;
   let currentId: number | null = null;
   let currentName = "";
@@ -302,7 +307,7 @@ function many2oneControl({ field, value, rpc, context, change: changed, run, ope
   }
 
   const area = el("div", undefined, "many2one-control");
-  const input = combobox({ field, className: "many2one-input", placeholder: `Search ${field.label}…`, values, fields: authorizedFields });
+  const input = combobox({ field, className: "many2one-input", placeholder: `Search ${field.label}…`, values: options.values, fields: authorizedFields });
   input.id = `relation-input-${++relationInputIdentity}`;
   input.required = field.required;
   const restValue = viewContext === "form" ? el("span", undefined, "many2one-rest-value") : undefined;
@@ -343,7 +348,7 @@ function many2oneControl({ field, value, rpc, context, change: changed, run, ope
   buttonsDiv.append(clearBtn);
 
   area.append(input);
-  const complete = relationAutocomplete({ field, input, host: area, rpc, context, run, exclude: () => new Set(), representedValue: () => currentName, editor, values, fields: authorizedFields, pick: item => {
+  const complete = relationAutocomplete({ field, input, host: area, rpc, run, exclude: () => new Set(), representedValue: () => currentName, editor, relation: () => relationQuery(field, options.values ?? {}, context, authorizedFields), pick: item => {
     currentId = item.id;
     displaySelection(item.display_name);
     clearBtn.style.display = "inline-flex";
@@ -367,16 +372,21 @@ function many2oneControl({ field, value, rpc, context, change: changed, run, ope
   return { node: wrapper, dispose: complete.dispose, ...relationQueryDraft(input, complete) };
 }
 
-function many2manyControl({ field, value, rpc, context, change: changed, run, editor: owner, values: recordValues, openRecord, fields: authorizedFields, viewContext }: FieldControlOptions): FieldControl {
+function many2manyControl(options: FieldControlOptions): FieldControl {
+  const { field, value, rpc, context, change: changed, run, editor: owner, openRecord, fields: authorizedFields, viewContext } = options;
   if (field.widget === "many2many_tags_avatar") throw new ClientError("unsupported", "Avatar tags are not supported.");
   const editor = owner && "messages" in owner ? owner : undefined;
   const values = value ? array(value, "relations") : [];
+  /** The records chosen by now: the form draws the tags again only later. */
+  const chosen = (): unknown[] => { const held = options.values?.[field.name]; return held === undefined ? values : held ? array(held, "relations") : []; };
+  const relation = (): ReturnType<typeof relationQuery> => relationQuery(field, options.values ?? {}, context, authorizedFields);
   const idOf = (item: unknown): number => typeof item === "number" ? integer(item, "relation id") : integer(object(item)["id"], "relation id");
   const area = el(viewContext === "list" ? "span" : "div", undefined, "many2many-tags");
   const tags = el(viewContext === "list" ? "span" : "div", undefined, "tag-list");
   const limit = field.options?.tag_limit ?? values.length;
   let expanded = false;
-  for (const [index, item] of values.entries()) {
+  const chips = (): HTMLElement[] => [...tags.querySelectorAll<HTMLElement>(".relation-chip")];
+  const chip = (item: unknown): HTMLElement => {
     const tag = el("span", undefined, "relation-chip");
     if (field.options?.color_field) {
       if (typeof item !== "object" || item === null) throw new ClientError("server", "Missing tag color data.");
@@ -392,15 +402,15 @@ function many2manyControl({ field, value, rpc, context, change: changed, run, ed
     if (field.options?.can_open && openRecord) { const name = tag.querySelector(".relation-chip-name")!; const open = button(relationLabel(item), () => run(() => openRecord(field.relation!, idOf(item))), "link-button"); name.replaceWith(open); }
 
     if (!field.readonly) {
-      const remove = button("×", () => changed(values.filter(candidate => candidate !== item)), "relation-chip-remove");
+      const remove = button("×", () => { tag.remove(); changed(chosen().filter(candidate => idOf(candidate) !== idOf(item))); }, "relation-chip-remove");
       remove.setAttribute("aria-label", `Remove ${relationLabel(item)}`);
       tag.append(remove);
     }
-    if (index >= limit) tag.hidden = true;
-    tags.append(tag);
-  }
+    return tag;
+  };
+  for (const [index, item] of values.entries()) { const tag = chip(item); tag.hidden = index >= limit; tags.append(tag); }
   if (values.length > limit) {
-    const more = button(`Show ${values.length - limit} more`, () => { expanded = !expanded; for (const [index, tag] of [...tags.querySelectorAll<HTMLElement>(".relation-chip")].entries()) tag.hidden = !expanded && index >= limit; more.textContent = expanded ? "Show fewer" : `Show ${values.length - limit} more`; more.setAttribute("aria-expanded", String(expanded)); });
+    const more = button(`Show ${values.length - limit} more`, () => { expanded = !expanded; for (const [index, tag] of chips().entries()) tag.hidden = !expanded && index >= limit; more.textContent = expanded ? "Show fewer" : `Show ${values.length - limit} more`; more.setAttribute("aria-expanded", String(expanded)); });
     more.setAttribute("aria-expanded", "false"); area.append(more);
   }
   area.append(tags);
@@ -409,28 +419,36 @@ function many2manyControl({ field, value, rpc, context, change: changed, run, ed
   if (field.readonly) {
     if (!values.length) tags.append(el("span", "—", "muted"));
   } else {
-    const input = combobox({ field, className: "many2many-input", placeholder: values.length ? "" : `Add ${field.label}…`, values: recordValues, fields: authorizedFields });
+    const input = combobox({ field, className: "many2many-input", placeholder: values.length ? "" : `Add ${field.label}…`, values: options.values, fields: authorizedFields });
     input.setAttribute("aria-required", String(field.required));
     input.setCustomValidity(field.required && values.length === 0 ? `${field.label} is required.` : "");
     tags.append(input);
+    /** A pick shows at once, wherever it comes from. */
+    const add = (item: { id: number }): void => {
+      const taken = chosen();
+      if (taken.some(old => idOf(old) === item.id)) return;
+      // A record that was just created or comes from the full picker has no colour until it is read back.
+      const choice = { ...(field.options?.color_field ? { [field.options.color_field.name]: false } : {}), ...item }, last = chips().at(-1);
+      if (last) last.after(chip(choice)); else tags.prepend(chip(choice));
+      input.placeholder = "";
+      changed([...taken, choice]);
+    };
     // Search more…: the full picker, without the records already chosen; each pick adds one tag.
     let picker: DialogHandle | undefined;
     const searchMore = editor ? (query: string): void => {
       if (picker?.dialog.isConnected) return;
-      const effective = relationQuery(field, recordValues ?? {}, context, authorizedFields);
-      const chosen = values.map(idOf);
+      const effective = relation(), taken = chosen().map(idOf);
       picker = selectCreateDialog({ dialogs: editor.messages.dialogs, rpc, model: field.relation!, title: `Add ${field.label}`, query,
-        domain: chosen.length ? [...effective.domain, ["id", "not in", chosen]] : effective.domain, context: effective.context,
-        select: choice => { changed([...values.filter(old => idOf(old) !== choice.id), choice]); },
+        domain: taken.length ? [...effective.domain, ["id", "not in", taken]] : effective.domain, context: effective.context,
+        select: add,
         report: editor.report, ...(editor.signal ? { signal: editor.signal } : {}) });
     } : undefined;
-    const complete = relationAutocomplete({ field, input, host: area, rpc, context, run, exclude: () => new Set(values.map(idOf)), representedValue: () => "", editor, values: recordValues, fields: authorizedFields, ...(searchMore ? { searchMore } : {}), pick: item => {
-      changed([...values.filter(old => idOf(old) !== item.id), item]);
-    } });
+    const complete = relationAutocomplete({ field, input, host: area, rpc, run, exclude: () => new Set(chosen().map(idOf)), representedValue: () => "", editor, relation, ...(searchMore ? { searchMore } : {}), pick: add });
     input.addEventListener("keydown", event => {
-      if (event.key === "Backspace" && input.value === "" && values.length) {
+      if (event.key === "Backspace" && input.value === "" && chosen().length) {
         event.preventDefault();
-        changed(values.slice(0, -1));
+        chips().at(-1)?.remove();
+        changed(chosen().slice(0, -1));
       }
     });
     input.addEventListener("click", () => complete.toggle(input.value.trim()));
@@ -460,7 +478,7 @@ function many2manyControl({ field, value, rpc, context, change: changed, run, ed
 for (const kind of ["char", "text", "boolean", "integer", "float", "monetary", "date", "datetime", "selection", "many2one", "many2many"] as const) {
   registerFieldWidget(kind, { kinds: kind === "char" ? ["char", "text"] : kind === "float" ? ["float", "monetary"] : kind === "monetary" ? ["integer", "float", "monetary"] : [kind], render: environment =>
     withRelationPicker(createFieldControl({
-      viewContext: environment.viewContext, field: { ...environment.field, widget: environment.field.widget ?? kind }, value: environment.value, numericLocale: environment.numericLocale, currencies: environment.currencies, values: environment.values, fields: environment.fields, changeValues: environment.changeValues, rpc: environment.rpc, context: environment.context,
+      viewContext: environment.viewContext, field: { ...environment.field, widget: environment.field.widget ?? kind }, value: environment.value, numericLocale: environment.numericLocale, currencies: environment.currencies, get values() { return environment.values; }, fields: environment.fields, changeValues: environment.changeValues, rpc: environment.rpc, context: environment.context,
       change: environment.change, run: environment.run,
       ...(environment.openRecord ? { openRecord: environment.openRecord } : {}),
       ...(environment.messages ? { editor: environment.field.kind === "date" || environment.field.kind === "datetime"
@@ -474,7 +492,7 @@ for (const kind of ["char", "text", "boolean", "integer", "float", "monetary", "
 
 for (const [widget, kinds] of Object.entries({ password: ["char", "text"], email: ["char"], phone: ["char"], url: ["char"], percentage: ["integer", "float"], progressbar: ["integer", "float"], boolean_checkbox: ["boolean"], boolean_toggle: ["boolean"], boolean_favorite: ["boolean"], boolean_icon: ["boolean"], badge: ["selection", "char", "many2one"], label_selection: ["selection"], badges_selection: ["selection"], filterable_selection: ["selection"], radio: ["selection", "many2one"], priority: ["selection"], color: ["char"], color_picker: ["integer"], image: ["binary"], binary: ["binary"], image_url: ["char"], CopyClipboardChar: ["char"], CopyClipboardText: ["text"], CopyClipboardURL: ["char"], many2one_avatar: ["many2one"], many2many_tags: ["many2many"], many2many_tags_avatar: ["many2many"], many2many_tags_color_dot: ["many2many"] } as const)) {
   registerFieldWidget(widget, { kinds, render: environment => {
-    const control = createFieldControl({ viewContext: environment.viewContext, field: { ...environment.field, widget }, value: environment.value, rpc: environment.rpc, context: environment.context, numericLocale: environment.numericLocale, currencies: environment.currencies, values: environment.values, ...(environment.model === undefined ? {} : { model: environment.model }), fields: environment.fields, changeValues: environment.changeValues, change: environment.change, run: environment.run, openRecord: environment.openRecord, changed: environment.changed, ...(environment.messages ? { editor: { messages: environment.messages, report: environment.report, signal: environment.signal } } : {}) });
+    const control = createFieldControl({ viewContext: environment.viewContext, field: { ...environment.field, widget }, value: environment.value, rpc: environment.rpc, context: environment.context, numericLocale: environment.numericLocale, currencies: environment.currencies, get values() { return environment.values; }, ...(environment.model === undefined ? {} : { model: environment.model }), fields: environment.fields, changeValues: environment.changeValues, change: environment.change, run: environment.run, openRecord: environment.openRecord, changed: environment.changed, ...(environment.messages ? { editor: { messages: environment.messages, report: environment.report, signal: environment.signal } } : {}) });
     return widget === "many2one_avatar" ? withRelationPicker(control, environment) : control;
   } });
 }
@@ -485,7 +503,7 @@ registerFieldWidget("list.one2many", { kinds: ["one2many"], render: environment 
 } });
 
 registerFieldWidget("daterange", { kinds: ["date", "datetime"], render: environment => createFieldControl({
-  viewContext: environment.viewContext, field: { ...environment.field, widget: "daterange" }, value: environment.value, values: environment.values, fields: environment.fields,
+  viewContext: environment.viewContext, field: { ...environment.field, widget: "daterange" }, value: environment.value, get values() { return environment.values; }, fields: environment.fields,
   change: environment.change, changeValues: environment.changeValues, rpc: environment.rpc, context: environment.context, run: environment.run,
   ...(environment.messages && environment.editorLocale ? { editor: { locale: environment.editorLocale, popovers: environment.messages.popovers, signal: environment.signal, report: environment.report } } : {}),
 }) });

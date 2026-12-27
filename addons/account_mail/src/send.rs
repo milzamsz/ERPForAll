@@ -7,7 +7,7 @@ use erp_sdk::{Context, Operation, serde_json::json};
 
 #[model(
     name = "account.invoice.email",
-    description = "Email Customer Invoice",
+    description = "Email Customer Invoice or Credit Note",
     addon = "account_mail",
     kind = "transient",
     transient_max_age_seconds = 3600,
@@ -19,7 +19,7 @@ pub struct InvoiceEmail {
         comodel = "account.move",
         required = true,
         ondelete = "cascade",
-        string = "Invoice"
+        string = "Document"
     )]
     pub move_id: Option<RecId>,
     #[field(char, required = true, string = "To")]
@@ -39,18 +39,27 @@ pub struct InvoiceEmail {
     pub attachment_ids: Vec<RecId>,
 }
 
-async fn customer_invoice(tx: &mut Transaction, record: &Records) -> Result<i64> {
+async fn customer_document(tx: &mut Transaction, record: &Records) -> Result<(i64, bool)> {
     record.check_access(tx, Operation::Write).await?;
-    if record.cell(tx, "move_type").await? != Cell::Str("out_invoice".into())
-        || record.cell(tx, "state").await? != Cell::Str("posted".into())
-    {
-        return Err(Error::user(
-            "Post the customer invoice before sending it by email.",
-        ));
+    let credit = match record.cell(tx, "move_type").await? {
+        Cell::Str(kind) if kind.as_ref() == "out_invoice" => false,
+        Cell::Str(kind) if kind.as_ref() == "out_refund" => true,
+        _ => {
+            return Err(Error::user(
+                "Only customer invoices and credit notes can be sent here.",
+            ));
+        }
+    };
+    if record.cell(tx, "state").await? != Cell::Str("posted".into()) {
+        return Err(Error::user(if credit {
+            "Post the customer credit note before sending it by email."
+        } else {
+            "Post the customer invoice before sending it by email."
+        }));
     }
     match record.cell(tx, "partner_id").await? {
-        Cell::Id(id) => Ok(id),
-        _ => Err(Error::validation("Choose a customer for the invoice.")),
+        Cell::Id(id) => Ok((id, credit)),
+        _ => Err(Error::validation("Choose a customer for the document.")),
     }
 }
 
@@ -63,7 +72,12 @@ impl AccountMoveThread {
         tx: &mut Transaction,
     ) -> Result<Value> {
         let record = this.ensure_one()?.as_records();
-        let partner_id = customer_invoice(tx, record).await?;
+        let (partner_id, credit) = customer_document(tx, record).await?;
+        let (template, title) = if credit {
+            ("customer_credit_note", "Email customer credit note")
+        } else {
+            ("customer_invoice", "Email customer invoice")
+        };
         let partner = this.env().records("res.partner")?.browse([partner_id])?;
         let lang = external_compose::partner_language(tx, Some(partner_id)).await?;
         let email = match partner.cell(tx, "email").await? {
@@ -72,21 +86,14 @@ impl AccountMoveThread {
             _ => return Err(Error::invariant("Invalid customer email.")),
         };
         let Cell::Str(name) = record.cell(tx, "name").await? else {
-            return Err(Error::validation("The customer invoice needs a number."));
+            return Err(Error::validation("The customer document needs a number."));
         };
-        let Cell::Decimal(total) = record.cell(tx, "amount_total").await? else {
-            return Err(Error::invariant("Invalid invoice total."));
-        };
-        let (subject, body) = external_compose::document_text(
-            tx,
-            "customer_invoice",
-            lang.as_deref(),
-            &name,
-            &total.to_string(),
-        )
-        .await?;
+        let total =
+            external_compose::money_text(tx, record, "amount_total", lang.as_deref()).await?;
+        let (subject, body) =
+            external_compose::document_text(tx, template, lang.as_deref(), &name, &total).await?;
         Ok(Value::Json(Arc::new(
-            json!({"type":"ir.actions.act_window","name":"Email customer invoice","res_model":"account.invoice.email","target":"new","views":[[false,"form"]],"context":{"default_move_id":record.ids()[0],"default_email_to":email,"default_subject":subject,"default_body":body}}),
+            json!({"type":"ir.actions.act_window","name":title,"res_model":"account.invoice.email","target":"new","views":[[false,"form"]],"context":{"default_move_id":record.ids()[0],"default_email_to":email,"default_subject":subject,"default_body":body}}),
         )))
     }
 }
@@ -103,10 +110,10 @@ impl InvoiceEmail {
         let move_id = wizard
             .get(tx, InvoiceEmail::MOVE_ID)
             .await?
-            .ok_or_else(|| Error::validation("Choose an invoice."))?
+            .ok_or_else(|| Error::validation("Choose an invoice or credit note."))?
             .get();
         let record = wizard.env().records("account.move")?.browse([move_id])?;
-        let partner = customer_invoice(tx, &record).await?;
+        let (partner, _) = customer_document(tx, &record).await?;
         let lang = external_compose::partner_language(tx, Some(partner)).await?;
         erp_addon_mail::external_preview::open(
             tx,
@@ -134,12 +141,12 @@ impl InvoiceEmail {
         let id = wizard
             .get(tx, InvoiceEmail::MOVE_ID)
             .await?
-            .ok_or_else(|| Error::validation("Choose an invoice."))?
+            .ok_or_else(|| Error::validation("Choose an invoice or credit note."))?
             .get();
         let env = wizard.env().with_context_replaced(Context::new());
         let record = env.records("account.move")?.browse([id])?;
         record.lock_for_update(tx, true).await?;
-        let partner = customer_invoice(tx, &record).await?;
+        let (partner, _) = customer_document(tx, &record).await?;
         let lang = external_compose::partner_language(tx, Some(partner)).await?;
         let email = wizard
             .get(tx, InvoiceEmail::EMAIL_TO)

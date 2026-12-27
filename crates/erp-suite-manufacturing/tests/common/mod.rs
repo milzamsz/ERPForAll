@@ -171,6 +171,7 @@ pub async fn policy_orm(db: &TestDb, installed: &Orm) -> Orm {
         .require_core_tables(erp_addon_base::partner_hierarchy::core_tables())
         .resolver(erp_security::resolver::Resolver::for_registry(installed.registry()).unwrap())
         .policy(Arc::new(source) as Arc<dyn erp_orm::PolicyProvider>)
+        .impersonate_capability(&erp_security::principal::PRINCIPAL_IMPERSONATE)
         .impls(erp_modules::base_models::IMPLS.iter().copied())
         .constraints(erp_modules::base_models::CONSTRAINTS.iter().copied())
         .precommit_hook(erp_addon_mail::TRACKING_HOOK)

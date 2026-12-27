@@ -493,6 +493,65 @@ fn assert_unavailable_link(result: Result<erp_modules::LoadOutcome, erp_modules:
     }
 }
 
+/// Rewind only the new web schema and menu data, then exercise both the upgrade and its replay.
+#[test]
+fn personal_dashboard_upgrade_recreates_the_web_table_and_action_once() {
+    run(async {
+        let db = TestDb::create().await.unwrap();
+        let sys = system(&db);
+        let installed = Box::pin(sys.initialize(InitOptions::new())).await.unwrap();
+        assert!(installed.post_commit.is_clean());
+        remove_records(
+            &installed.orm,
+            "web",
+            &["menu_personal_dashboard", "personal_dashboard"],
+        )
+        .await;
+        drop(installed);
+        drop(sys);
+        let client = db.client().await.unwrap();
+        client.batch_execute(
+            "DROP TABLE web_personal_dashboard;
+             DELETE FROM ir_model_data WHERE module='web' AND name IN ('menu_personal_dashboard','personal_dashboard');
+             UPDATE ir_module_module SET latest_version='1.10.0' WHERE name='web'",
+        ).await.unwrap();
+        let sys = system(&db);
+        let modules = [ModuleName::new("web").unwrap()];
+        for _ in 0..2 {
+            let loaded = sys.load_before_operation().await.unwrap();
+            assert!(loaded.post_commit_pending.is_empty());
+            drop(loaded);
+            let upgraded =
+                Box::pin(sys.button_immediate_upgrade(&sys.system_env(Context::new()), &modules))
+                    .await
+                    .unwrap();
+            assert!(upgraded.post_commit.is_clean());
+            assert_eq!(version(&client, "web").await, manifest_version("web"));
+            for name in ["company_id", "user_id", "revision", "cards"] {
+                assert!(column_exists(&client, "web_personal_dashboard", name).await);
+            }
+            assert_eq!(
+                count(
+                    &client,
+                    "SELECT count(*) FROM ir_act_client WHERE tag='web.personal_dashboard'",
+                    &[]
+                )
+                .await,
+                1
+            );
+            assert_eq!(count(&client,
+                "SELECT count(*) FROM ir_ui_menu m JOIN ir_model_data d ON d.res_id=m.id
+                 WHERE d.module='web' AND d.name='menu_personal_dashboard' AND d.model='ir.ui.menu'", &[]).await, 1);
+        }
+        let loaded = sys.load().await.unwrap();
+        assert!(loaded.post_commit_pending.is_empty());
+        drop(loaded);
+        drop(sys);
+        drop(client);
+        db.cleanup().await.unwrap();
+    });
+}
+
 /// No `SPEC-` tag: no spec case states the deployment's module set; this is upgrade-path evidence
 /// for the cycle 14 deployment (database review c14 r1, S1).
 #[test]

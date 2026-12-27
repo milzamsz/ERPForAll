@@ -9,6 +9,19 @@
             <xpath expr="//sheet" position="after">
                 <chatter/>
             </xpath>
+            <xpath expr="//button[@name='button_confirm']" position="after">
+                <button name="action_open_rfq_send" type="object" string="Send by Email" invisible="state not in ('draft', 'sent', 'purchase')"/>
+            </xpath>
+            <xpath expr="//button[@name='button_lock']" position="before">
+                <button name="action_send_receipt_reminder" type="object" string="Reminder" invisible="state != 'purchase' or mail_reminder_confirmed"/>
+            </xpath>
+            <xpath expr="//page[@name='other_info']/group" position="inside">
+                <group string="Receipt Reminder">
+                    <field name="receipt_reminder_email" readonly="state == 'cancel'"/>
+                    <field name="reminder_date_before_receipt" readonly="state == 'cancel'"/>
+                    <field name="mail_reminder_confirmed" readonly="1"/>
+                </group>
+            </xpath>
         </field>
     </record>
 </erp>

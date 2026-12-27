@@ -2,7 +2,7 @@
 //! Only audited aggregate results can supply figures in the final answer.
 //! The provider plans the reads and interprets the result, never supplies operands.
 mod months;
-mod narrative;
+pub(super) mod narrative;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 
 pub(super) const GUIDE: &str = "ERP performs all arithmetic. Never calculate, estimate or transcribe numbers. Use aggregate_records for every requested measure, not search_records. For a year-over-year comparison, read each year separately with the identical filters and a single additive measure grouped by the same date:month. Use date filters >= YYYY-MM-01 and < YYYY-MM-01 of the month after the range, never <=. Use limit 24. Once erp_calculation appears do not issue further reads for the same comparison. For confirmed sales orders use sale.order, state = sale, date_order:month, id:count. ERP compares both reads, computes growth, monthly changes and the contribution of the largest movement, then recalculates without it. Read erp_calculation in the tool result. The server displays the figures. For analysis, start directly with the finding and suggest a specific follow-up check. Order counts measure volume alone. Do not infer team productivity, revenue, profit or causes from them. Write short standalone sentences ending with punctuation in the user's language, no digits, number words, percentages, calculations, headings or tables. Name relevant months without years. For interactive dashboards include that plain-text interpretation alongside compose_ui after reading the results. Bind all figures to panels. Never write results in captions.";
 
-fn amount(value: &Json) -> Option<Decimal> {
+pub(super) fn amount(value: &Json) -> Option<Decimal> {
     match value {
         Json::Number(n) => n.to_string().parse().ok(),
         Json::String(n) => n.parse().ok(),

@@ -192,6 +192,46 @@ async fn hard_lock_activation_enforces_monotonicity() {
     }
     h.cleanup().await.unwrap();
 }
+/// The fiscal-year lock date still closes and reopens months after a hard lock date, except the
+/// closed months that the hard lock date covers.
+#[tokio::test]
+async fn the_fiscal_year_lock_date_still_moves_after_a_hard_lock_date() {
+    let h = harness().await;
+    let c = company(&h, None).await;
+    periods(&h, c).await;
+    let mut tx = begin(&h).await;
+    for (field, date, expected) in [
+        (
+            LockField::Hard,
+            Some(d(2024, 1, 31)),
+            ["open", "open", "open"],
+        ),
+        (
+            LockField::FiscalYear,
+            Some(d(2024, 2, 29)),
+            ["closed", "closed", "open"],
+        ),
+        (LockField::FiscalYear, None, ["closed", "open", "open"]),
+    ] {
+        change_lock_dates(&mut tx, c, &LockPatch::new().set(field, date))
+            .await
+            .unwrap();
+        let states: Vec<String> = tx
+            .query(
+                "SELECT status FROM account_fiscal_period WHERE company_id=$1 ORDER BY number",
+                &[&c],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(states, expected, "{field:?} {date:?}");
+    }
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
 #[tokio::test]
 async fn failed_audit_insert_rolls_back_the_policy_change() {
     let h = harness().await;

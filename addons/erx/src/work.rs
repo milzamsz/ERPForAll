@@ -301,6 +301,7 @@ fn rules(window: &Window, user: i64, now: DateTime) -> Result<Vec<Rule>> {
             priority: "due",
             order: "date_deadline asc, id asc",
             filter: Domain::field("active")?.eq(true)
+                & Domain::field("project_id")?.not_any(Domain::field("active")?.eq(false))
                 & state.in_(vec![
                     "in_progress",
                     "waiting",
@@ -383,7 +384,9 @@ fn rules(window: &Window, user: i64, now: DateTime) -> Result<Vec<Rule>> {
             ),
             priority: "due",
             order: "scheduled_at asc, id asc",
-            filter: state.eq("scheduled") & due("scheduled_at", &instant)?,
+            // Without a date a campaign is due as soon as it is queued.
+            filter: state.eq("scheduled")
+                & (due("scheduled_at", &instant)? | Domain::field("scheduled_at")?.eq(false)),
         },
         Rule {
             key: "documents_due",
@@ -692,6 +695,10 @@ mod tests {
                 "company_id"
             };
             assert!(terms.contains(&json!([scope, "=", 7])));
+            // The tasks of an archived project are left out.
+            if rule.key == "project_due" {
+                assert!(action["domain"].to_string().contains("\"not any\""));
+            }
             Domain::from_json(&action["domain"]).unwrap();
             assert_eq!(
                 terms[1..],

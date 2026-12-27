@@ -16,7 +16,7 @@ pub struct CrmLead {
     pub name: Option<Arc<str>>,
     #[field(selection, selection = [("lead","Lead"),("opportunity","Opportunity")], default = "lead", required = true, index = true, tracking = true)]
     pub kind: Option<Arc<str>>,
-    #[field(boolean, readonly = true, string = "Originated as Lead")]
+    #[field(boolean, readonly = true, copy = false, string = "Originated as Lead")]
     pub originated_as_lead: bool,
     #[field(selection, selection = [("open","Open"),("won","Won"),("lost","Lost")], default = "open", required = true, readonly = true, index = true, tracking = true)]
     pub state: Option<Arc<str>>,
@@ -64,11 +64,13 @@ pub struct CrmLead {
         tracking = true
     )]
     pub pipeline_id: Option<RecId>,
+    /// A duplicate starts in the first stage of its pipeline, not where the original ended.
     #[field(
         many2one,
         comodel = "crm.stage",
         index = true,
         required = true,
+        copy = false,
         ondelete = "restrict",
         string = "Stage",
         tracking = true
@@ -108,6 +110,7 @@ pub struct CrmLead {
         one2many,
         comodel = "crm.lead.contact",
         inverse_name = "lead_id",
+        copy = true,
         string = "Contact Roles"
     )]
     pub contact_role_ids: Vec<RecId>,
@@ -136,16 +139,19 @@ pub struct CrmLead {
     pub deal_currency_id: Option<RecId>,
     #[field(monetary, currency_field = "deal_currency_id", string = "Deal Amount")]
     pub deal_amount: Decimal,
-    #[field(char, readonly = true, string = "Exchange Rate at Win")]
+    #[field(char, readonly = true, copy = false, string = "Exchange Rate at Win")]
     pub won_rate: Option<Arc<str>>,
+    /// Calculated from the deal amount, so a duplicate gets it at today's rate.
     #[field(
         monetary,
         currency_field = "currency_id",
         tracking = true,
+        copy = false,
         string = "Expected Revenue"
     )]
     pub expected_revenue: Decimal,
-    #[field(integer, string = "Probability (%)", tracking = true)]
+    /// A duplicate starts with the probability and forecast category of its stage.
+    #[field(integer, string = "Probability (%)", tracking = true, copy = false)]
     pub probability: i32,
     #[field(
         monetary,
@@ -155,7 +161,7 @@ pub struct CrmLead {
         string = "Weighted Revenue"
     )]
     pub weighted_revenue: Decimal,
-    #[field(selection, selection = [("pipeline","Pipeline"),("best_case","Best Case"),("commit","Commit"),("omitted","Omitted"),("closed_won","Closed Won")], default = "pipeline", required = true, tracking = true, index = true, string = "Forecast Category")]
+    #[field(selection, selection = [("pipeline","Pipeline"),("best_case","Best Case"),("commit","Commit"),("omitted","Omitted"),("closed_won","Closed Won")], default = "pipeline", required = true, tracking = true, index = true, copy = false, string = "Forecast Category")]
     pub forecast_category: Option<Arc<str>>,
     #[field(date, index = true, string = "Expected Close", tracking = true)]
     pub date_deadline: Option<Date>,
@@ -169,17 +175,30 @@ pub struct CrmLead {
         string = "Next Activity"
     )]
     pub next_activity_date: Option<Date>,
-    #[field(datetime, readonly = true, string = "Entered Stage")]
+    #[field(datetime, readonly = true, copy = false, string = "Entered Stage")]
     pub stage_since: Option<DateTime>,
-    #[field(date, readonly = true, index = true, string = "Closed On")]
+    #[field(
+        date,
+        readonly = true,
+        index = true,
+        copy = false,
+        string = "Closed On"
+    )]
     pub closed_date: Option<Date>,
-    #[field(text, readonly = true, string = "Closing Reason", tracking = true)]
+    #[field(
+        text,
+        readonly = true,
+        copy = false,
+        string = "Closing Reason",
+        tracking = true
+    )]
     pub close_reason: Option<Arc<str>>,
     #[field(
         many2one,
         comodel = "res.currency",
         string = "Won Currency",
         readonly = true,
+        copy = false,
         ondelete = "restrict"
     )]
     pub won_currency_id: Option<RecId>,
@@ -187,6 +206,7 @@ pub struct CrmLead {
         monetary,
         currency_field = "won_currency_id",
         readonly = true,
+        copy = false,
         string = "Won Amount"
     )]
     pub won_amount: Decimal,
@@ -195,6 +215,7 @@ pub struct CrmLead {
         comodel = "res.users",
         readonly = true,
         index = true,
+        copy = false,
         string = "Salesperson at Win",
         ondelete = "restrict"
     )]
@@ -204,6 +225,7 @@ pub struct CrmLead {
         comodel = "crm.team",
         readonly = true,
         index = true,
+        copy = false,
         string = "Team at Win",
         ondelete = "restrict"
     )]

@@ -13,7 +13,9 @@ pub struct ReservationRequest {
     pub source_id: i64,
     pub source_ref: String,
     pub company_id: i64,
+    /// Without one, the account that a vendor bill proposes for `product_id`.
     pub account_id: Option<i64>,
+    pub product_id: Option<i64>,
     pub analytic_account_id: Option<i64>,
     pub analytic_distribution: Option<erp_sdk::serde_json::Value>,
     pub asset_id: Option<i64>,
@@ -121,13 +123,19 @@ impl AccountBudgetReservation {
 }
 
 /// Net source balance after all linked posted bills, credits, and reset-to-draft documents.
-/// The amount ordered is the maximum that can be liquidated, including overbilling.
+/// The amount ordered is the maximum that can be liquidated, including overbilling. Nothing stays
+/// open once the whole quantity is billed, also at a lower price or exchange rate.
 pub(super) fn commitment_balance(
     ordered: Decimal,
     net_billed: Decimal,
+    complete: bool,
 ) -> (Decimal, Decimal, &'static str) {
     let billed = net_billed.clamp(Decimal::ZERO, ordered);
-    let open = ordered - billed;
+    let open = if complete {
+        Decimal::ZERO
+    } else {
+        ordered - billed
+    };
     let state = if open.is_zero() {
         "closed"
     } else if billed.is_zero() {
@@ -138,26 +146,33 @@ pub(super) fn commitment_balance(
     (billed, open, state)
 }
 
-pub(super) async fn posted_purchase_amount(
+/// The net amount of the linked posted bills, and whether they cover the ordered quantity.
+pub(super) async fn posted_purchase(
     tx: &mut Transaction,
     po_line: i64,
     posting_moves: &[i64],
-) -> Result<Decimal> {
+) -> Result<(Decimal, bool)> {
     if tx.registry().model("purchase.direct.bill.line").is_none() {
-        return Ok(Decimal::ZERO);
+        return Ok((Decimal::ZERO, false));
     }
-    tx.query(
+    let rows = tx.query(
         "SELECT COALESCE(SUM(CASE WHEN l.bill_commercial_only THEN
             (SELECT SUM(part.balance) FROM account_move_line part WHERE part.bill_source_line_id=l.id)
-            ELSE l.balance END), 0) FROM purchase_direct_bill_line s
+            ELSE l.balance END), 0),
+            COALESCE(SUM(CASE WHEN m.move_type='in_refund' THEN -l.quantity ELSE l.quantity END)
+                     FILTER (WHERE l.display_type='product')
+                     >= (SELECT p.product_qty FROM purchase_order_line p WHERE p.id=$1), false)
+         FROM purchase_direct_bill_line s
          JOIN account_move_line l ON l.id=s.bill_line_id AND l.move_id=s.bill_id AND l.company_id=s.company_id
          JOIN account_move m ON m.id=l.move_id AND m.company_id=s.company_id
          WHERE s.purchase_line_id=$1 AND (m.state='posted' OR m.id=ANY($2::int8[]))",
         &[&po_line, &posting_moves],
     )
-    .await?[0]
-        .try_get(0)
-        .map_err(db)
+    .await?;
+    Ok((
+        rows[0].try_get(0).map_err(db)?,
+        rows[0].try_get(1).map_err(db)?,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +198,7 @@ struct Change {
     // Retiring a commitment is distinct from fully billing it. A credit must only reopen the latter.
     retire: bool,
     billed: Decimal,
+    complete: bool,
     ordered: Decimal,
     source_open: Decimal,
     basis: Option<Json>,
@@ -210,7 +226,7 @@ impl Change {
                     .set_cell("source_open_amount", Cell::Decimal(Decimal::ZERO))
                     .set_cell("open_amount", Cell::Decimal(Decimal::ZERO));
             }
-            let (billed, _, state) = commitment_balance(self.ordered, self.billed);
+            let (billed, _, state) = commitment_balance(self.ordered, self.billed, self.complete);
             v = v
                 .set_cell("source_model", Cell::Str(src.source_model.as_str().into()))
                 .set_cell(
@@ -246,6 +262,9 @@ struct Existing {
     row: i64,
     budget_id: i64,
     open: Decimal,
+    /// The budget still takes this document: active, closed, or the next one that a year-end
+    /// carryforward prepared. Not once it was cancelled or reset to draft.
+    holds: bool,
 }
 
 async fn active_rows(
@@ -255,12 +274,16 @@ async fn active_rows(
 ) -> Result<BTreeMap<i64, Existing>> {
     let rows=match stage {
         Stage::Order => tx.query(
-            "SELECT id::int8,budget_line_id::int8,COALESCE(matched_budget_line_id,budget_line_id)::int8,open_amount
-             FROM account_budget_commitment WHERE company_id=$1 AND source_model=$2 AND source_id=$3 AND state IN ('open','partially_billed','closed')
-             ORDER BY id FOR UPDATE", &[&src.company_id,&src.source_model,&src.source_id]).await?,
+            "SELECT c.id::int8,c.budget_line_id::int8,COALESCE(c.matched_budget_line_id,c.budget_line_id)::int8,c.open_amount,
+                (b.state IN ('validate','done') OR (b.state<>'cancel' AND c.matched_budget_line_id<>c.budget_line_id)) IS TRUE
+             FROM account_budget_commitment c JOIN account_budget_line l ON l.id=c.budget_line_id JOIN account_budget b ON b.id=l.budget_id
+             WHERE c.company_id=$1 AND c.source_model=$2 AND c.source_id=$3 AND c.state IN ('open','partially_billed','closed')
+             ORDER BY c.id FOR UPDATE OF c", &[&src.company_id,&src.source_model,&src.source_id]).await?,
         Stage::Request => tx.query(
-            "SELECT id::int8,budget_line_id::int8,COALESCE(matched_budget_line_id,budget_line_id)::int8,open_amount
-             FROM account_budget_reservation WHERE company_id=$1 AND source_id=$2 ORDER BY id FOR UPDATE",
+            "SELECT r.id::int8,r.budget_line_id::int8,COALESCE(r.matched_budget_line_id,r.budget_line_id)::int8,r.open_amount,
+                (b.state IN ('validate','done') OR (b.state<>'cancel' AND r.matched_budget_line_id<>r.budget_line_id)) IS TRUE
+             FROM account_budget_reservation r JOIN account_budget_line l ON l.id=r.budget_line_id JOIN account_budget b ON b.id=l.budget_id
+             WHERE r.company_id=$1 AND r.source_id=$2 ORDER BY r.id FOR UPDATE OF r",
              &[&src.company_id,&src.source_id]).await?,
     };
     let mut existing = BTreeMap::new();
@@ -273,6 +296,7 @@ async fn active_rows(
                     row: r.try_get(0).map_err(db)?,
                     budget_id: r.try_get(1).map_err(db)?,
                     open: r.try_get(3).map_err(db)?,
+                    holds: r.try_get(4).map_err(db)?,
                 },
             )
             .is_some()
@@ -284,6 +308,59 @@ async fn active_rows(
         }
     }
     Ok(existing)
+}
+
+/// The budget lines of a request line's reservations that a year-end carryforward moved, by the
+/// line they matched first. A converted reservation keeps its row.
+async fn moved_reservations(
+    tx: &mut Transaction,
+    company: i64,
+    request_line: i64,
+) -> Result<BTreeMap<i64, i64>> {
+    tx.query(
+        "SELECT r.matched_budget_line_id::int8,r.budget_line_id::int8 FROM account_budget_reservation r
+         JOIN account_budget_line l ON l.id=r.budget_line_id JOIN account_budget b ON b.id=l.budget_id
+         WHERE r.company_id=$1 AND r.source_id=$2 AND r.matched_budget_line_id<>r.budget_line_id AND b.state<>'cancel'",
+        &[&company, &request_line],
+    )
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+    .collect()
+}
+
+/// Give each source without an account the one of its future vendor bill.
+async fn fill_accounts(
+    tx: &mut Transaction,
+    env: &Env,
+    sources: &mut [(Stage, CommitmentRequest)],
+) -> Result<()> {
+    let open = |src: &CommitmentRequest| {
+        src.amount > Decimal::ZERO && src.account_id.is_none() && src.asset_id.is_none()
+    };
+    let mut wanted = BTreeMap::<(i64, Date), BTreeSet<i64>>::new();
+    for (_, src) in sources.iter().filter(|(_, src)| open(src)) {
+        if let Some(product) = src.product_id {
+            wanted
+                .entry((src.company_id, src.date))
+                .or_default()
+                .insert(product);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for ((company, date), products) in wanted {
+        let accounts = expected_bill_accounts(tx, env, company, date, &products).await?;
+        found.insert((company, date), accounts);
+    }
+    for (_, src) in sources.iter_mut().filter(|(_, src)| open(src)) {
+        src.account_id = src.product_id.and_then(|product| {
+            found
+                .get(&(src.company_id, src.date))?
+                .get(&product)
+                .copied()
+        });
+    }
+    Ok(())
 }
 
 /// Synchronize approved request estimates without changing any purchase orders.
@@ -304,6 +381,27 @@ pub async fn sync_procurement_exposure(
     reservations: &[ReservationRequest],
     commitments: &[CommitmentRequest],
 ) -> Result<()> {
+    apply_exposure(tx, env, reservations, commitments, true).await
+}
+
+/// Record orders and requests that were approved before their budget. They are obligations
+/// already, so a line that they exceed shows its status and nothing is refused.
+pub async fn record_procurement_exposure(
+    tx: &mut Transaction,
+    env: &Env,
+    reservations: &[ReservationRequest],
+    commitments: &[CommitmentRequest],
+) -> Result<()> {
+    apply_exposure(tx, env, reservations, commitments, false).await
+}
+
+async fn apply_exposure(
+    tx: &mut Transaction,
+    env: &Env,
+    reservations: &[ReservationRequest],
+    commitments: &[CommitmentRequest],
+    enforce: bool,
+) -> Result<()> {
     if reservations.is_empty() && commitments.is_empty() {
         return Ok(());
     }
@@ -317,9 +415,11 @@ pub async fn sync_procurement_exposure(
                 source_ref: src.source_ref.clone(),
                 company_id: src.company_id,
                 account_id: src.account_id,
+                product_id: src.product_id,
                 analytic_account_id: src.analytic_account_id,
                 analytic_distribution: src.analytic_distribution.clone(),
                 asset_id: src.asset_id,
+                request_line_id: None,
                 date: src.date,
                 amount: src.amount,
             },
@@ -353,6 +453,20 @@ pub async fn sync_procurement_exposure(
         ));
     }
     tx.flush().await?;
+    if enforce {
+        // A budget that is approved at this moment counts the documents it can see. This write
+        // makes one of the two calls start again, so that the budget cannot miss this document.
+        let dates: Vec<Date> = sources.iter().map(|(_, src)| src.date).collect();
+        tx.execute(
+            "UPDATE account_budget b SET write_date=b.write_date
+             WHERE b.company_id=ANY($1::int8[]) AND b.state IN ('draft','confirm')
+               AND COALESCE(b.budget_type,'opex') IN ('opex','capex') AND EXISTS (
+                   SELECT 1 FROM account_budget_line l JOIN unnest($2::date[]) AS d(day)
+                   ON d.day BETWEEN l.date_from AND l.date_to WHERE l.budget_id=b.id)",
+            &[&companies, &dates],
+        )
+        .await?;
+    }
     let locked = tx.query("SELECT l.id::int8 FROM account_budget_line l JOIN account_budget b ON b.id=l.budget_id
               WHERE b.company_id=ANY($1::int8[]) AND COALESCE(b.budget_type,'opex') IN ('opex','capex')
               AND (b.state='validate'
@@ -363,15 +477,30 @@ pub async fn sync_procurement_exposure(
         return Ok(());
     }
     let enabled = erp_addon_base::feature_gate::group_enabled(tx, crate::BUDGET_AVC_GROUP).await?;
+    if enabled {
+        fill_accounts(tx, env, &mut sources).await?;
+    }
     let mut changes = Vec::new();
     let mut deltas = BTreeMap::<i64, Decimal>::new();
     for (stage, src) in sources {
         let mut old = active_rows(tx, stage, &src).await?;
         if enabled && src.amount > Decimal::ZERO {
-            let carried: Vec<_> = old
+            let moved = match src.request_line_id {
+                Some(line) => moved_reservations(tx, src.company_id, line).await?,
+                None => BTreeMap::new(),
+            };
+            // A document keeps the lines it holds, also after their budget was closed.
+            let mut held: Vec<_> = old
                 .iter()
-                .filter_map(|(&orig, prev)| (prev.budget_id != orig).then_some(orig))
+                .filter(|(orig, prev)| {
+                    prev.holds
+                        && (matches!(stage, Stage::Order)
+                            || !prev.open.is_zero()
+                            || prev.budget_id != **orig)
+                })
+                .map(|(&orig, _)| orig)
                 .collect();
+            held.extend(moved.keys());
             let shares =
                 parse_distribution(src.analytic_distribution.as_ref(), src.analytic_account_id)?;
             let matches = matching_budget_lines(
@@ -381,26 +510,33 @@ pub async fn sync_procurement_exposure(
                 src.account_id,
                 &shares,
                 src.asset_id,
-                &carried,
+                &held,
             )
             .await?;
-            let billed = if matches!(stage, Stage::Order)
+            let (billed, complete) = if matches!(stage, Stage::Order)
                 && src.source_model == "purchase.order.line"
                 && !matches.is_empty()
             {
-                posted_purchase_amount(tx, src.source_id, &[]).await?
+                posted_purchase(tx, src.source_id, &[]).await?
             } else {
-                Decimal::ZERO
+                (Decimal::ZERO, false)
             };
-            let (_, source_open, _) = commitment_balance(src.amount, billed);
+            let (_, source_open, _) = commitment_balance(src.amount, billed, complete);
             for m in matches.into_iter().filter(|m| m.check_commitments) {
                 let ordered = m.basis.amount(src.amount, m.rounding)?;
                 let billed = m.basis.amount(billed, m.rounding)?;
-                let (_, open, _) = commitment_balance(ordered, billed);
+                let (_, open, _) = commitment_balance(ordered, billed, complete);
                 let prior = old.remove(&m.id);
-                let budget_id = prior.as_ref().map_or(m.id, |p| p.budget_id);
-                *deltas.entry(budget_id).or_default() +=
-                    open - prior.as_ref().map_or(Decimal::ZERO, |p| p.open);
+                let budget_id = prior
+                    .as_ref()
+                    .filter(|p| p.holds)
+                    .map(|p| p.budget_id)
+                    .or_else(|| moved.get(&m.id).copied())
+                    .unwrap_or(m.id);
+                if let Some(p) = &prior {
+                    *deltas.entry(p.budget_id).or_default() -= p.open;
+                }
+                *deltas.entry(budget_id).or_default() += open;
                 changes.push(Change {
                     stage,
                     existing_id: prior.map(|p| p.row),
@@ -412,6 +548,7 @@ pub async fn sync_procurement_exposure(
                     ordered,
                     source_open,
                     billed,
+                    complete,
                     open,
                 });
             }
@@ -432,6 +569,7 @@ pub async fn sync_procurement_exposure(
                 ordered: Decimal::ZERO,
                 source_open: Decimal::ZERO,
                 billed: Decimal::ZERO,
+                complete: false,
                 open: Decimal::ZERO,
             });
         }
@@ -439,12 +577,13 @@ pub async fn sync_procurement_exposure(
     if changes.is_empty() {
         return Ok(());
     }
-    let can_override = enabled && has_override_right(tx, env).await?;
+    let enforce = enforce && enabled;
+    let can_override = enforce && has_override_right(tx, env).await?;
     let mut suffixes = BTreeMap::new();
-    for (&line, &delta) in deltas.iter().filter(|(_, delta)| **delta > Decimal::ZERO) {
-        if !enabled {
-            continue;
-        }
+    for (&line, &delta) in deltas
+        .iter()
+        .filter(|(_, delta)| enforce && **delta > Decimal::ZERO)
+    {
         let verdict = verdict_on_change(tx, line, Decimal::ZERO, delta).await?;
         let (suffix, warning) = match verdict {
             AvcVerdict::Blocked(reason) if !can_override => return Err(Error::user(reason)),
@@ -489,9 +628,14 @@ mod tests {
             (-1, 0, 48000, "open"),
         ] {
             assert_eq!(
-                commitment_balance(order, Decimal::from(posted)),
+                commitment_balance(order, Decimal::from(posted), false),
                 (Decimal::from(billed), Decimal::from(open), state)
             );
         }
+        // the whole quantity at a lower price leaves nothing to bill
+        assert_eq!(
+            commitment_balance(order, Decimal::from(45600), true),
+            (Decimal::from(45600), Decimal::ZERO, "closed")
+        );
     }
 }

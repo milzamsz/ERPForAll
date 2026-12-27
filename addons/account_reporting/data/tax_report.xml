@@ -155,6 +155,73 @@
       <field name="engine">formula</field>
       <field name="formula">SALES_TAX.tax - PURCHASE_TAX.tax + OTHER_TAX.tax</field>
     </record>
+    <record id="tax_report_col_base" model="reporting.report.column">
+      <field name="report_id" ref="report_tax_report"/>
+      <field name="sequence">40</field>
+      <field name="name">Base</field>
+      <field name="label">base</field>
+      <field name="kind">monetary</field>
+    </record>
+    <record id="tax_report_sales_base" model="reporting.report.line">
+      <field name="report_id" ref="report_tax_report"/>
+      <field name="sequence">40</field>
+      <field name="name">Sales Tax Base</field>
+      <field name="code">SALES_BASE</field>
+      <field name="groupby">tax_ids</field>
+    </record>
+    <record id="tax_report_sales_base_amount" model="reporting.report.expression">
+      <field name="line_id" ref="tax_report_sales_base"/>
+      <field name="label">booked</field>
+      <field name="model">account.move.line</field>
+      <field name="field">balance</field>
+      <field name="date_field">date</field>
+      <field name="date_scope">strict_range</field>
+      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["tax_ids","any",[["type_tax_use","=","sale"]]]]</field>
+    </record>
+    <record id="tax_report_sales_base_net" model="reporting.report.expression">
+      <field name="line_id" ref="tax_report_sales_base"/>
+      <field name="label">base</field>
+      <field name="engine">formula</field>
+      <field name="formula">0 - booked</field>
+    </record>
+    <record id="tax_report_purchase_base" model="reporting.report.line">
+      <field name="report_id" ref="report_tax_report"/>
+      <field name="sequence">50</field>
+      <field name="name">Purchase Tax Base</field>
+      <field name="code">PURCHASE_BASE</field>
+      <field name="groupby">tax_ids</field>
+    </record>
+    <record id="tax_report_purchase_base_amount" model="reporting.report.expression">
+      <field name="line_id" ref="tax_report_purchase_base"/>
+      <field name="label">base</field>
+      <field name="model">account.move.line</field>
+      <field name="field">balance</field>
+      <field name="date_field">date</field>
+      <field name="date_scope">strict_range</field>
+      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["tax_ids","any",[["type_tax_use","=","purchase"]]]]</field>
+    </record>
+    <record id="tax_report_by_group" model="reporting.report.line">
+      <field name="report_id" ref="report_tax_report"/>
+      <field name="sequence">60</field>
+      <field name="name">Net Tax by Group</field>
+      <field name="code">BY_GROUP</field>
+      <field name="groupby">tax_line_id.tax_group_id,tax_line_id</field>
+    </record>
+    <record id="tax_report_by_group_amount" model="reporting.report.expression">
+      <field name="line_id" ref="tax_report_by_group"/>
+      <field name="label">booked</field>
+      <field name="model">account.move.line</field>
+      <field name="field">balance</field>
+      <field name="date_field">date</field>
+      <field name="date_scope">strict_range</field>
+      <field name="domain">[["parent_state","=","posted"],["journal_id.journal_group_id","=",false],["tax_line_id","!=",false]]</field>
+    </record>
+    <record id="tax_report_by_group_net" model="reporting.report.expression">
+      <field name="line_id" ref="tax_report_by_group"/>
+      <field name="label">tax</field>
+      <field name="engine">formula</field>
+      <field name="formula">0 - booked</field>
+    </record>
   </data>
   <record id="action_tax_report" model="ir.actions.client">
     <field name="name">Tax Report</field>

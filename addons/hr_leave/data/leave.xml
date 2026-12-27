@@ -11,7 +11,7 @@
   </record>
   <record id="type_unpaid" model="hr.leave.type">
     <field name="name">Unpaid leave</field><field name="company_id" ref="base.main_company"/>
-    <field name="needs_balance" eval="False"/><field name="needs_hr" eval="True"/>
+    <field name="needs_balance" eval="False"/><field name="needs_hr" eval="True"/><field name="unpaid" eval="True"/>
   </record>
   <record id="office_schedule" model="hr.work.schedule">
     <field name="name">Jakarta office · Monday–Friday 08:00–17:00</field>

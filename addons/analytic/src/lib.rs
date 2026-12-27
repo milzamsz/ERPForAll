@@ -775,7 +775,7 @@ pub struct AccountAnalyticDistributionModel {
         string = "Analytic Account"
     )]
     pub analytic_account_id: Option<RecId>,
-    /// Allocation percentage (0..100).
+    /// Compatibility field. One rule always assigns the whole amount.
     #[field(float, digits = (16, 2), default = 100, string = "Allocation %")]
     pub percentage: Decimal,
 }
@@ -841,9 +841,9 @@ impl AccountAnalyticDistributionModel {
             .mapped(tx, AccountAnalyticDistributionModel::PERCENTAGE)
             .await?
         {
-            if pct <= Decimal::ZERO || pct > Decimal::from(100) {
+            if pct != Decimal::from(100) {
                 return Err(Error::validation(
-                    "Analytic distribution percentage must be greater than 0 and at most 100.",
+                    "An assignment rule always assigns 100%. Use Analytic Distribution to split it between centers.",
                 ));
             }
         }

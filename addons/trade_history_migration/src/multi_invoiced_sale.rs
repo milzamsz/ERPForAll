@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A closed, partially delivered sale keeps its one original done transfer and every posted
+//! A partially delivered sale keeps its one original done transfer and every posted
 //! customer invoice. Each original delivery move and invoice item is attributed exactly once.
 //! Nothing is posted, moved or journalled: the verified origin links are the only writes.
 
@@ -77,6 +77,7 @@ struct InvoiceItem {
 
 struct Line {
     sale: i64,
+    policy: Option<String>,
     ordered: Decimal,
     delivered: Decimal,
     invoiced: Decimal,
@@ -91,15 +92,20 @@ struct Plan {
 }
 
 /// Parse the complete evidence and resolve every identity together through one lookup.
-async fn plan(tx: &mut Transaction, data: &ValueMap) -> Result<Plan> {
+async fn plan(tx: &mut Transaction, data: &ValueMap, open: bool) -> Result<Plan> {
     let transfers = entries(data, "transfers")?;
     let [transfer] = transfers.as_slice() else {
         return Err(Error::validation(
-            "A closed sale restores exactly one original delivery transfer.",
+            "A historical sale restores exactly one original delivery transfer.",
         ));
     };
     let invoices = entries(data, "invoices")?;
-    if invoices.len() < 2 {
+    if open && invoices.is_empty() {
+        return Err(Error::validation(
+            "An open sale requires at least one original posted invoice.",
+        ));
+    }
+    if !open && invoices.len() < 2 {
         return Err(Error::validation(
             "A closed sale restores at least two original posted invoices.",
         ));
@@ -107,7 +113,7 @@ async fn plan(tx: &mut Transaction, data: &ValueMap) -> Result<Plan> {
     let raw_lines = entries(data, "lines")?;
     if raw_lines.is_empty() {
         return Err(Error::validation(
-            "A closed sale requires at least one line.",
+            "A historical sale requires at least one line.",
         ));
     }
 
@@ -158,7 +164,18 @@ async fn plan(tx: &mut Transaction, data: &ValueMap) -> Result<Plan> {
                 quantity: positive(text(item, "quantity")?, "invoice item quantity")?,
             });
         }
+        let policy = if open {
+            match raw.get("invoice_policy") {
+                Some(Value::Str(policy)) if matches!(policy.as_ref(), "order" | "delivery") => {
+                    Some(policy.to_string())
+                }
+                _ => return Err(super::goods_refusal()),
+            }
+        } else {
+            None
+        };
         lines.push(Line {
+            policy,
             sale: resolve(&ids, raw, "sale.order.line", "sale_line_id")?,
             ordered: positive(text(raw, "ordered")?, "ordered quantity")?,
             delivered: nonnegative(text(raw, "delivered")?, "delivered quantity")?,
@@ -175,13 +192,13 @@ async fn plan(tx: &mut Transaction, data: &ValueMap) -> Result<Plan> {
 }
 
 /// Reject partial, duplicated or inconsistent attribution before any record is touched.
-fn check_shape(plan: &Plan) -> Result<()> {
+fn check_shape(plan: &Plan, open: bool) -> Result<()> {
     let periods: BTreeSet<String> = plan
         .invoices
         .iter()
         .map(|(_, date)| date.to_string()[..7].to_owned())
         .collect();
-    if periods.len() < 2 {
+    if !open && periods.len() < 2 {
         return Err(Error::validation(
             "The original invoices must fall in at least two accounting periods.",
         ));
@@ -203,6 +220,11 @@ fn check_shape(plan: &Plan) -> Result<()> {
     for line in &plan.lines {
         if !sales.insert(line.sale) {
             return Err(Error::validation("A sale line is listed twice."));
+        }
+        if open && (line.delivered.is_zero() || line.delivered != line.invoiced) {
+            return Err(Error::validation(
+                "Each line of an open sale must have the same positive delivered and invoiced quantity.",
+            ));
         }
         if line.delivered > line.ordered || line.invoiced > line.ordered {
             return Err(Error::validation(
@@ -261,7 +283,7 @@ fn check_shape(plan: &Plan) -> Result<()> {
     }
     if !shipped || !outstanding {
         return Err(Error::validation(
-            "A closed sale restores only a partially delivered order.",
+            "Only a partially delivered order can be restored here.",
         ));
     }
     Ok(())
@@ -293,15 +315,17 @@ async fn check_quantities(tx: &mut Transaction, lines: &Records, plan: &Plan) ->
     Ok(())
 }
 
-/// Attribute the complete original delivery and invoice set of a closed, partially delivered sale.
+/// Attribute the complete original delivery and invoice set without confirming or reserving again.
 pub(super) async fn adopt(
     tx: &mut Transaction,
     order: &Records,
     lines: &Records,
     data: &ValueMap,
 ) -> Result<i64> {
-    let plan = plan(tx, data).await?;
-    check_shape(&plan)?;
+    let source_state = text(data, "state")?;
+    let open = source_state == "sale";
+    let plan = plan(tx, data, open).await?;
+    check_shape(&plan, open)?;
     let env = order.env();
     if order.spec().field("delivery_count").is_none() {
         return Err(Error::validation(
@@ -319,6 +343,20 @@ pub(super) async fn adopt(
     exact_ids(lines, sales.iter().copied())?;
     lines.check_access(tx, Operation::Write).await?;
     lines.lock_for_update(tx, false).await?;
+    if open {
+        let policies: BTreeMap<_, _> = lines
+            .ids()
+            .into_iter()
+            .zip(lines.cells(tx, "invoice_policy").await?)
+            .collect();
+        if plan.lines.iter().any(|l| !matches!(&policies[&l.sale],Cell::Str(current) if Some(current.as_ref())==l.policy.as_deref())) {
+            return Err(Error::validation("The staged invoicing policy differs from the original open sale."));
+        }
+        if order.cell(tx,"invoicing_closed").await?==Cell::Bool(true)
+            || !tx.query("SELECT 1 FROM ir_approval_request WHERE target_model='sale.order' AND document_id=$1 LIMIT 1",&[&order_id]).await?.is_empty(){
+            return Err(Error::validation("An open sale needs open invoicing and no local approval history."));
+        }
+    }
     let picking = env.records("stock.picking")?.browse([plan.transfer])?;
     picking.check_access(tx, Operation::Write).await?;
     picking.lock_for_update(tx, false).await?;
@@ -408,7 +446,14 @@ pub(super) async fn adopt(
     let verified_items = tx
         .query(
             INVOICE_SQL,
-            &[&order_id, &item_ids, &item_sales, &item_qty, &parents],
+            &[
+                &order_id,
+                &item_ids,
+                &item_sales,
+                &item_qty,
+                &parents,
+                &open,
+            ],
         )
         .await?;
     let witnessed_items: BTreeSet<i64> = verified_items.iter().map(|row| row.get(0)).collect();
@@ -483,10 +528,10 @@ pub(super) async fn adopt(
     if !existing.is_empty() {
         if existing.cell(tx, "order_record_id").await? != Cell::Id(order_id)
             || existing.cell(tx, "source_digest").await? != Cell::Str(digest.into())
-            || existing.cell(tx, "source_state").await? != Cell::Str("done".into())
+            || existing.cell(tx, "source_state").await? != Cell::Str(source_state.into())
             || existing.cell(tx, "invoice_id").await? != Cell::Null
             || order.cell(tx, "state").await? != Cell::Str("sale".into())
-            || order.cell(tx, "locked").await? != Cell::Bool(true)
+            || order.cell(tx, "locked").await? != Cell::Bool(!open)
             || found_move_links != expected_move_links
             || found_item_links != expected_item_links
             || !header_linked
@@ -537,7 +582,7 @@ pub(super) async fn adopt(
             tx,
             RawVals::new()
                 .set_cell("state", Cell::Str("sale".into()))
-                .set_cell("locked", Cell::Bool(true)),
+                .set_cell("locked", Cell::Bool(!open)),
         )
         .await?;
     let internal = env.sudo(true);
@@ -610,7 +655,12 @@ pub(super) async fn adopt(
         .await?;
     tx.invalidate_records(
         order,
-        Some(&["direct_delivery_id", "delivery_count", "invoice_count"]),
+        Some(&[
+            "direct_delivery_id",
+            "delivery_count",
+            "invoice_count",
+            "delivery_missing",
+        ]),
     )
     .await?;
     check_quantities(tx, lines, &plan).await?;
@@ -624,7 +674,7 @@ pub(super) async fn adopt(
                     .set_cell("source_digest", Cell::Str(digest.into()))
                     .set_cell("order_model", Cell::Str("sale.order".into()))
                     .set_cell("order_record_id", Cell::Id(order_id))
-                    .set_cell("source_state", Cell::Str("done".into()))
+                    .set_cell("source_state", Cell::Str(source_state.into()))
                     .set_cell("company_id", Cell::Id(company)),
             ],
         )

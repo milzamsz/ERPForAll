@@ -188,6 +188,7 @@ The total with taxes and
           <button name="action_confirm" type="object" string="Confirm" data-hotkey="q" class="btn-primary" invisible="state not in ('draft', 'sent')"/>
           <button name="action_configure_sale_bundle" string="Choose components" type="object" invisible="not has_configurable_packages or locked or state not in ('draft','sent')"/>
           <button name="action_open_send_wizard" type="object" string="Send by Email" data-hotkey="g" invisible="state not in ('draft', 'sent')"/>
+          <button name="action_quotation_sent" type="object" string="Mark as Sent" invisible="state != 'draft' or locked"/>
           <button name="action_apply_template" feature_setting="sale.use_quotation_templates" type="object" string="Apply Template" invisible="state not in ('draft', 'sent') or locked or not sale_order_template_id"/>
           <button name="action_add_optional_products" type="object" string="Add Options" invisible="state not in ('draft', 'sent') or locked or not sale_order_option_ids"/>
           <button name="action_open_sign_wizard" feature_setting="sale.portal_confirmation_sign" type="object" string="Sign" invisible="state not in ('draft', 'sent') or locked"/>
@@ -196,6 +197,10 @@ The total with taxes and
           <button name="action_open_coupon_wizard" type="object" string="Coupon" invisible="state not in ('draft', 'sent') or locked"/>
           <button name="action_open_invoice_wizard" type="object" string="Create Invoice" class="btn-primary"
                   groups="account.group_account_user" invisible="state != 'sale' or invoicing_closed"/>
+          <button name="action_close_invoicing" type="object" string="Close Invoicing"
+                  invisible="state != 'sale' or invoicing_closed or invoice_status == 'invoiced'"
+                  confirm="Stop invoicing this order? Existing invoices will stay unchanged."/>
+          <button name="action_reopen_order" type="object" string="Reopen Invoicing" invisible="state != 'sale' or not invoicing_closed"/>
           <button name="action_lock" type="object" string="Lock" invisible="state != 'sale' or locked" groups="sales_team.group_sale_manager"/>
           <button name="action_unlock" type="object" string="Unlock" invisible="state != 'sale' or not locked" groups="sales_team.group_sale_manager"/>
           <button name="action_draft" type="object" string="Set to Quotation" invisible="state != 'cancel'"/>
@@ -210,9 +215,6 @@ The total with taxes and
         </header>
         <sheet>
           <div class="oe_button_box" name="button_box">
-            <button name="action_view_payment_requests" type="object" class="oe_stat_button" icon="lucide:hand-coins" groups="account.group_account_user" invisible="payment_request_count == 0">
-              <field name="payment_request_count" widget="statinfo" string="Payment Requests"/>
-            </button>
             <button name="action_view_invoice" type="object" class="oe_stat_button" icon="lucide:receipt-text" invisible="invoice_count == 0">
               <field name="invoice_count" widget="statinfo" string="Invoices"/>
             </button>
@@ -262,7 +264,6 @@ The total with taxes and
             <page string="Down payments" name="advances" groups="account.group_account_user" invisible="state not in ('sale', 'cancel')">
               <group>
                 <group>
-                  <field name="advance_requested" readonly="1" invisible="advance_requested == 0"/>
                   <field name="advance_invoiced" readonly="1"/>
                   <field name="advance_paid" readonly="1"/>
                 </group>
@@ -366,6 +367,61 @@ The total with taxes and
     <field name="view_id" ref="view_order_form"/>
     <field name="view_mode">form</field>
     <field name="sequence" eval="40"/>
+  </record>
+
+  <record id="view_order_billing_form" model="ir.ui.view">
+    <field name="name">sale.order.billing.form</field>
+    <field name="model">sale.order</field>
+    <field name="priority" eval="90"/>
+    <field name="arch" type="xml">
+      <form string="Sales Order" create="0" edit="0" delete="0">
+        <header>
+          <button name="action_open_invoice_wizard" type="object" string="Create Invoice"
+                  groups="account.group_account_user" invisible="invoicing_closed" class="btn-primary"/>
+        </header>
+        <sheet>
+          <group>
+            <field name="name"/><field name="date_order"/>
+            <field name="company_id"/><field name="partner_invoice_id"/>
+            <field name="currency_id"/><field name="payment_term_id"/>
+            <field name="amount_total"/><field name="invoicing_closed"/>
+            <field name="invoice_status" widget="badge"/>
+          </group>
+          <field name="order_line" readonly="1"/>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="action_orders_billing" model="ir.actions.act_window">
+    <field name="name">Sales Orders</field>
+    <field name="res_model">sale.order</field>
+    <field name="view_mode">list,form</field>
+    <field name="view_id" ref="view_order_tree"/>
+    <field name="domain">[('state', '=', 'sale')]</field>
+  </record>
+  <record id="action_orders_billing_list" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="action_orders_billing"/>
+    <field name="view_id" ref="view_order_tree"/>
+    <field name="view_mode">list</field>
+    <field name="sequence" eval="10"/>
+  </record>
+  <record id="action_orders_billing_form" model="ir.actions.act_window.view">
+    <field name="act_window_id" ref="action_orders_billing"/>
+    <field name="view_id" ref="view_order_billing_form"/>
+    <field name="view_mode">form</field>
+    <field name="sequence" eval="20"/>
+  </record>
+  <menuitem id="menu_account_orders_billing" name="Sales Orders" parent="account.menu_finance_receivables"
+            action="action_orders_billing" groups="account.group_account_user" sequence="12"/>
+  <record id="menu_account_orders_billing" model="ir.ui.menu"><field name="web_icon">lucide:clipboard-list</field></record>
+
+  <record id="action_invoice_selected_orders" model="ir.actions.server">
+    <field name="name">Create Combined Invoice</field>
+    <field name="model_id" ref="model_sale_order"/>
+    <field name="binding_model_id" ref="model_sale_order"/>
+    <field name="binding_view_types">list</field>
+    <field name="group_ids" eval="[Command.link(ref('account.group_account_user'))]"/>
+    <field name="state">sale_invoice_selected</field>
   </record>
 
   <record id="action_customers" model="ir.actions.act_window">

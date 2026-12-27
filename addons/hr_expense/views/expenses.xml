@@ -25,6 +25,7 @@
             <field name="journal_id" />
             <field name="account_id" />
             <field name="tax_account_id" />
+            <field name="purchase_tax_id" />
             <field name="payable_id" />
             <field name="clearing_id" />
             <field name="requires_receipt" />
@@ -109,6 +110,7 @@
           <field name="approval_visible" invisible="1"/>
           <field name="may_submit" invisible="1" />
           <field name="may_review" invisible="1" />
+            <field name="duplicate_warning" readonly="1" invisible="not duplicate_warning" />
             <field name="name" readonly="state != 'draft'" />
             <field name="employee_id" readonly="state != 'draft'" />
           </group>

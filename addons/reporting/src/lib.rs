@@ -12,6 +12,7 @@
 erp_sdk::addon!(name = "reporting", depends = ["base", "web"]);
 
 mod client_action;
+pub mod company_currency;
 pub mod definition;
 pub mod discovery;
 pub mod export;

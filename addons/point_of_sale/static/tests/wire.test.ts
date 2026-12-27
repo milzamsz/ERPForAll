@@ -13,6 +13,7 @@ import {
   encodeCartPayload,
   encodeRefundPayload,
   encodeRestaurantItem,
+  encodeRestaurantCheckoutOptions,
   encodeRestaurantSplit,
 } from "../src/wire.js";
 import {
@@ -53,6 +54,19 @@ describe("Stage 0 · POS Wire contracts & golden fixtures", () => {
     expect(decodeRegisterEventsResponse(EVENTS_FEED_FIXTURE).next_cursor).toBe(42);
     expect(decodeRestaurantQuoteBillsResponse(RESTAURANT_QUOTE_BILLS_FIXTURE).bills).toHaveLength(2);
     expect(decodeRestaurantCheckoutResponse(RESTAURANT_CHECKOUT_FIXTURE).order_id).toBe(92);
+  });
+
+  test("cash adjustments survive the quote, order, return and restaurant contracts", () => {
+    const cash_rule = { method: "HALF-UP", step: "100" };
+    const cash_rounding = "-2.95";
+    expect(decodeCatalogResponse({ ...JAKARTA_CATALOG_FIXTURE, cash_rule }).cash_rule).toEqual(cash_rule);
+    expect(() => decodeCatalogResponse({ ...JAKARTA_CATALOG_FIXTURE, cash_rule: { ...cash_rule, method: "unknown" } })).toThrow(WireValidationError);
+    expect(decodeQuoteResponse({ ...JAKARTA_QUOTE_FIXTURE, cash_rule, cash_rounding })).toMatchObject({ cash_rule, cash_rounding });
+    expect(decodeSubmitResponse({ ...JAKARTA_SUBMIT_FIXTURE, cash_rounding }).cash_rounding).toBe(cash_rounding);
+    expect(decodeReceiptResponse({ ...JAKARTA_RECEIPT_FIXTURE, state: "refund", cash_rounding: "2.95" }).cash_rounding).toBe("2.95");
+    const expected = { expected_total: "13702.95", expected_cash_rounding: cash_rounding };
+    expect(JSON.parse(encodeRestaurantCheckoutOptions(expected))).toEqual({ ...expected, payments: [] });
+    expect(JSON.parse(encodeCartPayload({ ...expected, key: "coin", lines: [{ key: "1", product_id: 47, qty: "1" }], payments: [] }))).toMatchObject(expected);
   });
 
   test("preserves the selected lot or serial when a draft is sent to the register", () => {

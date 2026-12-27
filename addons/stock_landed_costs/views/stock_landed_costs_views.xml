@@ -174,11 +174,13 @@
           <button name="button_validate" type="object" string="Validate" data-hotkey="v" class="oe_highlight" invisible="state != 'draft'"/>
           <button name="button_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state != 'draft'"/>
           <button name="action_view_cost_requests" string="Cost Requests" groups="account.group_account_user,account.group_account_manager" type="object" invisible="not has_cost_requests"/>
-          <button name="action_withdraw_costs" string="Withdraw Cost Requests" type="object" invisible="state != 'awaiting_cost'"/>
+          <button name="action_withdraw_costs" string="Withdraw Cost Requests" type="object" invisible="state != 'awaiting_cost' or withdrawn_costs"/>
+          <button name="action_submit_costs" string="Submit Cost Requests" type="object" class="oe_highlight" invisible="state != 'awaiting_cost' or not withdrawn_costs"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,awaiting_cost,done"/>
         </header>
         <sheet>
           <field name="has_cost_requests" invisible="1"/>
+          <field name="withdrawn_costs" invisible="1"/>
           <widget name="web_ribbon" title="Posted" bg_color="bg-success" invisible="state != 'done'"/>
           <widget name="web_ribbon" title="Cancelled" bg_color="bg-danger" invisible="state != 'cancel'"/>
           <div class="oe_title">

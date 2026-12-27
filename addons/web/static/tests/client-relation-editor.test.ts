@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DialogService } from "../src/client/dialog-service.js";
 import { editRelation } from "../src/client/relation-editor.js";
 import { RpcClient } from "../src/client/transport.js";
+import { click, tab, type } from "./support/leave-field.js";
 
 const model = "test.partner";
 const field = { type: "char", label: "Name", required: true, readonly: false, selection: null, relation: null, relation_field: null };
@@ -35,6 +36,42 @@ test("new relation uses the real record form and returns the saved readback sele
   expect(calls.find(call => call.method === "web_save")?.args).toMatchObject({ ids: [], vals: { name: "Typed" }, context: { default_name: "Suggested" } });
   expect(calls.at(-1)).toMatchObject({ method: "web_read", args: { ids: [17], specification: { display_name: {} } } });
   expect(document.querySelector("dialog")).toBeNull(); expect(errors).toEqual([]);
+});
+
+test("Tab, typing and one click on Save all count while a change is on its way", async () => {
+  const d = description();
+  Object.assign(d.fields[model], { city: { ...field, label: "City", required: false } });
+  d.views[0]!.nodes[0]!.children!.push(2);
+  const original = d.views[0]!.nodes[1]!;
+  if (!original.field) throw new Error("The form fixture needs a field.");
+  d.views[0]!.nodes.push({ ...original, field: { model, name: "city" }, label: "City" });
+  const held: (() => void)[] = [], writes: unknown[] = [];
+  const rpc = new RpcClient(async (url, init) => {
+    const method = String(url).split("/").at(-1)!, args = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (method === "onchange" && (args["field_names"] as string[]).length) return new Promise<Response>(resolve => { held.push(() => resolve(json({ value: {} }))); });
+    if (method === "web_save") writes.push(args["vals"]);
+    return json(method === "get_views" ? d : method === "default_get" ? { name: "Suggested", city: false } : method === "onchange" ? { value: {} }
+      : method === "web_save" ? [{ id: 17, name: "Typed", city: "Bogor" }] : [{ id: 17, display_name: "Typed" }]);
+  }, () => {});
+  const result = editRelation({ dialogs, rpc, model, context: {}, report: error => errors.push(error) });
+  const named = (name: string) => document.querySelector<HTMLInputElement>(`dialog input[name='${name}']`)!;
+  await vi.waitFor(() => expect(control("Save").disabled).toBe(false));
+  named("name").focus(); named("name").select(); type("Typed");
+  tab(named("name"), named("city"));
+  expect(document.activeElement).toBe(named("city"));
+  type("Bo");
+  await vi.waitFor(() => expect(held).toHaveLength(1));
+  held.shift()!();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  type("gor");
+  expect(named("city").value).toBe("Bogor");
+  click(named("city"), control("Save"));
+  await vi.waitFor(() => expect(held).toHaveLength(1));
+  expect(writes).toEqual([]);
+  held.shift()!();
+  await expect(result).resolves.toEqual({ id: 17, display_name: "Typed" });
+  expect(writes).toEqual([{ name: "Typed", city: "Bogor" }]);
+  expect(errors).toEqual([]);
 });
 
 test("invalid required field does not save, cancel returns no selection", async () => {

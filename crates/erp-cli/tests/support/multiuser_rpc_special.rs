@@ -30,6 +30,8 @@ pub const SERVICE_MODELS: &[&str] = &[
     "product.barcode.scope",
     "uom.reference.fence",
     "uom.reference.use",
+    "web.import.batch",
+    "web.personal.dashboard",
 ];
 
 pub const TRANSIENT_MODELS: &[&str] = &[
@@ -101,6 +103,124 @@ fn public_json2_service_models_refuse_direct_access() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn personal_dashboard_is_private_replayable_and_rechecks_the_source() {
+    const MODEL: &str = "web.personal.dashboard";
+    const LOAD: &str = "erp_load_personal_dashboard";
+    const SAVE: &str = "erp_save_personal_dashboard";
+    const KEY: &str = "019a0000-0000-7000-8000-000000000012";
+    const CARD: &str = "eeefe380-221a-45a8-b5d8-6d77b724f18e";
+    run(|f| {
+        let owner = f.user(Subject::A);
+        let other = f.user(Subject::B);
+        let action = f.xmlid("contacts", "action_contacts");
+        let entry = f.xmlid("web", "personal_dashboard");
+        let loaded = success(&f.rpc(
+            Subject::A,
+            "ir.actions.client",
+            "erp_load_web_client_action",
+            json!({"ids":[entry],"wire_major":1}),
+        ));
+        assert_eq!(loaded["result"]["tag"], "web.personal_dashboard");
+        let load = |subject, company: i64| {
+            success(&f.rpc(
+                subject,
+                MODEL,
+                LOAD,
+                json!({"context":{"allowed_company_ids":[company]}}),
+            ))
+        };
+        let empty = json!({"revision":0,"cards":[]});
+        assert_eq!(load(Subject::A, owner.company), empty);
+        let card = json!({
+            "id":CARD, "title":"Directory", "model":"res.partner", "width":6, "height":3,
+            "route":{"action":action.to_string(),"menu":f.xmlid("contacts","menu_contacts").to_string(),
+                     "view_type":"list", "model":"res.partner"},
+            "mapping":{"Contact":{"field":"name","mode":"and"}},
+            "state":{"columns":["name"],"order":"name asc"}
+        });
+        let body = json!({"expected_revision":0,"cards":[card],"context":{"allowed_company_ids":[owner.company]}});
+        let mut preview = body.clone();
+        preview["dry_run"] = json!(true);
+        assert_eq!(
+            success(&f.rpc(Subject::A, MODEL, SAVE, preview)),
+            json!({"revision":0,"cards":[card]})
+        );
+        assert_eq!(load(Subject::A, owner.company), empty);
+        let save = || owner.keyed_rpc(f.native.port, MODEL, SAVE, KEY, &body);
+        let saved = json!({"revision":1,"cards":[card]});
+        assert_eq!(success(&save()), saved);
+        assert_eq!(success(&save()), saved);
+        assert_eq!(load(Subject::A, owner.company), saved);
+        assert_eq!(load(Subject::B, other.company), empty);
+        assert_eq!(load(Subject::Admin, owner.company), empty);
+        denied(f, Subject::B, MODEL, SAVE, body.clone());
+        error(
+            f.rpc(Subject::A, MODEL, SAVE, body.clone()),
+            409,
+            "erp.conflict",
+            "stale dashboard",
+        );
+        let mut forged = body.clone();
+        forged["expected_revision"] = json!(1);
+        forged["cards"][0]["model"] = json!("res.company");
+        forged["cards"][0]["route"]["model"] = json!("res.company");
+        denied(f, Subject::A, MODEL, SAVE, forged);
+        assert_eq!(load(Subject::A, owner.company), saved);
+        // The same principal switches between allowed companies. Neither board follows them.
+        success(&f.rpc(Subject::Admin, MODEL, SAVE, body));
+        assert_eq!(load(Subject::Admin, owner.company), saved);
+        assert_eq!(load(Subject::Admin, other.company), empty);
+        // Revoke only this window action. The old title and filters must disappear,
+        // including on save, but a placeholder can preserve the original until access returns.
+        let restrict = |groups: &[i64]| {
+            success(&f.rpc(
+                Subject::Admin,
+                "ir.actions.act_window",
+                "write",
+                json!({"ids":[action],"vals":{"group_ids":[[6,0,groups]]}}),
+            ));
+        };
+        restrict(&[f.group("group_system")]);
+        let hidden = json!({"id":CARD,"unavailable":true});
+        assert_eq!(
+            load(Subject::A, owner.company),
+            json!({"revision":1,"cards":[hidden]})
+        );
+        denied(
+            f,
+            Subject::A,
+            MODEL,
+            SAVE,
+            json!({"expected_revision":1,"cards":[card]}),
+        );
+        assert_eq!(
+            success(&f.rpc(
+                Subject::A,
+                MODEL,
+                SAVE,
+                json!({"expected_revision":1,"cards":[hidden]})
+            )),
+            json!({"revision":2,"cards":[hidden]})
+        );
+        restrict(&[]);
+        assert_eq!(
+            load(Subject::A, owner.company),
+            json!({"revision":2,"cards":[card]})
+        );
+        assert_eq!(
+            success(&f.rpc(
+                Subject::A,
+                MODEL,
+                SAVE,
+                json!({"expected_revision":2,"cards":[]})
+            )),
+            json!({"revision":3,"cards":[]})
+        );
+        assert_eq!(load(Subject::Admin, owner.company), saved);
     });
 }
 

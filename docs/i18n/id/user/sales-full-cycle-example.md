@@ -8,7 +8,7 @@ kind: "tutorial"
 module: "sale"
 version: "next"
 lang: "id"
-source_hash: "b4655a1c2cf6aa07a75eb67baab0e27d1b8b77bce0324231dcb65b1d9788f88f"
+source_hash: "1ed5166185f8b723f19154d3f1554e2c29a2aed5f8aab1930837d6d446698147"
 models: []
 rpc: []
 spec_ids: []
@@ -83,11 +83,11 @@ Studi kasus ini menelusuri satu pesanan pelanggan nyata lintas modul **Sales**, 
 ## Langkah 5: Mencatat Pembayaran Pelanggan (`PBNK1/2026/00031`)
 
 1. Pada faktur terposting **`INV/2026/00026`**, klik **Register Payment**.
-2. Pilih **Journal**: `Main Bank`, pastikan **Amount**: `$1,282.50`, lalu klik **Create Payment**.
+2. Pilih `Main Bank` di **Journal**, pastikan **Amount** sebesar `$1,282.50`, lalu klik **Pay**.
 3. Verifikasi faktur yang telah lunas:
    * Lencana status berubah menjadi **PAID** dengan **Amount Due = `$0.00`**.
    * Tombol pintar menautkan langsung ke **`1 Sales Orders`** (`S00021`) dan **`1 Payments`** (`PBNK1/2026/00031`).
-   * Akuntansi mencatat **Debit Main Bank / Penerimaan Tertunda `$1,282.50`** / **Kredit Piutang Usaha `$1,282.50`**.
+   * Akuntansi mencatat **Debit Outstanding Receipts `$1,282.50`** / **Kredit Piutang Usaha `$1,282.50`**. Dana masuk ke `Main Bank` saat Anda [mencocokkan pembayaran dengan baris mutasi bank](accounting-bank-reconciliation.md).
 
 ![Faktur Pelanggan INV/2026/00026 lunas menampilkan status PAID, Amount Due $0.00, serta tombol pintar ke S00021 dan pembayaran PBNK1/2026/00031.](../../../assets/user-manual/sales/invoice-paid-linked-so.webp)
 
@@ -105,6 +105,8 @@ Misalkan pelanggan mengembalikan `1` meja (`$427.50`) setelah pengiriman dan pel
    * Pilih pengembalian sebagian, masukkan alasan retur, sesuaikan kuantitas Nota Kredit menjadi **`1`** unit (`$427.50`), lalu klik **Confirm** untuk memposting **`RINV/2026/00004`**.
    * Catat pembayaran pengembalian dana (atau simpan sebagai kredit untuk memotong faktur pelanggan berikutnya).
 
+Status pesanan tetap **Fully Invoiced**. Jika penagihan mengikuti jumlah yang dipesan, retur fisik saja tidak menerbitkan nota kredit. Setelah nota kredit untuk unit yang dikembalikan diterbitkan, unit tersebut tidak ikut ditagih pada faktur berikutnya. Unit itu baru dapat ditagih kembali setelah barang pengganti dikirim.
+
 <a id="full-cycle-audit-table"></a>
 ## Ringkasan Rantai Dokumen dan Dampak Stok/Keuangan
 
@@ -114,7 +116,7 @@ Misalkan pelanggan mengembalikan `1` meja (`$427.50`) setelah pengiriman dan pel
 | 2. Konfirmasi SO | `S00021` (Sales Order) | Sales | `0` (`3` dicadangkan) | Belum ada |
 | 3. Pengiriman | `Main/OUT/00023` (Done) | Inventory | **`-3` unit** | Persediaan / HPP keluar |
 | 4. Faktur | `INV/2026/00026` (Posted) | Accounting | `0` | Dr Piutang `$1,282.50` / Cr Pendapatan `$1,282.50` |
-| 5. Pembayaran | `PBNK1/2026/00031` (Paid) | Accounting | `0` | Dr Bank `$1,282.50` / Cr Piutang `$1,282.50` |
+| 5. Pembayaran | `PBNK1/2026/00031` (Paid) | Accounting | `0` | Dr Outstanding Receipts `$1,282.50` / Cr Piutang Usaha `$1,282.50` |
 | 6a. Penerimaan Retur | `Main/IN/00025` (Done) | Inventory | **`+1` unit** | Pembalikan Persediaan / HPP |
 | 6b. Nota Kredit Parsial | `RINV/2026/00004` (Posted) | Accounting | `0` | Dr Pendapatan `$427.50` / Cr Piutang `$427.50` |
 | **Posisi Akhir Bersih** | — | **Semua** | **`-2` unit terjual** | **Pendapatan Bersih `$855.00`, kredit/retur `$427.50`** |

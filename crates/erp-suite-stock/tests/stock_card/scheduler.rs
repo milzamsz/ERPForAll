@@ -183,7 +183,7 @@ async fn invoke(tx: &mut Transaction) -> erp_sdk::Result<StepOutcome> {
 #[test]
 fn service_account_follows_only_the_companies_using_date_reservations() {
     run(async {
-        assert_eq!(erp_addon_stock::job_kinds().len(), 1);
+        assert_eq!(erp_addon_stock::job_kinds().len(), 2);
         let (db, orm) = installed().await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
@@ -195,13 +195,13 @@ fn service_account_follows_only_the_companies_using_date_reservations() {
         let scheduled = tx
             .query(
                 "SELECT 1 FROM erp_job j JOIN res_users u ON u.id=j.run_as_user
-                 WHERE j.kind='stock.reserve_due' AND u.id=$1 AND j.run_as_kind='user'
+                 WHERE j.kind IN ('stock.reserve_due','stock.replenish_due') AND u.id=$1 AND j.run_as_kind='user'
                    AND u.active AND NOT u.share AND u.password IS NULL",
                 &[&worker],
             )
             .await
             .unwrap();
-        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled.len(), 2);
         let currency = tx
             .env()
             .records("res.company")
@@ -270,6 +270,17 @@ fn service_account_follows_only_the_companies_using_date_reservations() {
 
         let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
         policy(&mut tx, second, "manual").await;
+        assert_eq!(allowed(&mut tx, worker).await, [main]);
+
+        // A replenishment rule that orders by itself needs the scheduler in its company too.
+        let piece = xmlid(&mut tx, "uom", "product_uom_unit").await;
+        let point = replenish::rule(&mut tx, second, piece, "1", "2").await;
+        assert_eq!(allowed(&mut tx, worker).await, [second]);
+        point
+            .write(&mut tx, RawVals::new().set_cell("trigger", text("manual")))
+            .await
+            .unwrap();
+        policy(&mut tx, main, "by_date").await;
         assert_eq!(allowed(&mut tx, worker).await, [main]);
     });
 }

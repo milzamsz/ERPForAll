@@ -4,8 +4,8 @@ summary = "Manage product templates, variants, pricelists, and vendor agreements
 category = "Sales/Sales"
 author = "ERPForAll"
 license = "MIT OR Apache-2.0"
-version = "1.12.2"
-required_migrations = ["migrations/1.9/post-bundle-policies.sql", "migrations/1.11/pre-company-standard-cost.sql"]
+version = "1.13.0"
+required_migrations = ["migrations/1.9/post-bundle-policies.sql", "migrations/1.11/pre-company-standard-cost.sql", "migrations/1.13/pre-rule-minimum-quantity.sql", "migrations/1.13/pre-template-value-activity.sql"]
 depends = ["base", "uom"]
 data = [
     "security/product_security.xml",

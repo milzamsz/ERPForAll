@@ -466,6 +466,20 @@ async fn groups_company_and_explicit_acl_only() {
         )
         .await
         .unwrap();
+    // The version before a renamed company handed its name to its contact.
+    let before_1_39 = "UPDATE ir_module_module SET latest_version = '1.38.0' WHERE name = 'base'";
+    client.execute(before_1_39, &[]).await.unwrap();
+    let contact_name = async || -> String {
+        client
+            .query_one(
+                "SELECT name FROM res_partner WHERE id = $1",
+                &[&main_partner_id],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(contact_name().await, "My Company");
     let upgraded = system
         .button_immediate_upgrade(
             &system.system_env(Context::new()),
@@ -552,6 +566,15 @@ async fn groups_company_and_explicit_acl_only() {
     assert_eq!(email_after.get::<_, i64>(0), email_id);
     assert_eq!(email_after.get::<_, String>(1), "35");
     assert!(email_after.get::<_, bool>(2));
+    assert_eq!(contact_name().await, "Renamed by operator");
+    client.execute(before_1_39, &[]).await.unwrap();
+    client
+        .execute(
+            "UPDATE res_partner SET name = 'Named by hand' WHERE id = $1",
+            &[&main_partner_id],
+        )
+        .await
+        .unwrap();
     let repeated = system
         .button_immediate_upgrade(
             &system.system_env(Context::new()),
@@ -560,6 +583,7 @@ async fn groups_company_and_explicit_acl_only() {
         .await
         .unwrap();
     assert!(repeated.post_commit.failed.is_empty());
+    assert_eq!(contact_name().await, "Named by hand");
     assert_eq!(
         original_currency_ids::snapshot(&client).await,
         original_currency_ids

@@ -8,6 +8,8 @@
 import { Decimal, ExactRatio } from "./decimal.js";
 import type {
   CartPayloadInput,
+  CashRule,
+  TenderInput,
   BundleSelection,
   ReceiptBundle,
   CatalogPaymentMethod,
@@ -27,6 +29,7 @@ export interface StoredCatalog {
   readonly business_date: string;
   readonly currency_id: number;
   readonly rounding: string;
+  readonly cash_rule?: CashRule;
   readonly fetched_at_ms: number;
   readonly products: readonly CatalogProduct[];
   readonly gift_products: readonly CatalogProduct[];
@@ -62,12 +65,39 @@ export function applyCatalogDelta(
     business_date: delta.business_date,
     currency_id: delta.currency_id,
     rounding: delta.rounding,
+    ...(delta.cash_rule ? { cash_rule: delta.cash_rule } : {}),
     fetched_at_ms: nowMs,
     products,
     gift_products: [...delta.gift_products],
     payment_methods: [...delta.payment_methods],
     promotion: delta.promotion,
   };
+}
+
+function cashTotal(total: Decimal, rule: CashRule): Decimal {
+  const step = Decimal.parse(rule.step);
+  if (rule.method === "HALF-UP") return total.quantize(step);
+  const lower = total.quantize(step, "floor");
+  return rule.method === "UP" && lower.lt(total) ? lower.add(step) : lower;
+}
+
+/** Preview the selected tender before it is entered. Only a wholly cash receipt rounds. */
+export function paymentTotal(
+  quote: QuoteResponse | null | undefined,
+  methods: readonly CatalogPaymentMethod[],
+  payments: readonly TenderInput[],
+  selected: number | null,
+): Decimal {
+  const total = Decimal.parse(quote?.total ?? "0");
+  if (!quote?.cash_rule) return total;
+  const cash = (id: number | null) => methods.some(m => m.id === id && m.kind === "cash");
+  if (!payments.every(p => cash(p.method_id))) return total;
+  const rounded = cashTotal(total, quote.cash_rule);
+  if (!rounded.isPositive()) return total;
+  if (!cash(selected) && payments.reduce((sum, p) => sum.add(Decimal.parse(p.amount)), Decimal.ZERO).lt(rounded)) {
+    return total;
+  }
+  return rounded;
 }
 
 /** Exact port of `pricing.rs::frozen_unit`. */
@@ -667,6 +697,10 @@ export function quoteOffline(catalog: StoredCatalog, cart: CartPayloadInput): Of
       throw new Error(`Product ${l.product_id} is missing from the offline catalog.`);
     }
     const qty = Decimal.parse(l.qty);
+    // A catalog from before this field existed comes from a unit with the shipped two decimals.
+    const digits = product.qty_decimals ?? 2;
+    if (qty.normalize().scale > digits)
+      blockers.push(`Enter the quantity of ${product.name} with at most ${digits} decimals.`);
     if (product.tracking === "lot" || product.tracking === "serial")
       blockers.push(`Verify the availability of ${product.name} online before accepting payment.`);
     const bundle = resolveBundle(product, qty, l.key, l.bundle);
@@ -801,10 +835,22 @@ export function quoteOffline(catalog: StoredCatalog, cart: CartPayloadInput): Of
       );
   }
   if (quotedLines.length > 512) throw new Error("The receipt exceeds 512 allocated items.");
+  let cashRounding: string | undefined;
+  if (catalog.cash_rule && cart.payments.length && cart.payments.every(p => methodsById.get(p.method_id)?.kind === "cash")) {
+    const due = cashTotal(grandTotal, catalog.cash_rule);
+    if (grandTotal.isPositive() && due.isZero()) blockers.push("The rounded cash amount is zero. Combine items.");
+    const step = Decimal.parse(catalog.cash_rule.step);
+    if (cart.payments.some(p => !Decimal.parse(p.amount).isMultipleOf(step))) {
+      blockers.push("Use cash amounts that are multiples of the cash rounding step.");
+    }
+    cashRounding = due.sub(grandTotal).toString();
+  }
   const quote: QuoteResponse = {
     version: 1,
     business_date: catalog.business_date,
     rounding: catalog.rounding,
+    ...(catalog.cash_rule ? { cash_rule: catalog.cash_rule } : {}),
+    ...(cashRounding !== undefined ? { cash_rounding: cashRounding } : {}),
     partner_id: cart.partner_id ?? null,
     lines: quotedLines,
     total: grandTotal.toString(),

@@ -6,7 +6,7 @@
     <field name="arch" type="xml"><list>
       <field name="product_id"/><field name="product_qty"/><field name="allowed_uom_ids" invisible="1" readonly="1"/>
       <field name="uom_id" domain="[('id', 'in', allowed_uom_ids)]"/><field name="price_unit"/>
-      <field name="vendor_id"/><field name="budget_line_id" groups="account.group_account_readonly" feature_group="account.group_budget_avc" domain="[('budget_id.state', '=', 'validate')]"/>
+      <field name="vendor_id"/><field name="budget_line_id" groups="account.group_account_readonly" feature_group="account.group_budget_avc" domain="[('budget_id.state', '=', 'validate'), ('budget_id.budget_type', 'in', ['opex', 'capex'])]"/>
       <field name="analytic_account_id" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="company_id" invisible="1" readonly="1"/><field name="analytic_distribution" widget="analytic_distribution" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="asset_id" groups="account.group_asset_cip" feature_group="account.group_asset_cip"/>
       <field name="order_ids" widget="many2many_tags" readonly="1"/>
       <field name="rfq_qty" readonly="1"/><field name="ordered_qty" readonly="1"/><field name="remaining_qty" readonly="1"/>
@@ -17,7 +17,7 @@
     <field name="arch" type="xml"><form string="Requested Item"><sheet><group>
       <group><field name="product_id"/><field name="product_qty"/><field name="allowed_uom_ids" invisible="1" readonly="1"/>
       <field name="uom_id" domain="[('id', 'in', allowed_uom_ids)]"/><field name="price_unit"/>
-      <field name="vendor_id"/><field name="budget_line_id" groups="account.group_account_readonly" feature_group="account.group_budget_avc" domain="[('budget_id.state', '=', 'validate')]"/></group>
+      <field name="vendor_id"/><field name="budget_line_id" groups="account.group_account_readonly" feature_group="account.group_budget_avc" domain="[('budget_id.state', '=', 'validate'), ('budget_id.budget_type', 'in', ['opex', 'capex'])]"/></group>
       <group><field name="analytic_account_id" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="company_id" invisible="1" readonly="1"/><field name="analytic_distribution" widget="analytic_distribution" groups="account.group_cost_center_controlling" feature_group="account.group_cost_center_controlling"/><field name="asset_id" groups="account.group_asset_cip" feature_group="account.group_asset_cip"/></group>
     </group>
     <group string="Quotations and Orders"><field name="order_ids" widget="many2many_tags" readonly="1"/>

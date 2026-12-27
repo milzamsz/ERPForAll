@@ -51,8 +51,8 @@ fn decimal(cell: &Cell) -> Result<Decimal> {
 
 /// Refuses the invoices among `moves` that cannot be confirmed, with one message per problem in
 /// one error: no customer or vendor, no product line (partial:
-/// invoices only), a negative total and a vendor document without its bill date.
-/// Entries that are not invoices pass.
+/// invoices only), a negative total, a vendor document without its bill date and a vendor's invoice
+/// number that another bill carries already. Entries that are not invoices pass.
 ///
 /// # Errors
 ///
@@ -179,7 +179,7 @@ async fn validate_invoices(
     }
     let mut bank_instructions = BTreeMap::<i64, String>::new();
     let mut snapshots = BTreeMap::new();
-    let mut problems = Vec::new();
+    let mut problems = repeated_vendor_numbers(tx, &invoices).await?;
     for (i, id) in ids.iter().enumerate() {
         let Some(kind) = kinds.get(i).and_then(Option::as_ref) else {
             continue;
@@ -197,9 +197,13 @@ async fn validate_invoices(
         }
         let total = decimal(nth(&totals, i, "amount_total")?)?;
         if total < Decimal::ZERO {
-            problems.push(format!(
-                "{what} {id}: the total is negative; record a credit note instead."
-            ));
+            problems.push(if super::is_refund(kind) {
+                format!(
+                    "Credit note {id}: the credited lines are worth less than the deductions on it. Lower or delete the deduction lines, such as Advance applied."
+                )
+            } else {
+                format!("{what} {id}: the total is negative; record a credit note instead.")
+            });
         } else if !sale && total.is_zero() && with_lines.contains(id) {
             let covered: bool = records
                 .browse([*id])?
@@ -232,6 +236,75 @@ async fn validate_invoices(
     }
     if problems.is_empty() {
         Ok(snapshots)
+    } else {
+        Err(Error::user(problems.join("\n")))
+    }
+}
+
+/// One message for each of `bills` whose vendor's invoice number is on another posted bill of the
+/// same company and commercial vendor, or on an earlier one of `bills`; case and blanks do not
+/// count. A cancelled bill, and one that is credited in full, may be entered again. The reversal
+/// of a credit note and an imported original carry no number that somebody entered.
+///
+/// Two postings of one vendor cannot miss each other: both update the vendor's rank, so the second
+/// starts over with the first one in sight.
+async fn repeated_vendor_numbers(tx: &mut Transaction, bills: &[i64]) -> Result<Vec<String>> {
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            r"SELECT n.id::int8, btrim(n.ref), COALESCE(o.name, 'bill ' || o.id)
+              FROM account_move n
+              JOIN res_partner vendor ON vendor.id = n.partner_id
+              CROSS JOIN LATERAL (
+                  SELECT o.id, o.name
+                  FROM account_move o JOIN res_partner p ON p.id = o.partner_id
+                  WHERE o.company_id = n.company_id AND o.id <> n.id
+                    AND o.move_type IN ('in_invoice', 'in_receipt') AND o.ref IS NOT NULL
+                    AND lower(regexp_replace(o.ref, '\s', '', 'g'))
+                        = lower(regexp_replace(n.ref, '\s', '', 'g'))
+                    AND COALESCE(p.commercial_partner_id, p.id)
+                        = COALESCE(vendor.commercial_partner_id, vendor.id)
+                    AND (o.state = 'posted' AND o.payment_state IS DISTINCT FROM 'reversed'
+                         AND NOT EXISTS (SELECT 1 FROM account_move r
+                                         WHERE r.full_reversal_of_id = o.id AND r.state = 'posted')
+                         OR o.state = 'draft' AND o.id < n.id AND o.id = ANY($1::int8[]))
+                  ORDER BY o.id LIMIT 1) o
+              WHERE n.id = ANY($1::int8[]) AND n.move_type IN ('in_invoice', 'in_receipt')
+                AND n.ref ~ '\S' AND n.reversal_control_account_id IS NULL
+                AND n.issued_installments IS NULL
+              ORDER BY n.id",
+            &[&bills],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let read = |e| Error::db(format!("A repeated vendor number could not be read: {e}"));
+            let id: i64 = row.try_get(0).map_err(read)?;
+            let number: String = row.try_get(1).map_err(read)?;
+            let other: String = row.try_get(2).map_err(read)?;
+            Ok(format!(
+                "Bill {id}: the vendor's invoice number {number} is already on {other}. Correct the number, or leave this bill out if it is the same invoice. To enter the invoice again, first credit {other} in full. If the vendor billed several orders on one invoice, add the order to the number."
+            ))
+        })
+        .collect()
+}
+
+/// Refuses a vendor's invoice number that was added to a posted bill and is on another one.
+pub(crate) async fn refuse_repeated_numbers(tx: &mut Transaction, moves: &Records) -> Result<()> {
+    let states = moves.cells(tx, "state").await?;
+    let posted: Vec<i64> = moves
+        .ids()
+        .into_iter()
+        .zip(states)
+        .filter(|(_, state)| matches!(state, Cell::Str(state) if state.as_ref() == "posted"))
+        .map(|(id, _)| id)
+        .collect();
+    if posted.is_empty() {
+        return Ok(());
+    }
+    let problems = repeated_vendor_numbers(tx, &posted).await?;
+    if problems.is_empty() {
+        Ok(())
     } else {
         Err(Error::user(problems.join("\n")))
     }

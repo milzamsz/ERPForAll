@@ -100,6 +100,17 @@ constraints=[("_sequence","UNIQUE(bom_id,sequence)","Use a distinct sequence per
 pub struct RoutingOperation {
     #[field(char, required = true)]
     pub name: Option<Arc<str>>,
+    /// The operation of the first revision that this one was copied from.
+    #[field(
+        many2one,
+        string = "Original Operation",
+        comodel = "mrp.routing.operation",
+        index = true,
+        ondelete = "set null",
+        readonly = true,
+        copy = false
+    )]
+    pub origin_id: Option<RecId>,
     #[field(
         many2one,
         comodel = "mrp.bom",
@@ -126,6 +137,8 @@ pub struct RoutingOperation {
         default = 1
     )]
     pub duration_minutes: Decimal,
+    #[field(selection, string="Time basis", selection=[("variable","Per base output"),("fixed","Fixed per order")], required=true, default="variable")]
+    pub basis: Option<Arc<str>>,
     #[field(text)]
     pub instructions: Option<Arc<str>>,
 }
@@ -200,13 +213,15 @@ pub struct BomLine {
 }
 
 #[model(name="mrp.production", description="Manufacturing Order", rec_name="name", order="id desc",company_access=direct(field="company_id",branch="exact",empty="deny"),
-constraints=[("_qty","CHECK(quantity>0 AND produced_qty BETWEEN 0 AND quantity)","Output must be within the order quantity.")],
+constraints=[("_qty","CHECK(quantity>0 AND produced_qty>=0)","The order quantity must be positive.")],
 )]
 pub struct Production {
     #[field(char, string = "Components", compute = "_compute_availability")]
     pub availability: Option<Arc<str>>,
     #[field(text, string = "Short close reason", readonly = true, copy = false)]
     pub short_close_reason: Option<Arc<str>>,
+    #[field(text, string = "Cancellation reason", readonly = true, copy = false)]
+    pub cancel_reason: Option<Arc<str>>,
     #[field(
         char,
         string = "Reference",
@@ -272,7 +287,7 @@ pub struct Production {
     pub produced_qty: Decimal,
     #[field(datetime, string = "Scheduled Start")]
     pub scheduled_date: Option<DateTime>,
-    #[field(selection, selection=[("draft","Draft"),("released","Released"),("progress","In progress"),("produced","Produced"),("closed","Closed")], required=true, default="draft", readonly=true)]
+    #[field(selection, selection=[("draft","Draft"),("released","Released"),("progress","In progress"),("produced","Produced"),("closed","Closed"),("cancel","Cancelled")], required=true, default="draft", readonly=true)]
     pub state: Option<Arc<str>>,
     #[field(
         one2many,
@@ -367,7 +382,7 @@ pub struct Workorder {
     pub planned_start: Option<DateTime>,
     #[field(datetime, string = "Scheduled Finish")]
     pub planned_end: Option<DateTime>,
-    #[field(selection, selection=[("ready","Ready"),("running","Running"),("paused","Paused"),("done","Done")], required=true, default="ready", readonly=true)]
+    #[field(selection, selection=[("ready","Ready"),("running","Running"),("paused","Paused"),("done","Done"),("cancel","Cancelled")], required=true, default="ready", readonly=true)]
     pub state: Option<Arc<str>>,
     #[field(datetime, string = "Timer started")]
     pub started_at: Option<DateTime>,

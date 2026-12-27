@@ -107,6 +107,7 @@
         <field name="name" />
         <field name="workcenter_id" />
         <field name="duration_minutes" />
+        <field name="basis" />
       </list>
     </field>
   </record>
@@ -125,6 +126,7 @@
             <group>
               <field name="workcenter_id" />
               <field name="duration_minutes" />
+              <field name="basis" />
               <field name="instructions" />
             </group>
           </group>

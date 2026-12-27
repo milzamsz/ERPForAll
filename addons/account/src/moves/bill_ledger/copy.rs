@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Duplicate the commercial assignment. Posting the new bill builds its own expense items.
+//! Duplicate the commercial assignment. Posting the new bill builds its own expense items, and the
+//! invoice line sync the taxes with a rate of their own.
 use crate::moves::AccountMove;
 use erp_sdk::ValueMap;
 use erp_sdk::prelude::*;
 
-fn generated_expense(command: &Value) -> bool {
+fn generated(command: &Value, own_tax_rate: bool) -> bool {
     matches!(command, Value::List(parts)
         if matches!(parts.as_ref(), [Value::Int(0), Value::Int(0), Value::Map(values)]
-            if matches!(values.get("display_type"), Some(Value::Str(kind)) if kind.as_ref() == "dimension_expense")))
+            if matches!(values.get("display_type"), Some(Value::Str(kind))
+                if matches!(kind.as_ref(), "dimension_expense" | "tax_exchange")
+                    || (own_tax_rate && kind.as_ref() == "tax"))))
 }
 
-fn skip_generated_expenses(values: &mut ValueMap) {
+/// `own_tax_rate`: the amounts of the tax items belong to a rate of the original.
+fn skip_generated(values: &mut ValueMap, own_tax_rate: bool) {
     if let Some(Value::List(commands)) = values.get_mut("line_ids")
-        && commands.iter().any(generated_expense)
+        && commands.iter().any(|c| generated(c, own_tax_rate))
     {
         *commands = commands
             .iter()
-            .filter(|c| !generated_expense(c))
+            .filter(|c| !generated(c, own_tax_rate))
             .cloned()
             .collect();
     }
@@ -39,8 +43,11 @@ impl AccountMove {
         let mut copies: Vec<Option<ValueMap>> =
             sup.call(tx, this.as_records(), (defaults,)).await?;
         if !supplied_lines {
-            for values in copies.iter_mut().flatten() {
-                skip_generated_expenses(values);
+            let own = this.mapped(tx, AccountMove::OWN_TAX_RATE).await?;
+            for (values, own) in copies.iter_mut().zip(own) {
+                if let Some(values) = values {
+                    skip_generated(values, own);
+                }
             }
         }
         Ok(copies)
@@ -70,10 +77,13 @@ mod tests {
             Value::list(
                 kept.iter()
                     .cloned()
-                    .chain([command("dimension_expense"), command("dimension_expense")]),
+                    .chain(["dimension_expense", "dimension_expense", "tax_exchange"].map(command)),
             ),
         );
-        skip_generated_expenses(&mut input);
-        assert_eq!(input["line_ids"], Value::list(kept));
+        skip_generated(&mut input, false);
+        assert_eq!(input["line_ids"], Value::list(kept.clone()));
+        skip_generated(&mut input, true);
+        let [product, note, _tax, term] = kept;
+        assert_eq!(input["line_ids"], Value::list([product, note, term]));
     }
 }

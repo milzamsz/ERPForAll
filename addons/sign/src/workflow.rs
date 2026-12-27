@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::recipient::DOWNLOAD_TTL;
 use crate::{
     FieldKind, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_FIELDS, MAX_RECIPIENTS, Placement,
     SignRequest, SignRuntime, SignTemplate, serialize,
@@ -102,6 +103,7 @@ pub(crate) struct Request {
     pub validity: i32,
     pub expires: Option<i64>,
     pub profile: Option<String>,
+    pub seal_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,9 +144,9 @@ pub(crate) async fn now(tx: &mut Transaction) -> Result<i64> {
 pub(crate) async fn request(tx: &mut Transaction, id: i64, lock: bool) -> Result<Request> {
     tx.flush().await?;
     let sql = if lock {
-        "SELECT id::bigint,company_id::bigint,sender_id::bigint,name,state,validity_days,expires_epoch,seal_profile FROM sign_request WHERE id=$1 FOR UPDATE"
+        "SELECT id::bigint,company_id::bigint,sender_id::bigint,name,state,validity_days,expires_epoch,seal_profile,seal_error FROM sign_request WHERE id=$1 FOR UPDATE"
     } else {
-        "SELECT id::bigint,company_id::bigint,sender_id::bigint,name,state,validity_days,expires_epoch,seal_profile FROM sign_request WHERE id=$1"
+        "SELECT id::bigint,company_id::bigint,sender_id::bigint,name,state,validity_days,expires_epoch,seal_profile,seal_error FROM sign_request WHERE id=$1"
     };
     let rows = tx.query(sql, &[&id]).await?;
     let r = rows.first().ok_or_else(unavailable)?;
@@ -157,6 +159,7 @@ pub(crate) async fn request(tx: &mut Transaction, id: i64, lock: bool) -> Result
         validity: r.try_get(5).map_err(|_| inconsistent())?,
         expires: r.try_get(6).map_err(|_| inconsistent())?,
         profile: r.try_get(7).map_err(|_| inconsistent())?,
+        seal_error: r.try_get(8).map_err(|_| inconsistent())?,
     })
 }
 
@@ -177,6 +180,9 @@ pub(crate) async fn transition(tx: &mut Transaction, req: &Request, state: &str)
     ).await?;
     if changed != 1 {
         return Err(inconsistent());
+    }
+    if matches!(state, "completed" | "declined" | "expired") {
+        crate::jobs::tell_sender(tx, req).await?;
     }
     Ok(())
 }
@@ -309,6 +315,44 @@ fn validate_pdf(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A refusal of the signing worker, with the file it is about.
+fn refused(name: &str, error: Error) -> Error {
+    if error.kind() == ErrorKind::Validation {
+        Error::validation(format!("{name}: {error}"))
+    } else {
+        error
+    }
+}
+
+/// Refuse a PDF that can never be sealed while it is chosen, not after its fields are placed.
+/// The only PDF needs a field to sign in; a further one may go along without any. Sending checks
+/// again, so preparing a draft does not need the signing worker.
+async fn check_new_pdf(tx: &mut Transaction, name: &str, bytes: Vec<u8>, only: bool) -> Result<()> {
+    let Ok(runtime) = tx.env().generation_attachment::<SignRuntime>() else {
+        return Ok(());
+    };
+    let sample = only.then(|| Placement {
+        key: "sample".into(),
+        role: "sample".into(),
+        page: 1,
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+        kind: FieldKind::Checkbox,
+        required: false,
+        options: Vec::new(),
+    });
+    match runtime
+        .sealer
+        .validate(bytes, sample.into_iter().collect(), Vec::new())
+        .await
+    {
+        Err(error) if error.kind() == ErrorKind::Validation => Err(refused(name, error)),
+        _ => Ok(()),
+    }
+}
+
 async fn insert_document(
     tx: &mut Transaction,
     owner: i64,
@@ -355,18 +399,103 @@ async fn link_source(
 
 async fn copy_source(
     tx: &mut Transaction,
-    req: &Request,
+    owner: i64,
+    template: bool,
+    company: i64,
     name: &str,
     attachment: i64,
     expected_sha256: &str,
 ) -> Result<i64> {
-    let document = insert_document(tx, req.id, false, req.company, pdf_name(name)?).await?;
+    let document = insert_document(tx, owner, template, company, pdf_name(name)?).await?;
     let copy = attachments::copy(tx, attachment, "sign.document", document).await?;
     if copy.sha256 != expected_sha256 {
         return Err(inconsistent());
     }
     link_source(tx, document, copy).await?;
     Ok(document)
+}
+
+/// Give a draft or a template its own originals of `files`, with their fields.
+async fn copy_files(
+    tx: &mut Transaction,
+    files: Vec<Document>,
+    owner: i64,
+    template: bool,
+    company: i64,
+) -> Result<()> {
+    for file in files {
+        let document = copy_source(
+            tx,
+            owner,
+            template,
+            company,
+            &file.name,
+            file.attachment_id,
+            &file.source_sha256,
+        )
+        .await?;
+        replace_fields(tx, owner, template, document, file.fields).await?;
+    }
+    Ok(())
+}
+
+/// Start request `id` again as a draft of the caller: the same originals, fields and recipients,
+/// with new secrets and without any history.
+pub(crate) async fn duplicate(tx: &mut Transaction, env: &Env, id: i64) -> Result<i64> {
+    let source = request(tx, id, false).await?;
+    let requests = env.with_company(source.company)?.records("sign.request")?;
+    let name = format!(
+        "{} (copy)",
+        source.name.chars().take(173).collect::<String>()
+    );
+    let copy = new_request(&requests, tx, &name, Some(source.validity)).await?;
+    let draft = lock_draft(tx, copy).await?;
+    tx.execute(
+        "UPDATE sign_request SET template_id=(SELECT template_id FROM sign_request WHERE id=$2) WHERE id=$1",
+        &[&copy, &id],
+    )
+    .await?;
+    let files = documents(tx, id, false).await?;
+    copy_files(tx, files, copy, false, source.company).await?;
+    let people = tx
+        .query(
+            "SELECT name,email,role,sequence FROM sign_recipient WHERE request_id=$1 ORDER BY sequence,id",
+            &[&id],
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(RecipientInput {
+                name: row.try_get(0).map_err(|_| inconsistent())?,
+                email: row.try_get(1).map_err(|_| inconsistent())?,
+                role: row.try_get(2).map_err(|_| inconsistent())?,
+                sequence: row.try_get(3).map_err(|_| inconsistent())?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    replace_recipients(tx, &draft, people).await?;
+    Ok(copy)
+}
+
+/// The PDFs and fields of template `source`, for its new copy.
+pub(crate) async fn copy_template_files(
+    tx: &mut Transaction,
+    source: i64,
+    copy: i64,
+) -> Result<()> {
+    tx.flush().await?;
+    let company = tx
+        .query(
+            "SELECT company_id::bigint FROM sign_template WHERE id=$1",
+            &[&copy],
+        )
+        .await?
+        .first()
+        .ok_or_else(inconsistent)?
+        .try_get(0)
+        .map_err(|_| inconsistent())?;
+    let files = documents(tx, source, true).await?;
+    copy_files(tx, files, copy, true, company).await
 }
 
 async fn from_upload(
@@ -378,10 +507,12 @@ async fn from_upload(
     upload_id: &str,
 ) -> Result<i64> {
     let name = pdf_name(name)?;
+    let only = documents(tx, owner, template).await?.is_empty();
     let document = insert_document(tx, owner, template, company, name).await?;
     let file = attachments::bind_upload(tx, "sign.document", document, name, upload_id).await?;
     let bytes = attachments::read(tx, file.id, MAX_DOCUMENT_BYTES).await?;
     validate_pdf(&bytes)?;
+    check_new_pdf(tx, name, bytes, only).await?;
     link_source(tx, document, file).await?;
     Ok(document)
 }
@@ -410,6 +541,30 @@ async fn replace_fields(
         return Err(Error::access("Choose a PDF in this Sign record."));
     }
     Ok(())
+}
+
+/// Take a PDF out of a draft or a template, with its file and its fields.
+async fn remove_document(
+    tx: &mut Transaction,
+    owner: i64,
+    template: bool,
+    document: i64,
+) -> Result<()> {
+    let files = documents(tx, owner, template).await?;
+    if !files.iter().any(|file| file.id == document) {
+        return Err(Error::access("Choose a PDF in this Sign record."));
+    }
+    if files.len() == 1 {
+        return Err(Error::validation(
+            "This is the only PDF. Add the right one first, then remove this one.",
+        ));
+    }
+    tx.env()
+        .sudo(true)
+        .records("sign.document")?
+        .browse([document])?
+        .unlink(tx)
+        .await
 }
 
 fn form(id: i64) -> Value {
@@ -544,6 +699,17 @@ async fn send_request(tx: &mut Transaction, req: &Request, actor: i64) -> Result
     if !(1..=90).contains(&req.validity) {
         return Err(Error::validation("Set validity between 1 and 90 days."));
     }
+    let active = tx
+        .query(
+            "SELECT 1 FROM res_users WHERE id=$1 AND active",
+            &[&req.sender],
+        )
+        .await?;
+    if active.is_empty() {
+        return Err(Error::validation(
+            "The sender of this request is archived, so its links would not open. Select Change Sender first.",
+        ));
+    }
     let files = documents(tx, req.id, false).await?;
     let rows = tx
         .query(
@@ -570,7 +736,7 @@ async fn send_request(tx: &mut Transaction, req: &Request, actor: i64) -> Result
         let file = attachments::describe(tx, doc.attachment_id).await?;
         if file.sha256 != doc.source_sha256 || file.mimetype != "application/pdf" {
             return Err(Error::validation(
-                "An original attachment changed after it was added. Replace the PDF before sending.",
+                "An original attachment changed after it was added. Remove the PDF and add it again before sending.",
             ));
         }
         size = size.saturating_add(file.size);
@@ -580,9 +746,14 @@ async fn send_request(tx: &mut Transaction, req: &Request, actor: i64) -> Result
             ));
         }
         let bytes = attachments::read(tx, doc.attachment_id, MAX_DOCUMENT_BYTES).await?;
-        runtime.sealer.validate(bytes, doc.fields.clone()).await?;
+        runtime
+            .sealer
+            .validate(bytes, doc.fields.clone(), Vec::new())
+            .await
+            .map_err(|error| refused(&doc.name, error))?;
     }
-    let expires = now(tx).await? + i64::from(req.validity) * 86400;
+    let validity = i64::from(req.validity) * 86400;
+    let expires = now(tx).await? + validity;
     tx.execute(
         "UPDATE sign_request SET expires_epoch=$2,seal_profile=$3 WHERE id=$1",
         &[&req.id, &expires, &profile],
@@ -598,7 +769,7 @@ async fn send_request(tx: &mut Transaction, req: &Request, actor: i64) -> Result
     )
     .await?;
     crate::jobs::invite_next(tx, req, false).await?;
-    crate::jobs::enqueue_expiry(tx, req).await
+    crate::jobs::enqueue_expiry(tx, req, validity).await
 }
 
 fn actions() -> Result<Vec<erp_sdk::client_actions::ClientActionDecl>> {
@@ -662,7 +833,18 @@ impl SignRequest {
         pdf_name(&name)?;
         let id = new_request(this.as_records(), tx, &name, None).await?;
         let req = lock_draft(tx, id).await?;
-        copy_source(tx, &req, &name, attachment_id, &source.sha256).await?;
+        copy_source(
+            tx,
+            id,
+            false,
+            req.company,
+            &name,
+            attachment_id,
+            &source.sha256,
+        )
+        .await?;
+        let bytes = attachments::read(tx, attachment_id, MAX_DOCUMENT_BYTES).await?;
+        check_new_pdf(tx, &name, bytes, true).await?;
         Ok(form(id))
     }
 
@@ -742,6 +924,26 @@ impl SignRequest {
 
     #[method]
     #[rpc(effect = write)]
+    pub async fn erp_remove_document(
+        this: &RecordSet<SignRequest>,
+        tx: &mut Transaction,
+        document_id: i64,
+    ) -> Result<()> {
+        let record = this.ensure_one()?;
+        record
+            .as_records()
+            .check_access(tx, Operation::Write)
+            .await?;
+        let req = lock_draft(
+            tx,
+            record.as_records().id()?.ok_or_else(inconsistent)?.get(),
+        )
+        .await?;
+        remove_document(tx, req.id, false, document_id).await
+    }
+
+    #[method]
+    #[rpc(effect = write)]
     pub async fn erp_set_recipients(
         this: &RecordSet<SignRequest>,
         tx: &mut Transaction,
@@ -794,9 +996,9 @@ impl SignRequest {
             true,
         )
         .await?;
-        if req.state != "sealing" || req.sender != record.env().uid() {
-            return Err(Error::access(
-                "The original sender can retry a request awaiting organization sealing.",
+        if req.state != "sealing" {
+            return Err(Error::validation(
+                "Only a request with the status Sealing can be sealed again.",
             ));
         }
         crate::jobs::queue_finalization(tx, &req).await
@@ -816,9 +1018,9 @@ impl SignRequest {
             true,
         )
         .await?;
-        if req.state != "sent" {
+        if req.state != "sent" && (req.state != "sealing" || req.seal_error.is_none()) {
             return Err(Error::validation(
-                "Only a request waiting for signatures can be cancelled.",
+                "Only a request that waits for signatures, or whose sealing failed, can be cancelled.",
             ));
         }
         transition(tx, &req, "cancelled").await?;
@@ -830,6 +1032,28 @@ impl SignRequest {
             json!({"actor":record.env().uid()}),
         )
         .await
+    }
+
+    #[method]
+    #[rpc(effect = read)]
+    pub async fn action_change_sender(
+        this: &RecordSet<SignRequest>,
+        tx: &mut Transaction,
+    ) -> Result<Value> {
+        let record = this.ensure_one()?;
+        record
+            .as_records()
+            .check_access(tx, Operation::Write)
+            .await?;
+        let id = record.as_records().id()?.ok_or_else(inconsistent)?.get();
+        Ok(Value::Json(Arc::new(json!({
+            "type": "ir.actions.act_window",
+            "name": "Change Sender",
+            "res_model": "sign.sender.change",
+            "views": [[false, "form"]],
+            "target": "new",
+            "context": {"default_request_id": id}
+        }))))
     }
 
     #[method]
@@ -846,15 +1070,20 @@ impl SignRequest {
             true,
         )
         .await?;
-        if req.state != "sent"
-            || req.expires.is_none_or(|end| end <= 0)
-            || req.expires.unwrap_or_default() <= now(tx).await?
+        let completed = req.state == "completed";
+        let open = if completed { DOWNLOAD_TTL } else { 0 };
+        if !(completed || req.state == "sent")
+            || req.expires.unwrap_or_default() + open <= now(tx).await?
         {
             return Err(Error::validation(
-                "Only an unexpired request waiting for signatures can send reminders.",
+                "Only a request that waits for signatures, or a completed one whose links still open, can send reminders.",
             ));
         }
-        crate::jobs::invite_next(tx, &req, true).await?;
+        if completed {
+            crate::jobs::deliver_copies(tx, &req).await?;
+        } else {
+            crate::jobs::invite_next(tx, &req, true).await?;
+        }
         evidence(
             tx,
             &req,
@@ -913,6 +1142,23 @@ impl SignTemplate {
             fields,
         )
         .await
+    }
+
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn erp_remove_document(
+        this: &RecordSet<SignTemplate>,
+        tx: &mut Transaction,
+        document_id: i64,
+    ) -> Result<()> {
+        let record = this.ensure_one()?;
+        record
+            .as_records()
+            .check_access(tx, Operation::Write)
+            .await?;
+        record.as_records().lock_for_update(tx, true).await?;
+        let id = record.as_records().id()?.ok_or_else(inconsistent)?.get();
+        remove_document(tx, id, true, document_id).await
     }
 
     #[method]
@@ -1042,16 +1288,6 @@ async fn prepare_request(
         &[&id, &template],
     )
     .await?;
-    for source in files {
-        let doc = copy_source(
-            tx,
-            &req,
-            &source.name,
-            source.attachment_id,
-            &source.source_sha256,
-        )
-        .await?;
-        replace_fields(tx, id, false, doc, source.fields).await?;
-    }
+    copy_files(tx, files, id, false, company).await?;
     Ok(id)
 }

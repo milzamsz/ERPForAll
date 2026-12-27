@@ -39,7 +39,8 @@ row of `account_account_code` per account and **root** company (ADR 0048 D3):
 - `UNIQUE (company_id, code)`: two accounts of one company tree cannot share a code, and the database says so
   (SPEC-ACCLED-017, `Parity: divergent`, ADR 0048 D3). Sibling company trees have different roots and may reuse a code.
 - `UNIQUE (account_id, company_id)`: one code per account and tree.
-- A branch company reads and writes its root's code (SPEC-ACCLED-029, 030). A mapping row for a branch is refused.
+- A branch company reads and writes its root's code (SPEC-ACCLED-029, 030), also for an account that belongs to the
+  branch only. A mapping row for a branch is refused.
 
 `account.account.code` is a computed, writable field over that table in the environment's company
 (`depends_context = ["company"]`). Writing it stores the code for the root of the active company, or removes the row
@@ -73,7 +74,7 @@ Reading `code` without an active company in the context is a `Validation` error,
 A create may carry `code_mapping_ids` create commands. The x2many values of a create are written in field order, and the
 company check of a row reads the account's `company_ids`, so `code_mapping_ids` is declared after `company_ids` in the model;
 keep that order in any extension that adds company-checked one2many fields to an account. A row for a company outside
-`company_ids` is refused by the company check, never skipped.
+`company_ids` and the parents of those companies is refused, never skipped.
 
 <a id="type-rules"></a>
 ### Type rules
@@ -200,14 +201,18 @@ stats, chart; `addons/account/src/journal/dashboard.rs`). The kanban `account.ac
 included. Like the reference it has no company. A ledger that a journal uses, archived journals included, cannot be
 deleted (`journal_group_id` is `restrict`): the reference empties the ledger of the journals of every company.
 
+The reports read the ledger of an entry from its journal, so a journal with posted entries keeps its ledger: a write
+that changes `journal_group_id`, from the journal or from the ledger form, is refused. Create a separate journal for
+the other ledger.
+
 <a id="data-and-security"></a>
 ## Data and security
 
 - Default data: the three master tags (`account_tag_operating`, `account_tag_financing`, `account_tag_investing`),
   which cannot be deleted. The reference ships no accounts, roots or code mappings: accounts come from a chart template
   (the chart-template slice) and roots follow the codes (SPEC-ACCLED-053; tested in `crates/erp-cli/tests/account_install.rs`).
-  No journals or journal groups either: the reference creates the standard journals when a chart is loaded into a
-  company, and that list belongs to the chart-loading slice (SPEC-ACCLED-102).
+  No journals or journal groups either: chart activation creates the standard journals of a company
+  ([chart activation](#chart-activation)).
 - Groups (`security/account_security.xml`): `group_account_readonly`, `group_account_user`, `group_account_manager`.
   the security-data slice extends them.
 - Company rule: generated from `company_access` (accounts by `company_ids` and ancestors, code rows and journals by
@@ -229,16 +234,40 @@ savepoint or transaction rollback, as other ORM writes do.
 These fields are ordinary company columns, independent of the typed company-dependent account mappings.
 
 Company fields also store bank, cash and transfer account-code prefixes (empty or up to 64 ASCII letters,
-digits, dots and dashes), tax rounding (`round_globally` by default or `round_per_line`), Anglo-Saxon accounting
+digits, dots and dashes), tax rounding (`round_per_line` by default; `round_globally` is stored but not applied), Anglo-Saxon accounting
 (false by default), and whether a chart is expected (true). Prefix and option writes configure future consumers;
-they do not create or rename accounts or post entries. The chart identifier is read-only until chart activation
-is available. The company form cannot activate or clear an installed chart.
+they do not create or rename accounts or post entries. The chart identifier (`chart_template`) is read-only; only
+chart activation sets it.
+
+<a id="chart-activation"></a>
+### Chart activation
+
+`res.company.action_activate_chart_template` (`company/chart_activation.rs`) runs in one savepoint for the template in
+`chart_template_selection`, `generic_coa` or `id_sak`:
+
+- It creates the accounts of the template whose code is missing, except a receivable or payable account when the company
+  or a parent has an active one: invoices and payments use the only account of that type. An account that already has
+  the code but is archived or has another type stays as it is, and no journal or default uses it.
+- It creates the first sale, purchase, bank, cash and general journal, each only when neither the company nor a parent has
+  a journal of that type, archived ones included, and one tax group without a country when there is none.
+- It fills the default accounts that are empty, the income and expense defaults (unless a sale or purchase journal has its
+  own default account) and the exchange difference journal, the first statutory general journal of the company or a parent.
+- With another template than the active one it gives each account the code and name of its counterpart. The two templates
+  list the same accounts in the same order (tested in `crates/erp-suite-account/tests/chart_of_accounts.rs`). The change is refused when posted entries use the
+  chart or when another account already has a new code. An account with another type or name than the template gave it
+  belongs to the company and keeps its code and name.
+- A branch uses the chart of its parent whatever its own selection is, and it follows when the parent changes the
+  template. A company cannot activate another chart than one of its branches already has.
 
 **Settings > Accounting > Company accounting** opens the explicitly selected company's configuration form.
 This is a scoped Settings link, not a second copy of the relational values in scalar settings storage. Existing
 company-management permissions apply; accounting-manager membership alone grants no company writes. Configuration
 writes check company scope before reading target details. Existing fiscal-year settings and lock-date policy remain
 separate; the form does not offer a generic lock-date editor.
+
+The company currency is fixed by the first journal item: a write of another `currency_id` is refused when the
+company or one of its branches has an `account.move.line`, drafts included, because recorded amounts are in the
+company currency and nothing converts them (`company/validation.rs`, `check_currency`).
 
 <a id="company-installation-and-upgrade"></a>
 ### Installation and upgrade
@@ -248,9 +277,8 @@ its action and form along with the new columns. A missing link target is refused
 Existing companies retain their tax, lock and accounting configuration on upgrade. No jurisdiction-specific
 accounts or journals are seeded by this extension; references remain empty until configured from the company's chart.
 
-Not available yet: automatic journal account creation, use of company suspense/cash-difference defaults by
-journals, prefix-driven renumbering, chart activation, and effective company-dependent receivable/payable/income/
-expense/valuation defaults. These limitations are independent of saving the plain configuration fields.
+Not available yet: use of company suspense/cash-difference defaults by journals and prefix-driven renumbering. These
+limitations are independent of saving the plain configuration fields.
 
 <a id="not-in-this-slice"></a>
 ## Not in this slice

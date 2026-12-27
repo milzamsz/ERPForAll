@@ -21,7 +21,7 @@ use erp_sdk::prelude::*;
 use erp_sdk::serde_json::{Value as Json, json};
 use erp_sdk::{BoxFuture, Load, Operation, StreamOptions};
 
-use crate::partner_ledger::{ItemPage, item_pages, partner_filter};
+use crate::partner_ledger::{ItemPage, historical_residuals, item_pages, partner_filter};
 
 /// The bucket column labels, oldest last, then the total.
 const BUCKETS: [&str; 7] = [
@@ -204,6 +204,7 @@ struct Scope<'r> {
     as_of: Date,
     width: i32,
     base: Domain,
+    history: Option<BTreeMap<i64, Decimal>>,
     currency: i64,
     scale: u32,
     negate: bool,
@@ -215,6 +216,7 @@ impl Aged {
         cx: &mut ReportCx<'_>,
         report: &'r ReportDef,
         options: &Options,
+        lines: &[LineId],
     ) -> Result<Scope<'r>> {
         let name = &report.name;
         for column in &report.columns {
@@ -242,24 +244,38 @@ impl Aged {
         };
         let as_of = options.period.to;
         let today = cx.env().context_today()?;
-        if as_of < today {
-            // shortcut: refuses past dates; wire the dated residual evidence of the Partner
-            // Ledger here to age as of a past cutoff
-            return Err(invalid(format!(
-                "{name} shows today's open amounts, so it cannot be dated before today: the \
-                 residuals as of a past date are not computed yet. Choose today or a later date."
-            )));
-        }
         let width = interval(report, options.provider.get(INTERVAL))?;
-        let base = cond(json!([
+        let mut base = cond(json!([
             ["company_id", "=", company],
             ["parent_state", "=", "posted"],
+            ["bill_commercial_only", "!=", true],
             ["date", "<=", day(as_of)],
             ["journal_id.journal_group_id", "=", false],
             ["account_id.account_type", "=", self.account_type],
-            ["full_reconcile_id", "=", false],
             ["balance", "!=", 0]
         ]))?;
+        let history = if as_of < today {
+            if !lines.is_empty() {
+                let partners = lines
+                    .iter()
+                    .map(|line| match locate(report, line)? {
+                        Located::Partner(id) | Located::Item(id, _) => Ok(id),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                base = base & partner_filter(&partners)?;
+            }
+            let open = historical_residuals(cx, *company, as_of, &base).await?;
+            base = base
+                & cond(json!([[
+                    "id",
+                    "in",
+                    open.keys().copied().collect::<Vec<_>>()
+                ]]))?;
+            Some(open)
+        } else {
+            base = base & cond(json!([["full_reconcile_id", "=", false]]))?;
+            None
+        };
         let env = cx.env().clone();
         let rows = env
             .records("res.company")?
@@ -289,6 +305,7 @@ impl Aged {
             as_of,
             width,
             base,
+            history,
             currency,
             scale,
             negate: self.negate,
@@ -336,6 +353,19 @@ impl Scope<'_> {
         amounts
     }
 
+    fn amount(&self, row: &Value) -> Result<Decimal> {
+        let residual = match &self.history {
+            Some(open) => {
+                let id = int_of(row, "id", &self.report.name)?;
+                *open
+                    .get(&id)
+                    .ok_or_else(|| Error::invariant("Missing historical journal item balance."))?
+            }
+            None => dec_of(row, "amount_residual", &self.report.name)?,
+        };
+        Ok(if self.negate { -residual } else { residual })
+    }
+
     fn item(&self, row: &Value) -> Result<Item> {
         let what = format!("{} journal items", self.report.name);
         let id = int_of(row, "id", &what)?;
@@ -350,12 +380,11 @@ impl Scope<'_> {
         };
         let date = opt_date_of(row, "date", &what)?
             .ok_or_else(|| Error::internal(format!("Reading {what}: {id} has no date.")))?;
-        let residual = dec_of(row, "amount_residual", &what)?;
         Ok(Item {
             id,
             label,
             due: opt_date_of(row, "date_maturity", &what)?.unwrap_or(date),
-            amount: if self.negate { -residual } else { residual },
+            amount: self.amount(row)?,
         })
     }
 
@@ -445,7 +474,11 @@ async fn top_lines(scope: &Scope<'_>, cx: &mut ReportCx<'_>) -> Result<Expansion
         .stream(
             cx.tx(),
             &scope.base,
-            &["partner_id", "date_maturity", "date", "amount_residual"],
+            if scope.history.is_some() {
+                &["partner_id", "date_maturity", "date", "id"]
+            } else {
+                &["partner_id", "date_maturity", "date", "amount_residual"]
+            },
             &StreamOptions::new().order("id").load(Load::Raw),
         )
         .await?;
@@ -459,8 +492,7 @@ async fn top_lines(scope: &Scope<'_>, cx: &mut ReportCx<'_>) -> Result<Expansion
                     Error::internal(format!("Reading {name}: missing journal date."))
                 })?,
             };
-            let residual = dec_of(&row, "amount_residual", name)?;
-            let amount = if scope.negate { -residual } else { residual };
+            let amount = scope.amount(&row)?;
             let sums = by_partner.entry(partner).or_default();
             sums[bucket(due, scope.as_of, scope.width)] += amount;
             sums[TOTAL] += amount;
@@ -559,7 +591,11 @@ async fn expand_partners(
         &partners,
         "date_maturity, date, id",
         page,
-        &ITEM_FIELDS,
+        if scope.history.is_some() {
+            &ITEM_FIELDS[..ITEM_FIELDS.len() - 1]
+        } else {
+            &ITEM_FIELDS
+        },
     )
     .await?;
     let mut result = Vec::with_capacity(ids.len());
@@ -690,7 +726,7 @@ impl ReportProvider for Aged {
         options: &'a Options,
     ) -> BoxFuture<'a, Result<Expansion>> {
         Box::pin(async move {
-            let scope = self.scope(cx, report, options).await?;
+            let scope = self.scope(cx, report, options, &[]).await?;
             top_lines(&scope, cx).await
         })
     }
@@ -704,7 +740,9 @@ impl ReportProvider for Aged {
     ) -> BoxFuture<'a, Result<Expansion>> {
         Box::pin(async move {
             locate(report, line)?;
-            let scope = self.scope(cx, report, options).await?;
+            let scope = self
+                .scope(cx, report, options, std::slice::from_ref(line))
+                .await?;
             expand_partners(&scope, cx, std::slice::from_ref(line), page)
                 .await?
                 .pop()
@@ -723,7 +761,7 @@ impl ReportProvider for Aged {
             for line in lines {
                 locate(report, line)?;
             }
-            let scope = self.scope(cx, report, options).await?;
+            let scope = self.scope(cx, report, options, lines).await?;
             expand_partners(&scope, cx, lines, page).await.map(Some)
         })
     }
@@ -737,7 +775,9 @@ impl ReportProvider for Aged {
     ) -> BoxFuture<'a, Result<Json>> {
         Box::pin(async move {
             locate(report, line)?;
-            let scope = self.scope(cx, report, options).await?;
+            let scope = self
+                .scope(cx, report, options, std::slice::from_ref(line))
+                .await?;
             drill_line(&scope, cx, line, target).await
         })
     }

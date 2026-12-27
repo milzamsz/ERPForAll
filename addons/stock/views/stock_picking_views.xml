@@ -50,10 +50,13 @@
         <group string="This transfer is partially fulfilled">
           <field name="name" string="Transfer" readonly="1"/>
           <field name="move_ids" string="Operations" readonly="1"/>
+          <field name="return_id" invisible="1"/>
         </group>
         <footer>
-          <button type="object" name="action_keep_backorder" string="Create Backorder" class="btn-primary"/>
-          <button type="object" name="action_close_remainder" string="Close Remaining Demand"/>
+          <!-- a return has no backorder: the rest is closed, or returned with a new return later -->
+          <button type="object" name="action_keep_backorder" string="Create Backorder" class="btn-primary" invisible="return_id"/>
+          <button type="object" name="action_close_remainder" string="Close Remaining Demand" class="btn-primary" invisible="not return_id"/>
+          <button type="object" name="action_close_remainder" string="Close Remaining Demand" invisible="return_id"/>
           <button special="cancel" string="Cancel" data-hotkey="x"/>
         </footer>
       </form>
@@ -71,7 +74,7 @@
           <button name="action_validate_transfer" type="object" string="Validate" data-hotkey="v" class="oe_highlight" invisible="state not in ('draft', 'confirmed', 'waiting', 'assigned')"/>
           <button name="action_put_in_pack" type="object" string="Put in Pack" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot" invisible="state not in ('confirmed', 'waiting', 'assigned')"/>
           <button name="action_return" type="object" string="Return" invisible="state != 'done' or not show_return"/>
-          <button name="action_exchange" type="object" string="Exchange" invisible="state != 'done' or not return_id"/>
+          <button name="action_exchange" type="object" string="Exchange" invisible="not can_exchange"/>
           <button name="action_scrap" type="object" string="Scrap" invisible="state in ('draft', 'cancel')"/>
           <button name="do_unreserve" type="object" string="Unreserve" invisible="state not in ('assigned', 'confirmed', 'waiting')"/>
           <button name="action_cancel" type="object" string="Cancel" data-hotkey="x" invisible="state not in ('assigned', 'confirmed', 'draft', 'waiting')"/>
@@ -92,6 +95,7 @@
           <field name="id" invisible="1"/>
           <field name="show_return" invisible="1"/>
           <field name="can_check_availability" invisible="1"/>
+          <field name="can_exchange" invisible="1"/>
           <widget name="web_ribbon" title="Done" bg_color="bg-success" invisible="state != 'done'"/>
           <widget name="web_ribbon" title="Cancelled" bg_color="bg-danger" invisible="state != 'cancel'"/>
           <div class="oe_title"><h1><field name="name" readonly="state in ('done', 'cancel')"/></h1></div>
@@ -206,6 +210,7 @@
         <field name="lot_name" groups="stock.group_production_lot" feature_group="stock.group_production_lot"/>
         <field name="package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
         <field name="result_package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
+        <field name="owner_id" groups="stock.group_tracking_owner" feature_group="stock.group_tracking_owner"/>
         <field name="quantity"/>
         <field name="uom_id" string="Unit"/>
       </list>
@@ -235,6 +240,7 @@
               <field name="location_dest_id"/>
               <field name="package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
               <field name="result_package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
+              <field name="owner_id" groups="stock.group_tracking_owner" feature_group="stock.group_tracking_owner"/>
             </group>
           </group>
         </sheet>

@@ -159,10 +159,16 @@ sequences and date ranges. They cannot delete either. Other internal users retai
    and leaves the unused PostgreSQL object with its owner.
 4. For yearly or monthly resets, enable date ranges and include year and, for monthly resets, month
    in the format. A range's dates are inclusive and cannot overlap. Existing ranges keep their dates
-   and counters. New automatic ranges use the parent next number as their seed. Use `%(range_year)s`
-   or `%(range_month)s` for the start of a custom range.
+   and counters. The next number then becomes the **First number of a new period**. Enabling date
+   ranges on a series in use gives the current period a range that goes on from the next number, and
+   later periods start at 1. If the format already named the year, earlier periods get such a range
+   too, because a late document could otherwise take a number that exists. A series that got its
+   ranges in an earlier version keeps its old number as the first one: set it to 1. This counts from
+   the next period without a range. Use `%(range_year)s` or `%(range_month)s` for the start of a
+   custom range.
+5. When you disable date ranges, the series goes on from the highest number of its ranges.
 
-Editing a counter cannot move it backwards. A format change checks the next reference against
+Editing a counter cannot move it backwards; only the first number of a new period can be lowered. A format change checks the next reference against
 existing documents in the sequence scope, including archived documents. A save that would reuse
 an existing reference fails. Earlier documents keep their names. Runtime configuration changes leave
 the actor, time, old and new values in the Settings audit under `base.sequence.<id>` or
@@ -217,7 +223,9 @@ fn main() {
   environment, as a read of the record would decide; otherwise `Access` "The sequence 42 belongs to a company that
   is not one of the selected companies." Superuser mode draws whatever the company. (Odoo has no company rule on
   `ir.sequence` and draws by id whatever the company.)
-- **Date.** `None` takes the context's `ir_sequence_date`, else today. A sequence with `use_date_range` that has no
+- **Date.** `None` takes the context's `ir_sequence_date`, else today in the time zone of the environment (UTC
+  without one). Pass the day of the document's company when a job, a portal or a mail can make the document
+  (`erp_addon_base::company_calendar::business_days`). A sequence with `use_date_range` that has no
   range for the date gets one for that year or month, between its neighbours.
 - **Refusals.** No sequence for the code, neither the company's nor a shared one: `UserError` "No sequence with the
   code 'sale.order' exists for company 3 or for all companies." A missing record: `UserError` "The sequence 42

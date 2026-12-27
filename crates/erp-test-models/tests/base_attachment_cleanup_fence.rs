@@ -177,7 +177,7 @@ async fn observation_and_current_contest_are_required_in_each_phase() {
     assert_eq!(
         scalar(
             &f.h,
-            "SELECT count(*) FROM ir_blob WHERE sweep_attempted_at IS NOT NULL"
+            "SELECT count(*) FROM ir_blob WHERE sweep_started_at IS NOT NULL"
         )
         .await,
         1
@@ -256,7 +256,7 @@ async fn cleanup_reports_each_refused_store_with_its_reason() {
     assert_eq!(
         scalar(
             &f.h,
-            &format!("SELECT count(*) FROM ir_blob WHERE id={blob} AND sweep_attempted_at IS NULL")
+            &format!("SELECT count(*) FROM ir_blob WHERE id={blob} AND sweep_started_at IS NULL")
         )
         .await,
         1
@@ -818,7 +818,7 @@ async fn admitted_removal_cannot_skip_the_sweep_attempt_marker() {
     assert_eq!(
         scalar(
             &f.h,
-            "SELECT count(*) FROM ir_blob WHERE sweep_attempted_at IS NULL"
+            "SELECT count(*) FROM ir_blob WHERE sweep_started_at IS NULL"
         )
         .await,
         1

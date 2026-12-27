@@ -213,6 +213,7 @@
     <field name="arch" type="xml">
       <list string="Kitchen Tickets" create="0" edit="0" delete="0">
         <field name="station_id"/>
+        <field name="check_id"/>
         <field name="line_id"/>
         <field name="course"/>
         <field name="qty"/>
@@ -234,6 +235,7 @@
         <sheet>
           <group>
             <group string="Preparation">
+              <field name="check_id"/>
               <field name="line_id" options="{'no_open': True}"/>
               <field name="station_id"/>
               <field name="course"/>

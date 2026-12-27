@@ -193,6 +193,18 @@ fn the_invoice_status_follows_the_lines_and_the_close_flag() {
             text(&mut tx, &quotation, "invoice_status").await,
             "to invoice"
         );
+
+        act(&mut tx, &quotation, "action_close_invoicing")
+            .await
+            .unwrap();
+        act(&mut tx, &quotation, "action_cancel").await.unwrap();
+        act(&mut tx, &quotation, "action_draft").await.unwrap();
+        assert!(!flag(&mut tx, &quotation, "invoicing_closed").await);
+        act(&mut tx, &quotation, "action_confirm").await.unwrap();
+        assert_eq!(
+            text(&mut tx, &quotation, "invoice_status").await,
+            "to invoice"
+        );
         tx.rollback().await.unwrap();
     });
 }
@@ -595,7 +607,7 @@ fn derived_line_fields_are_refused() {
         act(&mut tx, &quotation, "action_confirm").await.unwrap();
         let order = quotation.ids()[0];
         let lines = tx.env().records("sale.order.line").unwrap();
-        let derived: [(&str, Cell, Value); 10] = [
+        let derived: [(&str, Cell, Value); 13] = [
             (
                 "date_order",
                 Cell::DateTime(DateTime::now()),
@@ -629,6 +641,9 @@ fn derived_line_fields_are_refused() {
             ),
             ("qty_invoiced", Cell::Int(1), Value::Int(1)),
             ("qty_to_invoice", Cell::Int(0), Value::Int(0)),
+            ("product_qty", Cell::Int(1), Value::Int(1)),
+            ("price_subtotal_cc", Cell::Int(1), Value::Int(1)),
+            ("margin_cc", Cell::Int(1), Value::Int(1)),
             (
                 "invoice_status",
                 Cell::Str("invoiced".into()),

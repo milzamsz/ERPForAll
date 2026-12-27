@@ -142,3 +142,14 @@ test("a customer reads published service quantities in their original order", as
   expect(table.querySelector("b")).toBeNull();
   screen.dispose();
 });
+
+test("an employee opens the linked ticket and reads that support waits for the reporter", async () => {
+  const { env, call } = mount("helpdesk.my_tickets", undefined, { ...detail, state: "waiting", actor: "customer" });
+  Object.assign(env, { route: { action: "5", active_id: "19" }, action: { ...env.action, params: { employee: true } } });
+  const screen = await tickets(env);
+  expect(call).toHaveBeenCalledWith("helpdesk.ticket", "portal_detail", expect.objectContaining({ ticket_id: 19 }), expect.anything());
+  const facts = env.host.querySelector("dl")!.textContent!;
+  expect(facts).toContain("Waiting for reporter");
+  expect(facts).toContain("Next to actReporter");
+  screen.dispose();
+});

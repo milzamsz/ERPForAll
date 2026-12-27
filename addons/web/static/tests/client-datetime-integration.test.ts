@@ -1,4 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createFieldControl, fieldControl } from "../src/client/fields.js";
 import { HumanApp } from "../src/client/app.js";
@@ -145,7 +147,7 @@ test("date and datetime edits traverse RecordState onchange/save as ISO and UTC 
     return json(method === "onchange" ? { value: {} } : method === "web_save" ? [{ id: 1, day: "2026-11-02", appointment: "2026-11-02 03:15:00" }] : [{ id: 1, day: "2026-11-01", appointment: "2026-11-01 09:00:00" }]);
   }, () => {});
   const state = new RecordState(rpc, "test.event", targets, context); await state.load(1);
-  const form = document.createElement("form"); document.body.append(form); const jobs: Promise<void>[] = [];
+  const form = document.createElement("form"); document.body.append(form); const jobs: Promise<unknown>[] = [];
   const options = { form, state, view: view(targets), rpc, context, messages, editorLocale: locale, run: () => {}, report, openRecord: async () => {}, change: (name: string, value: unknown) => { state.change(name, value); jobs.push(state.onchange(name)); }, button: () => {} };
   const surface = new RecordForm(options); stops.push(() => surface.dispose()); surface.render();
   const day = form.querySelector<HTMLInputElement>('input[name="day"]')!; expect(day.value).toBe("01/11/2026"); day.value = "02/11/2026"; day.dispatchEvent(new Event("change", { bubbles: true })); await Promise.all(jobs);
@@ -169,7 +171,7 @@ test("new date defaults, initial onchange, create and persisted readback keep th
   const state = new RecordState(rpc, "test.event", targets, context); await state.load();
   expect(calls.slice(0, 2).map(call => call.method)).toEqual(["default_get", "onchange"]);
   expect(calls[1]!.args).toMatchObject({ ids: [], field_names: [], values: { day: "2026-11-01", appointment: "2026-11-01 09:00:00" }, context });
-  const form = document.createElement("form"); document.body.append(form); const jobs: Promise<void>[] = [];
+  const form = document.createElement("form"); document.body.append(form); const jobs: Promise<unknown>[] = [];
   const options = { form, state, view: view(targets), rpc, context, messages, editorLocale: locale, run: () => {}, report, openRecord: async () => {}, change: (name: string, value: unknown) => { state.change(name, value); jobs.push(state.onchange(name)); }, button: () => {} };
   const surface = new RecordForm(options); stops.push(() => surface.dispose()); surface.render();
   const day = form.querySelector<HTMLInputElement>('input[name="day"]')!; day.value = ""; day.dispatchEvent(new Event("change", { bubbles: true })); await Promise.all(jobs);
@@ -195,7 +197,7 @@ test("failed onchange/save retain the accepted date draft and propagate precise 
     return json([{ id: 1, day: "2026-11-01" }]);
   }, () => {});
   const state = new RecordState(rpc, "test.event", [target], context); await state.load(1);
-  const form = document.createElement("form"); document.body.append(form); const jobs: Promise<void>[] = [];
+  const form = document.createElement("form"); document.body.append(form); const jobs: Promise<unknown>[] = [];
   const options = { form, state, view: view([target]), rpc, context, messages, editorLocale: locale, run: () => {}, report, openRecord: async () => {}, change: (name: string, value: unknown) => { state.change(name, value); jobs.push(state.onchange(name).catch(report)); }, button: () => {} };
   const surface = new RecordForm(options); stops.push(() => surface.dispose()); surface.render();
   const input = form.querySelector<HTMLInputElement>("input")!; input.value = "02/11/2026"; input.dispatchEvent(new Event("change", { bubbles: true })); await Promise.all(jobs);
@@ -214,6 +216,23 @@ test("HumanApp refuses missing declared locale formats rather than guessing them
   finally { app?.dispose(); }
 });
 
+
+test("the calendar button keeps the focus when the form is drawn again", () => {
+  // The style sheet shows the button while its field is in use. A browser gives a hidden element no focus; jsdom does.
+  const css = readFileSync(resolve(process.cwd(), "..", "addons/web/static/src/client/client.css"), "utf8"), give = HTMLElement.prototype.focus;
+  vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement) { if (getComputedStyle(this).visibility !== "hidden") give.call(this); });
+  const target = field("day", "date"), rpc = new RpcClient(fetch, () => {}), state = new RecordState(rpc, "test.event", [target], context), form = document.createElement("form"), style = document.createElement("style");
+  style.textContent = css.match(/\.record-form \.datetime-input-area:not[^{]*\.datetime-open \{ visibility: hidden; \}/)![0];
+  form.className = "record-form"; document.body.append(style, form);
+  const surface = new RecordForm({ form, state, view: view([target]), rpc, context, messages, editorLocale: locale, run: () => {}, report, openRecord: async () => {}, change: () => {}, button: () => {} });
+  stops.push(() => surface.dispose()); surface.render();
+  const opener = (): HTMLElement => form.querySelector<HTMLElement>(".datetime-open")!;
+  opener().focus(); expect(document.activeElement).toBe(document.body);
+  form.querySelector("input")!.focus(); opener().focus(); expect(document.activeElement).toBe(opener());
+  surface.render();
+  expect(document.activeElement).toBe(opener());
+  expect(opener().style.visibility).toBe("");
+});
 
 test("mixed RecordForm isolates unsupported date formats and keeps sibling changes usable", () => {
   const targets = [field("name", "char"), field("day", "date")], rpc = new RpcClient(fetch, () => {}), state = new RecordState(rpc, "test.event", targets, context), form = document.createElement("form");

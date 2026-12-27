@@ -45,7 +45,13 @@ enum VersionMutation {
     Seal(i64),
     SetCurrent(i64),
     SetSource(i64),
+    Delete,
 }
+
+/// Set while a copy made from a document is filed. The copy keeps the business record of its
+/// source, so filing it links nothing new.
+#[derive(Default)]
+pub struct FilingCopy(pub bool);
 
 fn includes(vals: &RawVals, fields: &[&str]) -> bool {
     vals.iter().any(|(field, _)| fields.contains(&field))
@@ -94,15 +100,15 @@ pub(crate) async fn one_row(
         .ok_or_else(|| Error::access("The record is unavailable."))
 }
 
-struct FolderScope {
+pub(crate) struct FolderScope {
     company: i64,
     owner: Option<i64>,
-    confidential: bool,
-    private: bool,
-    active: bool,
+    pub(crate) confidential: bool,
+    pub(crate) private: bool,
+    pub(crate) active: bool,
 }
 
-async fn folder_scope(tx: &mut Transaction, env: &Env, id: i64) -> Result<FolderScope> {
+pub(crate) async fn folder_scope(tx: &mut Transaction, env: &Env, id: i64) -> Result<FolderScope> {
     let folder = env.records(FOLDER)?.browse([id])?;
     let data = one_row(
         tx,
@@ -312,6 +318,21 @@ impl Folder {
                 check_folder_boundary(&parent, company, confidential)?;
             }
         }
+        if matches!(vals.get("active"), Some(Cell::Bool(false))) {
+            let filling = Domain::condition("destination_id", Operator::In, records.ids())?
+                & Domain::condition("active", Operator::Eq, true)?;
+            let rules = this
+                .env()
+                .records("documents.rule")?
+                .search_with(tx, &filling, &SearchOptions::new().limit(1))
+                .await?;
+            if let Cell::Str(rule) = rules.cell(tx, "name").await? {
+                return Err(Error::validation(format!(
+                    "The upload rule {rule} still moves files to this folder. Give the rule \
+                     another destination or switch it off, then archive the folder.",
+                )));
+            }
+        }
         sup.call(tx, this.as_records(), (vals,)).await
     }
 
@@ -477,11 +498,47 @@ impl Document {
                             "Move private files within their existing access scope.",
                         ));
                     }
-                    check_folder_boundary(&scope, origin.company, origin.confidential)?;
+                    if scope.company != origin.company
+                        || (origin.confidential && !scope.confidential)
+                    {
+                        return Err(Error::validation(
+                            "A file moves within its company, and a confidential file stays in \
+                             confidential folders. Choose another folder.",
+                        ));
+                    }
+                    if !scope.active {
+                        return Err(Error::validation("Choose an active folder."));
+                    }
                 }
             }
         }
         sup.call(tx, records, (vals,)).await
+    }
+
+    /// Delete files for good, with their versions, stored files, texts and links. A file that is
+    /// evidence of a release or a signature stays, and no file goes while its release may be under
+    /// review.
+    #[method(override)]
+    async fn unlink(this: &RecordSet<Document>, tx: &mut Transaction, sup: Super) -> Result<()> {
+        let documents = this.as_records();
+        documents.check_access(tx, Operation::Unlink).await?;
+        // A release, a new version or a signing request that starts now waits for this one.
+        documents.lock_for_update(tx, false).await?;
+        check_deletable(tx, documents).await?;
+        let versions = documents
+            .env()
+            .records(VERSION)?
+            .search(
+                tx,
+                &Domain::condition("document_id", Operator::In, documents.ids())?,
+            )
+            .await?;
+        // Only versions deleted as records take their stored files along; a cascade leaves them.
+        *tx.extension::<VersionMutation>() = VersionMutation::Delete;
+        let deleted = versions.unlink(tx).await;
+        *tx.extension::<VersionMutation>() = VersionMutation::Closed;
+        deleted?;
+        sup.call(tx, documents, ()).await
     }
 
     #[method]
@@ -653,9 +710,80 @@ impl Version {
         sup.call(tx, records, (vals,)).await
     }
     #[method(override)]
-    async fn unlink(_this: &RecordSet<Version>, _tx: &mut Transaction, _sup: Super) -> Result<()> {
-        Err(Error::access("A saved document version is immutable."))
+    async fn unlink(this: &RecordSet<Version>, tx: &mut Transaction, sup: Super) -> Result<()> {
+        if *tx.extension::<VersionMutation>() != VersionMutation::Delete {
+            return Err(Error::access("A saved document version is immutable."));
+        }
+        sup.call(tx, this.as_records(), ()).await
     }
+}
+
+async fn check_deletable(tx: &mut Transaction, documents: &Records) -> Result<()> {
+    let env = documents.env();
+    let ids = documents.ids();
+    // The addons that keep these records build on this one and may be absent.
+    if env
+        .registry()
+        .model(DOCUMENT)
+        .is_some_and(|model| model.field("released_version_id").is_some())
+        && documents
+            .cells(tx, "released_version_id")
+            .await?
+            .iter()
+            .any(|version| matches!(version, Cell::Id(_)))
+    {
+        return Err(Error::validation(
+            "A file with a released version cannot be deleted. Archive it instead.",
+        ));
+    }
+    if env.registry().model("documents.sign.link").is_some() {
+        // The signed copies and the evidence file name the version that was signed as their source.
+        let signed = tx
+            .query(
+                "SELECT FROM documents_document d JOIN documents_sign_link l
+                     ON l.document_id=d.id OR l.version_id=d.source_version_id
+                 WHERE d.id=ANY($1::int8[]) LIMIT 1",
+                &[&ids],
+            )
+            .await?;
+        if !signed.is_empty() {
+            return Err(Error::validation(
+                "A file of a signing request cannot be deleted. Archive it instead.",
+            ));
+        }
+    }
+    // The review of a release keeps only a digest of the call, so it cannot name its file.
+    let reviews = tx
+        .query(
+            "SELECT FROM ir_approval_request r JOIN documents_document d
+                     ON r.companies @> to_jsonb(d.company_id)
+             WHERE d.id=ANY($1::int8[]) AND r.target_model='documents.version'
+               AND r.target_method='erp_release_document' AND r.state IN ('pending','approved')
+               AND r.expires_at > clock_timestamp()
+             LIMIT 1",
+            &[&ids],
+        )
+        .await?;
+    if !reviews.is_empty() {
+        return Err(Error::validation(
+            "A release is under review, and it may be the release of this file. Delete the file \
+             after that review. A review ends within a day.",
+        ));
+    }
+    let copies = env
+        .records(DOCUMENT)?
+        .search_with(
+            tx,
+            &Domain::condition("source_version_id.document_id", Operator::In, ids)?,
+            &SearchOptions::new().limit(1).active_test(false),
+        )
+        .await?;
+    if let Cell::Str(copy) = copies.cell(tx, "name").await? {
+        return Err(Error::validation(format!(
+            "The file {copy} was made from this one. Delete that copy first.",
+        )));
+    }
+    Ok(())
 }
 
 /// Upload a staged file as the first version of a new document in an authorized folder.
@@ -942,7 +1070,10 @@ async fn archive_from(
         for (field, id) in &source.links {
             set_id(&mut vals, field, *id);
         }
-        let document = env.records(DOCUMENT)?.create(tx, vec![vals]).await?;
+        tx.extension::<FilingCopy>().0 = true;
+        let created = env.records(DOCUMENT)?.create(tx, vec![vals]).await;
+        tx.extension::<FilingCopy>().0 = false;
+        let document = created?;
         let document_id = document.ensure_one()?.int()?;
         append(tx, env, document_id, name, file, None).await?;
         *tx.extension::<VersionMutation>() = VersionMutation::SetSource(document_id);

@@ -30,6 +30,9 @@ A native provider that applies the resolved search to its result can declare
 PDF and XLSX exports use the provider's results and still apply hide-zero. Providers without the
 capability keep display-label filtering.
 
+Return the lines whose values are all zero, whatever `hide_zero` says. The screen and the export hide them, so
+showing them again needs no new answer.
+
 <a id="declared-by-data"></a>
 ## A report declared by data
 
@@ -83,7 +86,8 @@ for a caller who may not read its records). A line has child lines or a group-by
 - `aggregate`: the sum of `field` (the record count when empty) over `model` and `domain` (a JSON domain), read with
   `read_group` as the caller. With `date_field`, the period applies: `strict_range` keeps the records of the period,
   `from_beginning` everything up to its end (a position), and `before_period` everything strictly before its
-  start (an opening balance). `before_period` requires a date field and a range with a start; single-date
+  start (an opening balance). On a datetime field a day begins and ends in the caller's time zone.
+  `before_period` requires a date field and a range with a start; single-date
   execution is refused. When the model has a `company_id`, the selected companies
   apply too, with records of no company. Unfolding groups by the next `groupby` field with the parent keys in the
   domain. The aggregate expressions of a grouped line share their model, domain and date field, but may
@@ -194,7 +198,7 @@ answers: the filter bar offers only what `filters` says the report supports, the
 `options.columns` and `options.column_groups`, a cell's `kind`, `value`, `scale` and `zero` decide how it is
 written, and `caret` lists the menu items of a line (`open` is the only one the definition provider makes). A
 provider that adds a caret item gets a menu entry with that name and the screen calls `erp_report_drill` with
-`{"item": name}`. PDF, XLSX and Print post `{report, options, format}` to `POST /erp/reporting/export`, and the
+`{"item": name}`. PDF, XLSX and Print post `{report, options, format, context}` to `POST /erp/reporting/export`, and the
 server recomputes the file; the screen never posts rows.
 
 The behavior of the screen, case by case, is in `docs/design/REPORTING.UI-matrix.md`. The browser pieces an addon
@@ -209,17 +213,20 @@ this is a download route like the pivot's (`/erp/pivot/export`): a browser sessi
 fetch, `Content-Type: application/json`, and a body bounded by `reporting.export_max_request_bytes` (over it: `413`
 naming the setting).
 
-Request body, exactly these three keys (any other key, such as `rows` or `lines`, is refused with `422`; the browser
-never posts rows):
+Request body (any other key, such as `rows` or `lines`, is refused with `422`; the browser never posts rows):
 
 ```json
 {"report": 12, "options": {"date": {"preset": "this_month"}, "unfold_all": true, "hide_zero": true, "search": "desk"},
- "format": "pdf"}
+ "format": "pdf", "context": {"allowed_company_ids": [1], "lang": "en_US", "tz": "Asia/Jakarta"}}
 ```
 
 - `report`: the `reporting.report` id; `options.report` may be left out (a different id there is refused).
 - `options`: the screen's options, as `erp_report_lines` takes them (the same strict checks).
 - `format`: `"pdf"` or `"xlsx"`.
+- `context` (optional): the context of the report calls that returned the options, checked in the same way. It sets
+  the companies, language and time zone of the file. Without it, the user's own defaults apply, and options with a
+  `provider.epoch` from another context are refused.
+- `all_rows` (optional, `true` or `false`): every row below an unfolded line, not only the loaded pages.
 
 The server recomputes the lines as the caller. Each unfolded parent starts with one page of
 `load_more_limit` children. The optional `loaded_pages` object maps an unfolded parent's canonical
@@ -229,7 +236,9 @@ A provider ends a nonfinal page with the parent's More marker and an advancing `
 A final page has no marker. If fewer pages remain after the data changes, replay stops there.
 
 The sum of all additional page counts times the page size must fit `reporting.max_screen_lines`. When a report returns `loaded_pages`, opening a group or requesting another page submits all open groups to `erp_report_lines`. The screen updates its rows and saved options together after the server accepts them.
-Any remaining More marker becomes a row reading "N more". Hide zero and the search text are applied as the screen applies them: a line stays when it or a line below it
+Any remaining More marker becomes a row reading "N more". With `all_rows` the server follows every continuation to
+the end and there is no such row. The screen offers this as **XLSX, all rows** while it shows a More marker. Lines that are
+folded stay folded. Hide zero and the search text are applied as the screen applies them: a line stays when it or a line below it
 is non-zero (text counts as zero); a search keeps the lines whose name contains the text (any case), their ancestors
 and their descendants; a load-more line follows its parent. The export counts the rows it would write: over
 `reporting.export_max_rows` it is a `Validation` error naming that setting, never a truncated file (larger reports will get
@@ -252,8 +261,8 @@ body over the bound; `415` another content type; `422` a bad request or options,
 - **PDF.** A4, with a header built from the company of the options (its first selected company): logo, name and
   address, then the report title, the period of each column group and the print time (UTC), then one table whose
   header repeats on every page. Six or more data columns across all column groups print landscape; five or fewer
-  portrait. Numbers show at their cell's scale, without a thousands separator (the user's number format is not
-  applied yet). The node's report runtime lays the document out (`report_job::layout`), so a server without a render
+  portrait. Numbers show at their cell's scale, with the thousands and decimal separators of the caller's language.
+  The node's report runtime lays the document out (`report_job::layout`), so a server without a render
   worker answers `User` ("Printing is not available").
 - **XLSX.** One sheet: a period row (merged over each column group's columns), a column-name row, then one row per
   line with the name indented by its level, bold for sections and totals, numbers stored as numbers with their

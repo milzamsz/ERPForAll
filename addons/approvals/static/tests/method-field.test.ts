@@ -36,6 +36,26 @@ test("a model and effect determine the searchable methods and the selected value
   expect(change).toHaveBeenCalledWith(false);
 });
 
+test("the methods follow a model chosen while the form is still computing", async () => {
+  const values = { model_id: { id: 23 }, effect: "write" };
+  const call = vi.fn(async (resource: string, _method: string, args: Record<string, unknown>) =>
+    resource === "ir.model" ? [{ model: (args["ids"] as number[])[0] === 23 ? "res.partner" : "res.users" }] : ["web_save"]);
+  services = new MessageServices(document.body, vi.fn());
+  field = methodField({
+    values, value: "", field: { kind: "char", name: "method", label: "Method", readonly: false },
+    context: {}, messages: services, change: vi.fn(), report: vi.fn(), rpc: { call },
+  } as unknown as WidgetEnvironment);
+  document.body.append(field.node);
+  const input = document.querySelector<HTMLInputElement>("input")!;
+  const searched = () => call.mock.calls.filter(([, method]) => method === "erp_workflow_methods").map(([, , args]) => [args["model"], args["effect"]]);
+  input.click();
+  await vi.waitFor(() => expect(searched()).toEqual([["res.partner", "write"]]));
+  Object.assign(values, { model_id: { id: 24 }, effect: "unlink" });
+  input.value = "save";
+  input.dispatchEvent(new Event("input"));
+  await vi.waitFor(() => expect(searched().at(-1)).toEqual(["res.users", "unlink"]));
+});
+
 test("a workflow across all models has no method picker queries", () => {
   const { input, call } = mount(false);
   expect(input.disabled).toBe(true);

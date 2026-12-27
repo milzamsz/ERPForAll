@@ -18,7 +18,7 @@ pub enum Method {
 }
 
 impl Method {
-    /// Read the persisted primary method ID. LIFO belongs to the advisory cost books.
+    /// Read the persisted primary method ID.
     pub fn parse(id: &str) -> Result<Self> {
         match id {
             "average" => Ok(Self::MovingAverage),

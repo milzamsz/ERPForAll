@@ -9,15 +9,26 @@
   <record id="mailboxes" model="ir.actions.act_window"><field name="name">Support Mailboxes</field><field name="res_model">helpdesk.mailbox</field><field name="view_mode">list,form</field></record>
   <menuitem id="menu_mailboxes" parent="menu_configuration" name="Mailboxes" action="mailboxes"/>
   <record id="incoming_list" model="ir.ui.view"><field name="name">Received support emails</field><field name="model">helpdesk.incoming</field><field name="arch" type="xml">
-    <list><field name="name"/><field name="sender"/><field name="disposition"/><field name="reason"/><field name="ticket_id"/></list>
+    <list>
+      <dashboard><count name="to_review" string="To review" filter="to_review" color="warning"/></dashboard>
+      <field name="name"/><field name="sender"/><field name="disposition"/><field name="reason"/><field name="ticket_id"/>
+    </list>
+  </field></record>
+  <record id="incoming_search" model="ir.ui.view"><field name="name">Search received support emails</field><field name="model">helpdesk.incoming</field><field name="arch" type="xml">
+    <search>
+      <field name="name"/><field name="sender"/><field name="ticket_id"/>
+      <filter name="to_review" string="To review" domain="[('disposition','=','review')]"/>
+      <filter name="new" string="Opened a ticket" domain="[('disposition','=','new')]"/>
+      <filter name="reply" string="Replies" domain="[('disposition','=','reply')]"/>
+    </search>
   </field></record>
   <record id="incoming_form" model="ir.ui.view"><field name="name">Received support email</field><field name="model">helpdesk.incoming</field><field name="arch" type="xml">
     <form><header><button name="action_review" type="object" string="Review and Route" invisible="disposition != 'review'"/></header><sheet><group><field name="name"/><field name="sender"/><field name="mailbox_id"/><field name="delivery_key"/><field name="disposition"/><field name="reason"/><field name="ticket_id"/><field name="body"/></group></sheet></form>
   </field></record>
-  <record id="incoming_mail" model="ir.actions.act_window"><field name="name">Incoming Mail</field><field name="res_model">helpdesk.incoming</field><field name="view_mode">list,form</field></record>
-  <menuitem id="menu_incoming" parent="menu_configuration" name="Incoming Mail" action="incoming_mail"/>
+  <record id="incoming_mail" model="ir.actions.act_window"><field name="name">Incoming Mail</field><field name="res_model">helpdesk.incoming</field><field name="view_mode">list,form</field><field name="search_view_id" ref="incoming_search"/><field name="context">{'search_default_to_review': 1}</field></record>
+  <menuitem id="menu_incoming" parent="menu_helpdesk" name="Incoming Mail" action="incoming_mail" groups="helpdesk.group_helpdesk_manager" sequence="15"/>
   <record id="incoming_review_form" model="ir.ui.view"><field name="name">Review incoming email</field><field name="model">helpdesk.incoming.review</field><field name="arch" type="xml">
-    <form><sheet><group><field name="incoming_id" readonly="1"/><field name="ticket_id"/><field name="body"/></group></sheet>
+    <form><sheet><group><field name="incoming_id" readonly="1"/><field name="team_id" invisible="1" readonly="1"/><field name="subject" invisible="1" readonly="1"/><field name="ticket_id" context="{'default_team_id': team_id, 'default_name': subject}"/><field name="body"/></group></sheet>
       <footer><button name="action_publish" type="object" string="Publish Verified Message" class="btn-primary"/><button special="cancel" string="Cancel"/></footer>
     </form>
   </field></record>

@@ -10,6 +10,7 @@ import type { ButtonNode, ButtonPrompt, CancelNode, View } from "./metadata.js";
 import { passwordFormValues } from "./password-editor.js";
 import { t } from "./translate.js";
 import { IDENTITY_MODEL, IDENTITY_METHOD, passwordArguments, passwordModels, passwordSubmission, type Resubmission } from "./password-flow.js";
+import { FormChanges } from "./form-changes.js";
 import { RecordForm, formFocus } from "./record-form.js";
 import type { RecordState } from "./record.js";
 import { ClientError, type RpcClient } from "./transport.js";
@@ -29,9 +30,7 @@ export class WizardDialog {
   private readonly abort = new AbortController();
   private modal: DialogHandle | undefined;
   private pending = false;
-  private commitPending: Promise<void> | undefined;
-  private queuedCommits: (() => Promise<void>)[] = [];
-  private queuedActivation: (() => Promise<void>) | undefined;
+  private readonly changes: FormChanges;
   private uncertain = false;
   private saveUncertain = false;
   private validationFocus: HTMLElement | undefined;
@@ -78,7 +77,7 @@ export class WizardDialog {
       this.form.addEventListener("keydown", event => {
         if (event.key === "Enter" && !event.isComposing && event.target instanceof HTMLInputElement) {
           event.preventDefault();
-          this.submissionButton()?.click();
+          this.pressSubmission();
         }
       });
     }
@@ -90,58 +89,46 @@ export class WizardDialog {
     this.notification.hidden = true;
     this.notification.setAttribute("data-wizard-notice", "");
     this.dialog.append(head, this.statusRow, this.notification, sheet, footer);
+    this.changes = new FormChanges({
+      state: env.state, surface: () => this.surface, act: job => this.perform(job), report: error => env.report(error),
+      run: job => { if (!this.dead && !this.pending && !this.uncertain && !this.saveUncertain) void job().catch(error => env.report(error)); },
+      render: focus => { this.surface.render(focus); this.disable(); }, changed: () => this.disable(),
+      warn: details => { if (env.messages) env.messages.warning(details); else env.notice(details.message); },
+    });
     this.surface = new RecordForm({ debug: env.debug, ...(env.profileTitle ? { profileTitle: true } : {}), ...(env.messages ? { messages: env.messages } : {}), editorLocale: env.editorLocale, numericLocale: env.numericLocale, notify: message => env.messages ? env.messages.notifications.add(message, { level: "danger" }) : env.notice(message), signal: this.abort.signal, form: this.form, state: env.state, view: env.view, rpc: env.rpc, context: env.context, ...(env.views ? { views: env.views } : {}),
-      run: job => {
-        if (this.dead || this.pending || this.commitPending !== undefined || this.uncertain || this.saveUncertain) return;
-        void job().catch(error => env.report(error));
-      }, report: error => env.report(error),
+      run: job => this.changes.run(job), hold: work => this.changes.hold(work), report: error => env.report(error),
       openRecord: async (model, id) => {
-        if (!await this.canLeave(true)) return;
+        if (!await this.changes.settled() || !await this.canLeave(true)) return;
         await this.close();
         await env.openRecord(model, id);
       },
-      changeValues: (changes, focus) => this.runCommit(async () => {
-        if (this.surface.needsCommit()) await this.surface.commit();
-        env.state.changeMany(changes); await env.state.onchange(Object.keys(changes));
-        if (!this.dead) { this.surface.render(this.surface.focus() || focus); if (env.messages) env.messages.warning(env.state.warningDetails); else if (env.state.warning) env.notice(env.state.warning); }
-      }),
+      changeValues: (changes, focus) => this.changes.change(changes, focus),
       stage: (name, value) => {
         if (this.dead || this.uncertain || this.saveUncertain) throw new ClientError("validation", "The wizard cannot be edited during this operation.");
         env.state.change(name, value);
       },
       commit: async (name, focus) => {
         if (this.dead || this.uncertain || this.saveUncertain) throw new ClientError("validation", "The wizard cannot commit this draft.");
-        await env.state.onchange(name);
-        if (!this.dead) { this.surface.render(this.surface.focus() || focus); if (env.messages) env.messages.warning(env.state.warningDetails); else if (env.state.warning) env.notice(env.state.warning); }
+        await this.changes.commit(name, focus);
       },
       change: (name, value, focus) => {
-        // A password form has no server onchange (item 7). Its field commit stages the value at once:
-        // a pending job would disable the buttons, and the click whose blur committed the field would be lost.
-        if (passwordModels.has(env.state.model)) {
-          if (this.dead || this.pending || this.commitPending !== undefined || this.uncertain || this.saveUncertain) throw new ClientError("validation", "The wizard cannot be edited during this operation.");
-          env.state.change(name, value);
-          // Keep the input and the button mounted across the blur that precedes a click.
-          return;
-        }
-        this.runCommit(async () => {
-          if (this.surface.needsCommit()) await this.surface.commit();
-          env.state.change(name, value);
-          await env.state.onchange(name);
-          if (!this.dead) { this.surface.render(this.surface.focus() || focus); if (env.messages) env.messages.warning(env.state.warningDetails); else if (env.state.warning) env.notice(env.state.warning); }
-        });
+        if (!passwordModels.has(env.state.model)) { this.changes.change({ [name]: value }, focus); return; }
+        // A password form has no server onchange (item 7) and is never drawn again for an edit: that would clear what was typed.
+        if (this.dead || this.pending || this.uncertain || this.saveUncertain) throw new ClientError("validation", "The wizard cannot be edited during this operation.");
+        env.state.change(name, value);
       },
       button: (node, parent) => this.renderButton(node, parent),
       footerHost: footer,
       footer: (node, parent) => this.renderButton(node, parent)
     });
     this.hotkeys = new ButtonHotkeys(() => [...this.dialog.querySelectorAll<HTMLButtonElement>("button")], {
-      allowEditable: true, blocked: () => this.pending || this.queuedActivation !== undefined || this.uncertain || this.saveUncertain || this.env.messages?.block.blocked === true,
+      allowEditable: true, blocked: () => this.pending || this.changes.queued || this.uncertain || this.saveUncertain || this.env.messages?.block.blocked === true,
       report: error => this.env.report(error),
     });
     this.form.addEventListener("submit", event => {
       event.preventDefault();
       // Enter in a password form presses its submission button: a password form is never saved.
-      if (passwordModels.has(env.state.model)) { this.submissionButton()?.click(); return; }
+      if (passwordModels.has(env.state.model)) { this.pressSubmission(); return; }
       this.run(async () => { await this.save(); });
     });
     this.dialog.addEventListener("cancel", event => {
@@ -157,7 +144,8 @@ export class WizardDialog {
     else { document.body.append(this.dialog); this.dialog.showModal(); }
     if (this.env.messages) this.env.messages.warning(this.env.state.warningDetails);
     // A profile header opens on its notebook tab: the name, e-mail and phone fields come before it in tab order, so the name shows no focus rule at first sight.
-    ((this.env.profileTitle ? this.form.querySelector<HTMLElement>("[role=tab][aria-selected=true]") : null) ?? this.form.querySelector<HTMLElement>("input,select,textarea,button"))?.focus();
+    // A password dialog opens on its first password, past the reset wizard's own buttons.
+    ((this.env.profileTitle ? this.form.querySelector<HTMLElement>("[role=tab][aria-selected=true]") : null) ?? (passwordModels.has(this.env.state.model) ? this.form.querySelector("input") : null) ?? this.form.querySelector<HTMLElement>("input,select,textarea,button"))?.focus();
   }
   /** Text-only announcement in the active native modal, never its inert background. */
   notify(result: Extract<ActionResult, {kind: "notification"}>): void {
@@ -168,14 +156,10 @@ export class WizardDialog {
     this.notification.hidden = false;
   }
   get dirty(): boolean { return this.uncertain || this.saveUncertain || this.env.state.dirty || this.env.state.id === undefined; }
-  get busy(): boolean { return this.pending || this.commitPending !== undefined || this.queuedCommits.length > 0 || this.env.state.busy; }
-  private run(job: () => Promise<void>): void {
-    if (this.dead || this.uncertain || this.saveUncertain) return;
-    if (this.pending) return;
-    if (this.commitPending !== undefined) {
-      this.queuedActivation = job;
-      return;
-    }
+  get busy(): boolean { return this.pending || this.changes.travelling || this.env.state.busy; }
+  private run(job: () => Promise<void>): void { this.changes.act(job); }
+  private perform(job: () => Promise<void>): void {
+    if (this.dead || this.uncertain || this.saveUncertain || this.pending) return;
     const focus = formFocus(this.dialog);
     this.pending = true; this.disable();
     void job().catch(error => {
@@ -222,76 +206,17 @@ export class WizardDialog {
     }
     return true;
   }
-  private runCommit(job: () => Promise<void>): void {
-    if (this.dead || this.pending || this.uncertain || this.saveUncertain) return;
-    if (this.commitPending !== undefined) {
-      this.queuedCommits.push(job);
-      return;
-    }
-    const focus = formFocus(this.dialog);
-    let commitOk = false;
-    let commitError: unknown;
-    const work = (async () => {
-      try {
-        await job();
-        commitOk = true;
-      } catch (error) {
-        commitError = error;
-      }
-    })();
-    this.commitPending = work;
-    this.disable();
-    void work.finally(() => {
-      if (this.commitPending === work) this.commitPending = undefined;
-      this.disable();
-      if (!this.dead) {
-        if (!commitOk) {
-          for (const [input, disabled] of this.disabled) input.disabled = disabled;
-          this.disabled.clear();
-          this.surface.render(focus);
-          this.disable();
-          if (focus) for (const control of this.dialog.querySelectorAll<HTMLElement>("[data-focus-key]")) if (control.dataset["focusKey"] === focus) control.focus();
-          if (commitError !== undefined) this.env.report(commitError);
-        }
-        if (commitOk && this.queuedCommits.length > 0) {
-          const nextCommit = this.queuedCommits.shift()!;
-          this.runCommit(nextCommit);
-        } else {
-          this.queuedCommits.length = 0;
-          if (commitOk && this.queuedActivation) {
-            const next = this.queuedActivation;
-            this.queuedActivation = undefined;
-            this.run(next);
-          } else {
-            this.queuedActivation = undefined;
-          }
-        }
-      }
-    });
-  }
   private disable(): void {
     const isAction = this.pending || this.uncertain || this.saveUncertain;
-    const isCommit = this.commitPending !== undefined;
-    this.surface.setDisabled(isAction || isCommit);
+    this.surface.setDisabled(isAction);
     for (const input of this.dialog.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>("input,select,textarea,button")) {
       if (input.closest(".code-field")) continue; // Its engine/history are owned by RecordForm.
-      const isBtn = input instanceof HTMLButtonElement || input.type === "button" || input.type === "submit";
-      if (isBtn) {
-        if (isAction) {
-          if (!this.disabled.has(input)) this.disabled.set(input, input.disabled);
-          input.disabled = true;
-        } else if (this.disabled.has(input)) {
-          input.disabled = this.disabled.get(input)!;
-          this.disabled.delete(input);
-        }
-      } else {
-        if (isAction || isCommit) {
-          if (!this.disabled.has(input)) this.disabled.set(input, input.disabled);
-          input.disabled = true;
-        } else if (this.disabled.has(input)) {
-          input.disabled = this.disabled.get(input)!;
-          this.disabled.delete(input);
-        }
+      if (isAction) {
+        if (!this.disabled.has(input)) this.disabled.set(input, input.disabled);
+        input.disabled = true;
+      } else if (this.disabled.has(input)) {
+        input.disabled = this.disabled.get(input)!;
+        this.disabled.delete(input);
       }
     }
     const reload = this.dialog.querySelector<HTMLButtonElement>(".wizard-reload");
@@ -300,7 +225,7 @@ export class WizardDialog {
     this.status.textContent = this.uncertain
       ? "The action may have completed. This dialog is read-only; reloading cannot authorize another attempt."
       : this.saveUncertain ? "The save outcome is unknown. Reload the record to check it before continuing." : "";
-    this.dialog.setAttribute("aria-busy", String(isAction || isCommit));
+    this.dialog.setAttribute("aria-busy", String(isAction || this.changes.travelling));
   }
   /** The enabled button of this dialog that submits its password operation, if any. */
   private submissionButton(): HTMLButtonElement | undefined {
@@ -309,9 +234,12 @@ export class WizardDialog {
       return !control.disabled && name !== undefined && passwordSubmission(this.env.state.model, name) !== undefined;
     });
   }
+  /** The focus goes to the button first, as with a click: a field that is still being typed in tells its change when the submission
+   *  disables it, and is refused there. */
+  private pressSubmission(): void { const control = this.submissionButton(); control?.focus(); control?.click(); }
   /** Commit the open draft and run the form's own validation, focusing the first invalid control. */
   private async validated(): Promise<boolean> {
-    await this.surface.commit();
+    await this.surface.commit(); this.changes.flush();
     for (const [input, disabled] of this.disabled) input.disabled = disabled;
     const valid = this.surface.valid();
     if (!valid && document.activeElement instanceof HTMLElement && this.dialog.contains(document.activeElement)) {
@@ -375,7 +303,7 @@ export class WizardDialog {
   /** Read-only recovery, offered only while an outcome is uncertain; it clears save uncertainty only and
    * a method operation can never be replayed. */
   private reload(): void {
-    if (this.dead || this.pending || this.commitPending !== undefined) return;
+    if (this.dead || this.pending || this.changes.travelling) return;
     this.pending = true; this.disable();
     void (async () => {
       if (this.dead) return;
@@ -390,7 +318,7 @@ export class WizardDialog {
     }).catch(error => { this.env.report(error); });
   }
   async canLeave(insideOperation = false): Promise<boolean> {
-    return !(this.dead || (this.pending || this.commitPending !== undefined) && !insideOperation || this.uncertain || this.saveUncertain || this.env.state.busy);
+    return !(this.dead || (this.pending || this.changes.travelling) && !insideOperation || this.uncertain || this.saveUncertain || this.env.state.busy);
   }
   async close(completed = false): Promise<void> {
     if (this.dead || this.uncertain || this.saveUncertain) return;
@@ -400,7 +328,7 @@ export class WizardDialog {
   dispose(completed = false): void {
     if (this.dead) return;
     this.finish(completed);
-    this.dead = true; this.queuedCommits.length = 0; this.queuedActivation = undefined;
+    this.dead = true; this.changes.dispose();
     this.hotkeys.dispose(); this.debounce.dispose(); this.abort.abort(); this.surface.dispose();
     if (this.modal) { this.modal.dispose(); this.modal = undefined; } else { this.dialog.close(); this.dialog.remove(); }
     if (this.prior instanceof HTMLElement && this.prior.isConnected) this.prior.focus();

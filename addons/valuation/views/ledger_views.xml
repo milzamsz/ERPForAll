@@ -181,12 +181,12 @@
   <record id="bill_clearing_list" model="ir.ui.view">
     <field name="name">stock.cost.bill.clearing.list</field>
     <field name="model">stock.cost.bill.clearing</field>
-    <field name="arch" type="xml"><list create="false" edit="false" delete="false"><field name="recognition_date"/><field name="bill_id"/><field name="product_id"/><field name="purchase_line_id"/><field name="bill_line_id"/><field name="quantity"/><field name="account_id"/><field name="value"/></list></field>
+    <field name="arch" type="xml"><list create="false" edit="false" delete="false"><field name="recognition_date"/><field name="bill_id"/><field name="product_id"/><field name="purchase_line_id"/><field name="bill_line_id"/><field name="quantity"/><field name="account_id"/><field name="value"/><field name="opening_quantity"/><field name="opening_value"/><field name="opening_move_id"/></list></field>
   </record>
   <record id="bill_clearing_form" model="ir.ui.view">
     <field name="name">stock.cost.bill.clearing.form</field>
     <field name="model">stock.cost.bill.clearing</field>
-    <field name="arch" type="xml"><form create="false" edit="false" delete="false"><header><button type="object" name="action_review_difference" string="Review price difference" groups="account.group_account_manager"/></header><sheet><group><field name="recognition_date"/><field name="bill_id"/><field name="product_id"/><field name="purchase_line_id"/><field name="bill_line_id"/><field name="quantity"/><field name="account_id"/><field name="value"/></group></sheet></form></field>
+    <field name="arch" type="xml"><form create="false" edit="false" delete="false"><header><button type="object" name="action_review_difference" string="Review price difference" groups="account.group_account_manager"/></header><sheet><group><field name="recognition_date"/><field name="bill_id"/><field name="product_id"/><field name="purchase_line_id"/><field name="bill_line_id"/><field name="quantity"/><field name="account_id"/><field name="value"/><field name="opening_quantity"/><field name="opening_value"/><field name="opening_move_id"/></group></sheet></form></field>
   </record>
   <record id="action_bill_clearing" model="ir.actions.act_window">
     <field name="name">Inventory Bill Clearing</field>

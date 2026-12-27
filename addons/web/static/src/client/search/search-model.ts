@@ -1,5 +1,6 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 import type { Field } from "../metadata.js";
+import { localToday } from "../datetime-values.js";
 import { ClientError } from "../transport.js";
 import type { AutocompleteItem, FavoriteItem, FavoriteStore, FilterItem, GroupableField, GroupByCatalogue, GroupByItem, SearchFacet, SearchModelOptions } from "./types.js";
 
@@ -127,15 +128,21 @@ export class SearchModel {
   }
 
   private refreshDates(): void {
-    const now = new Date(), year = now.getFullYear(), month = now.getMonth(), quarter = Math.floor(month / 3) * 3;
+    if (!this.filters.some(filter => filter.dateOptions)) return;
+    // Both the current period and its midnight boundaries belong to the user's zone.
+    const today = this.editorLocale ? localToday(this.editorLocale) : undefined;
+    const now = new Date();
+    const year = today?.year ?? now.getFullYear();
+    const month = today ? today.month - 1 : now.getMonth();
+    const quarter = Math.floor(month / 3) * 3;
     const bounds = [[year, month, year, month + 1], [year, quarter, year, quarter + 3], [year, 0, year + 1, 0], [year - 1, 0, year, 0]];
     for (const filter of this.filters) {
       if (!filter.dateOptions || !filter.fieldName) continue;
       const field = this.fields.get(filter.fieldName)!;
       const format = (y: number, m: number): string => {
         const date = new Date(y, m, 1);
-        const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-01`;
-        return field.kind === "datetime" ? day + " 00:00:00" : day;
+        // For a datetime field the server reads a plain day as midnight in the user's time zone.
+        return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-01`;
       };
       filter.dateOptions.forEach((option, index) => {
         const b = bounds[index]!;
@@ -648,6 +655,8 @@ export class SearchModel {
       this.notify();
     });
   }
+  /** A dashboard may override user facets, never the initial action restrictions. */
+  userFilter?: (facets: unknown[]) => unknown[];
   getDomain(): unknown[] {
     // Bind only for this query. Saving, re-saving and copying the search keep the marker.
     const domain = this.facetDomain();
@@ -660,11 +669,12 @@ export class SearchModel {
       token[2] = this.userId;
       mine = true;
     }
+    const effective = this.userFilter?.(domain) ?? domain;
     if (mine && this.fields.get("company_id")?.relation === "res.company") {
       if (this.companyId < 1) throw new ClientError("validation", "@me requires an active company.");
-      domain.push(["company_id", "=", this.companyId]);
+      effective.push(["company_id", "=", this.companyId]);
     }
-    return [...structuredClone(this.initialDomain), ...domain];
+    return [...structuredClone(this.initialDomain), ...effective];
   }
   /** The domain of the facets alone, without the owner's initial domain: what a favorite saves. */
   private facetDomain(): unknown[] {
@@ -715,7 +725,7 @@ export class SearchModel {
   loadFromUrlParams(params: URLSearchParams): boolean {
     const keys = ["search_facets", "search_filters", "search_groupby"];
     if (!keys.some(key => params.has(key))) return false;
-    const staging = new SearchModel({ model: this.model, userId: this.userId, companyId: this.companyId, fields: this.fields, viewFields: this.viewFields, initialDomain: this.initialDomain, groupBy: this.groupByLoader, filters: this.declaredFilters });
+    const staging = new SearchModel({ ...(this.editorLocale ? { editorLocale: this.editorLocale } : {}), model: this.model, userId: this.userId, companyId: this.companyId, fields: this.fields, viewFields: this.viewFields, initialDomain: this.initialDomain, groupBy: this.groupByLoader, filters: this.declaredFilters });
     staging.catalogue = this.catalogue;
     staging.favoriteStore = this.favoriteStore; staging.favorites = this.favorites;
     for (const key of keys) {

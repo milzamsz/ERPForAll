@@ -49,6 +49,15 @@ class Messages(unittest.TestCase):
         self.assertFalse(result["review"])
         self.assertEqual(result["attachments"], [{"filename":"device.txt","content":"bG9n"}])
 
+    def test_a_file_that_does_not_fit_is_named_and_the_others_go_along(self):
+        mail = self.email()
+        for name in ("front.jpg", "back.jpg"):
+            mail.add_attachment(b"X" * (300 * 1024), maintype="image", subtype="jpeg", filename=name)
+        result = parse_message(mail.as_bytes())
+        self.assertTrue(result["review"])
+        self.assertEqual([a["filename"] for a in result["attachments"]], ["front.jpg"])
+        self.assertIn("Files left out: back.jpg (300 KiB)", result["reason"])
+
     def test_controls_and_long_message_ids_do_not_block_delivery(self):
         mail = self.email()
         mail.replace_header("Subject", "Scanner" + chr(127) + "offline")

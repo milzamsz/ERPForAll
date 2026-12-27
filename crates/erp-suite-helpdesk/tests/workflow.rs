@@ -124,11 +124,37 @@ fn routes_eligible_agents_and_retains_the_completed_cycle_on_reopen() {
             .int()
             .unwrap();
 
+        // a date in the ticket number is the day of the company, here one that is not the day in UTC
+        tx.execute(
+            "UPDATE ir_sequence SET prefix='%(year)s-%(month)s-%(day)s/' WHERE code='helpdesk.ticket'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE res_company SET tz=CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC')>=10
+                THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END WHERE id=$1",
+            &[&company],
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         drop(tx);
         let orm = common::policy_orm(&db, &installed).await;
         let mut tx = begin(&orm, agents[0]).await;
         let a = new_ticket(&mut tx, team_id, "Routine enquiry", None).await;
+        let day: String = tx
+            .query(
+                "SELECT to_char(now() AT TIME ZONE tz,'YYYY-MM-DD/') FROM res_company WHERE id=$1",
+                &[&company],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert!(
+            matches!(a.cell(&mut tx,"reference").await.unwrap(),Cell::Str(s) if s.starts_with(&day)),
+            "the number starts with {day}"
+        );
         let b = new_ticket(&mut tx, team_id, "Shipping enquiry", None).await;
         assert_eq!(
             a.cell(&mut tx, "user_id").await.unwrap(),

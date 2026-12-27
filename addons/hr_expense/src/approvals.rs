@@ -67,7 +67,12 @@ pub(crate) async fn submit(tx: &mut Transaction, source: &Records) -> Result<()>
     route(tx, source, RouteChange::Submit).await
 }
 
-async fn reroute_pending(tx: &mut Transaction, env: &Env, changed: Option<Vec<i64>>) -> Result<()> {
+async fn reroute_pending(
+    tx: &mut Transaction,
+    env: &Env,
+    changed: Option<Vec<i64>>,
+    team_only: bool,
+) -> Result<()> {
     let mut after = 0_i64;
     loop {
         let rows = tx
@@ -75,9 +80,10 @@ async fn reroute_pending(tx: &mut Transaction, env: &Env, changed: Option<Vec<i6
                 "SELECT r.id::bigint,r.company_id::bigint FROM hr_expense r
                 JOIN hr_employee e ON e.id=r.employee_id
                 WHERE r.id>$1 AND r.state='submitted' AND
-                  ($2::bigint[] IS NULL OR e.id=ANY($2) OR (e.expense_reviewer_id IS NULL AND e.parent_id=ANY($2)))
+                  ($2::bigint[] IS NULL OR (NOT $3 AND e.id=ANY($2)) OR (e.expense_reviewer_id IS NULL AND e.parent_id=ANY($2)))
+                  AND (NOT $3 OR e.company_id=r.company_id)
                 ORDER BY r.id LIMIT 256",
-                &[&after, &changed],
+                &[&after, &changed, &team_only],
             )
             .await?;
         if rows.is_empty() {
@@ -114,7 +120,7 @@ async fn restore_pending_approvals(
         &[],
     )
     .await?;
-    reroute_pending(tx, &tx.env(), None).await
+    reroute_pending(tx, &tx.env(), None, false).await
 }
 
 use crate::models::Expense;
@@ -143,9 +149,16 @@ impl Employee {
     async fn _refresh_document_reviewers(
         this: &RecordSet<Employee>,
         tx: &mut Transaction,
+        team_only: bool,
         sup: Super,
     ) -> Result<()> {
-        let _: () = sup.call(tx, this.as_records(), ()).await?;
-        reroute_pending(tx, this.env(), Some(this.as_records().ids().to_vec())).await
+        let _: () = sup.call(tx, this.as_records(), (team_only,)).await?;
+        reroute_pending(
+            tx,
+            this.env(),
+            Some(this.as_records().ids().to_vec()),
+            team_only,
+        )
+        .await
     }
 }

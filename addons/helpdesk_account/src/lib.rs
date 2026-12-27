@@ -172,7 +172,11 @@ impl TicketCredit {
 }
 
 fn public_status(state: &str, kind: &str) -> Option<&'static str> {
-    (state == "posted" && kind == "out_refund").then_some("Credit note issued")
+    match (state, kind) {
+        ("posted", "out_refund") => Some("Credit note issued"),
+        ("cancel", "out_refund") => Some("Credit note cancelled"),
+        _ => None,
+    }
 }
 
 #[extend(Move, addon = "helpdesk_account")]
@@ -228,6 +232,11 @@ mod tests {
         assert_eq!(
             public_status("posted", "out_refund"),
             Some("Credit note issued")
+        );
+        assert_eq!(public_status("cancel", "out_invoice"), None);
+        assert_eq!(
+            public_status("cancel", "out_refund"),
+            Some("Credit note cancelled")
         );
     }
 }

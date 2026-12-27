@@ -175,9 +175,10 @@ async fn questions(tx: &mut Transaction, survey: i64, scoring: bool) -> Result<V
             _ => false,
         };
         if !valid {
-            return Err(Error::validation(
-                "Check the options, matrix rows and answer keys for each question.",
-            ));
+            return Err(Error::validation(format!(
+                "Check the options, matrix rows and answer keys of the question \"{}\".",
+                q.title
+            )));
         }
     }
     if scoring && list.iter().all(|q| q.correct.is_empty()) {

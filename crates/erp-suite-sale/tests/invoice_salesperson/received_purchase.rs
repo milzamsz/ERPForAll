@@ -71,6 +71,54 @@ async fn original_bill(
     (bill, key, item_key)
 }
 
+/// The open receipt holds what was not received yet, and its arrival completes the order.
+async fn receive_remainder(
+    tx: &mut Transaction,
+    order: &Records,
+    receipt: &Records,
+    lines: &Records,
+) {
+    assert_eq!(receipt.cell(tx, "state").await.unwrap(), text("assigned"));
+    assert_eq!(
+        receipt
+            .related(tx, "purchase_order_id")
+            .await
+            .unwrap()
+            .ids(),
+        order.ids()
+    );
+    let moves = receipt.related(tx, "move_ids").await.unwrap();
+    let mut demand = moves.cells(tx, "product_uom_qty").await.unwrap();
+    demand.sort_by_cached_key(|quantity| format!("{quantity:?}"));
+    assert_eq!(
+        demand,
+        [Decimal::new(7, 1), Decimal::new(8, 1), Decimal::ONE].map(Cell::Decimal)
+    );
+    receipt
+        .call::<_, ()>(tx, "button_validate", ())
+        .await
+        .unwrap();
+    for line in lines.iter() {
+        let Cell::Str(name) = line.cell(tx, "name").await.unwrap() else {
+            panic!("missing purchase line name");
+        };
+        if name.starts_with("Goods") {
+            assert_eq!(
+                line.cell(tx, "qty_received").await.unwrap(),
+                Cell::Decimal(Decimal::ONE)
+            );
+            assert_eq!(
+                line.cell(tx, "awaiting_receipt").await.unwrap(),
+                Cell::Bool(false)
+            );
+        }
+    }
+    assert_eq!(
+        order.cell(tx, "receipt_missing").await.unwrap(),
+        Cell::Bool(false)
+    );
+}
+
 #[test]
 fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_billing() {
     run(async {
@@ -110,6 +158,7 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
             let mut items = vec![item(f.desk, "Goods A"), item(f.service, "Service")];
             if !repeated {
                 items.push(item(f.desk, "Goods B"));
+                items.push(item(f.desk, "Goods C"));
             }
             items.push(Command::create(
                 RawVals::new()
@@ -151,7 +200,7 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                         "0.3"
                     }
                     "Service" => "0.75",
-                    "Schedule" => "0",
+                    "Goods C" | "Schedule" => "0",
                     _ => panic!("unexpected fixture purchase line"),
                 };
                 quantities.insert(xid, Value::str(q));
@@ -200,7 +249,7 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                 ("line_count".into(), Value::Int(lines.len() as i64)),
                 (
                     "amount_total".into(),
-                    Value::str(if repeated { "20" } else { "30" }),
+                    Value::str(if repeated { "20" } else { "40" }),
                 ),
                 ("digest".into(), Value::str("b".repeat(64))),
                 ("source_has_stock_moves".into(), Value::Bool(true)),
@@ -273,6 +322,20 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                 .call::<_, i64>(&mut tx, method, (map(data.clone()),))
                 .await
                 .unwrap();
+            // Only the open order gets a receipt for the goods that are still to come.
+            let restored = stock_outputs(&mut tx).await;
+            let mut expected = before;
+            if !repeated {
+                expected[0] += 1;
+                expected[1] += 3;
+                expected[2] = restored[2];
+            }
+            assert_eq!(restored, expected);
+            let cursors = if repeated {
+                cursors
+            } else {
+                sequence_cursors(&mut tx).await
+            };
             assert_eq!(
                 rec,
                 import
@@ -280,18 +343,11 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                     .await
                     .unwrap()
             );
-            assert_eq!(
-                order
-                    .related(&mut tx, "direct_receipt_id")
-                    .await
-                    .unwrap()
-                    .int()
-                    .unwrap(),
-                pid
-            );
+            let newest = order.related(&mut tx, "direct_receipt_id").await.unwrap();
+            assert_eq!(newest.int().unwrap() == pid, repeated);
             assert_eq!(
                 order.cell(&mut tx, "receipt_count").await.unwrap(),
-                Cell::Int(1)
+                Cell::Int(if repeated { 1 } else { 2 })
             );
             assert_eq!(
                 order.cell(&mut tx, "locked").await.unwrap(),
@@ -309,7 +365,7 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                     .unwrap(),
                 id
             );
-            assert_eq!(before, stock_outputs(&mut tx).await);
+            assert_eq!(restored, stock_outputs(&mut tx).await);
             assert_eq!(cursors, sequence_cursors(&mut tx).await);
             assert_eq!(ledger, balances(&mut tx).await);
             for (period, amount, (bill, bill_ref, item_ref)) in &bills {
@@ -350,7 +406,7 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                     "Goods A" => Decimal::new(2, 1),
                     "Goods B" => Decimal::new(3, 1),
                     "Service" => Decimal::new(75, 2),
-                    "Schedule" => Decimal::ZERO,
+                    "Goods C" | "Schedule" => Decimal::ZERO,
                     _ => unreachable!("unexpected fixture line"),
                 };
                 if name.as_ref() == "Schedule" {
@@ -389,9 +445,24 @@ fn adopts_completed_goods_and_manual_service_without_repeating_receiving_or_bill
                     .await
                     .unwrap()
             );
-            assert_eq!(before, stock_outputs(&mut tx).await);
+            assert_eq!(restored, stock_outputs(&mut tx).await);
             assert_eq!(ledger, balances(&mut tx).await);
             assert_eq!(cursors, sequence_cursors(&mut tx).await);
+            if !repeated {
+                receive_remainder(&mut tx, &order, &newest, &lines).await;
+                assert_eq!(
+                    rec,
+                    import
+                        .call::<_, i64>(&mut tx, method, (map(data.clone()),))
+                        .await
+                        .unwrap(),
+                    "the restore can be repeated after the remaining goods arrived"
+                );
+                assert_eq!(
+                    order.cell(&mut tx, "receipt_count").await.unwrap(),
+                    Cell::Int(2)
+                );
+            }
             replay_candidate = Some((id, data.clone(), rec));
             data.insert("approval_date".into(), Value::str("2020-01-03 10:00:01"));
             assert!(

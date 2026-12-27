@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `hr.employee.version`: contract and employment history records for an employee.
 
+use erp_sdk::Load;
 use erp_sdk::prelude::*;
+use erp_sdk::serde_json::json;
+
+use crate::employee::HrEmployee;
 
 /// `hr.employee.version`: a dated employment / contract record for an employee.
 #[model(
@@ -109,6 +113,182 @@ pub struct HrEmployeeVersion {
     /// Additional contract notes.
     #[field(text, string = "Notes")]
     pub notes: Option<Arc<str>>,
+    /// The departure date that ended or cancelled this contract; restoring the employee undoes it.
+    #[field(date, copy = false, readonly = true, string = "Closed by Departure")]
+    pub closed_by_departure: Option<Date>,
+    /// The end date before the departure (blank = the contract was open).
+    #[field(
+        date,
+        copy = false,
+        readonly = true,
+        string = "End Date Before Departure"
+    )]
+    pub end_before_departure: Option<Date>,
+}
+
+/// A contract that counts for the employee: running or expired, not a draft or cancelled one.
+#[derive(Clone, Copy)]
+pub(crate) struct Contract {
+    pub id: i64,
+    employee: i64,
+    pub start: Date,
+    pub end: Option<Date>,
+}
+
+/// The contract of each employee that is in force today, else the next one, else the last one.
+pub(crate) async fn current_contracts(
+    tx: &mut Transaction,
+    employees: &RecordSet<HrEmployee>,
+) -> Result<Vec<Option<Contract>>> {
+    let today = employees.env().context_today()?;
+    let ids: Vec<i64> = employees
+        .as_records()
+        .rec_ids()
+        .iter()
+        .map(|id| id.get())
+        .collect();
+    let mut contracts = Vec::new();
+    // the latest start comes first
+    for row in employees
+        .env()
+        .records("hr.employee.version")?
+        .search(
+            tx,
+            &Domain::from_json(&json!([
+                ["employee_id", "in", ids],
+                ["state", "in", ["running", "expired"]]
+            ]))?,
+        )
+        .await?
+        .read_with(
+            tx,
+            &["id", "employee_id", "date_start", "date_end"],
+            Load::Raw,
+        )
+        .await?
+    {
+        if let (Some(Value::Int(id)), Some(Value::Int(employee)), Some(Value::Date(start))) =
+            (row.get("id"), row.get("employee_id"), row.get("date_start"))
+        {
+            contracts.push(Contract {
+                id: *id,
+                employee: *employee,
+                start: *start,
+                end: match row.get("date_end") {
+                    Some(Value::Date(end)) => Some(*end),
+                    _ => None,
+                },
+            });
+        }
+    }
+    Ok(ids
+        .iter()
+        .map(|id| {
+            let own = || contracts.iter().filter(|contract| contract.employee == *id);
+            own()
+                .find(|c| c.start <= today && c.end.is_none_or(|end| end >= today))
+                .or_else(|| own().rfind(|c| c.start > today))
+                .or_else(|| own().next())
+                .copied()
+        })
+        .collect())
+}
+
+fn is_after(day: &Cell, other: &Cell) -> bool {
+    matches!((day, other), (Cell::Date(day), Cell::Date(other)) if day > other)
+}
+
+fn contract_name(name: Cell) -> String {
+    match name {
+        Cell::Str(name) => name.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// End the contracts of `employee` on `last_day` and cancel the ones that start later, as the
+/// caller. Returns one phrase per changed contract.
+pub(crate) async fn close_contracts(
+    tx: &mut Transaction,
+    employee: &Records,
+    last_day: Date,
+) -> Result<Vec<String>> {
+    let contracts = employee
+        .env()
+        .records("hr.employee.version")?
+        .search(
+            tx,
+            &Domain::from_json(&json!([
+                ["employee_id", "=", employee.int()?],
+                ["state", "in", ["running", "expired"]],
+                "|",
+                ["date_end", "=", false],
+                ["date_end", ">", last_day.to_string()]
+            ]))?,
+        )
+        .await?;
+    let mut changes = Vec::new();
+    for contract in contracts.iter() {
+        let name = contract_name(contract.cell(tx, "name").await?);
+        let mut vals = RawVals::new()
+            .set_cell("closed_by_departure", Cell::Date(last_day))
+            .set_cell("end_before_departure", contract.cell(tx, "date_end").await?);
+        let start = contract.cell(tx, "date_start").await?;
+        if is_after(&start, &Cell::Date(last_day)) {
+            vals = vals.set_cell("state", Cell::Str("cancelled".into()));
+            changes.push(format!("{name} is cancelled"));
+        } else {
+            vals = vals.set_cell("date_end", Cell::Date(last_day));
+            changes.push(format!("{name} ends on {last_day}"));
+        }
+        contract.write(tx, vals).await?;
+    }
+    Ok(changes)
+}
+
+/// Undo [`close_contracts`]. A contract that HR changed since then keeps its new end date or
+/// status. Returns the names of the reopened contracts.
+pub(crate) async fn reopen_contracts(
+    tx: &mut Transaction,
+    employees: &Records,
+) -> Result<Vec<String>> {
+    let contracts = employees
+        .env()
+        .records("hr.employee.version")?
+        .search(
+            tx,
+            &Domain::from_json(&json!([
+                ["employee_id", "in", employees.ids()],
+                ["closed_by_departure", "!=", false]
+            ]))?,
+        )
+        .await?;
+    let mut reopened = Vec::new();
+    for contract in contracts.iter() {
+        let left = contract.cell(tx, "closed_by_departure").await?;
+        let mut vals = RawVals::new()
+            .set_cell("closed_by_departure", Cell::Null)
+            .set_cell("end_before_departure", Cell::Null);
+        let start = contract.cell(tx, "date_start").await?;
+        let undone = if is_after(&start, &left) {
+            let cancelled = contract.cell(tx, "state").await? == Cell::Str("cancelled".into());
+            if cancelled {
+                vals = vals.set_cell("state", Cell::Str("running".into()));
+            }
+            cancelled
+        } else {
+            let ended = contract.cell(tx, "date_end").await? == left;
+            if ended {
+                let before = contract.cell(tx, "end_before_departure").await?;
+                vals = vals.set_cell("date_end", before);
+            }
+            ended
+        };
+        if undone {
+            reopened.push(contract_name(contract.cell(tx, "name").await?));
+        }
+        contract.write(tx, vals).await?;
+    }
+    Ok(reopened)
 }
 
 #[methods(HrEmployeeVersion, addon = "hr")]

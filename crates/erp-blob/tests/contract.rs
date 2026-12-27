@@ -146,6 +146,22 @@ async fn contract(store: &dyn AttachmentStore, reports_absent: bool) {
         format!("the store has no object for key {}", leftover.key().path())
     );
 
+    // two objects of one digest have their own addresses: deleting one keeps the other
+    let mut objects = Vec::new();
+    for n in [5, 6] {
+        let staged = stage_bytes(store, &ns, n, b"abc").await;
+        let key = key_of(&ns, &staged).with_object(&upload_id(n)).unwrap();
+        store.promote(&staged, &key).await.unwrap();
+        objects.push(key);
+    }
+    store.delete_many(&objects[..1]).await.unwrap();
+    assert!(matches!(
+        store.head(&objects[0]).await.unwrap_err(),
+        BlobError::NotFound { .. }
+    ));
+    assert_eq!(read_all(store, &objects[1]).await, b"abc");
+    store.delete_many(&objects[1..]).await.unwrap();
+
     // list: ordered, after, limit
     let mut keys = Vec::new();
     for n in 10..14u8 {

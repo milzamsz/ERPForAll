@@ -14,12 +14,13 @@
 //! quant a serial rule now governs) is refused until the writers of those rows exist (
 //! ); the changes that rewrite nothing go through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use erp_addon_product::ProductTemplate;
+use erp_addon_product::{ProductProduct, ProductTemplate};
 use erp_sdk::{Operation, prelude::*};
 
 use crate::error::StockError;
+use crate::quant_engine::BYPASS_USAGES;
 
 #[extend(ProductTemplate, addon = "stock")]
 pub struct StockProductTracking {
@@ -46,6 +47,60 @@ pub struct StockProductTracking {
 
 #[methods(ProductTemplate, addon = "stock")]
 impl StockProductTracking {
+    /// The change itself passes with stock on hand, but that stock keeps the old mode: it can be
+    /// neither reserved nor delivered until it is counted in again.
+    #[onchange("tracking")]
+    async fn _onchange_tracking(
+        this: &RecordSet<ProductTemplate>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let records = this.as_records();
+        let origin = records.origin();
+        if origin.is_empty() {
+            return Ok(OnchangeResult::none());
+        }
+        let mut modes = Vec::with_capacity(2);
+        for side in [&origin, records] {
+            let cell = side.cell(tx, "tracking").await?;
+            modes.push(Tracking::from_selection(match &cell {
+                Cell::Str(mode) => Some(mode.as_ref()),
+                _ => None,
+            })?);
+        }
+        let lot = Domain::field("lot_id")?;
+        let (left, count_in, rows) = match modes[..] {
+            [Tracking::Untracked, Tracking::Lot | Tracking::Serial] => (
+                "without a lot or serial number",
+                "under its lot or serial number",
+                lot.eq(false),
+            ),
+            [Tracking::Lot, Tracking::Untracked] => {
+                ("under a lot number", "without a lot number", lot.ne(false))
+            }
+            _ => return Ok(OnchangeResult::none()),
+        };
+        let left_behind = Domain::and([
+            Domain::condition("product_id.product_tmpl_id", Operator::In, origin.ids())?,
+            Domain::field("quantity")?.ne(0),
+            rows,
+        ]);
+        if records
+            .env()
+            .records("stock.quant")?
+            .search_count(tx, &left_behind, Some(1))
+            .await?
+            == 0
+        {
+            return Ok(OnchangeResult::none());
+        }
+        Ok(OnchangeResult::warning(
+            "Stock on hand keeps its old tracking",
+            format!(
+                "This product has stock {left}. After this change it can no longer be reserved, delivered or scrapped. An Inventory Administrator then has to count it to zero in Physical Inventory and count the same quantity {count_in} in Record Stock Count."
+            ),
+        ))
+    }
+
     #[constrains("weight", "volume")]
     async fn _check_non_negative_dimensions(
         this: &RecordSet<ProductTemplate>,
@@ -138,7 +193,176 @@ impl StockProductTracking {
                 }
             }
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        if !vals.contains("is_storable") && !vals.contains("type") {
+            return sup.call(tx, this.as_records(), (vals,)).await;
+        }
+        tx.flush().await?;
+        let ids = this.ids();
+        let before = storable_templates(tx, &ids).await?;
+        sup.call(tx, this.as_records(), (vals,)).await?;
+        tx.flush().await?;
+        let after = storable_templates(tx, &ids).await?;
+        check_storable_change(
+            tx,
+            &after.difference(&before).copied().collect::<Vec<_>>(),
+            &before.difference(&after).copied().collect::<Vec<_>>(),
+        )
+        .await
+    }
+}
+
+#[extend(ProductProduct, addon = "stock")]
+struct StockProductUnit {}
+
+#[methods(ProductProduct, addon = "stock")]
+impl StockProductUnit {
+    /// Balances, moves and reordering rules hold plain numbers in the product unit, so another unit
+    /// would turn 120 pieces into 120 dozens. Another name for the same quantity passes.
+    #[method(override)]
+    async fn _update_uom(
+        this: &RecordSet<ProductProduct>,
+        tx: &mut Transaction,
+        to_uom_id: i64,
+        sup: Super,
+    ) -> Result<bool> {
+        tx.flush().await?;
+        let decode = |e| Error::internal(format!("unit change read: {e}"));
+        let products = tx
+            .query(
+                "SELECT pp.id::int8 FROM product_product pp \
+                   JOIN product_template pt ON pt.id = pp.product_tmpl_id \
+                   JOIN uom_uom old ON old.id = pt.uom_id JOIN uom_uom new ON new.id = $2 \
+                  WHERE pp.id = ANY($1) AND (old.factor <> new.factor \
+                    OR split_part(old.parent_path, '/', 1) <> split_part(new.parent_path, '/', 1)) \
+                  ORDER BY pp.id",
+                &[&this.ids(), &to_uom_id],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<std::result::Result<Vec<i64>, _>>()
+            .map_err(decode)?;
+        if !products.is_empty() {
+            lock_products(tx, &products).await?;
+            let blocked = tx
+                .query(
+                    "SELECT id, moved FROM (SELECT pp.id::int8, \
+                        EXISTS (SELECT 1 FROM stock_quant q WHERE q.product_id = pp.id \
+                                 AND (q.quantity <> 0 OR q.reserved_quantity <> 0)) \
+                        OR EXISTS (SELECT 1 FROM stock_move m WHERE m.product_id = pp.id \
+                                 AND m.state <> 'cancel') AS moved, \
+                        EXISTS (SELECT 1 FROM stock_warehouse_orderpoint o \
+                                 WHERE o.product_id = pp.id) AS planned \
+                       FROM product_product pp WHERE pp.id = ANY($1)) p \
+                      WHERE moved OR planned ORDER BY moved DESC, id LIMIT 1",
+                    &[&products],
+                )
+                .await?;
+            if let Some(row) = blocked.first() {
+                let name = product_name(tx, row.try_get(0).map_err(decode)?).await?;
+                return Err(Error::user(if row.try_get(1).map_err(decode)? {
+                    format!(
+                        "{name} already has stock or stock movements, and their quantities are in its current unit. Add the new unit under Additional Units, or archive this product and create a new one in the right unit."
+                    )
+                } else {
+                    format!(
+                        "{name} has reordering rules with quantities in its current unit. Delete the rules, change the unit and create them again."
+                    )
+                }));
+            }
+        }
+        sup.call(tx, this.as_records(), (to_uom_id,)).await
+    }
+}
+
+/// The templates of `ids` that are tracked in inventory.
+async fn storable_templates(tx: &mut Transaction, ids: &[i64]) -> Result<BTreeSet<i64>> {
+    tx.query(
+        "SELECT id::int8 FROM product_template WHERE id = ANY($1) AND is_storable",
+        &[&ids],
+    )
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect::<std::result::Result<_, _>>()
+    .map_err(|e| Error::internal(format!("storable products read: {e}")))
+}
+
+/// Open lines reserve stock only while their product is tracked in inventory, so the switch is
+/// refused while a line or a balance was written under the old value: releasing it later would give
+/// back what was never reserved, or leave a reservation without a line.
+async fn check_storable_change(tx: &mut Transaction, on: &[i64], off: &[i64]) -> Result<()> {
+    for (templates, sql, refusal) in [
+        (
+            on,
+            "SELECT pp.id::int8 FROM product_product pp WHERE pp.id = ANY($1) AND EXISTS ( \
+               SELECT 1 FROM stock_move_line l JOIN stock_location s ON s.id = l.location_id \
+                WHERE l.product_id = pp.id AND l.membership = 'open' AND l.active \
+                  AND l.quantity_product_uom <> 0 AND s.usage <> ALL($2)) ORDER BY pp.id LIMIT 1",
+            "is on open transfers that did not reserve stock for it. Unreserve, finish or cancel those transfers, turn on Track Inventory and check their availability again.",
+        ),
+        (
+            off,
+            "SELECT pp.id::int8 FROM product_product pp WHERE pp.id = ANY($1) AND EXISTS ( \
+               SELECT 1 FROM stock_quant q JOIN stock_location s ON s.id = q.location_id \
+                WHERE q.product_id = pp.id AND s.usage <> ALL($2) \
+                  AND (q.quantity <> 0 OR q.reserved_quantity <> 0)) ORDER BY pp.id LIMIT 1",
+            "has stock on hand or reserved. Finish or cancel its open transfers and count its stock to zero before you stop tracking it in inventory.",
+        ),
+    ] {
+        if templates.is_empty() {
+            continue;
+        }
+        let products = lock_variants(tx, templates).await?;
+        let usages = BYPASS_USAGES.as_slice();
+        if let Some(row) = tx.query(sql, &[&products, &usages]).await?.first() {
+            let id = row
+                .try_get(0)
+                .map_err(|e| Error::internal(format!("storable change read: {e}")))?;
+            let name = product_name(tx, id).await?;
+            return Err(Error::user(format!("{name} {refusal}")));
+        }
+    }
+    Ok(())
+}
+
+/// The variants of `templates`, archived ones included, locked so that a concurrent line or balance
+/// naming one of them retries instead of passing the check unseen.
+async fn lock_variants(tx: &mut Transaction, templates: &[i64]) -> Result<Vec<i64>> {
+    let products = tx
+        .query(
+            "SELECT id::int8 FROM product_product WHERE product_tmpl_id = ANY($1) ORDER BY id",
+            &[&templates],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<std::result::Result<Vec<i64>, _>>()
+        .map_err(|e| Error::internal(format!("product variants read: {e}")))?;
+    lock_products(tx, &products).await?;
+    Ok(products)
+}
+
+async fn lock_products(tx: &mut Transaction, products: &[i64]) -> Result<()> {
+    crate::quant_guards::lock_guarded(
+        tx,
+        "SELECT FROM product_product WHERE id = ANY($1) ORDER BY id FOR UPDATE NOWAIT",
+        products,
+        "products",
+    )
+    .await
+}
+
+async fn product_name(tx: &mut Transaction, id: i64) -> Result<String> {
+    match tx
+        .env()
+        .records("product.product")?
+        .browse([id])?
+        .cell(tx, "display_name")
+        .await?
+    {
+        Cell::Str(name) => Ok(name.to_string()),
+        _ => Err(Error::internal(format!("product {id} has no display name"))),
     }
 }
 
@@ -243,13 +467,7 @@ pub async fn check_tracking_change(tx: &mut Transaction, changes: &[TrackingChan
         // rows are locked so a concurrent insert naming them (its foreign-key share lock) retries
         // the check instead of passing it unseen
         tx.flush().await?;
-        crate::quant_guards::lock_guarded(
-            tx,
-            "SELECT FROM product_product WHERE id = ANY($1) ORDER BY id FOR UPDATE NOWAIT",
-            &ids,
-            "products",
-        )
-        .await?;
+        lock_products(tx, &ids).await?;
         let mut counts = BTreeMap::new();
         for row in tx.query(sql, &[&ids]).await? {
             let decode = |e| Error::internal(format!("tracking change read: {e}"));
@@ -258,19 +476,8 @@ pub async fn check_tracking_change(tx: &mut Transaction, changes: &[TrackingChan
             counts.insert(product, count);
         }
         if let Some((&product_id, &count)) = counts.iter().find(|(_, count)| **count > 0) {
-            let name = tx
-                .env()
-                .records("product.product")?
-                .browse(vec![product_id])?
-                .cell(tx, "display_name")
-                .await?;
-            let Cell::Str(product) = name else {
-                return Err(Error::internal(format!(
-                    "product {product_id} has no display name"
-                )));
-            };
             return Err(StockError::TrackingChangeBlocked {
-                product: product.to_string(),
+                product: product_name(tx, product_id).await?,
                 count,
             }
             .into());

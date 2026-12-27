@@ -340,6 +340,22 @@ async fn expand_x2many(
     // Originless children are omitted in both raw and expanded web-read formats.
     drop_originless(level.sink_mut(pos)?, len)?;
     let mut co = all.browse_ids(all.rec_ids().iter().copied().filter(has_identity));
+    let mut names = match (present.spec().field(name), &item.fields) {
+        (Some(field), Some(sub)) => crate::relational::names_env(co.env(), field, co.spec(), sub),
+        _ => None,
+    };
+    if names.is_some()
+        && let Some(order) = &item.order
+        && !crate::relational::orders_by_name(co.spec(), order)
+    {
+        // sorting by a value is reading it: refused like the value itself
+        co.check_access(tx, crate::Operation::Read).await?;
+        names = None;
+    }
+    let names_only = names.is_some();
+    if let Some(env) = names {
+        co = co.with_env(env);
+    }
     if let Some(order) = &item.order {
         let ids: Vec<i64> = co.ids();
         let sorted = co
@@ -380,7 +396,7 @@ async fn expand_x2many(
         });
         co = co.browse_ids(sorted_co);
     }
-    if let Some(ctx) = &item.context {
+    if let Some(ctx) = item.context.as_ref().filter(|_| !names_only) {
         co = co.with_context(ctx.iter().cloned());
     }
     let Some(sub) = &item.fields else {
@@ -558,7 +574,9 @@ async fn prefetch_comodels(
             continue;
         }
         let mut co = present.related(tx, name).await?;
-        if let Some(ctx) = &item.context {
+        if let Some(env) = crate::relational::names_env(co.env(), field, co.spec(), &inner) {
+            co = co.with_env(env);
+        } else if let Some(ctx) = &item.context {
             co = co.with_context(ctx.iter().cloned());
         }
         // an invalid specification is reported by the loop below, in its own words

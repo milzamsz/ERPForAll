@@ -48,7 +48,7 @@ SELECT m.id,m.product_id FROM mrp_material m
 JOIN product_product p ON p.id=m.product_id JOIN product_template t ON t.id=p.product_tmpl_id
 WHERE m.production_id=$1 AND (($2='consume' AND m.role='component') OR ($2='produce' AND m.role IN ('primary','co_product','by_product','intermediate')))
 AND ($3::bigint IS NULL OR m.id=$3) AND p.active AND (t.company_id IS NULL OR t.company_id=$4)
-AND (lower(p.barcode)=lower($5) OR lower(p.default_code)=lower($5) OR lower(t.barcode)=lower($5) OR lower(t.default_code)=lower($5)) ORDER BY m.id LIMIT 2";
+AND (lower(p.barcode)=ANY($5) OR lower(p.default_code)=ANY($5) OR lower(t.barcode)=ANY($5) OR lower(t.default_code)=ANY($5)) ORDER BY m.id LIMIT 2";
 
 fn one_match<'a, T>(
     items: &'a [T],
@@ -98,7 +98,7 @@ impl ProductionScan {
         if !matches!(kind.as_str(), "consume" | "produce") {
             return Err(Error::validation("Choose a receipt or component issue."));
         }
-        let (key, lot, qty): (String, Option<String>, Decimal) = this
+        let (keys, lot, qty): (Vec<String>, Option<String>, Decimal) = this
             .env()
             .records("stock.barcode.session")?
             .call(tx, "_decode_stock_scan", (barcode,))
@@ -108,7 +108,7 @@ impl ProductionScan {
         let lines = tx
             .query(
                 MATERIALS,
-                &[&rec.int()?, &kind, &material_id, &company, &key],
+                &[&rec.int()?, &kind, &material_id, &company, &keys],
             )
             .await?;
         let line = one_match(

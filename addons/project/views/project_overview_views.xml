@@ -30,6 +30,7 @@
     <field name="view_mode">list,form</field>
     <field name="view_id" ref="project_task_overview_list"/>
     <field name="search_view_id" ref="project_task_view_search"/>
+    <field name="domain">[('project_id', 'not any', [('active', '=', False)])]</field>
     <field name="context">{'search_default_open': 1, 'search_default_group_project': 1}</field>
   </record>
 </erp>

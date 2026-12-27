@@ -45,6 +45,7 @@ pub struct Survey {
         one2many,
         comodel = "survey.question",
         inverse_name = "survey_id",
+        copy = true,
         string = "Questions"
     )]
     pub question_ids: Vec<RecId>,
@@ -97,6 +98,7 @@ pub struct Question {
         one2many,
         comodel = "survey.option",
         inverse_name = "question_id",
+        copy = true,
         string = "Answer options"
     )]
     pub option_ids: Vec<RecId>,
@@ -207,7 +209,7 @@ pub struct Input {
     pub invite_id: Option<RecId>,
     #[field(selection, selection = [("done", "Completed")], required, default = "done", readonly)]
     pub state: Option<Arc<str>>,
-    #[field(float, digits = 0, readonly, string = "Score (%)")]
+    #[field(float, digits = 0, readonly, aggregator = "avg", string = "Score (%)")]
     pub score: Decimal,
     #[field(boolean, readonly)]
     pub passed: bool,
@@ -520,6 +522,28 @@ macro_rules! survey_detail {
 survey_detail!(Question, "survey.survey", "survey_id");
 survey_detail!(OptionChoice, "survey.question", "question_id");
 reject_upsert!(Survey);
+
+#[methods(Question, addon = "survey")]
+impl Question {
+    #[constrains("kind", "option_ids")]
+    async fn _check_options(this: &RecordSet<Question>, tx: &mut Transaction) -> Result<()> {
+        for item in this.as_records().iter() {
+            let (Cell::Str(kind), Cell::Str(title)) =
+                (item.cell(tx, "kind").await?, item.cell(tx, "title").await?)
+            else {
+                return Err(Error::validation("Choose an answer type."));
+            };
+            if matches!(kind.as_ref(), "text" | "number" | "file")
+                && !item.related(tx, "option_ids").await?.is_empty()
+            {
+                return Err(Error::validation(format!(
+                    "Remove the answer options of \"{title}\" before you change its answer type."
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[methods(OptionChoice, addon = "survey")]
 impl OptionChoice {

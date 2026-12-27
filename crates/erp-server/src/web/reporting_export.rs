@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `POST /erp/reporting/export`: a dynamic report's options,
 //! answered as the PDF or `.xlsx` file the server computes from them. The route owns the transport: a browser session, the same
-//! origin, a JSON body bounded by the declared setting, the download headers. The request's
+//! origin, a JSON body bounded by the declared setting, the call context of the screen (its
+//! companies, language and time zone), the download headers. The request's
 //! checks, the recomputation as the caller and the file belong to the `reporting` addon behind
 //! [`WebReportingExport`] (addons cannot depend on this crate: layer check).
 use super::*;
@@ -32,6 +33,25 @@ pub trait WebReportingExport: Send + Sync {
         tx: &'a mut erp_orm::Transaction,
         body: &'a [u8],
     ) -> erp_orm::BoxFuture<'a, erp_fields::Result<ReportingFile>>;
+}
+
+/// The `context` of the posted request, read as the report calls of the screen read theirs, so the
+/// file has the screen's companies, language and days. Without one the caller's own defaults apply.
+fn request_context(body: &[u8]) -> Result<erp_orm::Context, erp_rpc::RpcFailure> {
+    let body = erp_fields::json::parse(body, 64).map_err(|error| {
+        erp_fields::Error::validation(format!("The export request is not JSON: {error}."))
+    })?;
+    match body {
+        erp_fields::json::Json::Object(members) => members
+            .iter()
+            .find(|(key, _)| &**key == "context")
+            .map_or_else(
+                || Ok(erp_orm::Context::default()),
+                |(_, context)| erp_rpc::browser_context(context),
+            ),
+        // the export itself refuses anything but an object
+        _ => Ok(erp_orm::Context::default()),
+    }
 }
 
 impl WebApp {
@@ -106,10 +126,11 @@ impl WebApp {
                 ),
             )
         })?;
-        let mut begun = auth
-            .begin_session(&secret, CredentialOptions::new())
-            .await
-            .map_err(auth_error)?;
+        let context = match request_context(&bytes) {
+            Ok(context) => context,
+            Err(refusal) => return Err(self.rpc_error(refusal).await),
+        };
+        let mut begun = self.begin_in_context(auth, &secret, context).await?;
         let written = exporter.export(&mut begun.tx, &bytes).await;
         let rolled_back = begun.tx.rollback().await;
         drop(begun);

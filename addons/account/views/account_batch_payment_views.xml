@@ -11,6 +11,7 @@
         <field name="date"/>
         <field name="name" string="Number"/>
         <field name="partner_id"/>
+        <field name="partner_bank_id" optional="show"/>
         <field name="payment_method_line_id"/>
         <field name="check_number"/>
         <field name="amount"/>
@@ -32,6 +33,8 @@
               <field name="payment_type" readonly="state != 'draft'"/>
               <field name="partner_type" readonly="state != 'draft'"/>
               <field name="partner_id" readonly="state != 'draft'"/>
+              <field name="commercial_partner_id" invisible="1"/>
+              <field name="partner_bank_id" readonly="state != 'draft'" invisible="payment_type != 'outbound'" domain="[('partner_id.commercial_partner_id', '=', commercial_partner_id)]"/>
               <field name="amount" readonly="state != 'draft'"/>
               <field name="currency_id" readonly="state != 'draft'"/>
               <field name="date" readonly="state != 'draft'"/>
@@ -100,7 +103,7 @@
           <notebook>
             <page string="Payments" name="payments">
               <field name="payment_ids" readonly="state != 'draft'"
-                     context="{'list_view_ref': 'account.view_account_payment_batch_list', 'form_view_ref': 'account.view_account_payment_batch_form'}"/>
+                     context="{'list_view_ref': 'account.view_account_payment_batch_list', 'form_view_ref': 'account.view_account_payment_batch_form', 'default_journal_id': journal_id, 'default_payment_type': batch_type, 'default_partner_type': 'supplier' if batch_type == 'outbound' else 'customer'}"/>
             </page>
           </notebook>
         </sheet>

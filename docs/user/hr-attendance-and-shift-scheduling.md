@@ -44,7 +44,8 @@ HR Officers and HR Managers oversee workforce attendance under **Employees → A
 1. **Attendance Records**: Monitor all employee check-ins and check-outs with the live **Currently checked in** KPI card and period filter (`Last 7 days`, etc.). An interval without a check-out represents an open shift.
 2. **Correcting an Existing Interval**: Open an attendance record and choose **Correct attendance** to fix an inaccurate timestamp or add a missed check-out.
 3. **Add Missing Attendance** (**Employees → Attendance → Add Missing Attendance**): Record an entire missed work interval when an employee forgot both check-in and check-out.
-4. **Validation & Audit Trail**:
+4. **Voiding a Wrong Interval**: When an interval was recorded for the wrong employee or day, open it, choose **Correct attendance**, enter the reason and click **Void attendance**. It stays in the history and no longer counts, also not in payroll. **Attendance Records** hides voided intervals; remove the **Without voided records** filter to see them. A correction of a voided interval makes it count again.
+5. **Validation & Audit Trail**:
    * Every correction requires a written **Reason**.
    * ERPForAll enforces at most one open shift per employee and refuses overlapping intervals (a new shift may start at the exact moment the previous one ends).
    * If a shift changes while a correction dialog is open, ERPForAll asks you to reopen it so stale edits cannot overwrite newer data.
@@ -73,5 +74,5 @@ Open **Employees → Shift Schedule** (also available under **Employees → More
 ## Troubleshooting Attendance and Shift Scheduling
 
 * **My Attendance Refuses Check-In**: Confirm that your user account is linked to an active employee record in the currently selected company under **Employees → Management → Settings** tab.
-* **Correction Refused Due to Overlap**: Check **Attendance Records** for an existing open shift or overlapping interval for that employee; close or adjust the conflicting interval first.
+* **Correction Refused Due to Overlap**: Check **Attendance Records** for an existing open shift or overlapping interval for that employee; close or adjust the conflicting interval first. A voided interval also keeps its time: correct that one instead of adding a new one.
 * **Shift Times Differ from Local Clock**: Times are stored in UTC and rendered in the browser or user time zone (displayed beside the month title on the Gantt toolbar). Verify your profile time zone under **User Menu → Preferences**.

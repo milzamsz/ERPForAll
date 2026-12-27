@@ -41,6 +41,7 @@ const messages = {
     typed: "Text for the mark", drawHint: "Draw with a finger, stylus, or mouse. You can also type or upload a PNG.",
     png: "PNG file", clear: "Clear drawing", missingMark: "Enter a mark or choose a different method.",
     badMark: "Choose a PNG file.", tooLarge: "The total size of the signing marks exceeds 2 MiB.",
+    refused: "Nothing was submitted: an entry does not fit in its place on the PDF. Shorten long texts and submit again. If that does not help, contact the sender.",
   },
   id: {
     language: "Bahasa", title: "Tanda tangani dokumen", verifyTitle: "Verifikasi identitas",
@@ -71,6 +72,7 @@ const messages = {
     typed: "Teks tanda", drawHint: "Gambar dengan jari, pena, atau tetikus. Anda juga dapat mengetik atau mengunggah PNG.",
     png: "Berkas PNG", clear: "Hapus gambar", missingMark: "Isi tanda atau pilih cara lain.",
     badMark: "Pilih berkas PNG.", tooLarge: "Ukuran total tanda melebihi 2 MiB.",
+    refused: "Belum ada yang dikirim: salah satu isian tidak muat pada tempatnya di PDF. Persingkat teks yang panjang lalu kirim lagi. Jika tetap gagal, hubungi pengirim.",
   },
 };
 
@@ -491,6 +493,7 @@ $("sign-form").addEventListener("submit", (event) => {
       values[control.key] = value;
     }
     const reply = await request({ action: "submit", consent: $("consent").checked, values });
+    if (reply.status === "value_refused") return problem("refused");
     if (reply.status !== "signed") throw new Error("Invalid signing response");
     renderDetail({ ...detail, status: "signed" }, true);
   });

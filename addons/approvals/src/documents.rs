@@ -2,7 +2,7 @@
 //! Business documents use the native approval receipt, stage signatures and inbox. Source
 //! adapters validate their own transition before applying it in the review transaction.
 use erp_sdk::{
-    Operation, PrincipalKind, ValueMap,
+    Operation, PrincipalKind, SUPERUSER_ID, ValueMap,
     prelude::*,
     serde_json::{Value as Json, json},
 };
@@ -493,6 +493,9 @@ pub(crate) async fn decide_request(
             crate::native::ensure_no_overlap(tx,model,company).await?;
             source.call::<_, ()>(tx, "_approval_apply", (i64::from(step), approve, reason.to_owned())).await?;
         }
+        if approve && revision.is_some() {
+            keep_later_reviewers(tx, id, step, actor).await?;
+        }
         let next=(step+1..=stage_count).find(|n|skipped.as_ref().and_then(|s|s.get(n.to_string())).is_none());
         let next_state = match (approve, next.is_none()) {
             (false, _) => "denied",
@@ -515,4 +518,56 @@ pub(crate) async fn decide_request(
         }
         invalidate(tx).await
     }).await
+}
+
+/// Refuse a signature when the later steps can only be completed with this reviewer. Nobody signs
+/// twice, so the request would wait for a reviewer who does not exist. The candidates are those
+/// the inbox will offer (`document_scopes.sql` in Base).
+async fn keep_later_reviewers(tx: &mut Transaction, id: i64, step: i32, actor: i64) -> Result<()> {
+    let rows = tx
+        .query(
+            "WITH RECURSIVE stages(n,stage) AS (
+                SELECT e.n,e.stage FROM ir_approval_request r,
+                     jsonb_array_elements(r.document_stages) WITH ORDINALITY e(stage,n)
+                WHERE r.id=$1 AND e.n>$2::int AND r.skipped_steps->>(e.n::text) IS NULL
+             ), roles(n,gid) AS (
+                SELECT n,(stage->>'group')::bigint FROM stages WHERE stage->>'group' IS NOT NULL
+                UNION SELECT n,jsonb_array_elements_text(stage->'group_ids')::bigint FROM stages
+                UNION SELECT g.n,i.gid FROM roles g JOIN res_groups_implied_rel i ON i.hid=g.gid
+             )
+             SELECT ARRAY(SELECT u.id FROM res_users u
+                    JOIN res_company_users_rel m ON m.user_id=u.id AND m.cid=r.document_company_id
+                    WHERE u.active AND NOT u.share AND u.id<>$3 AND u.id IS DISTINCT FROM r.requester_id
+                      AND u.id IS DISTINCT FROM r.document_owner_id AND u.id IS DISTINCT FROM r.document_submitter_id
+                      AND NOT EXISTS(SELECT FROM ir_approval_decision d WHERE d.request_id=r.id AND d.reviewer_id=u.id)
+                      AND (coalesce(s.stage->'user_ids' @> to_jsonb(u.id),false) OR EXISTS(
+                          SELECT FROM roles g JOIN res_groups_users_rel rel ON rel.gid=g.gid
+                          WHERE g.n=s.n AND rel.uid=u.id)))
+             FROM stages s JOIN ir_approval_request r ON r.id=$1 ORDER BY s.n",
+            &[&id, &step, &SUPERUSER_ID.get()],
+        )
+        .await?;
+    let candidates = rows
+        .iter()
+        .map(|row| row.try_get::<_, Vec<i64>>(0).map_err(db))
+        .collect::<Result<Vec<_>>>()?;
+    let others = candidates
+        .iter()
+        .map(|users| {
+            users
+                .iter()
+                .copied()
+                .filter(|user| *user != actor)
+                .collect()
+        })
+        .collect::<Vec<Vec<i64>>>();
+    let complete = |steps: &[Vec<i64>]| {
+        crate::routing::independent_reviewers(&steps.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    };
+    if complete(&candidates) && !complete(&others) {
+        return Err(Error::validation(
+            "You are also needed for a later step of this request. Ask another reviewer to sign this step.",
+        ));
+    }
+    Ok(())
 }

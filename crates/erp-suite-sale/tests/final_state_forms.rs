@@ -29,6 +29,8 @@ mod product_eligibility;
 mod purchase_account_budget;
 #[path = "final_state_forms/purchase_budget_billing.rs"]
 mod purchase_budget_billing;
+#[path = "final_state_forms/purchase_budget_control.rs"]
+mod purchase_budget_control;
 #[path = "final_state_forms/purchase_receipt.rs"]
 mod purchase_receipt;
 #[path = "final_state_forms/purchase_receipt_reduction.rs"]
@@ -290,7 +292,8 @@ fn payment_fixed() -> &'static [&'static str] {
     })
 }
 
-/// Fields of a payment refused once reconciled, cancelled, or rejected (batch membership frozen too).
+/// Fields of a payment refused once the bank carried it out, or once cancelled or rejected (batch
+/// membership frozen too).
 fn payment_final_fixed() -> &'static [&'static str] {
     static FIXED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     FIXED.get_or_init(|| {
@@ -298,6 +301,26 @@ fn payment_final_fixed() -> &'static [&'static str] {
         fixed.push("batch_payment_id");
         fixed
     })
+}
+
+fn payment_form(matched: bool, reconciled: &'static [&'static str]) -> Guarded {
+    Guarded {
+        model: "account.payment",
+        view: None,
+        status: "state",
+        names: vec![
+            ("move_id", ExprValue::Bool(false)),
+            ("original_payment_evidence", ExprValue::Bool(false)),
+            ("is_matched", ExprValue::Bool(matched)),
+            ("payment_type", ExprValue::str("outbound")),
+        ],
+        states: vec![
+            ("paid", Rule::Deny(payment_fixed())),
+            ("reconciled", Rule::Deny(reconciled)),
+            ("canceled", Rule::Deny(payment_final_fixed())),
+            ("rejected", Rule::Deny(payment_final_fixed())),
+        ],
+    }
 }
 
 fn guarded() -> Vec<Guarded> {
@@ -318,20 +341,8 @@ fn guarded() -> Vec<Guarded> {
             ("payment_state", ExprValue::str("not_paid")),
             ("sale_order_count", ExprValue::Int(0)),
             ("purchase_order_count", ExprValue::Int(0)),
-            // a tax with its own rate shows every field of it
             ("own_tax_rate", ExprValue::Bool(true)),
-            ("tax_rate_note", ExprValue::str("No rate")),
-            ("tax_invoice_received", ExprValue::Bool(true)),
-            ("tax_confirmed_difference", ExprValue::Int(1)),
-            ("advance_paid_date", ExprValue::Bool(true)),
-            ("payment_request_id", ExprValue::Bool(true)),
-            ("request_payment_date", ExprValue::Bool(true)),
-            ("request_journal_id", ExprValue::Bool(true)),
-            ("request_method_line_id", ExprValue::Bool(true)),
-            ("request_item_id", ExprValue::Bool(true)),
-            ("request_undo_date", ExprValue::Bool(false)),
-            ("request_undone", ExprValue::Bool(false)),
-            ("amount_tax", ExprValue::Int(1)),
+            ("tax_rate_note", no()),
         ]
     };
     let mut forms = vec![
@@ -385,21 +396,13 @@ fn guarded() -> Vec<Guarded> {
             model: "account.move.line",
             view: None,
             status: "parent_state",
-            names: vec![],
+            // A journal item with taxes makes the tax editor visible.
+            names: vec![("tax_ids", ExprValue::list(vec![ExprValue::Int(1)]))],
             states: vec![("posted", item), ("cancel", item)],
         },
-        Guarded {
-            model: "account.payment",
-            view: None,
-            status: "state",
-            names: vec![("move_id", no()), ("original_payment_evidence", no())],
-            states: vec![
-                ("paid", Rule::Deny(payment_fixed())),
-                ("reconciled", Rule::Deny(payment_final_fixed())),
-                ("canceled", Rule::Deny(payment_final_fixed())),
-                ("rejected", Rule::Deny(payment_final_fixed())),
-            ],
-        },
+        // A payment that settled its invoices can still join a batch until the bank carried it out.
+        payment_form(false, payment_fixed()),
+        payment_form(true, payment_final_fixed()),
     ];
     // Ordinary invoice lines and vendor bill lines with recorded native dimensions use
     // different editors. Both must keep their allocation read-only after posting.
@@ -410,8 +413,6 @@ fn guarded() -> Vec<Guarded> {
             status: "parent_state",
             names: vec![
                 ("purchase_source_line_id", no()),
-                ("advance_move_id", ExprValue::Int(1)),
-                ("price_subtotal", ExprValue::Int(-1)),
                 ("bill_dimension_eligible", ExprValue::Bool(eligible)),
                 ("bill_dimension_clear_only", no()),
                 // A sales invoice with delivered lots exposes the draft lot controls.
@@ -437,6 +438,8 @@ fn guarded() -> Vec<Guarded> {
             ("sale_order_id", no()),
             ("purchase_order_id", no()),
             ("purchase_warning_text", no()),
+            ("delivery_missing", no()),
+            ("receipt_missing", no()),
         ]
     };
     for model in ["sale.order", "purchase.order"] {
@@ -539,6 +542,7 @@ fn final_state_forms_show_read_only_exactly_what_the_server_refuses() {
                 "original_payment_evidence",
                 ExprValue::str("original receipt"),
             ),
+            ("payment_type", ExprValue::str("outbound")),
         ];
         assert_eq!(
             form_readonly(&mut tx, &payment, "paid").await.get("memo"),
@@ -610,7 +614,7 @@ fn final_state_forms_show_read_only_exactly_what_the_server_refuses() {
 }
 
 #[test]
-fn bank_reconciliation_offers_sent_inbound_batches_from_the_transaction_journal() {
+fn bank_reconciliation_offers_payments_and_batches_of_the_transaction_journal_and_direction() {
     use erp_fields::{Value, ValueMap};
     use erp_sdk::expr::{EvalContext, eval_ast, wire::ValidatedAst};
 
@@ -633,26 +637,48 @@ fn bank_reconciliation_offers_sent_inbound_batches_from_the_transaction_journal(
         else {
             panic!("Expected a compiled bank form");
         };
-        let batch = payload["views"][0]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|node| {
-                node["field"]["model"] == model && node["field"]["name"] == "matched_batch_id"
-            })
-            .expect("A deposit must offer the payment batch selector");
-        let bytes = serde_json::to_vec(&batch["options"]["domain"]).unwrap();
-        let domain = ValidatedAst::from_json(&bytes).unwrap();
         let journal = ExprValue::Int(91);
-        let context = EvalContext::standard().with_var("journal_id", journal.clone());
-        assert_eq!(
-            eval_ast(domain.as_expr(), &context).unwrap(),
-            ExprValue::list(vec![
-                ExprValue::tuple(vec!["state".into(), "=".into(), "sent".into()]),
-                ExprValue::tuple(vec!["batch_type".into(), "=".into(), "inbound".into()]),
-                ExprValue::tuple(vec!["journal_id".into(), "=".into(), journal]),
-            ])
-        );
+        let domain_of = |field: &str, amount: i64| {
+            let node = payload["views"][0]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["field"]["model"] == model && node["field"]["name"] == field)
+                .unwrap_or_else(|| panic!("A bank transaction must offer {field}"));
+            let bytes = serde_json::to_vec(&node["options"]["domain"]).unwrap();
+            let context = EvalContext::standard()
+                .with_var("journal_id", journal.clone())
+                .with_var("amount", ExprValue::Int(amount));
+            eval_ast(ValidatedAst::from_json(&bytes).unwrap().as_expr(), &context).unwrap()
+        };
+        let term = |field: &str, operator: &str, value: ExprValue| {
+            ExprValue::tuple(vec![field.into(), operator.into(), value])
+        };
+        for (amount, direction) in [(250, "inbound"), (-250, "outbound")] {
+            assert_eq!(
+                domain_of("matched_batch_id", amount),
+                ExprValue::list(vec![
+                    term("state", "=", "sent".into()),
+                    term("batch_type", "=", direction.into()),
+                    term("journal_id", "=", journal.clone()),
+                ])
+            );
+            assert_eq!(
+                domain_of("matched_payment_id", amount),
+                ExprValue::list(vec![
+                    term(
+                        "state",
+                        "in",
+                        ExprValue::list(vec!["paid".into(), "reconciled".into()])
+                    ),
+                    term("is_matched", "=", ExprValue::Bool(false)),
+                    term("batch_payment_id", "=", ExprValue::Bool(false)),
+                    term("payment_type", "=", direction.into()),
+                    term("journal_id", "=", journal.clone()),
+                    term("amount", "=", ExprValue::Int(250)),
+                ])
+            );
+        }
     });
 }
 

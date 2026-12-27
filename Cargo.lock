@@ -1742,6 +1742,7 @@ dependencies = [
 name = "erp-addon-documents-business"
 version = "1.2.1"
 dependencies = [
+ "erp-addon-documents",
  "erp-sdk",
 ]
 
@@ -1756,6 +1757,15 @@ dependencies = [
 name = "erp-addon-documents-hr"
 version = "1.2.1"
 dependencies = [
+ "erp-sdk",
+]
+
+[[package]]
+name = "erp-addon-documents-mail"
+version = "1.2.1"
+dependencies = [
+ "erp-addon-documents",
+ "erp-addon-mail",
  "erp-sdk",
 ]
 
@@ -1825,6 +1835,7 @@ dependencies = [
  "erp-addon-web-gantt",
  "erp-sdk",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -1887,6 +1898,7 @@ name = "erp-addon-hr-timesheet"
 version = "1.2.1"
 dependencies = [
  "erp-addon-analytic",
+ "erp-addon-base",
  "erp-addon-hr",
  "erp-sdk",
 ]
@@ -1990,6 +2002,7 @@ dependencies = [
 name = "erp-addon-mrp-valuation"
 version = "1.2.1"
 dependencies = [
+ "erp-addon-base",
  "erp-sdk",
 ]
 
@@ -2081,6 +2094,7 @@ dependencies = [
  "erp-testkit",
  "tokio",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -2206,6 +2220,7 @@ dependencies = [
 name = "erp-addon-sale-expense"
 version = "1.2.1"
 dependencies = [
+ "erp-addon-sale",
  "erp-sdk",
 ]
 
@@ -2223,6 +2238,8 @@ dependencies = [
 name = "erp-addon-sale-timesheet"
 version = "1.2.1"
 dependencies = [
+ "erp-addon-base",
+ "erp-addon-sale",
  "erp-sdk",
 ]
 
@@ -2313,6 +2330,7 @@ dependencies = [
  "erp-addon-stock_account",
  "erp-addon-stock_delivery",
  "erp-addon-stock_dropshipping",
+ "erp-addon-stock_fleet",
  "erp-addon-stock_landed_costs",
  "erp-addon-stock_sms",
  "erp-addon-uom",
@@ -2388,6 +2406,7 @@ dependencies = [
 name = "erp-addon-stock_delivery"
 version = "1.2.1"
 dependencies = [
+ "erp-addon-base",
  "erp-addon-delivery",
  "erp-addon-sale",
  "erp-addon-sale_stock",
@@ -2419,7 +2438,6 @@ dependencies = [
  "erp-sdk",
  "erp-testkit",
  "tokio",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -2436,6 +2454,7 @@ name = "erp-addon-stock_landed_costs"
 version = "1.2.1"
 dependencies = [
  "erp-addon-account",
+ "erp-addon-base",
  "erp-addon-product",
  "erp-addon-purchase_stock",
  "erp-addon-stock",
@@ -2613,6 +2632,7 @@ name = "erp-addon-valuation"
 version = "1.2.1"
 dependencies = [
  "erp-addon-account",
+ "erp-addon-base",
  "erp-addon-reporting",
  "erp-addon-stock",
  "erp-sdk",
@@ -2737,6 +2757,7 @@ dependencies = [
  "erp-addon-documents-business",
  "erp-addon-documents-expense",
  "erp-addon-documents-hr",
+ "erp-addon-documents-mail",
  "erp-addon-documents-sign",
  "erp-addon-erx",
  "erp-addon-helpdesk",
@@ -3370,6 +3391,7 @@ dependencies = [
  "erp-addon-documents-approvals",
  "erp-addon-documents-business",
  "erp-addon-documents-hr",
+ "erp-addon-documents-mail",
  "erp-addon-documents-sign",
  "erp-addon-hr",
  "erp-addon-mail",
@@ -3509,6 +3531,7 @@ name = "erp-suite-manufacturing"
 version = "1.2.1"
 dependencies = [
  "erp-addon-account",
+ "erp-addon-account-approvals",
  "erp-addon-analytic",
  "erp-addon-approvals",
  "erp-addon-barcodes",
@@ -3534,6 +3557,7 @@ dependencies = [
  "erp-addon-stock_account",
  "erp-addon-stock_barcode",
  "erp-addon-stock_landed_costs",
+ "erp-addon-stock_sms",
  "erp-addon-uom",
  "erp-addon-valuation",
  "erp-addon-web",
@@ -3570,6 +3594,7 @@ dependencies = [
  "erp-addon-promotion",
  "erp-addon-purchase",
  "erp-addon-purchase_stock",
+ "erp-addon-quality_control",
  "erp-addon-report_designer",
  "erp-addon-reporting",
  "erp-addon-stock",
@@ -3651,9 +3676,12 @@ dependencies = [
  "erp-addon-barcodes_gs1_nomenclature",
  "erp-addon-base",
  "erp-addon-crm",
+ "erp-addon-delivery",
  "erp-addon-erx",
  "erp-addon-hr",
+ "erp-addon-link-tracker",
  "erp-addon-mail",
+ "erp-addon-mass-mailing",
  "erp-addon-product",
  "erp-addon-product-mail",
  "erp-addon-purchase",
@@ -3673,6 +3701,7 @@ dependencies = [
  "erp-addon-stock",
  "erp-addon-stock-mail",
  "erp-addon-stock_account",
+ "erp-addon-stock_delivery",
  "erp-addon-trade_history_migration",
  "erp-addon-uom",
  "erp-addon-utm",

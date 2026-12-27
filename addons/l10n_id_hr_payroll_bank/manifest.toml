@@ -1,6 +1,6 @@
 name = "Indonesia Payroll Bank Files"
 summary = "Prepare and reconcile BSI CUZ and Mandiri Kopra payroll files"
-version = "1.1.1"
+version = "1.2.0"
 category = "Human Resources"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"

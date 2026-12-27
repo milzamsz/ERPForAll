@@ -109,16 +109,21 @@ const PERIODS:&str = "WITH bounds AS (
     FROM transitions WHERE running
 )";
 
+// Scrapped and reworked units were received first, so they are part of what was made. A reversal
+// counts in the period of its original posting: a later correction must not spoil another period.
 const MEASURES:&str = "SELECT p.id,
     coalesce((SELECT sum(extract(epoch FROM (upper(s)-lower(s)))/60)*p.capacity FROM unnest(p.shifts) s),0)::numeric,
     coalesce((SELECT sum(extract(epoch FROM (upper(x)-lower(x)))/60)
         FROM runs i CROSS JOIN LATERAL unnest(p.shifts * tsmultirange(i.span)) x
         WHERE i.workcenter_id=p.workcenter_id),0)::numeric,
-    coalesce(output.good,0)::numeric,coalesce(output.lost,0)::numeric
+    coalesce(output.made,0)::numeric,coalesce(output.lost,0)::numeric
 FROM periods p LEFT JOIN LATERAL (
-    SELECT sum(e.quantity*w.duration_minutes/nullif(m.planned_qty,0)) FILTER(WHERE e.kind='produce') AS good,
-           sum(e.quantity*w.duration_minutes/nullif(m.planned_qty,0)) FILTER(WHERE e.kind='scrap') AS lost
+    SELECT sum((CASE WHEN e.kind='produce' THEN e.quantity-back.undone ELSE 0 END)*w.duration_minutes/nullif(m.planned_qty,0)) AS made,
+           sum((CASE WHEN e.kind='scrap' THEN e.quantity ELSE back.reworked END)*w.duration_minutes/nullif(m.planned_qty,0)) AS lost
     FROM mrp_event e JOIN mrp_material m ON m.id=e.material_id JOIN mrp_workorder w ON w.id=e.workorder_id
+    CROSS JOIN LATERAL (SELECT coalesce(sum(r.quantity) FILTER(WHERE r.kind='unbuild'),0) AS undone,
+           coalesce(sum(r.quantity) FILTER(WHERE r.kind='rework'),0) AS reworked
+        FROM mrp_event r WHERE r.original_id=e.id AND r.state='posted') back
     WHERE w.workcenter_id=p.workcenter_id AND m.role='primary' AND e.state='posted' AND e.kind IN ('produce','scrap')
       AND p.shifts @> e.write_date
 ) output ON true";
@@ -136,8 +141,9 @@ async fn sources(records: &Records, tx: &mut Transaction) -> Result<Visibility> 
           WHERE src.id IS NOT NULL
         UNION SELECT src.id,src.model FROM periods p JOIN mrp_workorder w ON w.workcenter_id=p.workcenter_id
           JOIN mrp_event e ON w.id=e.workorder_id JOIN mrp_material m ON m.id=e.material_id
-          CROSS JOIN LATERAL (VALUES(e.id,'mrp.event'),(w.id,'mrp.workorder'),(m.id,'mrp.material')) src(id,model)
-          WHERE m.role='primary' AND e.state='posted' AND e.kind IN ('produce','scrap') AND p.shifts @> e.write_date");
+          LEFT JOIN mrp_event r ON r.original_id=e.id AND r.state='posted'
+          CROSS JOIN LATERAL (VALUES(e.id,'mrp.event'),(r.id,'mrp.event'),(w.id,'mrp.workorder'),(m.id,'mrp.material')) src(id,model)
+          WHERE m.role='primary' AND e.state='posted' AND e.kind IN ('produce','scrap') AND p.shifts @> e.write_date AND src.id IS NOT NULL");
     let mut found = Visibility::new();
     for row in tx.query(&sql, &[&ids]).await? {
         let model = match row.try_get::<_, &str>(1).map_err(decode)? {
@@ -264,7 +270,7 @@ impl PerformanceReview {
             }
         }
         for (idx, id) in records.rec_ids().iter().enumerate() {
-            let Some([planned, run, good, lost]) =
+            let Some([planned, run, made, lost]) =
                 id.as_real().and_then(|v| measures.get(&v.get())).copied()
             else {
                 for field in [
@@ -282,26 +288,36 @@ impl PerformanceReview {
                 )?;
                 continue;
             };
-            let ideal = good
-                .checked_add(lost)
-                .ok_or_else(|| Error::validation("Output time exceeds decimal precision."))?;
+            // Scrap of output from an earlier period can exceed what this one made.
+            let good = made
+                .checked_sub(lost)
+                .ok_or_else(|| Error::validation("Output time exceeds decimal precision."))?
+                .max(Decimal::ZERO);
             out.set(
                 idx,
                 PerformanceReview::AVAILABILITY,
                 percentage(run, planned)?,
             )?;
-            out.set(idx, PerformanceReview::PERFORMANCE, percentage(ideal, run)?)?;
-            out.set(idx, PerformanceReview::QUALITY, percentage(good, ideal)?)?;
+            out.set(
+                idx,
+                PerformanceReview::PERFORMANCE,
+                if made > Decimal::ZERO {
+                    percentage(made, run)?
+                } else {
+                    "Insufficient data".into()
+                },
+            )?;
+            out.set(idx, PerformanceReview::QUALITY, percentage(good, made)?)?;
             out.set(
                 idx,
                 PerformanceReview::OEE,
-                if run > Decimal::ZERO && ideal > Decimal::ZERO {
+                if run > Decimal::ZERO && made > Decimal::ZERO {
                     percentage(good, planned)?
                 } else {
                     "Insufficient data".into()
                 },
             )?;
-            out.set(idx,PerformanceReview::BASIS,format!("{} staffed machine-minutes at current work-center capacity, {} timed run minutes. Primary outputs assigned to this operation represent {} ideal good minutes and {} ideal scrap minutes in the selected shifts.",planned.round_dp(2),run.round_dp(2),good.round_dp(2),lost.round_dp(2)))?;
+            out.set(idx,PerformanceReview::BASIS,format!("{} staffed machine-minutes at current work-center capacity, {} timed run minutes. Primary outputs assigned to this operation represent {} ideal good minutes and {} ideal minutes of scrap and rework in the selected shifts.",planned.round_dp(2),run.round_dp(2),good.round_dp(2),lost.round_dp(2)))?;
         }
         Ok(())
     }

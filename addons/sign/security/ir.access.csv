@@ -10,3 +10,4 @@ recipient_owner,Own request recipients,model_sign_recipient,base.group_user,r,"[
 recipient_admin,Read company Sign recipients,model_sign_recipient,base.group_system,r,
 evidence_owner,Own request evidence,model_sign_evidence,base.group_user,r,"[('request_id.sender_id', '=', user.id)]"
 evidence_admin,Read company Sign evidence,model_sign_evidence,base.group_system,r,
+sender_change_admin,Change the sender of company Sign requests,model_sign_sender_change,base.group_system,crud,"[('create_uid', '=', user.id)]"

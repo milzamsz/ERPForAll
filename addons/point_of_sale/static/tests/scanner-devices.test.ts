@@ -99,6 +99,18 @@ describe("Receipt rendering & Device bridge print semantics", () => {
     expect(el58.textContent).toContain("********0001");
     expect(el58.textContent).not.toContain("SAHABAT-0001");
 
+    const rounded = buildReceiptDocument({
+      storeName: "Contoh", registerCode: "JKT", cashierName: "Contoh", referenceKey: "coins",
+      receipt: { ...JAKARTA_RECEIPT_FIXTURE, signed_total: "13702.95", rounding: "0.01", cash_rounding: "-2.95", change: "300" },
+      paymentMethods: JAKARTA_CATALOG_FIXTURE.payment_methods,
+    });
+    for (const width of [58, 80] as const) {
+      const slip = renderReceiptElement(rounded, width).textContent;
+      expect(slip).toContain("-Rp2,95");
+      expect(slip).toContain("Rp13.700,00");
+      expect(slip).toContain("Rp300,00");
+    }
+
     const dupDoc = { ...doc, duplicate: true, duplicateReason: "Paper jammed" };
     const el80 = renderReceiptElement(dupDoc, 80);
     expect(el80.textContent).toContain("DUPLICATE");
@@ -121,11 +133,17 @@ describe("Receipt rendering & Device bridge print semantics", () => {
     try {
       expect((await bridgeAndroid.submitPrint(origJob)).status).toBe("handed_off");
       expect(document.querySelector(".pos-print-root")).not.toBeNull();
-      expect((await bridgeAndroid.submitPrint({ ...origJob, job_id: "other" })).status).toBe("failed_before_send");
+      // The slip of a second station waits for the open dialog instead of failing.
+      const next = bridgeAndroid.submitPrint({ ...origJob, job_id: "other" });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(dialog).toHaveBeenCalledOnce();
+      window.dispatchEvent(new Event("afterprint"));
+      expect((await next).status).toBe("handed_off");
+      expect(dialog).toHaveBeenCalledTimes(2);
       window.dispatchEvent(new Event("afterprint"));
       expect(document.querySelector(".pos-print-root")).toBeNull();
       expect((await bridgeAndroid.submitPrint(origJob)).status).toBe("handed_off");
-      expect(dialog).toHaveBeenCalledOnce();
+      expect(dialog).toHaveBeenCalledTimes(2);
     } finally {
       dialog.mockRestore();
       bridgeAndroid.dispose();

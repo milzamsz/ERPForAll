@@ -57,7 +57,8 @@ pub struct Gs1BarcodeRule {
 pub struct Gs1Element {
     /// Application Identifier (for example `01`, `10`, `30`, `3103`).
     pub ai: String,
-    /// Business kind (`product`, `lot`, `serial`, `package`, `quantity`, `expiration_date`, `use_date`).
+    /// Business kind (`product`, `lot`, `serial`, `package`, `quantity`, `expiration_date`, `use_date`,
+    /// `production_date`, `packaging_date`).
     pub kind: String,
     /// Parsed value string (ISO `YYYY-MM-DD` for date AIs, plain string/decimal otherwise).
     pub value: String,
@@ -194,6 +195,8 @@ fn classify_ai(ai: &str, raw_value: &str) -> Result<Gs1Element> {
         "00" => ("package", raw_value.to_owned()),
         "01" | "02" => ("product", raw_value.to_owned()),
         "10" => ("lot", raw_value.to_owned()),
+        "11" => ("production_date", parse_gs1_date(raw_value)?),
+        "13" => ("packaging_date", parse_gs1_date(raw_value)?),
         "15" => ("use_date", parse_gs1_date(raw_value)?),
         "17" => ("expiration_date", parse_gs1_date(raw_value)?),
         "21" => ("serial", raw_value.to_owned()),
@@ -217,6 +220,21 @@ fn classify_ai(ai: &str, raw_value: &str) -> Result<Gs1Element> {
         value,
         unit: None,
     })
+}
+
+/// The ways one trade item number is written: with 14 digits in a GS1 label, with 13, 12 or 8 on
+/// the pack. A key that is not such a number has only its own form.
+pub fn gtin_forms(key: &str) -> Vec<String> {
+    if !matches!(key.len(), 8 | 12 | 13 | 14) || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return vec![key.to_owned()];
+    }
+    let full = format!("{key:0>14}");
+    [0, 1, 2, 6]
+        .into_iter()
+        .map(|zeros| full.split_at(zeros))
+        .filter(|(dropped, _)| dropped.bytes().all(|b| b == b'0'))
+        .map(|(_, form)| form.to_owned())
+        .collect()
 }
 
 fn parse_parenthesized_gs1(body: &str) -> Result<Vec<Gs1Element>> {
@@ -429,6 +447,53 @@ mod tests {
         assert_eq!(elements[1].value, "2026-02-28");
         assert_eq!(elements[2].kind, "serial");
         assert_eq!(elements[2].value, "SER-001");
+    }
+
+    #[test]
+    fn a_label_with_production_and_packaging_dates_keeps_its_other_fields() {
+        let elements =
+            parse_gs1_elements("(01)08991234567891(11)270110(13)270112(17)270630(10)LOT7").unwrap();
+        assert_eq!(
+            elements,
+            parse_gs1_elements("]C1010899123456789111270110132701121727063010LOT7").unwrap()
+        );
+        let read: Vec<_> = elements
+            .iter()
+            .map(|e| (e.kind.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("product", "08991234567891"),
+                ("production_date", "2027-01-10"),
+                ("packaging_date", "2027-01-12"),
+                ("expiration_date", "2027-06-30"),
+                ("lot", "LOT7"),
+            ]
+        );
+        assert!(parse_gs1_elements("(01)08991234567891(11)271310(10)LOT7").is_err());
+        assert!(parse_gs1_elements("(01)08991234567891(12)270110(10)LOT7").is_err());
+    }
+
+    #[test]
+    fn a_trade_item_number_is_one_key_in_all_its_forms() {
+        assert_eq!(
+            gtin_forms("8991234567891"),
+            ["08991234567891", "8991234567891"]
+        );
+        assert_eq!(gtin_forms("08991234567891"), gtin_forms("8991234567891"));
+        assert_eq!(
+            gtin_forms("96385074"),
+            [
+                "00000096385074",
+                "0000096385074",
+                "000096385074",
+                "96385074"
+            ]
+        );
+        assert_eq!(gtin_forms("18991234567898"), ["18991234567898"]);
+        assert_eq!(gtin_forms("MS-001"), ["MS-001"]);
+        assert_eq!(gtin_forms("4711"), ["4711"]);
     }
 
     #[test]

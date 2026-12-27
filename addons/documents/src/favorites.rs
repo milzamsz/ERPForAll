@@ -65,7 +65,7 @@ impl Document {
         if enabled {
             tx.execute(
                 "INSERT INTO documents_favorite (user_id, document_id, create_uid, write_uid, create_date, write_date)
-                 VALUES ($1,$2,$1,$1,now(),now()) ON CONFLICT(user_id, document_id) DO NOTHING",
+                 VALUES ($1,$2,$1,$1,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC') ON CONFLICT(user_id, document_id) DO NOTHING",
                 &[&user_id, &document_id],
             ).await?;
         } else {

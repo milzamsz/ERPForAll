@@ -196,6 +196,58 @@ test("editing a code-replaced sibling back to its original source still commits 
   expect(f.calls.filter(call => call.method === "onchange").map(call => call.args["field_names"])).toEqual([["source"], ["other"]]);
 });
 
+/** Two code editors on one form; each onchange waits until the test answers it, oldest first. */
+async function heldFixture() {
+  const waiting: ((reply: Record<string, unknown> | Promise<never>) => void)[] = [];
+  const f = await fixture({}, () => new Promise(resolve => { waiting.push(resolve); }), undefined, true);
+  const input = (name: string) => f.form.querySelector<HTMLTextAreaElement>(`textarea[name="${name}"]`)!;
+  const answer = async (reply: Record<string, unknown> | Promise<never> = { value: {} }) => {
+    await vi.waitFor(() => expect(waiting).not.toHaveLength(0)); waiting.shift()!(reply);
+  };
+  const sent = () => f.calls.filter(call => call.method === "onchange").map(call => [call.args["field_names"], (call.args["values"] as Record<string, unknown>)["source"], (call.args["values"] as Record<string, unknown>)["other"]]);
+  return { ...f, input, waiting, answer, sent };
+}
+
+test("an editor takes text while the edit of another one is computed", async () => {
+  const f = await heldFixture();
+  f.input("source").focus(); await insert(f.engine(), " one"); f.input("source").blur();
+  f.input("other").focus();
+  await vi.waitFor(() => expect(f.waiting).toHaveLength(1));
+  expect([f.engine("other").getReadOnly(), f.engine().getReadOnly()]).toEqual([false, false]);
+  await insert(f.engine("other"), " two");
+  // Back in the first one before its answer: that text is newer than the answer.
+  await insert(f.engine(), " three");
+  await f.answer({ value: { source: "<form/> computed" } });
+  const saving = f.state.save();
+  await f.answer(); await f.answer(); await saving;
+  expect(f.sent()).toEqual([
+    [["source"], "<form/> one", "other original"],
+    [["other"], "<form/> one three", "other original two"], [["source"], "<form/> one three", "other original two"],
+  ]);
+  expect(f.calls.at(-1)).toMatchObject({ method: "web_save", args: { vals: { source: "<form/> one three", other: "other original two" } } });
+  expect(f.report).not.toHaveBeenCalled();
+});
+
+test("text put back while its edit is computed is computed again", async () => {
+  const f = await heldFixture();
+  await insert(f.engine(), " one"); const first = f.surface.commit();
+  await vi.waitFor(() => expect(f.waiting).toHaveLength(1));
+  f.engine().setValue("<form/>", -1); await Promise.resolve();
+  await f.answer(); await first;
+  const second = f.surface.commit(); await f.answer(); await second;
+  expect(f.sent().map(call => call[1])).toEqual(["<form/> one", "<form/>"]);
+});
+
+test("a refused edit is tried again with the next one", async () => {
+  const f = await heldFixture();
+  await insert(f.engine(), " one"); const first = f.surface.commit();
+  await f.answer({ value: { unknown: 1 } }); await expect(first).rejects.toThrow("unrequested field");
+  await insert(f.engine("other"), " two");
+  const second = f.surface.commit(); await f.answer(); await f.answer(); await second;
+  expect(f.sent().map(call => call[0])).toEqual([["source"], ["source"], ["other"]]);
+  expect(f.surface.needsCommit()).toBe(false);
+});
+
 /// (partial: direct adapter use cannot silently choose a mode missing from admitted metadata)
 test("code fields require an explicit admitted mode at the adapter boundary", () => {
   const missing = { ...field() }; delete missing.codeMode;

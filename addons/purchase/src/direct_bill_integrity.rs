@@ -1,12 +1,38 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Keep existing draft-edit privileges while preserving the source of a direct bill.
 
+use erp_addon_account::invoice::advance::AdvanceItems;
 use erp_addon_account::moves::{AccountMove, AccountMoveLine};
+use erp_addon_account::tax::{AccountTax, used_by};
 use erp_sdk::Operation;
 use erp_sdk::prelude::*;
 
 #[extend(AccountMove, addon = "purchase")]
 struct DirectBill {}
+
+#[extend(AccountTax, addon = "purchase")]
+struct OrderTax {}
+
+#[methods(AccountTax, addon = "purchase")]
+impl OrderTax {
+    /// The tax of an order line is in use before anything is billed.
+    #[method(override)]
+    async fn _is_used(
+        this: &RecordSet<AccountTax>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<Vec<bool>> {
+        let taxes = this.as_records();
+        let used: Vec<bool> = sup.call(tx, taxes, ()).await?;
+        let ordered = used_by(
+            taxes,
+            tx,
+            "EXISTS (SELECT 1 FROM account_tax_purchase_order_line_rel r WHERE r.account_tax_id=t.id)",
+        )
+        .await?;
+        Ok(used.into_iter().zip(ordered).map(|(a, b)| a || b).collect())
+    }
+}
 
 #[methods(AccountMove, addon = "purchase")]
 impl DirectBill {
@@ -21,6 +47,17 @@ impl DirectBill {
         crate::deposit::POLICY
             .check_post(tx, this.as_records(), reset)
             .await
+    }
+
+    #[method(override)]
+    async fn _order_advance_items(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<AdvanceItems> {
+        let mut items: AdvanceItems = sup.call(tx, this.as_records(), ()).await?;
+        items.extend(crate::deposit::POLICY.items(tx, this.as_records()).await?);
+        Ok(items)
     }
 
     #[method(override)]
@@ -196,27 +233,6 @@ impl DirectBillItem {
         sup: Super,
     ) -> Result<()> {
         let items = this.as_records();
-        if vals.contains("advance_move_id") {
-            return tx
-                .savepoint(async |tx| {
-                    Self::write_source(tx, items, vals, sup).await?;
-                    tx.flush().await?;
-                    crate::deposit::POLICY.check_chosen(tx, &items.ids()).await
-                })
-                .await;
-        }
-        Self::write_source(tx, items, vals, sup).await
-    }
-}
-
-impl DirectBillItem {
-    /// Writes `vals` and keeps the purchase source of the items.
-    async fn write_source(
-        tx: &mut Transaction,
-        items: &Records,
-        vals: RawVals,
-        sup: Super<(RawVals,), ()>,
-    ) -> Result<()> {
         let identity = ["move_id", "product_id", "product_uom_id", "display_type"];
         let commercial = ["quantity", "price_unit", "discount", "tax_ids"];
         if !identity.iter().any(|f| vals.contains(f)) &&

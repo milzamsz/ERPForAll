@@ -16,7 +16,7 @@ const OTP_COOLDOWN: i64 = 60;
 const MAX_ATTEMPTS: i32 = 5;
 const MAX_CHALLENGES: i32 = 20;
 const SESSION_TTL: i64 = 3600;
-const DOWNLOAD_TTL: i64 = 90 * 86400;
+pub(crate) const DOWNLOAD_TTL: i64 = 90 * 86400;
 const MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DOCUMENT_MARK_BYTES: usize = 3 * 1024 * 1024;
 
@@ -276,7 +276,7 @@ pub async fn execute(
             }
             PublicAction::Submit { .. } if person.state == "signed" => Ok(status("signed")),
             PublicAction::Submit { consent, values } if pending(&req, &person, at) => {
-                submit(tx, &req, &person, consent, values).await
+                submit(tx, &runtime, &req, &person, consent, values).await
             }
             PublicAction::Decline { reason } if pending(&req, &person, at) => {
                 decline(tx, &req, &person, &reason).await
@@ -479,6 +479,7 @@ fn valid_value(field: &crate::Placement, value: &str) -> bool {
 
 async fn submit(
     tx: &mut Transaction,
+    runtime: &SignRuntime,
     req: &Request,
     person: &Recipient,
     consent: bool,
@@ -551,6 +552,21 @@ async fn submit(
             ));
         }
     }
+    // After the last signature nobody can correct a value, so the PDF has to take it now.
+    for document in &documents {
+        let entered = marks(document.fields.clone(), &values);
+        if entered.is_empty() {
+            continue;
+        }
+        let source =
+            erp_sdk::attachments::read(tx, document.attachment_id, MAX_DOCUMENT_BYTES).await?;
+        match runtime.sealer.validate(source, Vec::new(), entered).await {
+            Err(error) if error.kind() == erp_sdk::ErrorKind::Validation => {
+                return Ok(status("value_refused"));
+            }
+            checked => checked?,
+        }
+    }
     let values = crate::serialize(&values)?;
     let digest = fingerprint(&erp_sdk::serde_json::to_vec(&values).map_err(|_| inconsistent())?);
     tx.execute(
@@ -605,6 +621,11 @@ async fn decline(
     tx.execute(
         "UPDATE sign_recipient SET state='declined',session_hash=NULL WHERE id=$1",
         &[&person.id],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE sign_request SET decline_reason=$2 WHERE id=$1",
+        &[&req.id, &reason],
     )
     .await?;
     workflow::transition(tx, req, "declined").await?;

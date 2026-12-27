@@ -103,9 +103,11 @@ pub struct CrmTeam {
     )]
     pub is_membership_multi: bool,
     /// The users of the active memberships. Writing it creates, archives and restores memberships.
+    /// Whoever reads the team sees their names, although only administrators read user accounts.
     #[field(
         many2many,
         comodel = "res.users",
+        bypass_search_access,
         compute = "_compute_member_ids",
         inverse = "_inverse_member_ids",
         string = "Salespersons"

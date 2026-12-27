@@ -5,11 +5,62 @@
 use std::collections::BTreeMap;
 
 use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
+use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
-use erp_sdk::serde_json::json;
+use erp_sdk::serde_json::{Value as Json, json};
 use erp_sdk::{Command, Operation};
 
 use crate::order::{SaleOrder, strip_default_context};
+
+/// The largest reduction from a product's current quotation price, including any
+/// explicit line discount. Reprice from the product, never from a client-supplied price.
+///
+/// # Errors
+/// Returns an error when an order, price or applicable conversion cannot be read.
+pub async fn price_reduction(tx: &mut Transaction, order: &Records) -> Result<Decimal> {
+    let sale = RecordSet::<SaleOrder>::try_from(order.clone())?;
+    let order_id = sale.ensure_one()?.as_records().int()?;
+    order.check_access(tx, Operation::Read).await?;
+    let heads = crate::amounts::heads(tx, order.env(), &[order_id].into()).await?;
+    let head = heads
+        .get(&order_id)
+        .ok_or_else(|| Error::missing("Missing sales order."))?;
+    let rows = tx
+        .query(
+            "SELECT product_id, product_uom_qty, product_uom_id, price_unit, coalesce(discount,0)
+         FROM sale_order_line WHERE order_id=$1 AND display_type IS NULL AND product_id IS NOT NULL
+           AND NOT coalesce(is_downpayment,false) AND product_uom_qty > 0",
+            &[&order_id],
+        )
+        .await?;
+    let failed = |e| Error::db("Reading quotation prices failed.").with_source(e);
+    let mut highest = Decimal::ZERO;
+    for row in rows {
+        let list = crate::amounts::price_of(
+            tx,
+            order.env(),
+            head,
+            row.try_get(0).map_err(failed)?,
+            row.try_get(1).map_err(failed)?,
+            row.try_get(2).map_err(failed)?,
+        )
+        .await?;
+        if list <= Decimal::ZERO {
+            continue;
+        }
+        let unit: Decimal = row.try_get(3).map_err(failed)?;
+        let discount: Decimal = row.try_get(4).map_err(failed)?;
+        let hundred = Decimal::from(100);
+        let reduction = hundred
+            .checked_sub(discount)
+            .and_then(|part| unit.checked_mul(part))
+            .and_then(|amount| amount.checked_div(list))
+            .and_then(|ratio| hundred.checked_sub(ratio))
+            .ok_or_else(|| Error::validation("Quotation price reduction overflowed."))?;
+        highest = highest.max(reduction);
+    }
+    Ok(highest.normalize())
+}
 
 /// Pure exact-decimal calculation for a global percentage discount on an order's untaxed amount.
 pub fn compute_global_discount(untaxed_amount: Decimal, percent: Decimal) -> Result<Decimal> {
@@ -28,6 +79,113 @@ pub fn compute_global_discount(untaxed_amount: Decimal, percent: Decimal) -> Res
         .and_then(|v| v.checked_div(Decimal::from(100)))
         .ok_or_else(|| Error::validation("Discount calculation overflowed."))?;
     Ok(raw.round_dp(2))
+}
+
+/// What the lines of an order cost for each set of taxes, line discounts taken off. Like the unit
+/// prices, and the price of a discount line, it contains the taxes that are included in prices.
+/// A picked package counts component by component, as it is taxed. A fixed tax per unit is left out
+/// of the set: a lower price does not lower it. `goods_only` leaves out the lines that lower the
+/// price of the order; `lines` counts only these lines.
+pub(crate) async fn price_by_taxes(
+    tx: &mut Transaction,
+    order_id: i64,
+    increment: &Increment,
+    goods_only: bool,
+    lines: Option<&[i64]>,
+) -> Result<BTreeMap<Vec<i64>, Decimal>> {
+    let failed = |e| Error::db("Reading the prices to discount failed.").with_source(e);
+    let rows = tx
+        .query(
+            "SELECT l.product_uom_qty * l.price_unit * (100 - COALESCE(l.discount, 0)) * 0.01, \
+                    ARRAY(SELECT t.id::int8 FROM account_tax_sale_order_line_rel r \
+                          JOIN account_tax t ON t.id = r.account_tax_id \
+                          WHERE r.sale_order_line_id = l.id AND t.amount_type <> 'fixed' \
+                          ORDER BY t.id), \
+                    l.bundle_snapshot \
+             FROM sale_order_line l \
+             WHERE l.order_id = $1 AND l.display_type IS NULL \
+               AND NOT COALESCE(l.is_downpayment, false) \
+               AND (l.price_unit > 0 OR NOT $2) \
+               AND ($3::int8[] IS NULL OR l.id = ANY($3)) ORDER BY l.id",
+            &[&order_id, &goods_only, &lines],
+        )
+        .await?;
+    let mut prices = BTreeMap::new();
+    for row in rows {
+        let price: Decimal = row.try_get(0).map_err(failed)?;
+        let taxes: Vec<i64> = row.try_get(1).map_err(failed)?;
+        let package = match row.try_get::<_, Option<Json>>(2).map_err(failed)? {
+            Some(data) if !data.is_null() => crate::bundle::snapshot(&Cell::Json(Arc::new(data)))?,
+            _ => None,
+        };
+        let shares = match package.filter(|data| data.mode == "pick") {
+            Some(data) => crate::bundle::part_amounts(&data, price, data.rounding)?
+                .into_iter()
+                .zip(&data.parts)
+                .map(|(price, part)| {
+                    let own = taxes.iter().filter(|tax| part.taxes.contains(tax));
+                    (own.copied().collect(), price)
+                })
+                .collect(),
+            None => vec![(taxes, price)],
+        };
+        for (taxes, price) in shares {
+            let total: &mut Decimal = prices.entry(taxes).or_default();
+            *total = total
+                .checked_add(increment.quantize(price, CURRENCY_ROUNDING_MODE)?)
+                .ok_or_else(|| Error::validation("Discount calculation overflowed."))?;
+        }
+    }
+    Ok(prices)
+}
+
+/// `amount` over the taxes of `prices` in proportion to the price of each: the lines of a discount
+/// on the whole order. Cumulative rounding, so the parts add up to `amount`.
+pub(crate) fn share(
+    prices: &BTreeMap<Vec<i64>, Decimal>,
+    amount: Decimal,
+    increment: &Increment,
+) -> Result<Vec<(Vec<i64>, Decimal)>> {
+    let overflow = || Error::validation("Discount calculation overflowed.");
+    let positive = || prices.iter().filter(|(_, price)| **price > Decimal::ZERO);
+    let total: Decimal = positive().map(|(_, price)| *price).sum();
+    let (mut priced, mut given) = (Decimal::ZERO, Decimal::ZERO);
+    let mut parts = Vec::new();
+    for (taxes, price) in positive() {
+        priced += *price;
+        let upto = amount
+            .checked_mul(priced)
+            .and_then(|v| v.checked_div(total))
+            .ok_or_else(overflow)?;
+        let upto = increment.quantize(upto, CURRENCY_ROUNDING_MODE)?;
+        if upto != given {
+            parts.push((taxes.clone(), upto - given));
+        }
+        given = upto;
+    }
+    Ok(parts)
+}
+
+/// The values of a line that takes `amount` off an order, with the taxes of the goods it lowers.
+pub(crate) fn discount_line(
+    order_id: i64,
+    name: &str,
+    uom_id: i64,
+    amount: Decimal,
+    taxes: &[i64],
+) -> RawVals {
+    RawVals::new()
+        .set_cell("order_id", Cell::Id(order_id))
+        .set_cell("name", Cell::Str(name.into()))
+        .set_cell("product_uom_id", Cell::Id(uom_id))
+        .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE))
+        .set_cell("price_unit", Cell::Decimal(-amount))
+        .set_commands(
+            "tax_ids",
+            [Command::set(
+                taxes.iter().copied().filter_map(RecId::from_real),
+            )],
+        )
 }
 
 /// `sale.order.discount`: transient dialog opened from a Sales Order to apply discounts.
@@ -188,41 +346,10 @@ impl SaleOrderDiscount {
                                 "Discount percentage must be greater than 0 and at most 100.",
                             ));
                         }
-                        let line_rows = tx
-                            .query(
-                                "SELECT l.id::int8, COALESCE(l.price_subtotal, 0), r.account_tax_id::int8 \
-                                 FROM sale_order_line l \
-                                 LEFT JOIN account_tax_sale_order_line_rel r ON r.sale_order_line_id = l.id \
-                                 WHERE l.order_id = $1 AND l.display_type IS NULL \
-                                   AND NOT COALESCE(l.is_downpayment, false) \
-                                 ORDER BY l.id, r.account_tax_id",
-                                &[&order_id],
-                            )
-                            .await?;
-                        let mut per_line: BTreeMap<i64, (Decimal, Vec<i64>)> = BTreeMap::new();
-                        for row in line_rows {
-                            let lid: i64 = row
-                                .try_get(0)
-                                .map_err(|e| Error::db(format!("discount lines: {e}")))?;
-                            let sub: Decimal = row
-                                .try_get(1)
-                                .map_err(|e| Error::db(format!("discount lines: {e}")))?;
-                            let tid: Option<i64> = row
-                                .try_get(2)
-                                .map_err(|e| Error::db(format!("discount lines: {e}")))?;
-                            let entry = per_line.entry(lid).or_insert((sub, Vec::new()));
-                            if let Some(t) = tid {
-                                entry.1.push(t);
-                            }
-                        }
-                        let mut by_tax: BTreeMap<Vec<i64>, Decimal> = BTreeMap::new();
-                        for (sub, taxes) in per_line.into_values() {
-                            *by_tax.entry(taxes).or_insert(Decimal::ZERO) += sub;
-                        }
                         let uom_id = default_unit_uom_id(tx).await?;
                         let mut new_lines = Vec::new();
                         let mut total_disc = Decimal::ZERO;
-                        for (taxes, base) in by_tax {
+                        for (taxes, base) in price_by_taxes(tx, order_id, inc, false, None).await? {
                             if base <= Decimal::ZERO {
                                 continue;
                             }
@@ -232,22 +359,13 @@ impl SaleOrderDiscount {
                                 continue;
                             }
                             total_disc += disc;
-                            let mut lvals = RawVals::new();
-                            lvals.insert("order_id".into(), Cell::Id(order_id));
-                            lvals.insert(
-                                "name".into(),
-                                Cell::Str(format!("Global Discount ({pct}%)").into()),
-                            );
-                            lvals.insert("product_uom_id".into(), Cell::Id(uom_id));
-                            lvals.insert("product_uom_qty".into(), Cell::Decimal(Decimal::ONE));
-                            lvals.insert("price_unit".into(), Cell::Decimal(-disc));
-                            lvals.insert_commands(
-                                "tax_ids".into(),
-                                vec![Command::set(
-                                    taxes.iter().copied().filter_map(RecId::from_real),
-                                )],
-                            );
-                            new_lines.push(lvals);
+                            new_lines.push(discount_line(
+                                order_id,
+                                &format!("Global Discount ({pct}%)"),
+                                uom_id,
+                                disc,
+                                &taxes,
+                            ));
                         }
                         if new_lines.is_empty() {
                             return Err(Error::user(
@@ -267,13 +385,7 @@ impl SaleOrderDiscount {
                         }
                         let disc = inc.quantize(fixed_amt, CURRENCY_ROUNDING_MODE)?;
                         let uom_id = default_unit_uom_id(tx).await?;
-                        let mut lvals = RawVals::new();
-                        lvals.insert("order_id".into(), Cell::Id(order_id));
-                        lvals.insert("name".into(), Cell::Str("Fixed Discount".into()));
-                        lvals.insert("product_uom_id".into(), Cell::Id(uom_id));
-                        lvals.insert("product_uom_qty".into(), Cell::Decimal(Decimal::ONE));
-                        lvals.insert("price_unit".into(), Cell::Decimal(-disc));
-                        lvals.insert_commands("tax_ids".into(), vec![Command::clear()]);
+                        let lvals = discount_line(order_id, "Fixed Discount", uom_id, disc, &[]);
                         env.records("sale.order.line")?
                             .create(tx, vec![lvals])
                             .await?;

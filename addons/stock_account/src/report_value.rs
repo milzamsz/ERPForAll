@@ -10,7 +10,7 @@
 //!
 //! The quants are read as the caller (record rules apply), only after the caller proved to be a
 //! stock manager and only for the companies the report options selected.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use erp_addon_reporting::functions::{NativeRequest, NativeValues};
 use erp_addon_reporting::options::Options;
@@ -274,6 +274,7 @@ async fn value(
         .ok_or_else(|| Error::validation("Stock Value could not read the company currency."))?;
     let increment = Increment::new(number(selected, "rounding")?)?;
     let mut sums: BTreeMap<Option<i64>, ExactRatio> = BTreeMap::new();
+    let mut missing = BTreeSet::new();
     for (group, company, product, lot, quantity, location) in quants {
         if quantity.is_zero() {
             continue;
@@ -287,15 +288,25 @@ async fn value(
             )));
         };
         if units.is_zero() {
-            return Err(Error::validation(
-                "This product has physical stock but no financial balance in its active inventory book. Review its approved opening inventory.",
-            ));
+            missing
+                .insert(product.ok_or_else(|| Error::invariant("A stock line has no product."))?);
+            continue;
         }
         // Multiply the exact share, then round once per displayed group.
         let worth = ExactRatio::quotient(quantity, *units)?
             .checked_mul(&ExactRatio::from_decimal(*cost)?)?;
         let sum = sums.entry(group).or_insert_with(ExactRatio::zero);
         *sum = sum.checked_add(&worth)?;
+    }
+    if !missing.is_empty() {
+        let visible = env
+            .records("product.product")?
+            .browse(missing.iter().copied().take(5))?
+            .filtered_access(cx.tx(), erp_sdk::Operation::Read)
+            .await?;
+        let names = visible.cells(cx.tx(), "display_name").await?;
+        let labels: BTreeMap<_, _> = visible.ids().into_iter().zip(names).collect();
+        return Err(missing_openings(&missing, &labels));
     }
     if request.group.is_none() && sums.is_empty() {
         return Ok(vec![(None, Decimal::ZERO)]);
@@ -310,6 +321,22 @@ async fn value(
         .collect()
 }
 
+fn missing_openings(products: &BTreeSet<i64>, labels: &BTreeMap<i64, Cell>) -> Error {
+    let examples = products
+        .iter()
+        .take(5)
+        .map(|id| match labels.get(id) {
+            Some(Cell::Str(name)) => format!("{name} (product id {id})"),
+            _ => format!("product id {id}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::validation(format!(
+        "Products with physical stock but no financial balance in the active inventory book ({}) include {examples}. Review their approved opening inventory.",
+        products.len(),
+    ))
+}
+
 erp_sdk::model_ref!(Quant = "stock.quant");
 #[extend(Quant, addon = "stock_account")]
 struct ValuedQuant {}
@@ -322,5 +349,21 @@ impl ValuedQuant {
         _groups: Value,
     ) -> Result<Value> {
         Ok(Value::Json(Arc::new(json!([]))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_openings_name_up_to_five_distinct_products_and_count_all() {
+        let products = BTreeSet::from([12, 12, 13, 14, 15, 16, 17]);
+        let names = BTreeMap::from([(12, Cell::Str("Scanner".into()))]);
+        let error = missing_openings(&products, &names);
+        assert!(error.message().contains("(6)"));
+        assert!(error.message().contains("Scanner (product id 12)"));
+        assert!(error.message().contains("product id 16"));
+        assert!(!error.message().contains("product id 17"));
     }
 }

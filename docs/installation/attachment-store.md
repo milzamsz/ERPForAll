@@ -128,7 +128,7 @@ at a time per database:
 | Kind | What it does |
 |---|---|
 | `base.attachment_gc` | Phase A: marks blobs nobody references `deleting`. Phase B: after the grace, removes the rows and the bytes in chunks of at most 1,000 keys. |
-| `base.attachment_clean_staging` | Removes consumed uploads and expired ones with their staged objects; adopts the digest of an expired upload so a key promoted by a rolled-back transaction is removed too. |
+| `base.attachment_clean_staging` | Removes consumed uploads and expired ones with their staged objects; hands the address of an upload without a blob row to the sweep, so an object promoted by a rolled-back transaction is removed too. |
 | `base.attachment_reconcile` | Walks the blob table by id and queues unreferenced blobs the statement triggers missed (a restore with triggers disabled). |
 | `base.attachment_owner_heartbeat` | Every five minutes: advances this database's owner marker in each configured store and opens the 660-second observation window when none is open. Without it no store-backed cleanup is admitted. It writes ownership state, so it needs the owner-role maintenance runner. |
 | `base.attachment_verify` | On demand (payload `{"deep": true}` re-hashes the bytes): reports missing, short or corrupt blobs; fails the job listing up to 20; repairs nothing. |
@@ -137,11 +137,24 @@ at a time per database:
 row from the link until its commit; the sweep locks rows exclusively and skips locked ones, so it never
 waits for or removes content a transaction is linking. A blob nobody references is first only marked;
 its bytes leave after `gc_grace_secs` and only if, in a second transaction, the row is still
-unreferenced and unlocked. A writer that arrives in between revives the row, after proving its bytes
-are present. The upload record is the write-ahead marker: it commits before the first byte reaches the
+unreferenced and unlocked. A writer that arrives before that second step revives the row, after
+finding its object present. The upload record is the write-ahead marker: it commits before the first byte reaches the
 store and is removed only after an admitted cleaner has removed its staging object. Link
 commit or expiry makes it eligible; neither proves that storage disappeared. A key removed whose
 transaction did not commit is simply reported absent the next time.
+
+**A delete request that arrives late removes nothing in use.** A store can carry out a request after the
+sweep that sent it has ended: the S3 client repeats a request for up to three minutes, and a lost
+database connection does not call back a request on its way. So an address is used only once:
+`<namespace>/sha256/<ab>/<cd>/<SHA-256>-<id of the upload that brought the object>`. Files stored by
+earlier releases stay at their address without an id. Once a sweep has started on a blob, its row
+(`sweep_started_at` is set) is not linked again, and the same file attached later gets a new row and
+a new object. Until the sweep has finished, one digest can therefore have two rows and two objects.
+
+**Stop an earlier release on every node before you upgrade its database.** An earlier release removes an
+object by the digest alone, and that could be the object of another row. So in an upgraded database it
+stops with an error when it attaches a file or cleans up, and changes no stored file. To go back to it,
+restore the database backup from before the upgrade.
 
 **The schedules exist after every base install and upgrade.** `erp db init` and
 `erp module install|upgrade` with `base` in the operation create the recurring row of
@@ -195,8 +208,8 @@ job kinds use it): an older snapshot could miss a hold it waited for.
 ## Limits and what to watch
 
 - A file is streamed in 64 KiB reads; an `s3` upload holds one 8 MiB part; a `local` upload holds the
-  read buffer. No whole file is buffered by the store, and proving a stored file's digest (a revive
-  after a sweep started, deep verification) streams it the same way.
+  read buffer. No whole file is buffered by the store, and proving a stored file's digest (reconcile,
+  deep verification) streams it the same way.
 - **Required for `s3`: a bucket lifecycle rule that aborts incomplete multipart uploads** (for example
   after one day) on the prefix. An upload whose request is dropped mid-stream never sends the abort,
   and its parts stay billed and invisible to the cleaner, which only sees completed staging objects.
@@ -211,7 +224,8 @@ job kinds use it): an older snapshot could miss a hold it waited for.
   four times the applicable file limit in reservations. These byte limits are hard across nodes.
 - Optional `attachments.quota_bytes` declares a soft storage quota (at least 1 MiB, at most
   9223372036854775807 bytes). Omit it for no storage quota; staging limits still apply. Usage includes
-  distinct committed content and retained external staging reservations. Inline linking clears its reservation
+  distinct committed content, content whose removal has not finished and retained external staging
+  reservations. Inline linking clears its reservation
   in the same transaction; external staging stays reserved until admitted physical cleanup. Deduplicated
   committed content is charged once, independently of retained staging.
 - Quota observations use a transaction snapshot and an insert-only ledger. Concurrent new-content

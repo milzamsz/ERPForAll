@@ -1,6 +1,6 @@
 name = "Email Marketing"
 summary = "Mailing lists, consent, scheduled campaigns and results"
-version = "1.0.2"
+version = "1.1.0"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 category = "Marketing"

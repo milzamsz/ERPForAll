@@ -838,6 +838,44 @@ async fn test_sequence_default_date_follows_clock() {
         .unwrap();
     assert!(res_today.starts_with(&expected_prefix));
 
+    // The day is the one of the caller's time zone. Of these two zones, 25 hours apart, one always
+    // has another day than UTC. The preview shows the number that the draw gives.
+    let sequences = env.records("ir.sequence").unwrap();
+    for zone in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
+        let local = env.with_context([("tz", erp_fields::Value::str(zone))]);
+        let id = create_seq(
+            &mut tx,
+            zone,
+            zone,
+            "no_gap",
+            Some("%(year)s-%(month)s-%(day)s-"),
+            Some("/%(current_day)s"),
+            0,
+            1,
+            1,
+            None,
+            false,
+        )
+        .await;
+        let record = sequences.browse([id]).unwrap().with_env(local.clone());
+        let before = Date::context_today(zone).unwrap();
+        let preview = record.value(&mut tx, "preview").await.unwrap();
+        let by_code = sequence::next_by_code(&mut tx, &local, zone, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let by_id = sequence::next_by_id(&mut tx, &local, id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        if before == Date::context_today(zone).unwrap() {
+            let day = before.ymd().2;
+            assert_eq!(preview, erp_fields::Value::str(by_code.as_str()), "{zone}");
+            assert_eq!(by_code, format!("{before}-1/{day:02}"), "{zone}");
+            assert_eq!(by_id, format!("{before}-2/{day:02}"), "{zone}");
+        }
+    }
+
     // 3. Context override via ir_sequence_date
     let ctx_env = env.with_context([("ir_sequence_date", erp_fields::Value::str("2028-12-25"))]);
     let res_ctx = sequence::next_by_code(&mut tx, &ctx_env, "test_clock_seq", None)
@@ -2781,6 +2819,161 @@ async fn numbering_admin_monthly_ranges_are_disjoint_and_protected() {
         .set_cell("date_from", Cell::Date(date(3, 31)))
         .set_cell("date_to", Cell::Date(date(4, 2)));
     assert!(ranges.create(&mut tx, vec![overlapping]).await.is_err());
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// The day before the month of today, today, and the first day of the next month.
+fn three_months(env: &erp_orm::Env) -> [Date; 3] {
+    let today = env.context_today().unwrap();
+    let (first, last) = sequence::period_bounds(today, "month").unwrap();
+    [
+        Date::from_days(first.days() - 1),
+        today,
+        Date::from_days(last.days() + 1),
+    ]
+}
+
+/// The number that a draw on `day` gives, without prefix and leading zeros.
+async fn drawn(tx: &mut erp_orm::Transaction, id: i64, day: Date) -> i32 {
+    let env = tx.env();
+    let name = sequence::draw_by_id(tx, &env, id, Some(day)).await.unwrap();
+    name.rsplit('/').next().unwrap().parse().unwrap()
+}
+
+/// A series in use gets monthly numbers: the running month goes on and every later one starts at 1.
+#[tokio::test]
+async fn numbering_admin_restarts_a_used_series_every_month() {
+    use erp_fields::Cell;
+    use erp_orm::RawVals;
+    let policy = erp_testkit::DomainPolicy::builder(erp_testkit::Otherwise::Allow)
+        .build()
+        .unwrap();
+    let h = draw_harness(policy).await;
+    let dated = "SO/%(year)s/%(month)s/";
+    let monthly = || {
+        RawVals::new()
+            .set_cell("use_date_range", Cell::Bool(true))
+            .set_cell("range_period", Cell::Str("month".into()))
+            .set_cell("prefix", Cell::Str(dated.into()))
+    };
+    let next = |vals: RawVals, next: i32| vals.set_cell("number_next", Cell::Int(next));
+    let gapless = |vals: RawVals| vals.set_cell("implementation", Cell::Str("no_gap".into()));
+    for (case, implementation, prefix, vals, expected) in [
+        ("plain", "no_gap", "S", monthly(), [1, 37, 1]),
+        // the form converts and sends the counter it shows
+        (
+            "form",
+            "standard",
+            "S",
+            next(gapless(monthly()), 37),
+            [1, 37, 1],
+        ),
+        ("convert", "standard", "S", gapless(monthly()), [1, 37, 1]),
+        ("raised", "no_gap", "S", next(monthly(), 500), [1, 500, 1]),
+        ("first", "no_gap", "S", next(monthly(), 10), [10, 37, 10]),
+        // last month has numbers below 37 in the same format: a late document takes none of them
+        ("dated", "no_gap", dated, monthly(), [37, 37, 1]),
+    ] {
+        let mut tx = h.begin().await.unwrap();
+        let id = create_seq(
+            &mut tx,
+            case,
+            &format!("example.{case}"),
+            implementation,
+            Some(prefix),
+            None,
+            5,
+            1,
+            37,
+            Some(1),
+            false,
+        )
+        .await;
+        tx.commit().await.unwrap();
+        let mut tx = begin_seq_user(&h).await;
+        let env = tx.env();
+        let seq = env.records("ir.sequence").unwrap().browse([id]).unwrap();
+        seq.write(&mut tx, vals).await.unwrap();
+        let days = three_months(&env);
+        for (day, expected) in days.into_iter().zip(expected) {
+            assert_eq!(drawn(&mut tx, id, day).await, expected, "{case} {day}");
+        }
+        assert_eq!(drawn(&mut tx, id, days[1]).await, expected[1] + 1, "{case}");
+        drop(tx);
+    }
+    h.cleanup().await.unwrap();
+}
+
+/// A series that got date ranges earlier starts every month at the number it had then. That number
+/// can go down, the counter of a period cannot, and without ranges the highest one goes on.
+#[tokio::test]
+async fn numbering_admin_lowers_the_first_number_of_new_periods_only() {
+    use erp_fields::Cell;
+    use erp_orm::RawVals;
+    let policy = erp_testkit::DomainPolicy::builder(erp_testkit::Otherwise::Allow)
+        .build()
+        .unwrap();
+    let h = draw_harness(policy).await;
+    let mut tx = h.begin().await.unwrap();
+    let id = create_seq(
+        &mut tx,
+        "Converted",
+        "example.converted",
+        "no_gap",
+        Some("SO/%(year)s/%(month)s/"),
+        None,
+        5,
+        1,
+        37,
+        Some(1),
+        true,
+    )
+    .await;
+    tx.execute(
+        "UPDATE ir_sequence SET range_period = 'month' WHERE id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = begin_seq_user(&h).await;
+    let env = tx.env();
+    let [before, today, after] = three_months(&env);
+    assert_eq!(drawn(&mut tx, id, today).await, 37);
+    let seq = env.records("ir.sequence").unwrap().browse([id]).unwrap();
+    let next = |next: i32| RawVals::new().set_cell("number_next", Cell::Int(next));
+    seq.write(&mut tx, next(1)).await.unwrap();
+    assert_eq!(drawn(&mut tx, id, after).await, 1);
+    assert_eq!(drawn(&mut tx, id, today).await, 38);
+    assert_eq!(drawn(&mut tx, id, before).await, 37);
+    let running: i64 = tx
+        .query(
+            "SELECT id FROM ir_sequence_date_range WHERE sequence_id = $1 AND $2 BETWEEN date_from AND date_to",
+            &[&id, &today],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    let running = env
+        .records("ir.sequence.date_range")
+        .unwrap()
+        .browse([running])
+        .unwrap();
+    let off = |vals: RawVals| vals.set_cell("use_date_range", Cell::Bool(false));
+    let refused = "The next number cannot move backwards.";
+    let err = tx
+        .savepoint(async |tx| running.write(tx, next(5)).await)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message(), refused);
+    let err = tx
+        .savepoint(async |tx| seq.write(tx, off(next(5))).await)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message(), refused);
+    seq.write(&mut tx, off(RawVals::new())).await.unwrap();
+    assert_eq!(drawn(&mut tx, id, after).await, 39);
     drop(tx);
     h.cleanup().await.unwrap();
 }

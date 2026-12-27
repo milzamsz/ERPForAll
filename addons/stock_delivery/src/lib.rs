@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use erp_addon_base::money;
 use erp_addon_delivery::{ShipmentMetrics, load_carrier_pricing, rate_shipment};
 use erp_addon_sale::SaleOrder;
 use erp_addon_stock::picking::StockPicking;
@@ -19,44 +20,47 @@ fn db_err(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Shipping delivery data could not be read.").with_source(e)
 }
 
-async fn currency_scale(
-    tx: &mut Transaction,
-    currency_id: Option<i64>,
-    company_id: i64,
-) -> Result<u32> {
-    let resolved_cid = match currency_id {
-        Some(cid) => cid,
-        None => {
-            let rows = tx
-                .query(
-                    "SELECT currency_id::int8 FROM res_company WHERE id = $1",
-                    &[&company_id],
-                )
-                .await?;
-            rows.first()
-                .ok_or_else(|| Error::missing("Company not found."))?
-                .try_get::<_, Option<i64>>(0)
-                .map_err(db_err)?
-                .ok_or_else(|| Error::user("Company has no currency configured."))?
-        }
-    };
+fn rec(id: i64) -> Result<RecId> {
+    RecId::from_real(id).ok_or_else(|| Error::invariant(format!("record id {id}")))
+}
+
+/// The company's currency, in which shipping methods are priced, and its decimal places.
+async fn company_currency(tx: &mut Transaction, company_id: i64) -> Result<(i64, u32)> {
     let rows = tx
         .query(
-            "SELECT decimal_places::int4 FROM res_currency WHERE id = $1",
-            &[&resolved_cid],
+            "SELECT cur.id::int8, cur.decimal_places::int4 FROM res_company c \
+             JOIN res_currency cur ON cur.id = c.currency_id WHERE c.id = $1",
+            &[&company_id],
         )
         .await?;
-    let dp: i32 = rows
+    let row = rows
         .first()
-        .ok_or_else(|| Error::missing("Currency not found."))?
-        .try_get(0)
-        .map_err(db_err)?;
-    if !(0..=6).contains(&dp) {
-        return Err(Error::validation(format!(
-            "Unsupported currency decimal places '{dp}'."
-        )));
+        .ok_or_else(|| Error::user("Company has no currency configured."))?;
+    let places: i32 = row.try_get(1).map_err(db_err)?;
+    let scale = u32::try_from(places)
+        .ok()
+        .filter(|scale| *scale <= 6)
+        .ok_or_else(|| {
+            Error::validation(format!("Unsupported currency decimal places '{places}'."))
+        })?;
+    Ok((row.try_get(0).map_err(db_err)?, scale))
+}
+
+/// `amount` in the second currency of `currencies`, at the company's rate of the order day.
+async fn exchanged(
+    tx: &mut Transaction,
+    env: &Env,
+    amount: Decimal,
+    currencies: (i64, i64),
+    company: i64,
+    day: Date,
+) -> Result<Decimal> {
+    let (from, to) = currencies;
+    if from == to {
+        return Ok(amount);
     }
-    u32::try_from(dp).map_err(|_| Error::internal("currency decimal_places conversion failed"))
+    let env = env.with_company(company)?;
+    money::convert(&env, tx, amount, rec(from)?, rec(to)?, rec(company)?, day).await
 }
 
 #[extend(StockPicking, addon = "stock_delivery")]
@@ -69,7 +73,7 @@ pub struct StockPickingDelivery {
         string = "Carrier"
     )]
     pub carrier_id: Option<RecId>,
-    /// Carrier tracking number returned or entered at dispatch.
+    /// The tracking number that the carrier gave, entered at dispatch.
     #[field(char, copy = false, string = "Tracking Reference")]
     pub carrier_tracking_ref: Option<Arc<str>>,
     /// Calculated shipping cost for this transfer.
@@ -166,7 +170,7 @@ impl StockPickingDelivery {
             ));
         };
         let carrier = load_carrier_pricing(tx, carrier_id).await?;
-        let scale = currency_scale(tx, None, company_id).await?;
+        let (_, scale) = company_currency(tx, company_id).await?;
         let m_rows = tx
             .query(
                 "SELECT COALESCE(sum(qty * COALESCE(pt.weight, 0)), 0), \
@@ -208,46 +212,66 @@ impl StockPickingDelivery {
         Ok(())
     }
 
-    /// Dispatch transfer to the configured carrier, computing shipping price and assigning a
-    /// tracking reference if one has not been provided yet.
+    /// Dispatch the transfer: compute the shipping cost and record the tracking number that the
+    /// carrier gave, usually after validation. Calling it again corrects the number.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_send_to_shipper(
         this: &RecordSet<StockPicking>,
         tx: &mut Transaction,
+        prompt_value: String,
     ) -> Result<()> {
+        let tracking = prompt_value.trim();
+        if tracking.is_empty() {
+            return Err(Error::user(
+                "Enter the tracking reference that the carrier gave you.",
+            ));
+        }
         Self::action_compute_shipping_cost(this, tx).await?;
         let records = this.as_records().clone();
         let picking_id = records.ensure_one()?.int()?;
         let uid = records.env().uid();
-        let rows = tx
+        tx.execute(
+            "UPDATE stock_picking \
+             SET carrier_tracking_ref = $2, write_uid = $3, write_date = (now() AT TIME ZONE 'UTC') \
+             WHERE id = $1",
+            &[&picking_id, &tracking, &uid],
+        )
+        .await?;
+        records
+            .modified_external(tx, &["carrier_tracking_ref"])
+            .await
+    }
+
+    /// The transfer that ships an order starts with the order's delivery method, a backorder with
+    /// the method of the transfer it was split from.
+    #[method(override)]
+    async fn _after_stock_confirmation(
+        this: &RecordSet<StockPicking>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let records = this.as_records();
+        sup.call(tx, records, ()).await?;
+        tx.flush().await?;
+        let changed = tx
             .query(
-                "SELECT state, carrier_tracking_ref FROM stock_picking WHERE id = $1 FOR UPDATE",
-                &[&picking_id],
+                "UPDATE stock_picking p SET carrier_id = chosen.carrier_id \
+                 FROM (SELECT t.id, COALESCE(parent.carrier_id, o.carrier_id) AS carrier_id \
+                       FROM stock_picking t \
+                       LEFT JOIN stock_picking parent ON parent.id = t.backorder_id \
+                       LEFT JOIN sale_stock_delivery_link l ON l.picking_id = t.id \
+                       LEFT JOIN sale_order o ON o.id = l.order_id \
+                       WHERE t.id = ANY($1) AND t.carrier_id IS NULL) chosen \
+                 WHERE p.id = chosen.id AND chosen.carrier_id IS NOT NULL RETURNING p.id::int8",
+                &[&records.ids()],
             )
-            .await?;
-        let row = rows
-            .first()
-            .ok_or_else(|| Error::missing("Transfer not found."))?;
-        let state: String = row.try_get(0).map_err(db_err)?;
-        if state == "cancel" {
-            return Err(Error::user("Cannot dispatch a cancelled transfer."));
-        }
-        let existing: Option<String> = row.try_get(1).map_err(db_err)?;
-        if existing.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            let tracking = format!("TRK-{picking_id:06}");
-            tx.execute(
-                "UPDATE stock_picking \
-                 SET carrier_tracking_ref = $2, write_uid = $3, write_date = (now() AT TIME ZONE 'UTC') \
-                 WHERE id = $1",
-                &[&picking_id, &tracking, &uid],
-            )
-            .await?;
-            records
-                .modified_external(tx, &["carrier_tracking_ref"])
-                .await?;
-        }
-        Ok(())
+            .await?
+            .iter()
+            .map(|row| row.try_get(0).map_err(db_err))
+            .collect::<Result<Vec<i64>>>()?;
+        tx.invalidate_records(&records.browse(changed)?, Some(&["carrier_id"]))
+            .await
     }
 }
 
@@ -268,8 +292,8 @@ pub struct SaleOrderDelivery {
 
 #[methods(SaleOrder, addon = "stock_delivery")]
 impl SaleOrderDelivery {
-    /// Compute the carrier shipping charge from the order lines and add or update the
-    /// delivery service line on the sales order.
+    /// Compute the shipping charge of the selected method from the goods lines and put it on the
+    /// one shipping line of the order; the charge of a method chosen before is replaced.
     #[method]
     #[rpc(effect = write)]
     pub async fn action_add_shipping(
@@ -285,7 +309,7 @@ impl SaleOrderDelivery {
             tx.flush().await?;
             let order_rows = tx
                 .query(
-                    "SELECT state, locked, carrier_id::int8, currency_id::int8, company_id::int8 \
+                    "SELECT state, locked, carrier_id::int8, currency_id::int8, company_id::int8, date_order \
                      FROM sale_order WHERE id = $1 FOR UPDATE",
                     &[&order_id],
                 )
@@ -301,13 +325,14 @@ impl SaleOrderDelivery {
                 ));
             }
             let carrier_id: Option<i64> = orow.try_get(2).map_err(db_err)?;
-            let currency_id: Option<i64> = orow.try_get(3).map_err(db_err)?;
+            let currency_id: i64 = orow.try_get(3).map_err(db_err)?;
             let company_id: i64 = orow.try_get(4).map_err(db_err)?;
+            let day = erp_addon_sale::order_day(&env, orow.try_get(5).map_err(db_err)?)?;
             let Some(carrier_id) = carrier_id else {
                 return Err(Error::user("Select a delivery method first."));
             };
             let carrier = load_carrier_pricing(tx, carrier_id).await?;
-            let scale = currency_scale(tx, currency_id, company_id).await?;
+            let (home, scale) = company_currency(tx, company_id).await?;
             let carrier_prod_rows = tx
                 .query(
                     "SELECT product_id::int8, name FROM delivery_carrier WHERE id = $1",
@@ -319,6 +344,28 @@ impl SaleOrderDelivery {
                 .ok_or_else(|| Error::missing("Delivery carrier not found."))?;
             let delivery_product_id: i64 = cprow.try_get(0).map_err(db_err)?;
             let carrier_name: String = cprow.try_get(1).map_err(db_err)?;
+
+            // shortcut: a line typed by hand with the product of a shipping method counts as its
+            // charge; mark the lines when users need such a line next to the charge
+            let charges: Vec<(i64, i64)> = tx
+                .query(
+                    "SELECT l.id::int8, l.product_id::int8 FROM sale_order_line l \
+                     WHERE l.order_id = $1 AND l.display_type IS NULL \
+                       AND EXISTS (SELECT 1 FROM delivery_carrier c WHERE c.product_id = l.product_id \
+                                   AND (c.company_id IS NULL OR c.company_id = $2)) \
+                     ORDER BY l.id",
+                    &[&order_id, &company_id],
+                )
+                .await?
+                .iter()
+                .map(|row| {
+                    Ok((
+                        row.try_get(0).map_err(db_err)?,
+                        row.try_get(1).map_err(db_err)?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            let charge_ids: Vec<i64> = charges.iter().map(|(line, _)| *line).collect();
 
             let m_rows = tx
                 .query(
@@ -337,11 +384,11 @@ impl SaleOrderDelivery {
                        JOIN product_template pt ON pt.id = pp.product_tmpl_id \
                        LEFT JOIN uom_uom lu ON lu.id = l.product_uom_id \
                        LEFT JOIN uom_uom pu ON pu.id = pt.uom_id \
-                       WHERE l.order_id = $1 AND l.product_id <> $2 AND l.display_type IS NULL \
+                       WHERE l.order_id = $1 AND l.id <> ALL($2) AND l.display_type IS NULL \
                      ) lines \
                      JOIN product_product pp ON pp.id = lines.product_id \
                      JOIN product_template pt ON pt.id = pp.product_tmpl_id",
-                    &[&order_id, &delivery_product_id],
+                    &[&order_id, &charge_ids],
                 )
                 .await?;
             let mrow = m_rows
@@ -350,40 +397,42 @@ impl SaleOrderDelivery {
             let metrics = ShipmentMetrics {
                 weight: mrow.try_get(0).map_err(db_err)?,
                 volume: mrow.try_get(1).map_err(db_err)?,
-                order_price: mrow.try_get(2).map_err(db_err)?,
+                order_price: exchanged(
+                    tx,
+                    &env,
+                    mrow.try_get(2).map_err(db_err)?,
+                    (currency_id, home),
+                    company_id,
+                    day,
+                )
+                .await?,
                 quantity: mrow.try_get(3).map_err(db_err)?,
             };
             let price = rate_shipment(&carrier, &metrics, scale)?;
+            let price =
+                exchanged(tx, &env, price, (home, currency_id), company_id, day).await?;
 
-            // Update existing delivery line if present, otherwise create one.
-            let existing = tx
-                .query(
-                    "SELECT id::int8 FROM sale_order_line \
-                     WHERE order_id = $1 AND product_id = $2 LIMIT 1",
-                    &[&order_id, &delivery_product_id],
-                )
+            let kept = charges
+                .iter()
+                .find(|(_, product)| *product == delivery_product_id)
+                .map(|(line, _)| *line);
+            let lines = env.records("sale.order.line")?;
+            lines
+                .browse(charge_ids.into_iter().filter(|line| Some(*line) != kept))?
+                .unlink(tx)
                 .await?;
-            if let Some(erow) = existing.first() {
-                let lid: i64 = erow.try_get(0).map_err(db_err)?;
-                env.records("sale.order.line")?
-                    .browse(vec![lid])?
-                    .write(
-                        tx,
-                        RawVals::new()
-                            .set_cell("price_unit", Cell::Decimal(price))
-                            .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE)),
-                    )
-                    .await?;
+            // two methods can share a product: the line takes the name of the selected one
+            let vals = RawVals::new()
+                .set_cell("name", Cell::Str(carrier_name.into()))
+                .set_cell("product_uom_qty", Cell::Decimal(Decimal::ONE))
+                .set_cell("price_unit", Cell::Decimal(price));
+            if let Some(line) = kept {
+                lines.browse([line])?.write(tx, vals).await?;
             } else {
-                let mut vals = RawVals::new();
-                vals.insert("order_id".into(), Cell::Id(order_id));
-                vals.insert("product_id".into(), Cell::Id(delivery_product_id));
-                vals.insert("name".into(), Cell::Str(carrier_name.into()));
-                vals.insert("product_uom_qty".into(), Cell::Decimal(Decimal::ONE));
-                vals.insert("price_unit".into(), Cell::Decimal(price));
-                env.records("sale.order.line")?
-                    .create(tx, vec![vals])
-                    .await?;
+                let vals = vals
+                    .set_cell("order_id", Cell::Id(order_id))
+                    .set_cell("product_id", Cell::Id(delivery_product_id));
+                lines.create(tx, vec![vals]).await?;
             }
 
             tx.execute(

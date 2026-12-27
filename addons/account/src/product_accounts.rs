@@ -200,8 +200,22 @@ async fn check_accounts(
     Ok(())
 }
 
-/// Resolve each variant once per company and side. Walk shared category ancestors in batches.
+/// The configured accounts, refused when one of them cannot be posted to.
 pub(crate) async fn product_accounts(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    sale: bool,
+    variants: &BTreeSet<i64>,
+) -> Result<BTreeMap<i64, i64>> {
+    let found = configured_accounts(tx, env, company, sale, variants).await?;
+    let env = env.with_company(company)?;
+    check_accounts(tx, &env, company, &found.values().copied().collect()).await?;
+    Ok(found)
+}
+
+/// Resolve each variant once per company and side. Walk shared category ancestors in batches.
+async fn configured_accounts(
     tx: &mut Transaction,
     env: &Env,
     company: i64,
@@ -268,16 +282,70 @@ pub(crate) async fn product_accounts(
             }
         }
     }
-    check_accounts(tx, &env, company, &result.values().copied().collect()).await?;
     Ok(result)
 }
 
-#[derive(Clone, Copy)]
-struct Document {
+/// The account that a vendor bill of `company` will propose for each product, for budgets that
+/// must know it before the bill exists. A product without a known account is left out. The vendor is
+/// not known here, so an account that its fiscal position replaces on the bill is not foreseen.
+///
+/// # Errors
+///
+/// Product, company or account access failure, an invalid company default, or a database error.
+pub async fn expected_bill_accounts(
+    tx: &mut Transaction,
+    env: &Env,
     company: i64,
-    sale: bool,
-    journal: Option<i64>,
-    date: Option<Date>,
+    date: Date,
+    products: &BTreeSet<i64>,
+) -> Result<BTreeMap<i64, i64>> {
+    let mut found = configured_accounts(tx, env, company, false, products).await?;
+    if found.len() < products.len() {
+        // a buyer may not read journals; only the id of the default account is used
+        let env = env.with_company(company)?.sudo(true);
+        let document = Document {
+            company,
+            sale: false,
+            partner: None,
+            journal: crate::invoice::find_journal(tx, &env, company, "purchase", None).await?,
+            date: Some(date),
+        };
+        if let Some(account) = Fallbacks::default().get(tx, &env, document, true).await? {
+            for &product in products {
+                found.entry(product).or_insert(account);
+            }
+        }
+    }
+    if tx.registry().model("stock.posting.book").is_some() {
+        // The bill of a stock product clears its receipt. The cost becomes an expense on issue.
+        let ids: Vec<i64> = products.iter().copied().collect();
+        for row in tx
+            .query(
+                "SELECT p.id::int8 FROM product_product p JOIN product_template t ON t.id=p.product_tmpl_id
+                 WHERE p.id=ANY($1::int8[]) AND t.is_storable AND EXISTS (
+                     SELECT 1 FROM stock_posting_book b WHERE b.company_id=$2 AND b.purpose='primary' AND b.published
+                     AND $3::date <@ daterange(b.effective_from,b.effective_to,'[]'))",
+                &[&ids, &company, &date],
+            )
+            .await?
+        {
+            let product: i64 = row
+                .try_get(0)
+                .map_err(|e| Error::db(format!("The stock products could not be read: {e}")))?;
+            found.remove(&product);
+        }
+    }
+    Ok(found)
+}
+
+/// What decides the default accounts of an invoice.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Document {
+    pub(crate) company: i64,
+    pub(crate) sale: bool,
+    pub(crate) partner: Option<i64>,
+    pub(crate) journal: Option<i64>,
+    pub(crate) date: Option<Date>,
 }
 
 struct PendingLine {
@@ -342,54 +410,117 @@ impl Fallbacks {
     }
 }
 
+/// The account that a line of each product gets on `document`.
 pub(crate) async fn propose(
     tx: &mut Transaction,
     env: &Env,
-    company: i64,
-    sale: bool,
-    journal: Option<i64>,
-    date: Option<Date>,
-    product: i64,
-) -> Result<Option<i64>> {
-    let found = product_accounts(tx, env, company, sale, &BTreeSet::from([product])).await?;
-    if let Some(account) = found.get(&product) {
-        return Ok(Some(*account));
+    document: Document,
+    products: &BTreeSet<i64>,
+) -> Result<BTreeMap<i64, i64>> {
+    let env = env.with_company(document.company)?;
+    let mut found = product_accounts(tx, &env, document.company, document.sale, products).await?;
+    if found.len() < products.len()
+        && let Some(account) = Fallbacks::default().get(tx, &env, document, true).await?
+    {
+        for product in products {
+            found.entry(*product).or_insert(account);
+        }
     }
-    Fallbacks::default()
-        .get(
-            tx,
-            env,
-            Document {
-                company,
-                sale,
-                journal,
-                date,
-            },
-            true,
-        )
-        .await
+    let accounts = found.values().copied().collect();
+    let mapped = crate::fpos::partner_accounts(tx, &env, document.partner, accounts).await?;
+    for account in found.values_mut() {
+        *account = mapped.get(account).copied().unwrap_or(*account);
+    }
+    Ok(found)
 }
 
-/// The expense account a new vendor bill line would get from its product, the company default or
-/// the purchase journal.
-pub(crate) async fn purchase_account(
+/// The invoices among the entries `ids`.
+async fn documents(
     tx: &mut Transaction,
     env: &Env,
-    company: i64,
-    journal: Option<i64>,
-    date: Date,
-    product: Option<i64>,
-) -> Result<Option<i64>> {
-    if let Some(product) = product {
-        return propose(tx, env, company, false, journal, Some(date), product).await;
+    ids: BTreeSet<i64>,
+) -> Result<BTreeMap<i64, Document>> {
+    let moves = env.records("account.move")?.browse(ids)?;
+    let kinds = moves.cells(tx, "move_type").await?;
+    let companies = moves.cells(tx, "company_id").await?;
+    let partners = moves.cells(tx, "partner_id").await?;
+    let journals = moves.cells(tx, "journal_id").await?;
+    let dates = moves.cells(tx, "date").await?;
+    let mut docs = BTreeMap::new();
+    for (((((id, kind), company), partner), journal), date) in moves
+        .ids()
+        .into_iter()
+        .zip(kinds)
+        .zip(companies)
+        .zip(partners)
+        .zip(journals)
+        .zip(dates)
+    {
+        let Cell::Str(kind) = kind else { continue };
+        if !crate::invoice::is_invoice(&kind) {
+            continue;
+        }
+        let company = id_cell(Some(&company), "company_id")?
+            .ok_or_else(|| Error::invariant("An invoice needs a company."))?;
+        let date = match date {
+            Cell::Date(d) => Some(d),
+            Cell::Null => None,
+            _ => return Err(Error::invariant("Invalid accounting date.")),
+        };
+        docs.insert(
+            id,
+            Document {
+                company,
+                sale: crate::invoice::is_sale(&kind),
+                partner: id_cell(Some(&partner), "partner_id")?,
+                journal: id_cell(Some(&journal), "journal_id")?,
+                date,
+            },
+        );
     }
-    let document = Document {
-        company,
-        sale: false,
-        journal,
-        date: Some(date),
-    };
-    Fallbacks::default().get(tx, env, document, false).await
+    Ok(docs)
+}
+
+/// The invoice lines among `lines` by the account they get when their product becomes `product`.
+/// Under `None` are the lines that keep their account: they have this product already, no account
+/// is configured for it, or they are no product lines of an invoice.
+pub(crate) async fn on_new_product(
+    tx: &mut Transaction,
+    lines: &Records,
+    product: i64,
+) -> Result<BTreeMap<Option<i64>, Vec<i64>>> {
+    let kinds = lines.cells(tx, "display_type").await?;
+    let products = lines.cells(tx, "product_id").await?;
+    let mut owners = BTreeMap::new();
+    for (((line, owner), kind), old) in lines
+        .ids()
+        .into_iter()
+        .zip(lines.cells(tx, "move_id").await?)
+        .zip(kinds)
+        .zip(products)
+    {
+        if matches!(kind, Cell::Str(kind) if kind.as_ref() == "product")
+            && id_cell(Some(&old), "product_id")? != Some(product)
+            && let Some(owner) = id_cell(Some(&owner), "move_id")?
+        {
+            owners.insert(line, owner);
+        }
+    }
+    let docs = documents(tx, lines.env(), owners.values().copied().collect()).await?;
+    let mut proposed = BTreeMap::new();
+    for doc in docs.values().copied().collect::<BTreeSet<_>>() {
+        let account = propose(tx, lines.env(), doc, &BTreeSet::from([product]))
+            .await?
+            .remove(&product);
+        proposed.insert(doc, account);
+    }
+    let mut groups: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::new();
+    for line in lines.ids() {
+        let doc = owners.get(&line).and_then(|owner| docs.get(owner));
+        let account = doc.and_then(|doc| proposed.get(doc).copied().flatten());
+        groups.entry(account).or_default().push(line);
+    }
+    Ok(groups)
 }
 
 fn needs_account(line: &RawVals, default_product_line: bool) -> bool {
@@ -428,41 +559,7 @@ pub(crate) async fn fill_new(tx: &mut Transaction, env: &Env, lines: &mut [RawVa
     if wanted.is_empty() {
         return Ok(());
     }
-    let moves = env.records("account.move")?.browse(wanted)?;
-    let kinds = moves.cells(tx, "move_type").await?;
-    let companies = moves.cells(tx, "company_id").await?;
-    let journals = moves.cells(tx, "journal_id").await?;
-    let dates = moves.cells(tx, "date").await?;
-    let mut docs = BTreeMap::new();
-    for ((((id, kind), company), journal), date) in moves
-        .ids()
-        .into_iter()
-        .zip(kinds)
-        .zip(companies)
-        .zip(journals)
-        .zip(dates)
-    {
-        let Cell::Str(kind) = kind else { continue };
-        if !crate::invoice::is_invoice(&kind) {
-            continue;
-        }
-        let company = id_cell(Some(&company), "company_id")?
-            .ok_or_else(|| Error::invariant("An invoice needs a company."))?;
-        let date = match date {
-            Cell::Date(d) => Some(d),
-            Cell::Null => None,
-            _ => return Err(Error::invariant("Invalid accounting date.")),
-        };
-        docs.insert(
-            id,
-            Document {
-                company,
-                sale: crate::invoice::is_sale(&kind),
-                journal: id_cell(Some(&journal), "journal_id")?,
-                date,
-            },
-        );
-    }
+    let docs = documents(tx, env, wanted).await?;
     let mut groups: BTreeMap<(i64, bool), Vec<PendingLine>> = BTreeMap::new();
     for (index, line) in lines
         .iter()
@@ -485,6 +582,7 @@ pub(crate) async fn fill_new(tx: &mut Transaction, env: &Env, lines: &mut [RawVa
         }
     }
     let mut fallback = Fallbacks::default();
+    let mut proposed = BTreeMap::<_, Vec<_>>::new();
     for ((company, sale), group) in groups {
         let variants = group.iter().filter_map(|line| line.product).collect();
         let accounts = product_accounts(tx, env, company, sale, &variants).await?;
@@ -497,7 +595,19 @@ pub(crate) async fn fill_new(tx: &mut Transaction, env: &Env, lines: &mut [RawVa
                     .await?
                     .ok_or_else(|| Error::user("Choose a posting account on the invoice line or configure a default account on the product, category, company or journal."))?,
             };
-            lines[line.index].insert("account_id".into(), Cell::Id(account));
+            proposed
+                .entry((company, line.document.partner))
+                .or_default()
+                .push((line.index, account));
+        }
+    }
+    for ((company, partner), found) in proposed {
+        let env = env.with_company(company)?;
+        let accounts = found.iter().map(|(_, account)| *account).collect();
+        let mapped = crate::fpos::partner_accounts(tx, &env, partner, accounts).await?;
+        for (index, account) in found {
+            let account = mapped.get(&account).copied().unwrap_or(account);
+            lines[index].insert("account_id".into(), Cell::Id(account));
         }
     }
     Ok(())

@@ -1,6 +1,6 @@
 [package]
 name = "erp-addon-stock_sms"
-description = "ERPForAll addon stock_sms: delivery email and SMS confirmation notifications on transfer validation"
+description = "ERPForAll addon stock_sms: log of the delivery email and SMS texts for each validated delivery"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -96,7 +96,7 @@ pub async fn codes_by_account(
     ],
 )]
 pub struct AccountCodeMapping {
-    /// The account.
+    /// The account. It may belong to a branch only, so `_check_root_company` checks its companies.
     #[field(
         many2one,
         comodel = "account.account",
@@ -104,6 +104,7 @@ pub struct AccountCodeMapping {
         ondelete = "cascade",
         index = true,
         readonly = true,
+        check_company = false,
         string = "Account"
     )]
     pub account_id: Option<RecId>,
@@ -141,32 +142,37 @@ impl AccountCodeMapping {
         Ok(())
     }
 
-    /// A code belongs to a root company: a branch shares its root's chart.
-    #[constrains("company_id")]
+    /// A code belongs to a root company: a branch shares its root's chart. The account belongs to
+    /// that company or to one of its branches.
+    #[constrains("account_id", "company_id")]
     async fn _check_root_company(
         this: &RecordSet<AccountCodeMapping>,
         tx: &mut Transaction,
     ) -> Result<()> {
-        let companies: Vec<i64> = this
-            .mapped(tx, AccountCodeMapping::COMPANY_ID)
-            .await?
-            .into_iter()
-            .flatten()
-            .map(|c| c.get())
-            .collect();
+        // the relation table is the truth: pending company commands must reach it first
+        tx.flush().await?;
         let rows = tx
             .query(
-                "SELECT name FROM res_company WHERE id = ANY($1::int8[]) \
-                 AND parent_id IS NOT NULL LIMIT 1",
-                &[&companies],
+                "SELECT c.parent_id IS NOT NULL FROM account_account_code m \
+                 JOIN res_company c ON c.id = m.company_id \
+                 WHERE m.id = ANY($1::int8[]) AND (c.parent_id IS NOT NULL OR NOT EXISTS ( \
+                     SELECT 1 FROM account_account_res_company_rel r \
+                     JOIN res_company own ON own.id = r.res_company_id \
+                     WHERE r.account_account_id = m.account_id AND c.id = \
+                         COALESCE(NULLIF(split_part(own.parent_path, '/', 1), ''), own.id::text)::int8)) \
+                 LIMIT 1",
+                &[&this.ids()],
             )
             .await?;
-        if !rows.is_empty() {
-            return Err(Error::validation(
+        match rows.first().map(|row| row.get(0)) {
+            None => Ok(()),
+            Some(true) => Err(Error::validation(
                 "Account codes are kept for the root company of a company tree; write the code from the root company or one of its branches through the account.",
-            ));
+            )),
+            Some(false) => Err(Error::validation(
+                "An account has codes only for its own companies. Add the company to the account first.",
+            )),
         }
-        Ok(())
     }
 
     /// New codes create the root nodes they need.

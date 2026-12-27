@@ -8,6 +8,8 @@
 )]
 #[path = "support/accounting.rs"]
 mod accounting;
+#[path = "support/workbook.rs"]
+mod workbook;
 use accounting::*;
 use erp_addon_reporting::line::{LineId, Segment};
 use erp_addon_reporting::runtime;
@@ -16,6 +18,7 @@ use erp_sdk::prelude::*;
 use erp_sdk::{Context, SUPERUSER_ID};
 use erp_testkit::TestDb;
 use serde_json::{Value as Json, json};
+use workbook::{first_column, sheet_cells};
 
 struct Fixture {
     db: TestDb,
@@ -50,7 +53,7 @@ async fn setup_with_calendar(june_close: bool) -> Fixture {
     let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
     let company = main_company(&mut tx).await;
     if june_close {
-        june_year_end(&mut tx, company).await;
+        fiscal_year_end(&mut tx, company, 30, 6).await.unwrap();
     }
     tx.commit().await.unwrap();
     if june_close {
@@ -542,41 +545,6 @@ async fn ledger_options(tx: &mut Transaction, f: &Fixture) -> Json {
         .clone()
 }
 
-async fn june_year_end(tx: &mut Transaction, company: i64) {
-    use erp_addon_account::fiscal::settings::{LAST_DAY_SETTING, LAST_MONTH_SETTING};
-    use erp_addon_base::ir_config_setting::{read_values, write_values};
-    use erp_sdk::views::wire::{SettingsScope, WireId};
-
-    let env = tx.env().with_company(company).unwrap();
-    let scope = SettingsScope::Company {
-        company_id: WireId::try_from(u64::try_from(company).unwrap()).unwrap(),
-    };
-    let read = read_values(
-        &env,
-        tx,
-        scope.clone(),
-        vec![LAST_DAY_SETTING.into(), LAST_MONTH_SETTING.into()],
-    )
-    .await
-    .unwrap();
-    let revision = serde_json::to_value(read).unwrap()["revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    write_values(
-        &env,
-        tx,
-        scope,
-        revision,
-        vec![
-            (LAST_DAY_SETTING.into(), Value::Int(30)),
-            (LAST_MONTH_SETTING.into(), Value::Str("6".into())),
-        ],
-    )
-    .await
-    .unwrap();
-}
-
 #[test]
 fn fiscal_general_ledger_uses_july_opening_and_does_not_duplicate_posted_closings() {
     big_stack(fiscal_opening);
@@ -598,6 +566,39 @@ async fn fiscal_opening() {
         "provider": {"fiscal_opening": true}
     });
     let env = tx.env();
+    let (year, month, _) = env.context_today().unwrap().ymd();
+    let start = if month <= 6 { year - 1 } else { year };
+    for (preset, year) in [("this_year", start), ("last_year", start - 1)] {
+        let request = json!({
+            "companies":[f.company], "date":{"preset":preset}, "provider":{"fiscal_opening":true}
+        });
+        let reply = runtime::report_options(&env, &mut tx, f.report, &request)
+            .await
+            .unwrap();
+        assert_eq!(reply["filters"]["fiscal_year"], true);
+        let annual = &reply["options"];
+        assert_eq!(annual["date"]["from"], format!("{year}-07-01"));
+        assert_eq!(annual["date"]["to"], format!("{}-06-30", year + 1));
+        assert_eq!(
+            annual["provider"]["fiscal_year_start"],
+            annual["date"]["from"]
+        );
+    }
+    let profit = xml_id(&mut tx, "account_reporting", "report_profit_loss").await;
+    let compare = json!({
+        "companies":[f.company],
+        "comparison":{"mode":"same_last_year","periods":1,"order":"ascending"}
+    });
+    let annual = runtime::report_options(&env, &mut tx, profit, &compare)
+        .await
+        .unwrap();
+    assert_eq!(
+        annual["options"]["column_groups"],
+        json!([
+            {"from":format!("{}-07-01", start-1), "to":format!("{start}-06-30")},
+            {"from":format!("{start}-07-01"), "to":format!("{}-06-30", start+1)}
+        ])
+    );
     let fiscal = runtime::report_options(&env, &mut tx, f.report, &fiscal_input)
         .await
         .unwrap()["options"]
@@ -977,6 +978,44 @@ async fn pages() {
         amount(page["lines"].as_array().unwrap().last().unwrap(), c.balance),
         num("1051.14")
     );
+    // A file of the shown pages says what it leaves out. A file of all rows holds every item of the
+    // unfolded account, which add up to the account's debit, though the screen shows few lines.
+    let env = tx.env();
+    let mut one_account = refreshed.clone();
+    one_account["unfolded"] = json!([cash_id(&f)]);
+    let top = runtime::report_lines(&env, &mut tx, &one_account)
+        .await
+        .unwrap();
+    let cash = top["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| line_id(row) == cash_id(&f))
+        .unwrap();
+    let debit = blank_or(cash, c.debit);
+    let letter = |column: usize| char::from(b'B' + u8::try_from(column).unwrap());
+    for (all_rows, items) in [(false, 10), (true, 17)] {
+        let body = json!({"report": f.report, "options": one_account, "format": "xlsx",
+            "all_rows": all_rows});
+        let book = erp_addon_reporting::export::prepare(&mut tx, body.to_string().as_bytes())
+            .await
+            .unwrap()
+            .xlsx()
+            .unwrap();
+        let cells = sheet_cells(&book.bytes, "xl/worksheets/sheet1.xml");
+        let names = first_column(&cells, 3);
+        assert_eq!(names.iter().any(|n| n == "7 more"), !all_rows, "{names:?}");
+        let dated: Vec<usize> = (3..names.len() + 3)
+            .filter(|row| cells.contains_key(&format!("{}{row}", letter(c.date))))
+            .collect();
+        assert_eq!(dated.len(), items);
+        let booked: Decimal = dated
+            .iter()
+            .filter_map(|row| cells.get(&format!("{}{row}", letter(c.debit))))
+            .map(|value| num(value))
+            .sum();
+        assert_eq!(booked == debit, all_rows, "{booked} of {debit}");
+    }
     tx.commit().await.unwrap();
     let mut rolled_back = f.orm.begin(SUPERUSER_ID).await.unwrap();
     post(&mut rolled_back, &f, "0.05", d(2024, 2, 17)).await;
@@ -1055,8 +1094,64 @@ async fn rights() {
                 .unwrap();
         }
     }
+    // Posted entries keep both journals in their ledger, from the journal and from the ledger form.
+    let journals = tx.env().records("account.journal").unwrap();
+    let ledger = tx
+        .env()
+        .records("account.journal.group")
+        .unwrap()
+        .browse([alternate])
+        .unwrap();
+    for (record, vals) in [
+        (
+            journals.browse([alt_journal]).unwrap(),
+            RawVals::new().set_cell("journal_group_id", Cell::Null),
+        ),
+        (
+            journals.browse([f.journal]).unwrap(),
+            RawVals::new().set_cell("journal_group_id", Cell::Id(alternate)),
+        ),
+        (
+            ledger.clone(),
+            RawVals::new().set_commands(
+                "included_journal_ids",
+                vec![erp_sdk::Command::unlink(
+                    RecId::from_real(alt_journal).unwrap(),
+                )],
+            ),
+        ),
+        (
+            ledger,
+            RawVals::new().set_commands(
+                "included_journal_ids",
+                vec![erp_sdk::Command::link(RecId::from_real(f.journal).unwrap())],
+            ),
+        ),
+    ] {
+        let error = tx
+            .savepoint(async move |tx| record.write(tx, vals).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), erp_sdk::ErrorKind::Validation, "{error}");
+        assert!(
+            error.message().contains("has posted entries, so it stays"),
+            "{error}"
+        );
+    }
+    journals
+        .browse([alt_journal])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new()
+                .set_cell("journal_group_id", Cell::Id(alternate))
+                .set_cell("name", text("Management adjustments")),
+        )
+        .await
+        .unwrap();
     let other = other_company(&mut tx, f.company).await;
     tx.commit().await.unwrap();
+    parallel_statements(&f, alternate).await;
     periods(&f.orm, other).await;
     let mut tx = erp_testkit::begin_audited_fixture(&f.orm, SUPERUSER_ID)
         .await
@@ -1109,6 +1204,35 @@ async fn rights() {
     assert_eq!(amount(total, c.debit), num("50"));
     assert_eq!(amount(total, c.credit), num("10"));
     assert_eq!(amount(total, c.balance), num("1040"));
+    // The extra ledger includes its bank item but cannot reveal the restricted income side.
+    let mut combined = opts.clone();
+    combined["provider"]["ledger_id"] = json!(alternate);
+    let stale = runtime::report_lines(&tx.env(), &mut tx, &combined)
+        .await
+        .unwrap_err();
+    assert!(
+        stale.message().contains("Refresh the General Ledger"),
+        "{stale}"
+    );
+    let combined = runtime::report_options(&tx.env(), &mut tx, f.report, &combined)
+        .await
+        .unwrap();
+    let combined = &combined["options"];
+    let (rows, total) = fiscal_accounts(&mut tx, combined).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(amount(&total, c.debit), num("127"));
+    assert_eq!(amount(&total, c.credit), num("10"));
+    assert_eq!(amount(&total, c.balance), num("1117"));
+    let drill = runtime::report_drill(
+        &tx.env(),
+        &mut tx,
+        combined,
+        line_id(&rows[0]),
+        &json!({"cell":c.balance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drill_balance(&mut tx, &drill).await, num("1117"));
     for forged in [
         account_id(f.report, f.books.income),
         account_id(f.report, b2.bank),
@@ -1152,4 +1276,95 @@ async fn rights() {
         error.message(),
         "This line is not part of this General Ledger."
     );
+    // a reader is refused for the missing right, not told what the journal holds
+    let error = tx
+        .env()
+        .records("account.journal")
+        .unwrap()
+        .browse([alt_journal])
+        .unwrap()
+        .write(
+            &mut tx,
+            RawVals::new().set_cell("journal_group_id", Cell::Null),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), erp_sdk::ErrorKind::Access, "{error}");
+}
+
+/// One management entry of 77 is included only by an explicit, readable ledger.
+async fn parallel_statements(f: &Fixture, ledger: i64) {
+    let mut tx = f.orm.begin(f.reader).await.unwrap();
+    let env = tx.env();
+    for name in [
+        "report_general_ledger",
+        "report_ledger_trial_balance",
+        "report_profit_loss",
+        "report_balance_sheet",
+    ] {
+        let report = xml_id(&mut tx, "account_reporting", name).await;
+        let mut request = input(f);
+        request["report"] = json!(report);
+        if name == "report_balance_sheet" {
+            request["date"] = json!({"preset":"custom","to":"2024-02-29"});
+        }
+        for selected in [None, Some(ledger)] {
+            request["provider"] = json!({"ledger_id":selected});
+            let reply = runtime::report_options(&env, &mut tx, report, &request)
+                .await
+                .unwrap();
+            let options = &reply["options"];
+            assert_eq!(options["provider"]["ledger_id"], json!(selected));
+            assert!(
+                reply["filters"]["ledgers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == ledger && row["name"] == "GL management ledger")
+            );
+            let data = runtime::report_lines(&env, &mut tx, options).await.unwrap();
+            let rows = data["lines"].as_array().unwrap();
+            let extra = if selected.is_some() {
+                num("77")
+            } else {
+                Decimal::ZERO
+            };
+            match name {
+                "report_general_ledger" | "report_ledger_trial_balance" => {
+                    let total = rows.last().unwrap();
+                    for label in ["debit", "credit"] {
+                        assert_eq!(
+                            amount(total, col(options, label)),
+                            num("220") + extra,
+                            "{name} {label}"
+                        );
+                    }
+                }
+                _ => {
+                    let (label, base) = if name == "report_profit_loss" {
+                        ("Net Profit", "80")
+                    } else {
+                        ("Assets", "1110")
+                    };
+                    let row = rows.iter().find(|row| row["name"] == label).unwrap();
+                    assert_eq!(
+                        amount(row, col(options, "amount")),
+                        num(base) + extra,
+                        "{name}"
+                    );
+                }
+            }
+        }
+        request["provider"] = json!({"ledger_id": -1});
+        let invalid = runtime::report_options(&env, &mut tx, report, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.kind(), erp_sdk::ErrorKind::Validation);
+        request["provider"] = json!({"ledger_id": 999_999_999});
+        let missing = runtime::report_options(&env, &mut tx, report, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind(), erp_sdk::ErrorKind::Access);
+    }
+    tx.rollback().await.unwrap();
 }

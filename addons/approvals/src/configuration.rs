@@ -48,6 +48,9 @@ impl WorkflowPolicy {
         sup: Super,
     ) -> Result<()> {
         let archive_changes = values.get("active").is_some();
+        if matches!(values.get("active"), Some(Cell::Bool(false))) {
+            crate::routing::close_reviews(tx, this.as_records()).await?;
+        }
         sup.call(tx, this.as_records(), (values,)).await?;
         if archive_changes {
             crate::routing::validate_policies(tx, this.as_records()).await?;

@@ -9,9 +9,10 @@
 //! `not in` into `in`.
 //! Relational rules at FULL
 //! (DOM §4.5): fields inherited through `_inherits` search their parent (`delegate any (…)`);
-//! `any`/`not any` become `any!`/`not any!` in superuser mode or on `bypass_search_access`
-//! fields; sub-domains are optimized to FULL for their comodel; a many2one `any!` on `id`
-//! collapses to the column; x2many `in`/`not in` become `any!`/`not any!` of a records query.
+//! `any`/`not any` become `any!`/`not any!` in superuser mode, over a delegate link, and for the
+//! ids and names behind a `bypass_search_access` field; sub-domains are optimized to FULL for
+//! their comodel; a many2one `any!` on `id` collapses to the column; x2many `in`/`not in` become
+//! `any!`/`not any!` of a records query.
 //! Hierarchy operators are resolved before optimization (`crate::hierarchy`, they need queries);
 //! `access` and field `search=` methods need record rules (M3) and are refused with a clear
 //! "not supported until" error.
@@ -846,12 +847,19 @@ impl<'a> Rewriter<'a> {
         let operator = condition.operator();
         let value = condition.value();
         // any rights
-        if matches!(operator, Operator::Any | Operator::NotAny)
-            && (self.su || field.bypass_search_access)
-        {
-            return self
-                .condition(expr, operator.bypass(), value.clone())
-                .map(Some);
+        if matches!(operator, Operator::Any | Operator::NotAny) {
+            let comodel = field.ty.comodel().and_then(|c| self.registry.model(c));
+            let bypass = match (value, comodel) {
+                (Value::Domain(sub), Some(comodel)) => {
+                    crate::relational::condition_bypasses(field, comodel, sub)
+                }
+                _ => field.bypass_search_access,
+            };
+            if self.su || bypass {
+                return self
+                    .condition(expr, operator.bypass(), value.clone())
+                    .map(Some);
+            }
         }
         let many2one = matches!(field.ty, FieldType::Many2one { .. });
         if operator.is_any() {

@@ -8,7 +8,7 @@ kind: "task"
 module: "hr"
 version: "next"
 lang: "id"
-source_hash: "271e0a94b5d39221dfd1ee257cf314b637e2389d5c64bba865aaf6f50e19586d"
+source_hash: "6e989ee7a9a8b5a2848493a6e1e0ffbf2b48f1c90fb3ba19cc33ae749e07dea1"
 models: []
 rpc: []
 spec_ids: []
@@ -49,6 +49,18 @@ Aplikasi **Employees** menyatukan direktori tenaga kerja, hierarki organisasi, d
 
 ![Profil Karyawan menggabungkan detail Work, tombol pintar History dan Team, serta Struktur Organisasi Interaktif yang menampilkan atasan dan bawahan.](../../../assets/user-manual/hr/employee-org-chart.webp)
 
+<a id="registering-a-departure"></a>
+## Mencatat Karyawan Keluar
+
+1. Buka karyawan di **Employees → Management**, lalu klik **End of Collaboration**.
+2. Pilih **Departure Reason** dan **Departure Date**. **Set Contract End Date** dan **Archive Employee** aktif secara bawaan. **Set Contract End Date** mengakhiri kontrak yang berjalan di **Contract History** pada tanggal keluar dan membatalkan kontrak yang dimulai setelahnya. Dengan begitu, gaji dibayarkan sampai hari kerja terakhir. Jika opsi ini dimatikan, kontrak tetap seperti semula.
+3. Jika karyawan memiliki akun pengguna tertaut yang masih aktif, dialog juga mencakup akun tersebut:
+   * Administrator melihat **Archive linked user**, yang aktif secara bawaan. Pengarsipan mengakhiri sesi pengguna, dan pengguna tidak dapat masuk lagi. Opsi ini tidak bergantung pada **Archive Employee**. Nonaktifkan untuk mempertahankan akun. Tautan tanda tangan untuk permintaan yang dikirim pengguna ini juga berhenti berfungsi. Alihkan permintaan ke rekan kerja melalui **Change Sender** ([Documents and Sign](https://github.com/IndoERP/ERPForAll/blob/main/docs/documents-and-sign.md)). Jika pengguna yang sama memiliki data karyawan aktif di perusahaan lain, dialog memberi tahu dan opsi ini nonaktif.
+   * Pengguna lain melihat catatan bahwa akun tertaut tetap aktif. Minta administrator mengarsipkannya di **Settings → Users & Companies → Users**. Tidak seorang pun dapat mengarsipkan akunnya sendiri.
+4. Klik **Confirm Departure**. Pesan yang muncul menyebutkan status pengarsipan karyawan dan akun tertaut serta kontrak yang berubah. Untuk memperbaiki tanggal, klik **Restore Collaboration** lalu catat ulang tanggal keluar. Jika Timesheets terpasang, pesan itu juga mencantumkan minggu yang masih menunggu persetujuan peninjau ([Timesheets](https://github.com/IndoERP/ERPForAll/blob/main/docs/timesheets.md)). Jika masih ada karyawan aktif yang mencantumkan orang ini sebagai **Manager**, pesan tersebut menyebutkan jumlahnya. Pilih atasan baru untuk mereka. Sementara itu, permintaan cuti yang menunggu persetujuan atasan lama dialihkan ke SDM.
+
+**Restore Collaboration** mengaktifkan kembali karyawan yang diarsipkan, menghapus catatan keluar, dan membuka kembali kontrak yang diakhiri saat karyawan keluar. Jika karyawan tidak memiliki kontrak di **Contract History**, tindakan ini mengosongkan **Contract End Date** yang diisi saat pencatatan keluar. Masukkan kembali tanggal akhir yang disepakati, jika ada. Tindakan ini juga tersedia sebelum tanggal keluar, misalnya ketika karyawan menarik pengunduran diri. Mengosongkan **Departure Date** memberi hasil yang sama. Administrator mengaktifkan kembali akun pengguna secara terpisah.
+
 <a id="departments-and-configuration"></a>
 ## Mengatur Departemen, Jabatan, dan Lokasi Kerja
 
@@ -61,5 +73,5 @@ Aplikasi **Employees** menyatukan direktori tenaga kerja, hierarki organisasi, d
 <a id="troubleshooting"></a>
 ## Mengatasi Kendala Data Karyawan
 
-* **Tab Privat Tidak Tampil**: Hanya pengguna dalam grup **HR Officer** atau **HR Administrator** yang dapat membuka tab **Personal**, **Payroll**, dan **End of Collaboration**; karyawan biasa menggunakan **Directory** untuk informasi kerja publik.
+* Hanya anggota **HR Officer** atau **HR Administrator** yang dapat membuka tab **Personal**, **Payroll**, dan **End of Collaboration**. Karyawan lain dapat melihat informasi kerja publik di **Directory**. Riwayat, catatan, aktivitas, dan berkas karyawan juga hanya terlihat oleh SDM. Rekan yang disebut dalam pesan atau diberi tugas tetap menerima pesan atau tugas tersebut.
 * **Manager Tidak Terisi Otomatis**: Periksa apakah **Department** terpilih sudah memiliki **Manager** pada **Employees → Departments**, atau pilih **Manager** secara manual di tab **Work**.

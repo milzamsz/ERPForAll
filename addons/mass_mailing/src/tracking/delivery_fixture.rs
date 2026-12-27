@@ -11,8 +11,11 @@ async fn one_delivery_per_subscription_and_aggregates_reveal_no_contact_identity
         .await
         .unwrap();
     let mut tx = h.begin().await.unwrap();
-    tx.batch("CREATE TEMP TABLE mailing_list(id bigint primary key);
-      CREATE TEMP TABLE mailing_mailing(id bigint primary key,name text,list_id bigint,company_id bigint,tracked_link_id bigint,source_id bigint,medium_id bigint,campaign_id bigint,team_id bigint);
+    // The times of a delivery are kept in UTC, whatever the time zone of the database server is.
+    tx.batch("SET LOCAL TIME ZONE 'Asia/Jakarta';
+      CREATE TEMP TABLE mailing_list(id bigint primary key);
+      CREATE TEMP TABLE mailing_mailing(id bigint primary key,name text,list_id bigint,company_id bigint,tracked_link_id bigint,source_id bigint,medium_id bigint,campaign_id bigint,team_id bigint,state text);
+      CREATE TEMP TABLE res_company(id bigint primary key,tz text);
       CREATE TEMP TABLE mailing_contact(id bigint primary key,name text,list_id bigint,email text,consent boolean,subscribed_at timestamp,unsubscribed_at timestamp,write_date timestamp);
       CREATE TEMP TABLE mailing_blacklist(company_id bigint,email text);
       CREATE TEMP TABLE mailing_trace(id bigserial primary key,mailing_id bigint,contact_id bigint,open_code text,click_code text,unsubscribe_hash text,open_count integer,click_count integer,
@@ -23,7 +26,8 @@ async fn one_delivery_per_subscription_and_aggregates_reveal_no_contact_identity
       CREATE TEMP TABLE utm_campaign(id bigint primary key,name text);
       CREATE TEMP TABLE mailing_performance(mailing_id bigint,date date,name text,company_id bigint,campaign_id bigint,team_id bigint,sent_count integer,opened_count integer,clicked_count integer,unsubscribed_count integer,unique(mailing_id,date));
       INSERT INTO utm_campaign VALUES (7,'Workshop');
-      INSERT INTO mailing_mailing VALUES (11,'Workshop',5,1,9,NULL,NULL,7,8);
+      INSERT INTO mailing_mailing VALUES (11,'Workshop',5,1,9,NULL,NULL,7,8,'queued');
+      INSERT INTO res_company VALUES (1,'Asia/Jakarta');
       INSERT INTO link_tracker VALUES(9,'links',1,true,'https://erpforall.example.id/workshop?stay=1',0,NULL,NULL,NULL);
       INSERT INTO mailing_contact(id,list_id,email,consent) VALUES (31,5,'reader@example.invalid',true),(32,5,'blocked@example.invalid',true),(33,5,'withdrawn@example.invalid',false);
       INSERT INTO mailing_blacklist VALUES (1,'blocked@example.invalid');").await.unwrap();
@@ -116,7 +120,9 @@ async fn one_delivery_per_subscription_and_aggregates_reveal_no_contact_identity
     }
     let events = tx
         .query(
-            "SELECT open_count,click_count FROM mailing_trace WHERE id=$1",
+            "SELECT t.open_count,t.click_count FROM mailing_trace t JOIN mailing_contact c ON c.id=t.contact_id
+             WHERE t.id=$1 AND now() AT TIME ZONE 'UTC'
+              =ALL(ARRAY[t.create_date,t.opened_at,t.clicked_at,t.unsubscribed_at,c.unsubscribed_at])",
             &[&issued.id],
         )
         .await

@@ -16,6 +16,7 @@ erp-addon-product = { workspace = true }
 erp-addon-reporting = { workspace = true }
 erp-addon-uom = { workspace = true }
 erp-sdk = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

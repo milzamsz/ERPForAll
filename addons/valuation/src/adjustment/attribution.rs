@@ -272,17 +272,19 @@ async fn replay(
     Ok(state)
 }
 
-pub(super) async fn estimate(
+/// Replay a correction of this receipt without posting it. Standard costs keep their value.
+async fn preview(
     tx: &mut Transaction,
     src: i64,
+    event: &str,
     delta: Decimal,
     inc: Decimal,
-) -> Result<(Decimal, Decimal, Decimal)> {
+) -> Result<Option<Replay>> {
     use costing::Method;
-    let rows = tx.query("SELECT company_id,book_id,product_id,cost_site_id,quantity,method FROM stock_cost_distribution WHERE id=$1 AND event='receipt'", &[&src]).await?;
+    let rows = tx.query("SELECT company_id,book_id,product_id,cost_site_id,quantity,method FROM stock_cost_distribution WHERE id=$1 AND (event=$2 OR ($2='receipt' AND event='opening' AND method IN ('fifo','average')))", &[&src, &event]).await?;
     let r = rows
         .first()
-        .ok_or_else(|| Error::validation("Expected a receipt for this landed cost."))?;
+        .ok_or_else(|| Error::validation("Expected a receipt for this cost correction."))?;
     let u = Pool {
         company: r.try_get(0).map_err(db)?,
         book: r.try_get(1).map_err(db)?,
@@ -291,21 +293,43 @@ pub(super) async fn estimate(
     };
     let method = Method::parse(r.try_get::<_, &str>(5).map_err(db)?)?;
     if method == Method::Standard || delta.is_zero() {
-        return Ok((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
+        return Ok(None);
     }
     let pooled = matches!(method, Method::MovingAverage | Method::PeriodicAverage);
-    let state = replay(
-        tx,
-        u,
-        src,
-        r.try_get(4).map_err(db)?,
-        delta,
-        inc,
-        pooled,
-        false,
-        0,
-    )
-    .await?;
+    let receipt = r.try_get(4).map_err(db)?;
+    replay(tx, u, src, receipt, delta, inc, pooled, false, 0)
+        .await
+        .map(Some)
+}
+
+/// The part of a correction of this production receipt that these later issues would take.
+pub(crate) async fn returned(
+    tx: &mut Transaction,
+    src: i64,
+    issues: &[i64],
+    delta: Decimal,
+    inc: Decimal,
+) -> Result<Decimal> {
+    let Some(state) = preview(tx, src, "production_receipt", delta, inc).await? else {
+        return Ok(Decimal::ZERO);
+    };
+    issues
+        .iter()
+        .filter_map(|id| state.issues.get(id))
+        .try_fold(Decimal::ZERO, |sum, (_, part)| {
+            super::posting::add(sum, part.value)
+        })
+}
+
+pub(super) async fn estimate(
+    tx: &mut Transaction,
+    src: i64,
+    delta: Decimal,
+    inc: Decimal,
+) -> Result<(Decimal, Decimal, Decimal)> {
+    let Some(state) = preview(tx, src, "receipt", delta, inc).await? else {
+        return Ok((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
+    };
     let ids: Vec<_> = state.issues.keys().copied().collect();
     let mut cogs = Decimal::ZERO;
     let mut interim = Decimal::ZERO;
@@ -383,7 +407,9 @@ pub(super) async fn propagate(
         if part.value.is_zero() {
             continue;
         }
-        let current=tx.query("SELECT abs(d.value)+coalesce((SELECT SUM(s.amount) FROM stock_cost_issue_restatement s WHERE s.distribution_id=d.id),0)-coalesce((SELECT SUM(a.value) FROM stock_cost_allocation a WHERE a.source_id=d.id AND a.kind='return'),0) FROM stock_cost_distribution d WHERE d.id=$1",&[&id]).await?;
+        // shortcut: goods that came back to another warehouse keep the cost they returned at, and the
+        // correction of these units stays with the issue. Carry it on like a transfer when needed.
+        let current=tx.query("SELECT abs(d.value)+coalesce((SELECT SUM(s.amount) FROM stock_cost_issue_restatement s WHERE s.distribution_id=d.id),0)-coalesce((SELECT SUM(a.value) FROM stock_cost_allocation a JOIN stock_cost_distribution r ON r.id=a.distribution_id AND r.cost_site_id IS NOT DISTINCT FROM d.cost_site_id WHERE a.source_id=d.id AND a.kind='return'),0) FROM stock_cost_distribution d WHERE d.id=$1",&[&id]).await?;
         let base: Decimal = current[0].try_get(0).map_err(db)?;
         if super::posting::add(base, part.value)? < Decimal::ZERO {
             return Err(Error::validation(

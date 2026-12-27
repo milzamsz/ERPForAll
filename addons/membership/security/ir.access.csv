@@ -13,3 +13,4 @@ coupon_operator,coupon operator,model_membership_coupon,membership.group_member_
 settlement_manager,settlement manager,model_membership_settlement,membership.group_member_manager,r,"[('company_id', 'in', company_ids)]"
 finance_manager,finance manager,model_membership_finance,membership.group_member_manager,crud,"[('company_id', 'in', company_ids)]"
 redeem_wizard_service,redeem wizard service,model_membership_redeem_wizard,membership.group_member_service,crud,"[('create_uid','=',user.id)]"
+settlement_post_manager,settlement posting wizard,model_membership_settlement_post,membership.group_member_manager,crud,"[('create_uid','=',user.id)]"

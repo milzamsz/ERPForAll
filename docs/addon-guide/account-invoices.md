@@ -31,6 +31,7 @@ note), `in_invoice` (vendor bill) or `in_refund` (vendor credit note). Code: `er
 | `account.move` | `amount_residual`, `payment_state` | the total and `not_paid` until payments are available |
 | `account.move.line` | `product_id`, `product_uom_id`, `quantity`, `price_unit`, `discount`, `tax_ids` | what the user edits on a product line |
 | `account.move.line` | `tax_repartition_line_id`, `tax_line_id` | on a tax line: the repartition line it was made from, and its tax |
+| `account.move.line` | `stock_tax_base_line_id` | source product line of a vendor tax included in inventory cost, set by the synchronizer |
 | `account.move.line` | `price_subtotal`, `price_total` | the line amount without and with taxes |
 
 `display_type` gained `tax` and `payment_term` (the receivable or payable line).
@@ -51,16 +52,26 @@ that changes its lines, partner, currency, type, journal, company or dates. For 
    (subtotal times `invoice::direction_sign`: credit on a customer invoice, debit on a vendor bill, reversed on credit
    notes), `price_subtotal` and `price_total`;
 2. splits each tax amount over the tax's `tax` repartition lines of the document kind (invoice or refund) and keeps one
-   tax line per repartition line and account (the repartition line's account, else the product line's account); a
-   zero amount makes no line;
+   tax line per repartition line and account (the repartition line's account, else the product line's account; on a
+   credit note made from a document, the account that this document used for the tax); a zero amount makes no line;
 3. keeps the receivable (customer documents) or payable (vendor documents) lines that balance the entry in both
    currencies: one line, due at the due date, or one per instalment of the payment terms
    ([Payment terms](account-payment-terms.md)). Its account is chosen as described under
    [The receivable or payable account](#the-receivable-or-payable-account);
 4. writes the header totals, the amount due and the payment state when one of them changed.
 
-New product lines without an account take the journal's default account; without one the save is refused (product
-accounts are not available yet). When creating a draft without a journal, the addon searches sale or purchase journals for the company and its parents in journal order. If the draft supplies a foreign `currency_id` (directly or through `default_currency_id`), a journal in that currency takes priority. Without a match it takes the first eligible journal and keeps the requested document currency.
+On vendor bills and credits, the sync keeps tax items of an opted-in `capitalize_stock_tax` tax separate
+by source product line, even when goods and a service share an expense account. Inventory Accounting moves
+only the items of a cleared stock line to its receipt clearing account. The signed balances of these items
+enter the same clearing record as the product. Other lines keep their ordinary posting accounts.
+
+The header keeps the contact that the document is addressed to. Every item carries the commercial partner of that
+contact, as the items of a payment do, so the ledger shows one balance for a customer or vendor.
+
+A new product line without an account takes the one of its product, of the nearest product category that has one, of
+the company's defaults or of the journal, in this order; without any the save is refused. The fiscal position of the
+customer or vendor then replaces it as its account mapping says; an account that is given stays. Another product on a
+draft line brings its own account and taxes, on the form and on save, unless the write gives them. On the form another unit brings the product's price for that unit, except on a document that comes from an order. When creating a draft without a journal, the addon searches sale or purchase journals for the company and its parents in journal order. If the draft supplies a foreign `currency_id` (directly or through `default_currency_id`), a journal in that currency takes priority. Without a match it takes the first eligible journal and keeps the requested document currency.
 A currency change moves every product, tax and receivable or payable line to the new currency: the amount in
 currency is written with it, so the balance is converted at the new currency's rate on the accounting date (a
 currency without a rate is refused naming it).
@@ -102,7 +113,7 @@ document one of type `liability_payable`:
 per evaluated tax. Supported: percent, fixed and division taxes, groups of taxes (their children are evaluated at the
 group's place), price-included taxes, taxes that affect the base of later ones, ordering by sequence then id, and
 rounding per line (half away from zero, ADR 0046). Python code taxes and reverse charge are refused with a message that they are not available yet. Groups are supported by the module but the database has no child taxes yet, so a group tax on a line
-is refused with a message saying so. The company has no "round globally" choice yet.
+is refused with a message saying so. Rounding on the document total is not available; the company form shows its tax rounding read-only.
 
 <a id="posting-checks"></a>
 ## Posting checks
@@ -111,12 +122,15 @@ The posting service calls `invoice::post::check_postable(tx, env, move_ids)` and
 `invoice::post::before_post(tx, env, move_ids)`; both do nothing for plain journal entries.
 
 - `check_postable` refuses, in one error listing every problem: an invoice without customer or vendor, without a
-  product line, with a negative total, or a vendor document without its bill date.
+  product line, with a negative total, or a vendor document without its bill date. It also refuses a bill whose
+  vendor's invoice number (`ref`) is on another posted bill or purchase receipt of the same company and commercial
+  partner, compared without case and blanks. A cancelled bill or one that is credited in full does not count. The same
+  check runs when `ref` is written on a posted bill.
 - `before_post` gives customer documents without an invoice date today's date (in the user's timezone); vendor
   documents keep the date printed by the vendor.
 
 <a id="not-yet"></a>
 ## Not yet
 
-Receipts, early payment discount and cash rounding of payment terms, product accounts, fiscal positions, cash rounding, payments, the overdue search filter (the
-client cannot compare with today's date in a domain yet), unit conversion of the product price.
+Receipts, early payment discount and cash rounding of payment terms, cash rounding, payments, the overdue search filter (the
+client cannot compare with today's date in a domain yet).

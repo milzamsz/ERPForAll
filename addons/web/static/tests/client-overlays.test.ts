@@ -8,6 +8,7 @@ import { ErrorDialog } from "../src/client/error-dialog.js";
 import { openCommandPalette } from "../src/client/command-palette.js";
 import { renderDebugMenu } from "../src/client/debug-menu.js";
 import { button, choose } from "../src/client/dom.js";
+import { MessageServices } from "../src/client/messages.js";
 
 const css = readFileSync(resolve(process.cwd(), "..", "addons/web/static/src/client/client.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 const norm = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -75,6 +76,17 @@ test("a destructive confirmation uses the danger style in the primary position, 
   expect(last.classList.contains("primary")).toBe(false);
   expect(rule(".message-dialog-footer button.danger")).toContain("var(--danger-line)");
   expect(() => dialogs.confirm({ message: "x", destructive: "yes" as unknown as boolean })).toThrowError("Dialog destructive must be a boolean.");
+});
+
+test("a notice in a dialog stands above the footer, never on its buttons", () => {
+  const messages = new MessageServices(document.body, error => { throw error; });
+  const { dialog } = messages.dialogs.open({ body: "Choose the fields", footer: button("Close", () => {}) });
+  messages.notice("4 records exported.");
+  const notices = ".message-dialog > .client-notifications", footer = ".message-dialog > .message-dialog-footer";
+  expect([...dialog.children].filter(node => node.matches(`${notices}, ${footer}`))).toHaveLength(2);
+  for (const selector of [notices, ".wizard-dialog > .client-notifications"]) expect(rule(selector)).toMatch(/position: relative;.* order: 1;.* block-size: 0;.* align-content: end;/);
+  for (const selector of [footer, ".wizard-dialog > .wizard-footer"]) expect(rule(selector)).toContain("order: 2");
+  messages.dispose();
 });
 
 test("the error dialog has one focused dismiss action and restores focus to its opener", () => {

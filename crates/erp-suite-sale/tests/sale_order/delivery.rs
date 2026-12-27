@@ -8,6 +8,10 @@ use super::*;
 
 #[path = "delivery_admission.rs"]
 mod admission;
+#[path = "delivery_changes.rs"]
+mod changes;
+#[path = "shipping.rs"]
+mod shipping;
 
 fn refused_exact(result: erp_fields::Result<()>, kind: ErrorKind, message: &str) {
     let error = result.expect_err(message);
@@ -122,6 +126,19 @@ async fn order_with_product(
 }
 
 /// An internal user whose only group is Inventory user: no Sales rights.
+/// Switch on Multiple locations and Advanced routes, as Inventory Settings does.
+async fn advanced_routes(tx: &mut Transaction, company: i64) {
+    let env = tx.env().with_company(company).unwrap();
+    for group in [
+        "stock.group_stock_multi_locations",
+        "stock.group_stock_adv_location",
+    ] {
+        erp_addon_base::ir_config_setting::toggle_group(&env, tx, group, true)
+            .await
+            .unwrap();
+    }
+}
+
 async fn stock_user(tx: &mut Transaction, login: &str) -> i64 {
     let company = xmlid(tx, "base", "main_company").await;
     let group = xmlid(tx, "stock", "group_stock_user").await;
@@ -764,6 +781,15 @@ fn salesperson_selects_the_warehouse_when_configured_routes_are_ambiguous() {
             .await
             .unwrap();
         let warehouse_id = warehouse.ids()[0];
+        // The second warehouse ships in two steps.
+        advanced_routes(&mut tx, world.company).await;
+        warehouse
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("delivery_steps", Cell::Str("pick_ship".into())),
+            )
+            .await
+            .unwrap();
         let operation = many2one(&mut tx, &warehouse, "out_type_id").await.unwrap();
         let goods = product(&mut tx, "Warehouse choice goods", "consu").await;
         let (order_id, _, reference) =
@@ -786,6 +812,11 @@ fn salesperson_selects_the_warehouse_when_configured_routes_are_ambiguous() {
         );
         assert_eq!(text(&mut tx, &order, "state").await, "draft");
         assert_eq!(transfers(&mut tx, &reference).await, 0);
+        assert_eq!(
+            offered_warehouses(&mut tx, world.company).await,
+            [original, warehouse_id],
+            "the quotation offers every warehouse that can ship"
+        );
         write(
             &mut tx,
             &order,
@@ -817,8 +848,9 @@ fn salesperson_selects_the_warehouse_when_configured_routes_are_ambiguous() {
         );
         let row = tx
             .query(
-                "SELECT picking_type_id FROM stock_picking WHERE origin = $1",
-                &[&reference],
+                "SELECT p.picking_type_id FROM stock_picking p
+                 JOIN sale_stock_delivery_link l ON l.picking_id = p.id WHERE l.order_id = $1",
+                &[&order_id],
             )
             .await
             .unwrap();
@@ -828,6 +860,55 @@ fn salesperson_selects_the_warehouse_when_configured_routes_are_ambiguous() {
         drop(tx);
         db.cleanup().await.unwrap();
     });
+}
+
+/// The warehouses that the sales order form lists for a quotation of `company`, by id.
+async fn offered_warehouses(tx: &mut Transaction, company: i64) -> Vec<i64> {
+    use erp_sdk::expr::{EvalContext, ExprValue, eval_ast, wire::ValidatedAst};
+    use serde_json::json;
+
+    fn plain(value: &ExprValue) -> serde_json::Value {
+        match value {
+            ExprValue::Bool(value) => json!(value),
+            ExprValue::Int(value) => json!(value),
+            ExprValue::Str(value) => json!(value),
+            ExprValue::List(items) | ExprValue::Tuple(items) => items.iter().map(plain).collect(),
+            other => panic!("a warehouse domain holds {other:?}"),
+        }
+    }
+
+    let form = erp_addon_web::metadata_test_support::test_get_views(
+        &tx.env(),
+        tx,
+        "sale.order",
+        vec![Value::list([Value::False, Value::str("form")])],
+        32 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let form = serde_json::to_value(form).unwrap();
+    let field = form["views"][0]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["field"]["name"] == "warehouse_id")
+        .expect("the form shows the warehouse");
+    let domain = serde_json::to_vec(&field["options"]["domain"]).unwrap();
+    let domain = eval_ast(
+        ValidatedAst::from_json(&domain).unwrap().as_expr(),
+        &EvalContext::standard().with_var("company_id", ExprValue::Int(company)),
+    )
+    .unwrap();
+    let mut offered = tx
+        .env()
+        .records("stock.warehouse")
+        .unwrap()
+        .search(tx, &erp_sdk::Domain::from_json(&plain(&domain)).unwrap())
+        .await
+        .unwrap()
+        .ids();
+    offered.sort_unstable();
+    offered
 }
 
 #[test]
@@ -1428,6 +1509,19 @@ fn increasing_a_partly_delivered_sale_grows_the_open_backorder() {
         let closed = tx.query(demand, &[&picking_id]).await.unwrap();
         assert_eq!(closed[0].get::<_, String>(0), "done");
         assert_eq!(closed[1].get::<_, String>(0), "cancel");
+        // The closed backorder is not revived: the missing units leave on a new transfer.
+        let next: i64 = tx
+            .query(
+                "SELECT max(picking_id) FROM sale_stock_delivery_link WHERE order_id=$1",
+                &[&order_id],
+            )
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert_ne!(next, picking_id);
+        let next = tx.query(demand, &[&next]).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].get::<_, Decimal>(1), Decimal::from(8));
         tx.rollback().await.unwrap();
         drop(tx);
         db.cleanup().await.unwrap();
@@ -3025,6 +3119,327 @@ fn picked_bundle_has_one_sale_and_delivers_and_bills_each_accepted_slot_once() {
                 .await
                 .is_err()
         );
+        tx.rollback().await.unwrap();
+        db.cleanup().await.unwrap();
+    });
+}
+
+async fn desk_set(tx: &mut Transaction, env: &erp_sdk::Env, company: i64) -> (i64, i64, Records) {
+    let keyboard = product(tx, "Keyboard", "consu").await;
+    let mouse = product(tx, "Mouse", "consu").await;
+    let sku = product(tx, "Desk set", "combo").await;
+    let set = env
+        .records("product.product")
+        .unwrap()
+        .browse([sku])
+        .unwrap();
+    let template = set
+        .related(tx, "product_tmpl_id")
+        .await
+        .unwrap()
+        .int()
+        .unwrap();
+    let slot = |name: &str, product, count: i32| {
+        RawVals::new()
+            .set_cell("name", Cell::Str(name.into()))
+            .set_cell("product_tmpl_id", Cell::Id(template))
+            .set_cell("default_product_id", Cell::Id(product))
+            .set_cell("quantity", Cell::Decimal(Decimal::from(count)))
+            .set_cell("allocation_weight", Cell::Decimal(Decimal::from(6 / count)))
+    };
+    env.records("product.bundle.slot")
+        .unwrap()
+        .create(
+            tx,
+            vec![slot("Keyboard", keyboard, 1), slot("Mice", mouse, 3)],
+        )
+        .await
+        .unwrap();
+    tx.execute(
+        "UPDATE stock_picking_type SET create_backorder='always' WHERE company_id=$1",
+        &[&company],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_all().await.unwrap();
+
+    (keyboard, mouse, set)
+}
+
+#[test]
+fn a_whole_bundle_can_come_back_on_its_separate_shipments() {
+    run(async {
+        use erp_addon_stock::quant_engine::{QuantChange, QuantKey, apply_quant_changes};
+
+        let (db, orm) = cloned_sales(true).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        admin(&mut tx).await;
+        let world = world(&mut tx).await;
+        let env = tx.env().with_company(world.company).unwrap();
+        let salesperson = user(&mut tx, "split-package", "group_sale_salesman").await;
+        let (keyboard, mouse, set) = desk_set(&mut tx, &env, world.company).await;
+        write(
+            &mut tx,
+            &set,
+            RawVals::new()
+                .set_cell("list_price", Cell::Decimal(Decimal::from(400)))
+                .set_cell("invoice_policy", Cell::Str("delivery".into())),
+        )
+        .await
+        .unwrap();
+        let (order, line, _) =
+            order_with_product(&mut tx, &world, salesperson, set.ids()[0], RawVals::new()).await;
+        let order = env.records("sale.order").unwrap().browse([order]).unwrap();
+        let line = env
+            .records("sale.order.line")
+            .unwrap()
+            .browse([line])
+            .unwrap();
+        act(&mut tx, &order, "action_confirm").await.unwrap();
+
+        let mut shipments = Vec::new();
+        for (product, quantity) in [(keyboard, 3), (mouse, 9)] {
+            let id: i64 = tx.query(
+                "SELECT m.picking_id FROM stock_move m
+                   JOIN sale_stock_delivery_move_link l ON l.move_id=COALESCE(m.backorder_root_move_id,m.id)
+                  WHERE l.sale_line_id=$1 AND m.product_id=$2 AND m.state NOT IN ('done','cancel')",
+                &[&line.ids()[0], &product],
+            ).await.unwrap()[0].get(0);
+            let picking = env.records("stock.picking").unwrap().browse([id]).unwrap();
+            let location = many2one(&mut tx, &picking, "location_id").await.unwrap();
+            apply_quant_changes(
+                &mut tx,
+                &[QuantChange::new(
+                    QuantKey::new(world.company, product, location),
+                    Decimal::from(quantity),
+                    Decimal::ZERO,
+                )],
+            )
+            .await
+            .unwrap();
+            act(&mut tx, &picking, "action_assign").await.unwrap();
+            act(&mut tx, &picking, "button_validate").await.unwrap();
+            shipments.push(picking);
+        }
+        let count = |n: i64| Cell::Decimal(Decimal::from(n));
+        assert_eq!(line.cell(&mut tx, "qty_delivered").await.unwrap(), count(3));
+        for (picking, billable) in shipments.into_iter().zip([3, 0]) {
+            let Value::Map(action) = picking
+                .call::<(), Value>(&mut tx, "action_return", ())
+                .await
+                .unwrap()
+            else {
+                panic!("return action")
+            };
+            let Value::Int(id) = action["res_id"] else {
+                panic!("return id")
+            };
+            let returned = picking.browse([id]).unwrap();
+            for step in ["action_return_all", "action_assign", "button_validate"] {
+                act(&mut tx, &returned, step).await.unwrap();
+            }
+            assert_eq!(
+                line.cell(&mut tx, "qty_to_invoice").await.unwrap(),
+                count(billable)
+            );
+            assert!(act(&mut tx, &returned, "button_validate").await.is_err());
+        }
+        assert_eq!(line.cell(&mut tx, "qty_delivered").await.unwrap(), count(0));
+        tx.rollback().await.unwrap();
+        db.cleanup().await.unwrap();
+    });
+}
+
+/// 3 packages at 400 hold 3 keyboards and 9 mice for 600 each, so a mouse costs 66.666... The
+/// last mouse of an invoice carries the rounding on its own line, and the invoices add up.
+#[test]
+fn a_package_price_that_does_not_divide_evenly_is_billed_to_the_cent() {
+    run(async {
+        let (db, orm) = cloned_sales(true).await;
+        let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+            .await
+            .unwrap();
+        admin(&mut tx).await;
+        let world = world(&mut tx).await;
+        let env = tx.env().with_company(world.company).unwrap();
+        let salesperson = user(&mut tx, "uneven-package", "group_sale_salesman").await;
+        super::lines::invoice_chart(&mut tx, &env, world.company).await;
+        let (keyboard, mouse, set) = desk_set(&mut tx, &env, world.company).await;
+        let sku = set.ids()[0];
+        for policy in ["order", "delivery"] {
+            write(
+                &mut tx,
+                &set,
+                RawVals::new()
+                    .set_cell("list_price", Cell::Decimal(Decimal::from(400)))
+                    .set_cell("invoice_policy", Cell::Str(policy.into()))
+                    .set_commands("taxes_id", [Command::set([])]),
+            )
+            .await
+            .unwrap();
+            for part in [keyboard, mouse] {
+                let part = env
+                    .records("product.product")
+                    .unwrap()
+                    .browse([part])
+                    .unwrap();
+                write(
+                    &mut tx,
+                    &part,
+                    RawVals::new().set_commands("taxes_id", [Command::set([])]),
+                )
+                .await
+                .unwrap();
+            }
+            let (order, line, _) =
+                order_with_product(&mut tx, &world, salesperson, sku, RawVals::new()).await;
+            let order = env.records("sale.order").unwrap().browse([order]).unwrap();
+            let line = env
+                .records("sale.order.line")
+                .unwrap()
+                .browse([line])
+                .unwrap();
+            let decimal = |value: i64| Cell::Decimal(Decimal::from(value));
+            assert_eq!(
+                order.cell(&mut tx, "amount_untaxed").await.unwrap(),
+                decimal(1200)
+            );
+            act(&mut tx, &order, "action_confirm").await.unwrap();
+            // the packages each invoice bills, and its untaxed total
+            let steps: &[(i64, i64)] = if policy == "order" {
+                &[(3, 1200)]
+            } else {
+                &[(1, 400), (3, 1200)]
+            };
+            let mut invoices = Vec::new();
+            for (packages, total) in steps {
+                if policy == "delivery" {
+                    let rows = tx
+                        .query(
+                            "SELECT m.picking_id FROM stock_move m
+                               JOIN sale_stock_delivery_move_link l
+                                 ON l.move_id=COALESCE(m.backorder_root_move_id, m.id)
+                              WHERE l.sale_line_id=$1 AND m.state NOT IN ('done','cancel')",
+                            &[&line.ids()[0]],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(rows.len(), 2, "one move for each component");
+                    let picking = env
+                        .records("stock.picking")
+                        .unwrap()
+                        .browse([rows[0].get::<_, i64>(0)])
+                        .unwrap();
+                    use erp_addon_stock::quant_engine::{
+                        QuantChange, QuantKey, apply_quant_changes,
+                    };
+
+                    // Supply only the bundles shipping now. The rest must be backordered.
+                    let location = many2one(&mut tx, &picking, "location_id").await.unwrap();
+                    let now = if *packages == 1 { 1 } else { 2 };
+                    let supply = |product, count: i64| {
+                        QuantChange::new(
+                            QuantKey::new(world.company, product, location),
+                            Decimal::from(now * count),
+                            Decimal::ZERO,
+                        )
+                    };
+                    apply_quant_changes(&mut tx, &[supply(keyboard, 1), supply(mouse, 3)])
+                        .await
+                        .unwrap();
+                    act(&mut tx, &picking, "action_assign").await.unwrap();
+                    act(&mut tx, &picking, "button_validate").await.unwrap();
+                }
+                order
+                    .call::<(), Value>(&mut tx, "action_create_draft_invoice", ())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    line.cell(&mut tx, "qty_invoiced").await.unwrap(),
+                    decimal(*packages)
+                );
+                tx.flush().await.unwrap();
+                let rows = tx
+                    .query(
+                        "SELECT i.move_id, i.product_id, i.quantity, i.price_subtotal
+                           FROM account_move_line i
+                           JOIN sale_invoice_item k ON k.invoice_item_id=i.id
+                          WHERE k.sale_line_id=$1 ORDER BY i.id",
+                        &[&line.ids()[0]],
+                    )
+                    .await
+                    .unwrap();
+                let billed = |product: Option<i64>, column: &str| -> Decimal {
+                    rows.iter()
+                        .filter(|row| product.is_none_or(|id| row.get::<_, i64>(1) == id))
+                        .map(|row| row.get::<_, Decimal>(column))
+                        .sum()
+                };
+                assert_eq!(billed(None, "price_subtotal"), Decimal::from(*total));
+                assert_eq!(
+                    billed(Some(mouse), "price_subtotal"),
+                    Decimal::from(total / 2)
+                );
+                assert_eq!(billed(Some(mouse), "quantity"), Decimal::from(packages * 3));
+                let invoice: i64 = rows.last().unwrap().get(0);
+                let lines = rows
+                    .iter()
+                    .filter(|row| row.get::<_, i64>(0) == invoice)
+                    .count();
+                assert_eq!(lines, 3, "the last mouse has its own line");
+                invoices.push(invoice);
+            }
+            assert!(
+                order
+                    .call::<(), Value>(&mut tx, "action_create_draft_invoice", ())
+                    .await
+                    .is_err(),
+                "everything is billed"
+            );
+            for invoice in invoices {
+                let invoice = env
+                    .records("account.move")
+                    .unwrap()
+                    .browse([invoice])
+                    .unwrap();
+                act(&mut tx, &invoice, "action_post").await.unwrap();
+                let wizard = env
+                    .records("account.move.reversal")
+                    .unwrap()
+                    .create(
+                        &mut tx,
+                        vec![
+                            RawVals::new()
+                                .set_cell("move_id", Cell::Id(invoice.ids()[0]))
+                                .set_cell("refund_method", Cell::Str("cancel".into()))
+                                .set_cell("reason", Cell::Str("Returned".into())),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let _: Value = wizard.call(&mut tx, "reverse_moves", ()).await.unwrap();
+            }
+            tx.flush().await.unwrap();
+            let net: Decimal = tx
+                .query(
+                    "SELECT SUM(CASE m.move_type WHEN 'out_refund' THEN -i.price_subtotal
+                                ELSE i.price_subtotal END)
+                       FROM account_move_line i JOIN account_move m ON m.id=i.move_id
+                       JOIN sale_invoice_item k ON k.invoice_item_id=i.id
+                      WHERE k.sale_line_id=$1",
+                    &[&line.ids()[0]],
+                )
+                .await
+                .unwrap()[0]
+                .get(0);
+            assert_eq!(net, Decimal::ZERO, "{policy}");
+            assert_eq!(
+                line.cell(&mut tx, "qty_invoiced").await.unwrap(),
+                decimal(0)
+            );
+        }
         tx.rollback().await.unwrap();
         db.cleanup().await.unwrap();
     });

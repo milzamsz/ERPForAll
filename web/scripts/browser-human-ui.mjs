@@ -53,9 +53,9 @@ async function assertAddonCardActions(evaluate) {
 }
 // One dialog anatomy and one overlay scale, checked on the open `.choice-dialog` in either theme.
 const assertDialogAnatomy = async evaluate => {
-  const anatomy = await evaluate(`(()=>{const d=document.querySelector('.choice-dialog'),cs=getComputedStyle(d),body=getComputedStyle(d.querySelector('.message-dialog-body')),last=[...d.querySelectorAll('.message-dialog-footer button')].at(-1),probe=document.createElement('div');probe.style.boxShadow='var(--shadow-dialog)';document.body.append(probe);const shadow=getComputedStyle(probe).boxShadow;probe.remove();return {width:d.getBoundingClientRect().width,radius:cs.borderTopLeftRadius,shadow:cs.boxShadow,expectedShadow:shadow,padding:body.padding,close:d.querySelector('.message-dialog-header .message-dialog-close')?.getAttribute('aria-label'),lastClass:last.className,lastText:last.textContent.trim(),lastBackground:getComputedStyle(last).backgroundColor,accent:(()=>{const p=document.createElement('button');p.className='primary';document.body.append(p);const c=getComputedStyle(p).backgroundColor;p.remove();return c})(),footerAlign:getComputedStyle(d.querySelector('.message-dialog-footer')).justifyContent,footerEndGap:(()=>{const footer=d.querySelector('.message-dialog-footer'),style=getComputedStyle(footer);return footer.getBoundingClientRect().right-last.getBoundingClientRect().right-parseFloat(style.paddingRight)-parseFloat(style.borderRightWidth)})(),buttonHeight:last.getBoundingClientRect().height}})()`);
+  const anatomy = await evaluate(`(()=>{const d=document.querySelector('.choice-dialog'),cs=getComputedStyle(d),body=getComputedStyle(d.querySelector('.message-dialog-body')),last=[...d.querySelectorAll('.message-dialog-footer button')].at(-1),probe=document.createElement('div');probe.style.boxShadow='${officeBlue ? "var(--shadow-dialog)" : "var(--shadow-dialog), var(--glass-rim)"}';document.body.append(probe);const shadow=getComputedStyle(probe).boxShadow;probe.remove();return {width:d.getBoundingClientRect().width,radius:cs.borderTopLeftRadius,shadow:cs.boxShadow,expectedShadow:shadow,padding:body.padding,close:d.querySelector('.message-dialog-header .message-dialog-close')?.getAttribute('aria-label'),lastClass:last.className,lastText:last.textContent.trim(),lastBackground:getComputedStyle(last).backgroundColor,accent:(()=>{const p=document.createElement('button');p.className='primary';document.body.append(p);const c=getComputedStyle(p).backgroundColor;p.remove();return c})(),footerAlign:getComputedStyle(d.querySelector('.message-dialog-footer')).justifyContent,footerEndGap:(()=>{const footer=d.querySelector('.message-dialog-footer'),style=getComputedStyle(footer);return footer.getBoundingClientRect().right-last.getBoundingClientRect().right-parseFloat(style.paddingRight)-parseFloat(style.borderRightWidth)})(),buttonHeight:last.getBoundingClientRect().height}})()`);
   themeCheck(anatomy.width === 420, `confirm dialog is 420px wide: ${JSON.stringify(anatomy)}`);
-  themeCheck(anatomy.radius === "10px", "dialog uses --radius-overlay");
+  themeCheck(anatomy.radius === (officeBlue ? "10px" : "14px"), "dialog uses --radius-overlay");
   assert.equal(anatomy.shadow, anatomy.expectedShadow, "dialog uses --shadow-dialog");
   themeCheck(anatomy.padding === "20px", "dialog body uses --overlay-dialog-padding");
   assert.equal(anatomy.close, "Close", "dialog has a close button");
@@ -127,15 +127,18 @@ const formBalanceGeometry = `(() => {
   const q = s => document.querySelector(s), R = e => { if (!e) return null; const b = e.getBoundingClientRect(); return { l: +b.left.toFixed(1), r: +b.right.toFixed(1), t: +b.top.toFixed(1), b: +b.bottom.toFixed(1), h: +b.height.toFixed(1) }; };
   const nw = R(q('.control-panel-form [data-control-actions] > button')), act = R(q('.form-header-actions .form-header-btn')), sheet = R(q('.record-form-viewport > .content-sheet'));
   const bar = R(q('.form-statusbar')), kinds = R(q('.erp-mail-chatter-header .erp-mail-kinds')), pager = R(q('.form-pager .pager-btn')), strip = R(q('.form-button-box'));
-  const rowHeights = { control: [nw, pager, strip].filter(Boolean).map(b => b.h), action: [act, ...[...document.querySelectorAll('.form-statusbar .statusbar-step')].map(R), ...[...document.querySelectorAll('.erp-mail-chatter-header :is(.erp-mail-kinds, .erp-mail-activities-button, .erp-mail-chatter-attachment-btn, .erp-mail-followers-button)')].map(R)].filter(Boolean).map(b => b.h) };
-  const controlBottom = Math.max(...[nw, pager, strip].filter(Boolean).map(b => b.b)), actionBottom = Math.max(...[act, bar].filter(Boolean).map(b => b.b));
+  const rowHeights = { control: [nw, pager].filter(Boolean).map(b => b.h), action: [act, ...[...document.querySelectorAll('.form-statusbar .statusbar-step')].map(R)].filter(Boolean).map(b => b.h), chatter: [...document.querySelectorAll('.erp-mail-chatter-header :is(.erp-mail-kinds, .erp-mail-activities-button, .erp-mail-chatter-attachment-btn, .erp-mail-followers-button)')].map(R).filter(Boolean).map(b => b.h) };
+  // Office Blue has one surface behind the rows; the default theme's control panel is a bar of its own, so the gap starts at its edge.
+  const controlBottom = ${officeBlue ? "Math.max(...[nw, pager, strip].filter(Boolean).map(b => b.b))" : "R(q('.control-panel-host')).b"}, actionBottom = Math.max(...[act, bar].filter(Boolean).map(b => b.b));
   const actionTop = Math.min(...[act, bar].filter(Boolean).map(b => b.t));
-  return { width: innerWidth, newLeft: nw && nw.l, actionLeft: act && act.l, sheetLeft: sheet && sheet.l, barRight: bar && bar.r, sheetRight: sheet && sheet.r, sheetTop: sheet && sheet.t, sheetBottom: sheet && sheet.b, workspace: R(q('.record-form-viewport')), actionTop, chatterButtonTop: kinds && kinds.t, rowHeights, gapControlToAction: +(actionTop - controlBottom).toFixed(1), gapActionToSheet: sheet ? +(sheet.t - actionBottom).toFixed(1) : null, strip, stripClipped: [...document.querySelectorAll('.form-record-smart .form-stat-content > *, .form-record-smart .form-stat-field > *')].some(e => e.scrollWidth > e.clientWidth + 1), overflow: document.documentElement.scrollWidth > innerWidth };
+  return { width: innerWidth, newLeft: nw && nw.l, actionLeft: act && act.l, sheetLeft: sheet && sheet.l, barRight: bar && bar.r, sheetRight: sheet && sheet.r, sheetTop: sheet && sheet.t, sheetBottom: sheet && sheet.b, workspace: R(q('.record-form-viewport')), actionTop, chatterButtonTop: kinds && kinds.t, chatterInset: (c => parseFloat(c.borderTopWidth) + parseFloat(c.paddingTop))(getComputedStyle(q('.erp-mail-chatter'))), rowHeights, controlMid: nw && +((nw.t + nw.b) / 2).toFixed(1), gapControlToAction: +(actionTop - controlBottom).toFixed(1), gapActionToSheet: sheet ? +(sheet.t - actionBottom).toFixed(1) : null, strip, stripClipped: [...document.querySelectorAll('.form-record-smart .form-stat-content > *, .form-record-smart .form-stat-field > *')].some(e => e.scrollWidth > e.clientWidth + 1), overflow: document.documentElement.scrollWidth > innerWidth };
 })()`;
 // where the chatter column's content sits against the column, the sheet and the action row (every number is a getBoundingClientRect).
 const chatterColumnGeometry = `(() => {
   const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
   const R = e => { if (!e) return null; const b = e.getBoundingClientRect(); return { l: +b.left.toFixed(1), r: +b.right.toFixed(1), t: +b.top.toFixed(1), b: +b.bottom.toFixed(1), w: +b.width.toFixed(1), h: +b.height.toFixed(1) }; };
+  // The content of the chatter's card: the column itself in Office Blue, inside a frame and padding in the default theme.
+  const inner = e => { const c = getComputedStyle(e), b = e.getBoundingClientRect(), n = p => parseFloat(c[p]); return { l: +(b.left + n('borderLeftWidth') + n('paddingLeft')).toFixed(1), r: +(b.right - n('borderRightWidth') - n('paddingRight')).toFixed(1), t: +(b.top + n('borderTopWidth') + n('paddingTop')).toFixed(1) }; };
   const col = R(q('.record-form-chatter')), sheet = R(q('.record-form-viewport > .content-sheet')), act = R(q('.form-header-actions')), bar = R(q('.form-statusbar'));
   const header = R(q('.erp-mail-chatter-header')), btns = all('.erp-mail-chatter-header :is(.erp-mail-kind, .erp-mail-activities-button, .erp-mail-chatter-attachment-btn, .erp-mail-followers-button)').map(R);
   const composer = R(q('.erp-chatter-composer')), avatar = R(q('.erp-chatter-composer > .erp-mail-avatar')), input = R(q('.erp-chatter-composer .erp-mail-draft'));
@@ -145,12 +148,12 @@ const chatterColumnGeometry = `(() => {
   const first = msgs[0], author = first && first.querySelector('.erp-mail-author'), time = first && first.querySelector('.erp-mail-time');
   const ruleOf = (e, w) => { const c = getComputedStyle(e, w); return c.content !== 'none' && c.height === '1px'; };
   const sorted = [...btns].sort((a, b) => a.l - b.l);
-  const kinds = all('.erp-mail-chatter-header .erp-mail-kind').map(R);
+  const kinds = all('.erp-mail-chatter-header .erp-mail-kind').map(R), kindSwitch = R(q('.erp-mail-chatter-header .erp-mail-kinds'));
   return {
     width: innerWidth, overflow: document.documentElement.scrollWidth > innerWidth,
-    column: col, sheet, workspace: R(q('.record-form-viewport')), headerTop: header && header.t, headerBottom: header && header.b, actionTop: act ? Math.min(act.t, bar ? bar.t : act.t) : null,
-    buttons: btns, buttonHeights: [...new Set(btns.map(b => b.h))], buttonOverlap: btns.some((b, i) => btns.slice(i + 1).some(o => b.l < o.r - 0.5 && o.l < b.r - 0.5 && b.t < o.b - 0.5 && o.t < b.b - 0.5)),
-    firstButtonLeft: sorted[0] && sorted[0].l, lastButtonRight: sorted.length ? Math.max(...sorted.map(b => b.r)) : null,
+    column: col, content: inner(q('.erp-mail-chatter')), sheet, workspace: R(q('.record-form-viewport')), headerTop: header && header.t, headerBottom: header && header.b, actionTop: act ? Math.min(act.t, bar ? bar.t : act.t) : null,
+    buttons: btns, buttonHeights: [...new Set(btns.map(b => b.h))].sort((a, b) => a - b), buttonOverlap: btns.some((b, i) => btns.slice(i + 1).some(o => b.l < o.r - 0.5 && o.l < b.r - 0.5 && b.t < o.b - 0.5 && o.t < b.b - 0.5)),
+    firstButtonLeft: sorted[0] && Math.min(sorted[0].l, kindSwitch.l), lastButtonRight: sorted.length ? Math.max(...sorted.map(b => b.r)) : null,
     kindGap: kinds.length > 1 ? +(kinds[1].l - kinds[0].r).toFixed(1) : null,
     composer, avatar, input, avatarToInput: avatar && input ? +(input.l - avatar.r).toFixed(1) : null,
     headerToComposer: header && composer ? +(composer.t - header.b).toFixed(1) : null,
@@ -201,20 +204,22 @@ const chatterStateChecks = g => {
 };
 // The checks of the chatter column, as booleans (the Office Blue run records them, the default theme asserts them).
 const chatterColumnChecks = g => {
-  const c = g.column, near = (a, b, d = 1) => a !== null && a !== undefined && b !== null && b !== undefined && Math.abs(a - b) <= d;
+  const c = g.content, near = (a, b, d = 1) => a !== null && a !== undefined && b !== null && b !== undefined && Math.abs(a - b) <= d;
   return {
     noOverflow: g.overflow === false && g.horizontalScroll === false,
-    buttonRowOneHeight: g.buttonHeights.length === 1 && g.buttonHeights[0] === 32,
+    contentInsetAlike: near(c.l - g.column.l, officeBlue ? 0 : 19, 0.5) && near(g.column.r - c.r, officeBlue ? 0 : 19, 0.5),
+    // Default theme: the send/note switch holds smaller buttons than the row beside it, and both grow to touch size on a phone.
+    buttonRowHeights: g.buttonHeights.join() === (officeBlue ? "32" : g.width <= 700 ? "40,44" : "26,30"),
     buttonsDoNotOverlap: g.buttonOverlap === false,
     buttonRowSpansColumn: near(g.firstButtonLeft, c.l) && near(g.lastButtonRight, c.r),
-    chatterFollowsDocumentActions: g.workspace.w >= 1056 ? near(g.headerTop, g.sheet.t) && c.l >= g.sheet.r && g.sheet.w >= 720 && c.w >= 320 : g.headerTop >= g.sheet.b - 1,
-    composerAvatarOnLeftEdge: near(g.avatar && g.avatar.l, c.l) && g.avatarSizes.length === 1 && g.avatarSizes[0] === '36x36',
+    chatterFollowsDocumentActions: g.workspace.w >= 1056 ? near(g.headerTop - c.t, 0) && near(g.column.t, g.sheet.t) && g.column.l >= g.sheet.r && g.sheet.w >= 720 && g.column.w >= 320 : g.headerTop >= g.sheet.b - 1,
+    composerAvatarOnLeftEdge: near(g.avatar && g.avatar.l, c.l) && g.avatarSizes.length === 1 && g.avatarSizes[0] === (officeBlue ? '36x36' : '32x32'),
     composerInputFillsColumn: near(g.input && g.input.r, c.r) && near(g.avatarToInput, 8),
     threadSpansColumn: near(g.thread && g.thread.l, c.l) && near(g.thread && g.thread.r, c.r),
     dayIsARuleWithDate: g.dayRules === true && near(g.day && g.day.l, c.l) && near(g.day && g.day.r, c.r),
     rowsSpanColumn: near(g.firstRowLeft, c.l) && near(g.firstRowRight, c.r),
     nameAndTimeOnOneLine: g.nameTimeSameLine === true,
-    oneGapPerKind: g.kindGap === null || near(g.kindGap, 8, 0.5),
+    oneGapPerKind: g.kindGap === null || near(g.kindGap, officeBlue ? 8 : 2, 0.5),
   };
 };
 // The form action area (one control height, one centre line per row, edges on the sheet and the chatter column): measured and asserted in both themes.
@@ -266,12 +271,16 @@ const assertPhoneBarRow = async (evaluate, label, width) => {
 // The same balance checks as booleans, so a theme that does not meet them yet can be recorded without failing the run.
 // Missing geometry fails explicitly, before arithmetic can coerce null into a valid coordinate.
 const formBalanceChecks = g => ({
-  completeGeometry: [g.newLeft, g.actionLeft, g.sheetLeft, g.barRight, g.sheetRight, g.sheetTop, g.actionTop, g.chatterButtonTop, g.gapControlToAction, g.gapActionToSheet].every(Number.isFinite) && g.rowHeights.control.length === 3 && g.rowHeights.action.length >= 3 && [...g.rowHeights.control, ...g.rowHeights.action].every(h => Number.isFinite(h) && h > 0),
+  completeGeometry: [g.newLeft, g.actionLeft, g.sheetLeft, g.barRight, g.sheetRight, g.sheetTop, g.actionTop, g.chatterButtonTop, g.gapControlToAction, g.gapActionToSheet, g.chatterInset, g.controlMid].every(Number.isFinite) && g.rowHeights.control.length === 2 && g.rowHeights.action.length >= 3 && g.rowHeights.chatter.length >= 3 && [...g.rowHeights.control, ...g.rowHeights.action, ...g.rowHeights.chatter].every(h => Number.isFinite(h) && h > 0),
   leftEdgesShared: Math.abs(g.newLeft - g.actionLeft) <= 1 && Math.abs(g.actionLeft - g.sheetLeft) <= 1,
   statusbarEndsOnDocumentEdge: Math.abs(g.barRight - g.sheetRight) <= 1,
-  controlRowOneHeight: Math.max(...g.rowHeights.control) - Math.min(...g.rowHeights.control) <= 0.5,
-  actionRowOneHeight: Math.max(...g.rowHeights.action) - Math.min(...g.rowHeights.action) <= 0.5,
-  chatterArrangement: g.workspace.r - g.workspace.l >= 1056 ? Math.abs(g.sheetTop - g.chatterButtonTop) <= 1 : g.chatterButtonTop >= g.sheetBottom - 1,
+  controlRowOneHeight: g.rowHeights.control.every(h => Math.abs(h - 32) <= 0.5),
+  // The default theme's smart buttons are 38px in a 1px frame, on the centre line of the 32px controls beside them.
+  stripSharesControlRow: !!g.strip && Math.abs(g.strip.h - (officeBlue ? 32 : 40)) <= 0.5 && Math.abs((g.strip.t + g.strip.b) / 2 - g.controlMid) <= 0.5,
+  actionRowOneHeight: g.rowHeights.action.every(h => Math.abs(h - 32) <= 0.5),
+  // The default theme's chatter is a card of its own: its 32px send/note switch leads a row of 30px buttons.
+  chatterRowHeights: Math.abs(g.rowHeights.chatter[0] - 32) <= 0.5 && g.rowHeights.chatter.slice(1).every(h => Math.abs(h - (officeBlue ? 32 : 30)) <= 0.5),
+  chatterArrangement: g.workspace.r - g.workspace.l >= 1056 ? Math.abs(g.sheetTop + g.chatterInset - g.chatterButtonTop) <= 1 : g.chatterButtonTop >= g.sheetBottom - 1,
   unclippedStrip: !g.stripClipped,
   noOverflow: !g.overflow,
   rowGapsAlike: Math.abs(g.gapControlToAction - g.gapActionToSheet) <= 4,
@@ -427,8 +436,9 @@ const server = createServer(async (request, response) => {
     if (officeBlue && pathname === "/theme_office_blue/static/src/theme.css" && (missingOfficeCss || !officeInstalled)) { response.statusCode = 404; response.end(); return; }
     const asset = assets.get(pathname);
     if (asset) { response.setHeader("Content-Type", asset.type); response.end(asset.data); return; }
-    if (request.method === "GET" && ["/erp/login", "/erp", "/erp/action-20", "/erp/action-21", "/erp/action-22", "/erp/action-25"].includes(pathname)) {
-      selectionFixture = pathname === "/erp/action-20" && new URL(request.url, "http://127.0.0.1").searchParams.get("view_type") === "list";
+    // An action by its number, as linked (/erp/action-20?view_type=list) or as the client shows it (/erp/notes-20/list).
+    if (request.method === "GET" && /^\/erp(\/login|\/[^/]+-(20|21|22|25)(\/.*)?)?$/.test(pathname)) {
+      selectionFixture = /^\/erp\/[^/]+-20(\/list)?$/.test(pathname) && (pathname.endsWith("/list") || new URL(request.url, "http://127.0.0.1").searchParams.get("view_type") === "list");
       response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end(html(pathname === "/erp/login")); return;
     }
     if (request.method !== "POST" || !pathname.startsWith("/erp/json/2/") && pathname !== "/fixture/deny-settings-link") { response.statusCode = 404; response.end(); return; }
@@ -462,7 +472,7 @@ const server = createServer(async (request, response) => {
     else if (pathname === "/erp/json/2/res.users/get_views") value = preferencesDescription;
     // The saved scheme the client applies at start: the fixture page is rendered in `theme`, so the user's own row says the same.
     else if (pathname === "/erp/json/2/res.users/read") value = [{ id: 2, color_scheme: theme.startsWith("auto-") ? "system" : theme }];
-    else if (pathname === "/erp/json/2/res.users/web_read") value = [{ id: 2, name: "Rendering fixture user", email: "operator@example.com", phone: "+62 21 555 0100", lang: "en_US", color_scheme: "system", notification_type: "email", tz: "Asia/Jakarta" }];
+    else if (pathname === "/erp/json/2/res.users/web_read") value = [{ id: 2, action_id: false, name: "Rendering fixture user", email: "operator@example.com", phone: "+62 21 555 0100", lang: "en_US", color_scheme: "system", notification_type: "email", tz: "Asia/Jakarta" }];
     else if (pathname === "/erp/json/2/res.partner/fields_get") value = Object.fromEntries(body.allfields.map(field => [field, { selection: field === "lang" ? [["en_US", "English (US)"], ["id_ID", "Indonesian"]] : field === "tz" ? [["Asia/Jakarta", "Asia/Jakarta"], ["UTC", "UTC"]] : [] }]));
     else if (pathname === "/erp/json/2/ir.module.module/get_views") value = addonsDescription;
     else if (pathname.endsWith("/erp_addon_detail")) value = { wire_major: 1, registry_version: "fixture-r1", name: "acceptance_notes", label: "Sample Library", summary: "Shared notes for a distributed office team.", description: "Keeps meeting notes, decisions and follow-ups in one searchable place.", author: "ERPForAll", available_version: "1.0", installed_version: "1.0", state: "installed", dependencies: { items: ["web", "base"], next_cursor: null }, dependents: { items: [], next_cursor: null }, menus: { items: [{ id: 1, name: "Notes", label: "Notes" }, { id: 2, name: "acceptance_notes_all", label: "All notes" }], next_cursor: null }, views: { items: [{ id: 1, name: "acceptance.notes.form", kind: "form", model: "acceptance.note" }, { id: 2, name: "acceptance.notes.list", kind: "list", model: "acceptance.note" }], next_cursor: null }, upgrade_refusal: null, uninstall_refusal: "Uninstall impact cannot describe package runtime lifecycle callbacks; unsupported until a later release" };
@@ -504,8 +514,8 @@ const server = createServer(async (request, response) => {
     }
     else if (pathname.endsWith("/get_views") && body.views?.[0]?.[1] === "search") value = searchDescription;
     else if (pathname === "/erp/json/2/ir.filters/erp_get_favorites") {
-      assert.equal(body.model, "acceptance_notes.note");
-      assert.ok([20, 25].includes(body.action_id));
+      assert.equal(body.model, settingsTargetModels[body.action_id] ?? "acceptance_notes.note");
+      assert.ok(settingsTargetModels[body.action_id] !== undefined || [20, 25].includes(body.action_id));
       value = [];
     }
     else if (pathname === "/erp/json/2/acceptance_notes.note/has_access") {
@@ -728,6 +738,12 @@ try {
     `state=${JSON.stringify(await evaluate('({buttons:[...document.querySelectorAll(".form-header-btn,.form-stat-button")].map(b=>({text:b.textContent,disabled:b.disabled})),errors:[...document.querySelectorAll("[role=alert],dialog,.client-notifications")].map(e=>e.textContent),body:document.body.innerText.slice(-1600)})'))} popup=${JSON.stringify(await evaluate('(()=>{const p=document.querySelector(".erp-search-menu-panel");if(!p)return null;const r=p.getBoundingClientRect();return {left:r.left,right:r.right,viewport:innerWidth,transform:p.style.transform,parent:p.parentElement.getBoundingClientRect().toJSON()};})()'))}`,
     error => error instanceof CdpProtocolError && error.method === "Runtime.evaluate"
       && error.detail === "Inspected target navigated or closed");
+  // The old page often shows what the new one must show: a marker that only the old document carries says the reload happened.
+  const reload = async ready => {
+    await evaluate('window.__beforeReload = true');
+    await call("Page.reload");
+    await wait(`window.__beforeReload === undefined && (${ready})`);
+  };
 
   // Actual computed styles on the compiled client, including ancestor backgrounds.
   // These assertions concern readable UI, not product performance ratchets.
@@ -735,7 +751,12 @@ try {
     const result = await evaluate(`(() => {
       const rgb = value => value.match(/[\\d.]+/g)?.slice(0,3).map(Number) ?? [];
       const luminance = color => rgb(color).map(c=>{const v=c/255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4}).reduce((n,v,i)=>n+v*[.2126,.7152,.0722][i],0);
-      const background = node => { for(let n=node;n;n=n.parentElement){const c=getComputedStyle(n).backgroundColor;if(c!=="rgba(0, 0, 0, 0)"&&c!=="transparent")return c;} return getComputedStyle(document.documentElement).backgroundColor; };
+      // A gradient counts as the average of its opaque colours, the colour behind centred text. The wallpaper is one, painted on body::before under a transparent page.
+      const painted = style => { const stops=(style.backgroundImage.match(/rgb\\([^)]*\\)/g)??[]).map(rgb); return stops.length ? "rgb("+[0,1,2].map(i=>stops.reduce((n,c)=>n+c[i],0)/stops.length).join(", ")+")" : style.backgroundColor; };
+      const background = node => {
+        for(let n=node;n;n=n.parentElement){const c=painted(getComputedStyle(n));if(c!=="rgba(0, 0, 0, 0)"&&c!=="transparent")return c;}
+        return painted(getComputedStyle(document.body,"::before"));
+      };
       const selectors = ["html", ".app-navigation", ".control-panel", ".content-sheet", ".table-scroll", ".list-table th", ".erp-search-menu-panel", ".settings-sidebar", ".settings-section-title", ".login-card", ".app-bar", ".user-dropdown", ".home-menu-overlay", ".mobile-drawer", ".addons-panel", ".addon-tile", ".addon-info-dialog", ".choice-dialog", ".client-error-dialog", ".wizard-dialog", "input:not([type=checkbox]):not([type=hidden])", "select", "textarea", "button.primary", ".erp-btn-primary"];
       return selectors.flatMap(selector=>[...document.querySelectorAll(selector)].filter(n=>n.getBoundingClientRect().width&&n.getBoundingClientRect().height&&getComputedStyle(n).display!=="none").map(n=>{const bg=background(n),fg=getComputedStyle(n).color,a=luminance(bg),b=luminance(fg);return {selector,bg,fg,luminance:a,contrast:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)};}));
     })()`);
@@ -775,14 +796,14 @@ try {
   // The menu bar and the control panel stay in view while a tall page scrolls, and the column titles stay under the panel (default theme and Office Blue).
   async function assertListHeaderPinned(label, ready) {
     await call("Emulation.setDeviceMetricsOverride", {width:1440,height:160,deviceScaleFactor:1,mobile:false});
-    await call("Page.reload"); await wait(ready);
+    await reload(ready);
     await wait('document.querySelector(".app-bar") !== null && document.querySelector(".control-panel-host") !== null');
     const pinned = await evaluate(`(() => { const q = s => document.querySelector(s) ?? (() => { throw new Error('missing ' + s); })(), top = s => Math.round(q(s).getBoundingClientRect().top), bottom = s => Math.round(q(s).getBoundingClientRect().bottom); const before = { y: Math.round(scrollY), bar: top('.app-bar'), tall: document.documentElement.scrollHeight > innerHeight + 40 }; scrollTo(0, 40); return { before, after: { y: Math.round(scrollY), bar: top('.app-bar'), barBottom: bottom('.app-bar'), panel: top('.control-panel-host') } }; })()`);
     assert.equal(pinned.before.tall, true, `${label}: the list page is taller than the window: ${JSON.stringify(pinned)}`);
     assert.deepEqual([pinned.before.y, pinned.before.bar], [0, 0], `${label}: a tall page opens unscrolled with the menu bar in view: ${JSON.stringify(pinned)}`);
     assert.ok(pinned.after.y > 0 && pinned.after.bar === 0 && Math.abs(pinned.after.panel - pinned.after.barBottom) <= 1, `${label}: the menu bar and the control panel stay in view while the page scrolls: ${JSON.stringify(pinned)}`);
-    // a little scroll only: a header sticks inside its table, so a two-row fixture table can only hold it for a few pixels
-    await evaluate('scrollTo(0, 10)');
+    // a little scroll only, past the 14px between panel and list: a header sticks inside its table, so a two-row fixture table can only hold it for a few pixels
+    await evaluate('scrollTo(0, 20)');
     // the panel's height reaches the header's offset on the next resize notification, one frame after the layout settles
     await wait(`Math.abs(document.querySelector('.list-table thead th:nth-child(2)').getBoundingClientRect().top - document.querySelector('.control-panel-host').getBoundingClientRect().bottom) <= 1`).catch(() => {});
     const listHead = await evaluate(`(() => { const r = s => document.querySelector(s).getBoundingClientRect(); const th = document.querySelector('.list-table thead th:nth-child(2)'); return { panelBottom: Math.round(r('.control-panel-host').bottom), headTop: Math.round(th.getBoundingClientRect().top), sticky: getComputedStyle(th).position, panelVar: getComputedStyle(document.documentElement).getPropertyValue('--control-panel-height'), hosts: document.querySelectorAll('.control-panel-host').length, hostHeight: document.querySelector('.control-panel-host').offsetHeight, scrollY: Math.round(scrollY), naturalGap: Math.round(document.querySelector('.list-results').getBoundingClientRect().top - r('.control-panel-host').bottom) }; })()`);
@@ -801,29 +822,34 @@ try {
       const description = panel.querySelector('[data-control-extension]');
       const head = [...document.querySelectorAll('.list-table thead th')].map(th => Math.round(th.getBoundingClientRect().height * 10) / 10);
       const body = [...document.querySelectorAll('.list-table tbody tr')].map(tr => Math.round(tr.getBoundingClientRect().height * 10) / 10);
-      const checkbox = document.querySelector('.list-table tbody .list-row-select'), cell = checkbox?.closest('td'), cellBox = cell?.getBoundingClientRect(), row = checkbox?.closest('tr').getBoundingClientRect();
+      const checkbox = document.querySelector('.list-table tbody .list-row-select'), cell = checkbox?.closest('td'), rowAction = cell?.querySelector('.list-row-actions'), cellBox = cell?.getBoundingClientRect(), row = checkbox?.closest('tr').getBoundingClientRect();
       return { surface: one('.list-results'), newButton: one('[data-control-actions] button'), switcher: { right: Math.max(...[...panel.querySelectorAll('[data-control-tools] .view-switcher, [data-control-tools] .pager')].map(el => el.getBoundingClientRect().right)) }, controls, head, body,
         headText: textLeft(document.querySelector('.list-table thead th:nth-child(2) .sort-button') ?? document.querySelector('.list-table thead th:nth-child(2)')),
         bodyText: textLeft(document.querySelector('.list-table tbody td:nth-child(2)')),
         selectorWidth: document.querySelector('.list-table thead th.list-record-selector')?.getBoundingClientRect().width,
         boxMiddle: checkbox ? Math.abs((checkbox.getBoundingClientRect().top + checkbox.getBoundingClientRect().height / 2) - (row.top + row.height / 2)) : null,
-        boxInCell: checkbox ? [checkbox.getBoundingClientRect().left - cellBox.left, cellBox.right - checkbox.getBoundingClientRect().right] : null,
+        rowAction: Boolean(rowAction),
+        boxInCell: checkbox ? [checkbox.getBoundingClientRect().left - (rowAction ? parseFloat(getComputedStyle(checkbox).marginLeft) : 0) - cellBox.left, cellBox.right - (rowAction ?? checkbox).getBoundingClientRect().right] : null,
         description: description && description.getClientRects().length && description.textContent.trim() ? rect(description) : null,
         overflow: document.documentElement.scrollWidth - innerWidth };
     })()`);
     listGeometries.push({ label, width, ...g });
     const at = `${label} at ${width}: ${JSON.stringify(g)}`;
-    assert.ok(Math.abs(g.newButton.left - g.surface.left) <= 1, `New starts on the table surface's left edge (${at})`);
-    assert.ok(Math.abs(g.switcher.right - g.surface.right) <= 1, `the last tool (pager, after the view switcher) ends on the table surface's right edge (${at})`);
+    // On a phone the default theme's surface is 4px wider than the control row on both sides (8px and 12px from the window).
+    const phone = !officeBlue && width <= 700, outset = phone ? 4 : 0;
+    assert.ok(Math.abs(g.newButton.left - g.surface.left - outset) <= 1, `New starts on the table surface's left edge (${at})`);
+    assert.ok(Math.abs(g.surface.right - g.switcher.right - outset) <= 1, `the last tool (pager, after the view switcher) ends on the table surface's right edge (${at})`);
     // The control row: one height for every control (44 px for control-action buttons and the filter trigger on a phone, a touch target; the search box around that trigger is its 44 px plus its 1 px borders).
-    for (const control of g.controls) assert.ok(Math.abs(control.height - (control.name === 'choice-dropdown-trigger' ? (width <= 768 ? 44 : 26) : (control.name === 'primary' || control.name === 'list-data-toggle-btn') && width <= 768 ? 44 : /^(search-form|erp-search-view)$/.test(control.name) && width <= 768 && g.controls.some(other => other.name === 'choice-dropdown-trigger') ? 46 : 32)) <= 0.5, `control ${control.name} has its one control height (${at})`);
+    // The default theme on a phone: a 38 px New button, 44 px pager buttons, 44 px view buttons in a frame of 3 px padding and 1 px border, and a search box around its 44 px menu button.
+    const phoneHeights = phone ? { primary: 38, 'pager-btn': 44, 'view-switcher': 52, 'search-form': 46 } : {};
+    for (const control of g.controls) assert.ok(Math.abs(control.height - (phoneHeights[control.name] ?? (control.name === 'choice-dropdown-trigger' ? (width <= 768 ? 44 : 26) : (control.name === 'primary' || control.name === 'list-data-toggle-btn') && width <= 768 ? 44 : /^(search-form|erp-search-view)$/.test(control.name) && width <= 768 && g.controls.some(other => other.name === 'choice-dropdown-trigger') ? 46 : 32))) <= 0.5, `control ${control.name} has its one control height (${at})`);
     assert.equal(new Set(g.head).size, 1, `one header row height (${at})`);
-    assert.equal(new Set(g.body).size, 1, `one body row height (${at})`);
-    assert.equal(g.head[0], g.body[0], `header and body rows are as tall as each other (${at})`);
+    // The surface's edge closes the list, so the last record has no 1px rule of its own.
+    assert.ok(g.body.slice(0, -1).every(height => height === g.head[0]) && [0, 1].includes(g.head[0] - g.body.at(-1)), `header and body rows are as tall as each other (${at})`);
     assert.ok(Number.isFinite(g.headText) && Number.isFinite(g.bodyText) && Math.abs(g.headText - g.bodyText) <= 0.5, `the first column's text starts on one x in the header and the body (${at})`);
-    assert.ok(Math.abs(g.selectorWidth - 40) <= 0.5, `the checkbox column is one fixed width, 40px (${at})`);
+    assert.ok(Math.abs(g.selectorWidth - (g.rowAction ? 76 : 40)) <= 0.5, `the checkbox column is one fixed width, 40px and 36px for the row's action (${at})`);
     assert.ok(Number.isFinite(g.boxMiddle) && g.boxMiddle <= 1, `the row checkbox is centred on its row (${at})`);
-    assert.ok(Math.abs(g.boxInCell[0] - g.boxInCell[1]) <= 1, `the row checkbox is centred in its column (${at})`);
+    assert.ok(Math.abs(g.boxInCell[0] - g.boxInCell[1]) <= 1, `the row checkbox, with the row's action, is centred in its column (${at})`);
     assert.ok(g.overflow <= 0, `no horizontal page scroll (${at})`);
     if (g.description) for (const control of g.controls) assert.ok(g.description.top >= control.bottom - 0.5 || g.description.bottom <= control.top + 0.5, `the description line does not overlap ${control.name} (${at})`);
   }
@@ -868,7 +894,8 @@ try {
     }
     const logos = await evaluate(`(() => { const images=[...document.querySelectorAll('.brand-logo-light,.brand-logo-dark')].filter(node=>{const r=node.getBoundingClientRect();return r.width>0 && r.height>0 && !node.closest('[inert]');});return images.map(node=>node.getAttribute('src')); })()`);
     const drawerCoversShell = await evaluate('document.querySelector(".mobile-drawer:not(.hidden)") !== null || document.querySelector(".command-palette-dialog") !== null');
-    assert.equal(logos.length, drawerCoversShell ? 0 : 1, `${name} shows one brand logo unless the modal drawer makes the shell inert: ${JSON.stringify(logos)}`);
+    const phoneBar = await evaluate('innerWidth <= 480 && document.querySelector(":root:not([data-office-theme]) .app-bar > .brand") !== null');
+    assert.equal(logos.length, drawerCoversShell || phoneBar ? 0 : 1, `${name} shows one brand logo unless the modal drawer makes the shell inert or the bar is a narrow phone's: ${JSON.stringify(logos)}`);
     appearanceChecks.push({ name, surfaces: await appearance() });
   };
   // The grouped list, end to end in the compiled client: the Group By menu loads its choices, groups by a declared
@@ -931,10 +958,7 @@ try {
       await wait('document.querySelectorAll(".list-group-row").length === 4');
       assert.deepEqual(groupReads.at(-1).groupby, ["name"]);
       await shot(`${prefix}-grouped-nested-1440`, 1440, 900);
-      // The old page also shows four rows and one open group: a marker that only the old document carries says the reload happened.
-      await evaluate('window.__beforeReload = true');
-      await call("Page.reload");
-      await wait('window.__beforeReload === undefined && document.querySelectorAll(".list-group-row").length === 4 && document.querySelector(".erp-facet-groupBy .erp-facet-remove") !== null');
+      await reload('document.querySelectorAll(".list-group-row").length === 4 && document.querySelector(".erp-facet-groupBy .erp-facet-remove") !== null');
       assert.equal(await evaluate('JSON.parse(new URL(history.state?.route ?? location.href, location.origin).searchParams.get("search_groupby")).open.length'), 1);
       await evaluate('document.querySelector(".erp-facet-groupBy .erp-facet-remove").click()');
       await wait('document.querySelector(".list-group-row") === null');
@@ -948,8 +972,7 @@ try {
       await wait('document.querySelector(".list-group-row") === null');
     } finally { priorityValue = savedPriority; }
     await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await call("Page.reload");
-    await wait('document.querySelector(".list-table tbody tr[data-id]") !== null && document.querySelector(".list-group-row") === null');
+    await reload('document.querySelector(".list-table tbody tr[data-id]") !== null && document.querySelector(".list-group-row") === null');
   };
   // The pivot, end to end in the compiled client: reached from the view switcher of its action, one grouped read, the table with totals;
   // a header expands by a field chosen from its menu (one read narrowed to that header, focus stays on it); the keyboard folds and asks again;
@@ -1218,7 +1241,7 @@ try {
     await evaluate('document.querySelector(`[data-setting-key="base.manage_users"] button`).focus()');
     await call("Input.dispatchKeyEvent", { type:"keyDown", key:"Enter", code:"Enter", windowsVirtualKeyCode:13, text:"\r" });
     await call("Input.dispatchKeyEvent", { type:"keyUp", key:"Enter", code:"Enter", windowsVirtualKeyCode:13 });
-    await wait('location.pathname.includes("action-130") && document.querySelector(".list-table") !== null');
+    await wait('(history.state?.route ?? location.pathname).includes("action-130") && document.querySelector(".list-table") !== null');
     await open();
     await evaluate('fetch("/fixture/deny-settings-link",{method:"POST",body:"{}"}).then(response=>{if(!response.ok)throw new Error("Settings denial injection failed");return response.json();})');
     await evaluate('document.querySelector(`[data-setting-key="base.manage_companies"] button`).click()');
@@ -1237,7 +1260,7 @@ try {
     await evaluate('document.querySelector(".settings-toggle input").click(); document.querySelector(".settings-app-tab[data-app=base]").click(); document.querySelector(`[data-setting-key="base.manage_users"] button`).click()');
     await wait('document.querySelector(".choice-dialog") !== null');
     await evaluate('[...document.querySelectorAll(".choice-dialog button")].find(button=>button.textContent==="Cancel").click()');
-    assert.equal(await evaluate('location.pathname.includes("action-21") && document.querySelector(".settings-toggle input").checked === false'), true);
+    assert.equal(await evaluate('(history.state?.route ?? location.pathname).includes("action-21") && document.querySelector(".settings-toggle input").checked === false'), true);
   };
   const shellProbes = async () => {
   await settingsPanelProbes();
@@ -1274,7 +1297,7 @@ try {
       measured.focusAfterGrow = document.activeElement === (restored?.matches('button') ? restored : restored?.querySelector(':scope > button'));
       return measured;
     })()`);
-    assert.equal(icons.leading, 16); assert.equal(icons.trailing, 14);
+    assert.equal(icons.leading, 15); assert.equal(icons.trailing, 15);
     assert.equal(icons.label, 'Technical'); assert.ok(icons.labelWidth > 0 && icons.labelLeft >= icons.iconRight);
     assert.equal(icons.focusAfterShrink, true); assert.equal(icons.focusAfterGrow, true);
     assert.ok(icons.overflow.length > 0 && icons.overflow.every(row => row.label && row.icon && row.decorative));
@@ -1814,8 +1837,7 @@ try {
     await evaluate(`document.querySelector('[name="theme_office_blue.appearance"]').click(); document.querySelector('[data-setting-key="theme_office_blue.appearance"] [data-value="default"]').click();`);
     await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent==="Save").click()');
     await wait('document.querySelector("[data-client-notice]").textContent.includes("saved")');
-    await call("Page.reload");
-    await wait('document.querySelector(".settings-form") !== null');
+    await reload('document.querySelector(".settings-form") !== null');
     assert.equal(await evaluate('document.documentElement.hasAttribute("data-office-theme")'), false);
     assert.equal(await evaluate('document.querySelector("#database-appearance-stylesheet") !== null'), false);
     officeInstalled = false;
@@ -1842,6 +1864,7 @@ try {
   await call("Page.navigate", { url: base + "/erp" });
   await wait('document.querySelector(".home-grid") !== null');
   await shot("fixture-home-menu-desktop", 1440, 900); await shot("fixture-home-menu-mobile", 390, 844);
+  assert.equal(await evaluate('(()=>{const right=document.querySelector(".home-menu-container").getBoundingClientRect().right,buttons=[...document.querySelectorAll(".home-menu-header > button")];return buttons.length>0&&buttons.every(button=>button.getBoundingClientRect().right<=right);})()'), true, "the app drawer's buttons stay inside it on a phone");
   await shellProbes();
   await call("Page.navigate", { url: base + "/erp" });
   await wait('document.querySelector(".home-grid") !== null');
@@ -1861,7 +1884,7 @@ try {
   await wait('document.querySelector(".user-dropdown")?.classList.contains("open") === true');
   await shot("fixture-user-menu-mobile",390,844);
   const menuScale = await evaluate(`(()=>{const d=getComputedStyle(document.querySelector('.user-dropdown')),probe=document.createElement('div');probe.style.boxShadow='var(--shadow-menu)';document.body.append(probe);const expected=getComputedStyle(probe).boxShadow;probe.remove();return {radius:d.borderTopLeftRadius,shadow:d.boxShadow,expected}})()`);
-  assert.equal(menuScale.radius, "10px", "menus use --radius-overlay");
+  assert.equal(menuScale.radius, "14px", "menus use --radius-overlay");
   assert.equal(menuScale.shadow, menuScale.expected, "menus use --shadow-menu");
   await evaluate('document.querySelector(".user-button").click()');
   assert.equal(await evaluate(`[...document.querySelectorAll('.home-grid .app-tile')].every(tile=>{const svg=tile.querySelector('.app-icon svg');return svg?.getAttribute('aria-hidden')==='true'&&svg.getAttribute('focusable')==='false'&&svg.getBoundingClientRect().width>0&&tile.querySelector('.app-caption').textContent.length>0})`), true, "visible decorative launcher SVGs and captions");
@@ -1876,11 +1899,12 @@ try {
     await call("Emulation.setDeviceMetricsOverride", {width,height,deviceScaleFactor:1,mobile:!viewportOnly&&width<700});
     await call("Page.navigate", {url:base+"/erp/action-20?view_type=list"});
     await wait('document.querySelectorAll(".list-table tbody tr").length === 2');
-    const panelBox = '(()=>{const h=document.querySelector(".control-panel h1").getBoundingClientRect();return {titleX:h.x,titleY:h.y,panelHeight:document.querySelector(".control-panel").getBoundingClientRect().height};})()';
+    // On a phone the summary has a line of its own under the title, so it never covers the pager.
+    const panelBox = '(()=>{const h=document.querySelector(".control-panel h1").getBoundingClientRect();const s=document.querySelector(".control-panel .selection-box"),c=s?.getClientRects().length?getComputedStyle(s.parentElement):null;return {titleX:h.x,titleY:h.y,panelHeight:document.querySelector(".control-panel").getBoundingClientRect().height-(innerWidth<=600&&c?s.getBoundingClientRect().height+parseFloat(c.rowGap):0)};})()';
     const beforeSelect = await evaluate(panelBox);
     await evaluate('[...document.querySelectorAll(".list-row-select")].forEach(input=>input.click())');
     await wait('document.querySelector(".selection-count")?.textContent === "2 selected"');
-    assert.deepEqual(await evaluate(panelBox), beforeSelect, `selecting rows moves neither the title nor the control panel's height at ${width}px`);
+    assert.deepEqual(await evaluate(panelBox), beforeSelect, `selecting rows moves neither the title nor the control panel's height, apart from the line it takes on a phone, at ${width}px`);
     assert.equal(await evaluate('(()=>{const b=document.querySelector(".selection-box");const s=getComputedStyle(b);return s.borderTopWidth==="0px"&&s.backgroundColor==="rgba(0, 0, 0, 0)";})()'), true, "the selection summary is not a box");
     assert.equal(await evaluate('document.querySelectorAll(".list-table tbody tr.row-selected").length'),2,"selected row tint matches the selected count");
     await assertListGeometry('default list with 2 rows selected', width);
@@ -1927,7 +1951,7 @@ try {
     const sheet = document.querySelector('.record-form-viewport > .content-sheet');
     const sb = sheet.getBoundingClientRect();
     const inner = { l: +(sb.left + px(sheet, 'borderLeftWidth') + px(sheet, 'paddingLeft')).toFixed(2), r: +(sb.right - px(sheet, 'borderRightWidth') - px(sheet, 'paddingRight')).toFixed(2) };
-    const buttonBox = document.querySelector('.form-button-box');
+    const buttonBox = document.querySelector('.form-button-box'), controls = document.querySelector('.control-panel-form');
     const stats = buttonBox ? [...buttonBox.querySelectorAll(':scope > .form-stat-button')].map(b => ({ ...box(b), value: box(b.querySelector('.form-stat-value')), label: box(b.querySelector('.form-stat-label')), icon: !!b.querySelector(':scope > svg.erp-icon'), valueText: textLeft(b.querySelector('.form-stat-value')), labelText: textLeft(b.querySelector('.form-stat-label')) })) : [];
     const overflowStats = buttonBox?.querySelectorAll('.form-overflow-menu .form-stat-button').length ?? 0;
     const moreStats = buttonBox?.querySelector(':scope > .form-overflow-toggle');
@@ -1939,13 +1963,14 @@ try {
       const caption = f.querySelector(':scope > span, :scope > label'), control = [...f.children].find(c => c !== caption && !c.matches('.field-error,.field-help,small'));
       const input = control && (control.matches('input,select,textarea') ? control : control.querySelector('input,select,textarea'));
       const cb = control ? box(control) : null, lb = caption ? box(caption) : null;
-      return { name: f.dataset.field || f.querySelector('input,select,textarea')?.name || null, readonly: f.classList.contains('field-readonly') || !!(input && input.readOnly), column: box(f.closest('.form-group')).l, label: lb, labelText: caption ? textLeft(caption) : null, labelWeight: caption ? getComputedStyle(caption).fontWeight : null, control: cb, valueLeft: input ? +(input.getBoundingClientRect().left + px(input, 'borderLeftWidth') + px(input, 'paddingLeft')).toFixed(2) : (control ? textLeft(control) : null), centreOffset: cb && lb ? +((cb.t + cb.b) / 2 - (lb.t + lb.b) / 2).toFixed(2) : null, row: box(f) };
+      const rest = control?.querySelector('.many2one-rest-value'), text = document.createRange(); if (rest) text.selectNodeContents(rest);
+      return { name: f.dataset.field || f.querySelector('input,select,textarea')?.name || null, wrapped: !!rest && new Set([...text.getClientRects()].map(r => Math.round(r.top))).size > 1, readonly: f.classList.contains('field-readonly') || !!(input && input.readOnly), column: box(f.closest('.form-group')).l, label: lb, labelText: caption ? textLeft(caption) : null, labelWeight: caption ? getComputedStyle(caption).fontWeight : null, control: cb, valueLeft: input ? +(input.getBoundingClientRect().left + px(input, 'borderLeftWidth') + px(input, 'paddingLeft')).toFixed(2) : (control ? textLeft(control) : null), centreOffset: cb && lb ? +((cb.t + cb.b) / 2 - (lb.t + lb.b) / 2).toFixed(2) : null, row: box(f) };
     });
     const tabs = document.querySelector('.form-record-tabs [role=tablist], .form-tabs');
     const panel = document.querySelector('.form-tab-panel:not([hidden])');
     const panelField = panel && panel.querySelector('.field-label');
     const diag = [...document.querySelectorAll('.form-title-block, .form-title-block *, .form-title-field, .form-title-field *')].slice(0, 14).map(e => { const c = getComputedStyle(e); return { tag: e.tagName, cls: e.className, display: c.display, flex: c.flex, w: +e.getBoundingClientRect().width.toFixed(1), ta: c.textAlign, fw: c.fontWeight, ai: c.alignItems, fs: c.fontSize, pad: c.padding }; });
-    return { diag, sheet: box(sheet), inner, buttonBox: buttonBox ? box(buttonBox) : null, stats, overflowStats, moreStats: moreStats ? box(moreStats) : null, title: heading ? box(heading) : null, titleInput: titleInput ? { ...box(titleInput), textLeft: +(titleInput.getBoundingClientRect().left + px(titleInput, 'borderLeftWidth') + px(titleInput, 'paddingLeft')).toFixed(2), fontSize: px(titleInput, 'fontSize') } : null, help: help ? { ...box(help), text: textLeft(help), align: getComputedStyle(help).textAlign } : null, groups, fields, tabs: tabs ? box(tabs.closest('.form-tabs-bar') ?? tabs) : null, panel: panel ? box(panel) : null, panelField: panelField ? box(panelField) : null };
+    return { diag, sheet: box(sheet), inner, controlRight: +(controls.getBoundingClientRect().right - px(controls, 'paddingRight')).toFixed(2), buttonBox: buttonBox ? box(buttonBox) : null, stats, overflowStats, moreStats: moreStats ? box(moreStats) : null, title: heading ? box(heading) : null, titleInput: titleInput ? { ...box(titleInput), textLeft: +(titleInput.getBoundingClientRect().left + px(titleInput, 'borderLeftWidth') + px(titleInput, 'paddingLeft')).toFixed(2), fontSize: px(titleInput, 'fontSize') } : null, help: help ? { ...box(help), text: textLeft(help), align: getComputedStyle(help).textAlign } : null, groups, fields, tabs: tabs ? box(tabs.closest('.form-tabs-bar') ?? tabs) : null, panel: panel ? box(panel) : null, panelField: panelField ? box(panelField) : null };
   })()`;
   for (const [width,height] of [[1440,900],[800,900],[390,844]]) {
     await shot(`default-form-rail-${width}`,width,height);
@@ -1963,7 +1988,8 @@ try {
       }
       // Smart buttons are one joined strip in the control row (never tiles in the sheet): one height, shared borders, an icon and two short lines each.
       assert.ok(g.buttonBox.b<=g.sheet.t,`the smart-button strip sits above the sheet at ${width}: ${JSON.stringify(g.buttonBox)}`);
-      near(g.buttonBox.r - 1, (g.moreStats ?? tiles.at(-1)).r, "the strip ends at its last visible control");
+      if (width > 700) near(g.buttonBox.r - 1, (g.moreStats ?? tiles.at(-1)).r, "the strip ends at its last visible control");
+      else { near(g.buttonBox.r, g.controlRight, "the strip fills the control row on a phone"); assert.ok((g.moreStats ?? tiles.at(-1)).r < g.buttonBox.r, `the last control stays inside the strip at ${width}`); }
       assert.ok(g.buttonBox.r <= g.sheet.r + 1, `related records stay over the document at ${width}`);
       const groups = await evaluate(`['.control-panel-form [data-control-actions]', '.control-panel-form .form-record-menus', '.control-panel-form [data-control-tools]', '.form-record-smart .form-button-box', '.form-header-actions', '.form-statusbar'].map(s => document.querySelector(s).getBoundingClientRect().toJSON())`);
       for (const [i, a] of groups.entries()) {
@@ -1972,7 +1998,7 @@ try {
             assert.ok(a.bottom + 4 <= b.top || b.bottom + 4 <= a.top, `separate header rows leave space at ${width}: ${JSON.stringify([a,b])}`);
         }
       }
-      for (const tile of tiles) { near(tile.h,tiles[0].h,"smart buttons share one height"); near(tile.t,tiles[0].t,"smart buttons share one top"); assert.ok((width<=640?tile.h>=44&&tile.h<=56:tile.h>=30&&tile.h<=34),`smart button height at ${width}: ${tile.h}`); assert.equal(tile.icon,true,"each smart button carries an icon"); assert.ok(tile.value.t>=tile.label.b-1,"the label sits above the count on two distinct lines"); }
+      for (const tile of tiles) { near(tile.h,tiles[0].h,"smart buttons share one height"); near(tile.t,tiles[0].t,"smart buttons share one top"); assert.ok((width<=640?tile.h>=44&&tile.h<=56:Math.abs(tile.h-38)<=0.6),`smart button height at ${width}: ${tile.h}`); assert.equal(tile.icon,true,"each smart button carries an icon"); assert.ok(tile.value.t>=tile.label.b-1,"the label sits above the count on two distinct lines"); }
       for (const [index,tile] of tiles.slice(1).entries()) assert.ok(tile.l-tiles[index].r<=1&&tile.l-tiles[index].r>=-1,`smart buttons are joined at ${width}`);
       assert.ok(g.title.t>=g.sheet.t,`the title opens the sheet at ${width}`);
       assert.ok(g.titleInput.l>=g.inner.l&&g.titleInput.l-g.inner.l<=48,`the title rule starts after the favourite star at ${width}: ${g.titleInput.l} vs ${g.inner.l}`); near(g.titleInput.r,g.inner.r,"title rule ends on the sheet edge");
@@ -1986,11 +2012,11 @@ try {
         near(left.title.h,right.title.h,"group titles share one height"); near(left.title.t,right.title.t,"group titles share one line");
       }
       const columns=[...new Set(g.fields.map(field=>field.column))];
-      // Density: a 32px pitch between consecutive rows of a column (28px row + 4px gap) on a desktop pointer.
-      if (width>768) for (const column of [...new Set(g.fields.map(field=>field.column))]) { const own=g.fields.filter(field=>field.column===column&&field.row.h<40).sort((x,y)=>x.row.t-y.row.t); for (const [index,field] of own.slice(1).entries()) near(field.row.t-own[index].row.t,32,`row pitch of ${field.name} at ${width}`); }
+      // Density: 28px rows with a 4px gap between consecutive rows of a column on a desktop pointer; only a relation's name that needs a second line makes its row taller.
+      if (width>768) for (const column of [...new Set(g.fields.map(field=>field.column))]) { const own=g.fields.filter(field=>field.column===column&&(field.row.h<40||field.wrapped)).sort((x,y)=>x.row.t-y.row.t); for (const field of own) if (!field.wrapped) near(field.row.h,28,`row height of ${field.name}`); for (const [index,field] of own.slice(1).entries()) near(field.row.t-own[index].row.b,4,`gap above the row of ${field.name}`); }
       for (const column of columns) {
         const own=g.fields.filter(field=>field.column===column); const plain=own.filter(field=>field.name!=="active");
-        for (const field of own) { near(field.label.l,column,`label of ${field.name} starts on its column edge`); if (width>640) { near(field.row.h,own[0].row.h,`row of ${field.name} has the common height`); assert.ok(field.row.h>=28,`row height ${field.name}`); } }
+        for (const field of own) { near(field.label.l,column,`label of ${field.name} starts on its column edge`); if (width>640) { if (!field.wrapped) near(field.row.h,own.find(other=>!other.wrapped).row.h,`row of ${field.name} has the common height`); assert.ok(field.row.h>=28,`row height ${field.name}`); } }
         if (width>640) for (const field of own) { near(field.control.l-column,own[0].control.l-column,`value column of ${field.name} is shared`); assert.ok(Math.abs(field.centreOffset)<=0.6,`label and value of ${field.name} share one centre line at ${width}: ${field.centreOffset}`); }
         // Read-only text and editable text start on one x, so a record does not shift between modes.
         for (const field of plain) near(field.valueLeft,plain[0].valueLeft,`${field.readonly?"read-only":"editable"} value of ${field.name} starts where the others do`);
@@ -2081,7 +2107,6 @@ try {
     assert.equal(g.overflow, false, `the header band does not overflow at ${note}`);
     assert.ok(Math.abs(g.newLeft - g.actionLeft) <= 1 && Math.abs(g.actionLeft - g.sheetLeft) <= 1, `New, the first action button and the sheet share one left edge at ${note}`);
     assert.ok(Math.abs(g.barRight - g.sheetRight) <= 1, `the statusbar stays in the document column at ${note}`);
-    for (const group of ["control", "action"]) assert.ok(Math.max(...g.rowHeights[group]) - Math.min(...g.rowHeights[group]) <= 0.5, `every control of the ${group} row has one height at ${note}`);
     assert.equal(g.stripClipped, false, `no smart button is truncated (the rest are in More) at ${note}`);
     assert.ok(Math.abs(g.gapControlToAction - g.gapActionToSheet) <= 4, `the gaps between the three rows are alike at ${note}`);
     for (const [name, ok] of Object.entries(formBalanceChecks(g))) assert.ok(ok, `balance check ${name} holds at ${note}`);
@@ -2100,7 +2125,7 @@ try {
       for (const [name, ok] of Object.entries(chatterColumnChecks(g))) assert.ok(ok, `chatter column check ${name} holds at ${note}`);
       // The error line, drawn as the chatter draws it, sits between the composer and the thread and has the column's width.
       await evaluate(`(() => { const a = document.createElement('div'); a.className = 'erp-mail-thread-error erp-mail-chatter-error'; a.dataset.probe = '1'; a.textContent = 'Unable to connect'; document.querySelector('.erp-mail-chatter-status').append(a); })()`);
-      const err = await evaluate(`(() => { const e = document.querySelector('[data-probe]'), c = document.querySelector('.record-form-chatter').getBoundingClientRect(), k = document.querySelector('.erp-chatter-composer').getBoundingClientRect(), t = document.querySelector('.erp-mail-chatter .erp-mail-thread').getBoundingClientRect(), act = document.querySelector('.erp-mail-chatter-activities'), r = e.getBoundingClientRect(); const after = act && !act.hidden ? act.getBoundingClientRect().top - r.bottom : null; e.remove(); return { l: r.left - c.left, r: c.right - r.right, belowComposer: r.top >= k.bottom - 0.5, aboveThread: r.bottom <= t.top + 0.5, activitiesPresent: after !== null, gapToActivities: after === null ? null : +after.toFixed(1) }; })()`);
+      const err = await evaluate(`(() => { const e = document.querySelector('[data-probe]'), c = document.querySelector('.erp-chatter-composer').getBoundingClientRect(), k = document.querySelector('.erp-chatter-composer').getBoundingClientRect(), t = document.querySelector('.erp-mail-chatter .erp-mail-thread').getBoundingClientRect(), act = document.querySelector('.erp-mail-chatter-activities'), r = e.getBoundingClientRect(); const after = act && !act.hidden ? act.getBoundingClientRect().top - r.bottom : null; e.remove(); return { l: r.left - c.left, r: c.right - r.right, belowComposer: r.top >= k.bottom - 0.5, aboveThread: r.bottom <= t.top + 0.5, activitiesPresent: after !== null, gapToActivities: after === null ? null : +after.toFixed(1) }; })()`);
       columns[width].errorLine = err;
       assert.ok(Math.abs(err.l) <= 1 && Math.abs(err.r) <= 1 && err.belowComposer && err.aboveThread && err.activitiesPresent && Math.abs(err.gapToActivities - 12) <= 0.5, `the error line has the column's width, directly below the composer, above the activities (with 12px under it) and the thread at ${width}: ${JSON.stringify(err)}`);
       if (width === 1440) {
@@ -2218,9 +2243,9 @@ try {
      return {scrollWidth:document.documentElement.scrollWidth,innerWidth,wide,own:{client:scroll.clientWidth,scroll:scroll.scrollWidth}};})()`);
    assert.ok(lines.scrollWidth<=lines.innerWidth,`a wide one2many table must not pan the page at ${width}px: ${JSON.stringify(lines)}`);
    assert.ok(lines.own.scroll>lines.own.client,`the wide table scrolls inside its own container at ${width}px: ${JSON.stringify(lines)}`);
-   // the lines of a form use the list's rhythm (36px header and rows, 12px cell padding) inside the sheet, with no shadow of their own.
-   const rhythm = await evaluate(`(()=>{const q=s=>document.querySelector('#probe-x2many '+s); return {th:q('th').getBoundingClientRect().height,td:q('td').getBoundingClientRect().height,pad:getComputedStyle(q('th')).paddingLeft,shadow:getComputedStyle(q('.x2many-scroll')).boxShadow};})()`);
-   assert.ok(Math.abs(rhythm.th-36)<=1&&Math.abs(rhythm.td-36)<=1&&rhythm.pad==='12px'&&rhythm.shadow==='none',`form lines use the list header, row and cell rhythm at ${width}px: ${JSON.stringify(rhythm)}`);
+   // the lines of a form keep a compact rhythm inside the sheet: a 36px header, 37px rows (9px above and below one line of text), 12px cell padding and the small shadow.
+   const rhythm = await evaluate(`(()=>{const q=s=>document.querySelector('#probe-x2many '+s); return {th:q('th').getBoundingClientRect().height,td:q('td').getBoundingClientRect().height,pad:getComputedStyle(q('th')).paddingLeft,shadow:getComputedStyle(q('.x2many-scroll')).boxShadow,small:(p=>{p.style.boxShadow='var(--shadow-sm)';document.body.append(p);const c=getComputedStyle(p).boxShadow;p.remove();return c;})(document.createElement('div'))};})()`);
+   assert.ok(Math.abs(rhythm.th-36)<=1&&Math.abs(rhythm.td-37)<=1&&rhythm.pad==='12px'&&rhythm.shadow===rhythm.small,`form lines keep their header, row and cell rhythm at ${width}px: ${JSON.stringify(rhythm)}`);
    await evaluate(`document.getElementById('probe-x2many').remove()`);
   }
   await shot("fixture-form-groups-desktop",1440,900);
@@ -2260,7 +2285,7 @@ try {
   await qualityShots("list");
   const gutters = await evaluate(`(() => { const box = s => document.querySelector(s).getBoundingClientRect(); const pad = (s, p) => parseFloat(getComputedStyle(document.querySelector(s))[p]); const cb = box('.list-table tbody .list-row-select'); const lastTd = [...document.querySelectorAll('.list-table tbody tr:first-child td')].pop(); const last = lastTd.getBoundingClientRect(); const panel = document.querySelector('.control-panel'); const cs = getComputedStyle(panel); const row = box('.list-table tbody tr:first-child'), head = box('.list-table thead tr'), mid = cb.top + cb.height / 2; return { checkboxLeft: Math.round(cb.left), panelLeft: Math.round(box('.control-panel').left + parseFloat(cs.paddingLeft)), lastPadEnd: pad('.list-table tbody tr:first-child td:last-child', 'paddingRight'), panelPadRight: parseFloat(cs.paddingRight), rowMid: Math.abs(mid - (row.top + row.height / 2)), rowHeight: Math.round(row.height), headHeight: Math.round(head.height) }; })()`);
   assert.ok(gutters.rowMid <= 1, `the row checkbox is centred in its row: ${JSON.stringify(gutters)}`);
-  assert.equal(gutters.headHeight, gutters.rowHeight, `the header row is as tall as a record row: ${JSON.stringify(gutters)}`);
+  assert.ok([0, 1].includes(gutters.headHeight - gutters.rowHeight), `the header row is as tall as a record row, the last without its 1px rule: ${JSON.stringify(gutters)}`);
   await assertListGeometry('default list', 1440);
   await groupedListProbe("fixture");
   await pivotProbe("fixture");
@@ -2270,7 +2295,7 @@ try {
   // The same page geometry at every delivered width (the Office Blue list runs the same loop in its own section).
   for (const [width, height] of [[1280, 900], [1024, 900], [800, 1024], [390, 844]]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: !viewportOnly && width < 700 });
-    await call("Page.reload"); await wait('document.querySelector("table tbody td button.link")?.textContent === "Compiled addon event"');
+    await reload('document.querySelector("table tbody td button.link")?.textContent === "Compiled addon event"');
     await wait("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--control-panel-height')) === document.querySelector('.control-panel-host')?.offsetHeight");
     await assertListGeometry('default list', width);
   }
@@ -2307,7 +2332,7 @@ try {
       const reachable = lastRight <= frame.getBoundingClientRect().left + frame.clientLeft + frame.clientWidth + 1;
       frame.scrollLeft = start;
       return { page: document.documentElement.scrollWidth, table: table.offsetWidth, frame: frame.clientWidth,
-        cell: cell.offsetWidth, link: link.offsetWidth, clipped: link.scrollWidth > link.clientWidth,
+        cell: cell.offsetWidth, link: link.offsetWidth, clipped: [link, ...link.querySelectorAll('*')].some(part => part.scrollWidth > part.clientWidth && getComputedStyle(part).textOverflow === 'ellipsis'),
         full: cell.title === link.textContent, overflow: getComputedStyle(frame).overflowX, end, reachable };
     })()`);
     assert.ok(longCell.page <= width && longCell.link <= longCell.cell && longCell.clipped && longCell.full, JSON.stringify(longCell));
@@ -2321,7 +2346,7 @@ try {
   note = shortNote;
   await assertListHeaderPinned("Default list", 'document.querySelector("table tbody td button.link")?.textContent === "Compiled addon event"');
   await call("Emulation.setDeviceMetricsOverride", {width:1440,height:900,deviceScaleFactor:1,mobile:false});
-  await call("Page.reload"); await wait('document.querySelector("table tbody td button.link")?.textContent === "Compiled addon event"');
+  await reload('document.querySelector("table tbody td button.link")?.textContent === "Compiled addon event"');
 
   // Synchronize real rendering after reload before native pointer hit testing (Moli publishes layout on capture).
   await shot("fixture-list-before-resize", 1440, 900);
@@ -2487,7 +2512,7 @@ try {
   await wait('document.querySelector(".addon-info-dialog")?.open === true');
   assert.equal(await evaluate('document.activeElement.closest(".addon-info-dialog") !== null'), true);
   assert.equal(await evaluate('document.querySelector(".addon-info-dialog .message-dialog-close")?.getAttribute("aria-label")'), "Close", "the addon-info dialog has the shared close button");
-  assert.equal(await evaluate('getComputedStyle(document.querySelector(".addon-info-dialog")).borderTopLeftRadius'), "10px", "the addon-info dialog uses --radius-overlay");
+  assert.equal(await evaluate('getComputedStyle(document.querySelector(".addon-info-dialog")).borderRadius'), "20px 20px 0px 0px", "the addon-info dialog is a sheet at the bottom of a phone");
   await shot("fixture-addon-info-mobile",375,812);
   await evaluate('document.querySelector(".addon-info-dialog button").click()');
   await wait('document.querySelector(".addon-info-dialog") === null');

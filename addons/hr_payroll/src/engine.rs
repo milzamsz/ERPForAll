@@ -23,6 +23,7 @@ pub struct FormulaContext {
     pub worked_hours: Decimal,
     pub worked_days: Decimal,
     pub leave_hours: Decimal,
+    pub unpaid_leave_hours: Decimal,
 }
 fn script_decimal(v: &ScriptValue) -> Result<Decimal> {
     match v {
@@ -131,6 +132,7 @@ impl SalaryFormula {
             ("worked_hours", data.worked_hours),
             ("worked_days", data.worked_days),
             ("leave_hours", data.leave_hours),
+            ("unpaid_leave_hours", data.unpaid_leave_hours),
         ] {
             ctx.set_value(name, ScriptValue::String(value.to_string()))
                 .map_err(invalid_script)?;

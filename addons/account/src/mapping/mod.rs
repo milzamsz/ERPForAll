@@ -198,7 +198,16 @@ impl CompanyDefault {
         tx: &mut Transaction,
         account: Option<i64>,
     ) -> Result<bool> {
-        self.edit(tx, &tx.env(), account, true).await
+        self.install_if_absent_as(tx, &tx.env(), account).await
+    }
+
+    pub(crate) async fn install_if_absent_as(
+        self,
+        tx: &mut Transaction,
+        env: &Env,
+        account: Option<i64>,
+    ) -> Result<bool> {
+        self.edit(tx, env, account, true).await
     }
 
     async fn edit(

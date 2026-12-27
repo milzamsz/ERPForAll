@@ -14,7 +14,8 @@ import {
 import { tag, button, dimensionControls } from "./dimension-controls.js";
 
 export function allocationWidget(env: WidgetEnvironment) {
-  let saved = allocations(env.value);
+  let held = env.value;
+  let saved = allocations(held);
   const readonly =
     env.field.readonly || env.mode === "read" || env.viewContext === "card";
   const summary = () =>
@@ -47,6 +48,12 @@ export function allocationWidget(env: WidgetEnvironment) {
 
   async function open() {
     if (modal || owner.signal.aborted) return;
+    if (env.value !== held) {
+      // The form has computed another allocation since this was drawn.
+      held = env.value;
+      saved = allocations(held);
+      trigger.textContent = summary();
+    }
     const dialog = (modal = tag("dialog"));
     const activity = (session = new AbortController());
     const signal = activity.signal;

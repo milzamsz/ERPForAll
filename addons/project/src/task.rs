@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erp_sdk::ValueMap;
 use erp_sdk::prelude::*;
+use erp_sdk::{Operation, ValueMap};
 
 use crate::project::{fence, publish_row_versions};
 use crate::stage::first_stage;
@@ -79,13 +79,15 @@ pub struct ProjectTask {
         string = "Stage"
     )]
     pub stage_id: Option<RecId>,
-    /// The people working on the task.
+    /// The people working on the task. Whoever reads the task sees their names, although only
+    /// administrators read user accounts.
     #[field(
         many2many,
         comodel = "res.users",
         relation = "project_task_user_rel",
         column1 = "task_id",
         column2 = "user_id",
+        bypass_search_access,
         tracking = true,
         string = "Assignees"
     )]
@@ -161,6 +163,16 @@ pub struct ProjectTask {
         string = "Blocked By"
     )]
     pub depend_on_ids: Vec<RecId>,
+    /// `blocked` while the task and one of its active predecessors are open, whether or not the
+    /// user may read that predecessor. It informs; the task can still move and finish.
+    #[field(
+        selection,
+        selection = [("blocked", "Blocked")],
+        compute = "_compute_dependency_state",
+        compute_sudo,
+        string = "Dependencies"
+    )]
+    pub dependency_state: Option<Arc<str>>,
     /// The task this one is a subtask of. Deleting the parent keeps its subtasks as tasks of
     /// their own.
     #[field(
@@ -243,6 +255,23 @@ fn is_closed(state: &Cell) -> bool {
 /// The id held by the many2one `field` of one record, if any.
 async fn field_id(tx: &mut Transaction, record: &Records, field: &str) -> Result<Option<i64>> {
     optional_id(&record.cell(tx, field).await?, field)
+}
+
+/// Whether `task`, moving to `project`, has a milestone that is not one of that project.
+async fn leaves_milestone(
+    tx: &mut Transaction,
+    task: &Records,
+    project: Option<i64>,
+) -> Result<bool> {
+    let Some(milestone) = field_id(tx, task, "milestone_id").await? else {
+        return Ok(false);
+    };
+    let Some(project) = project else {
+        return Ok(true);
+    };
+    let own = Domain::field("id")?.eq(milestone) & Domain::field("project_id")?.eq(project);
+    let milestones = task.env().records("project.milestone")?;
+    Ok(milestones.search_count(tx, &own, None).await? == 0)
 }
 
 /// The company of `project` (empty for a shared project).
@@ -402,6 +431,35 @@ async fn complete_new_task(
 
 #[methods(ProjectTask, addon = "project")]
 impl ProjectTask {
+    #[compute(depends = [
+        "state",
+        "depend_on_ids",
+        "depend_on_ids.state",
+        "depend_on_ids.active"
+    ])]
+    fn _compute_dependency_state(batch: &mut Batch<'_, ProjectTask>) -> Result<()> {
+        let open = |state: &Option<Arc<str>>| {
+            !state
+                .as_deref()
+                .is_some_and(|state| CLOSED_STATES.contains(&state))
+        };
+        for i in batch.indices() {
+            let predecessors = batch.get(i, ProjectTask::DEPEND_ON_IDS)?;
+            let blocked = open(&batch.get(i, ProjectTask::STATE)?)
+                && batch
+                    .values_of(ProjectTask::STATE, &predecessors)?
+                    .iter()
+                    .zip(batch.values_of(ProjectTask::ACTIVE, &predecessors)?)
+                    .any(|(state, active)| active && open(state));
+            batch.set(
+                i,
+                ProjectTask::DEPENDENCY_STATE,
+                blocked.then(|| Arc::from("blocked")),
+            )?;
+        }
+        Ok(())
+    }
+
     /// A new task's company in the form: the `default_project_id` project's company, else the
     /// user's current company; plus an optional default deadline offset from Project settings.
     #[method(override)]
@@ -471,8 +529,9 @@ impl ProjectTask {
     /// create), puts the task in that project's first unfolded stage (none without a project);
     /// clearing the stage without a project move is refused by
     /// [`ProjectTask::_check_stage_project`]. A move also gives the task the project's
-    /// company; a real stage change stamps the stage time and puts an open task back to In
-    /// Progress unless the same write sets the state. Several tasks moving at once are written
+    /// company, and clears a milestone of another project unless the write names one; a real
+    /// stage change stamps the stage time and puts an open task back to In Progress unless the
+    /// same write sets the state. Several tasks moving at once are written
     /// one by one inside one savepoint: all or none. A task entering a project fences the project
     /// (see [`fence`]); a new parent fences the parent's ancestors (see
     /// [`ProjectTask::_check_parent_recursion`]).
@@ -514,6 +573,11 @@ impl ProjectTask {
                             None => None,
                         };
                         vals.insert("stage_id".into(), stage.map_or(Cell::Null, Cell::Id));
+                    }
+                    if !vals.contains("milestone_id")
+                        && leaves_milestone(tx, tasks, project).await?
+                    {
+                        vals.insert("milestone_id".into(), Cell::Null);
                     }
                     let given = match vals.get("company_id") {
                         Some(cell) => optional_id(cell, "company_id")?,
@@ -753,8 +817,8 @@ impl ProjectTask {
     }
 
     /// Choosing a project suggests its first stage (when the current stage is not one of the
-    /// project's), its company, and its customer (when the task has none). Clearing the project
-    /// clears the stage.
+    /// project's), its company, and, when the task has no customer, the parent's or else the
+    /// project's. Clearing the project clears the stage. A milestone of another project is cleared.
     #[onchange("project_id")]
     async fn _onchange_project(
         this: &RecordSet<ProjectTask>,
@@ -763,13 +827,17 @@ impl ProjectTask {
         let task = this.as_records();
         let env = this.env();
         let stage = task.related(tx, "stage_id").await?;
-        let Some(project) = field_id(tx, task, "project_id").await? else {
-            if stage.is_empty() {
-                return Ok(OnchangeResult::none());
-            }
-            return Ok(OnchangeResult::none().value("stage_id", Value::False));
-        };
+        let project = field_id(tx, task, "project_id").await?;
         let mut result = OnchangeResult::none();
+        if leaves_milestone(tx, task, project).await? {
+            result = result.value("milestone_id", Value::False);
+        }
+        let Some(project) = project else {
+            if !stage.is_empty() {
+                result = result.value("stage_id", Value::False);
+            }
+            return Ok(result);
+        };
         if stage.is_empty() || field_id(tx, &stage, "project_id").await? != Some(project) {
             let first = first_stage(env, tx, project).await?;
             result = result.value("stage_id", first.map_or(Value::False, Value::Int));
@@ -777,10 +845,17 @@ impl ProjectTask {
         let record = env.records("project.project")?.browse([project])?;
         let company = field_id(tx, &record, "company_id").await?;
         result = result.value("company_id", company.map_or(Value::False, Value::Int));
-        if field_id(tx, task, "partner_id").await?.is_none()
-            && let Some(customer) = field_id(tx, &record, "partner_id").await?
-        {
-            result = result.value("partner_id", Value::Int(customer));
+        if field_id(tx, task, "partner_id").await?.is_none() {
+            // a new line sends its project before its parent; an assignee may not see the parent
+            let parent = task.related(tx, "parent_id").await?;
+            let parent = parent.filtered_access(tx, Operation::Read).await?;
+            let mut customer = field_id(tx, &parent, "partner_id").await?;
+            if customer.is_none() {
+                customer = field_id(tx, &record, "partner_id").await?;
+            }
+            if let Some(id) = customer {
+                result = result.value("partner_id", Value::Int(id));
+            }
         }
         Ok(result)
     }

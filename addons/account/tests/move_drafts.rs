@@ -594,11 +594,18 @@ async fn a_draft_and_its_lines_are_deleted_together() {
     let created = moves(&tx, l.company)
         .create(
             &mut tx,
-            vec![
-                entry(vec![line(l.bank, 3, 0), line(l.income, 0, 3)])
-                    .set_cell("name", text("MANUAL/1")),
-            ],
+            vec![entry(vec![line(l.bank, 3, 0), line(l.income, 0, 3)])],
         )
+        .await
+        .unwrap();
+    // a number that an earlier version let a caller write
+    tx.execute(
+        "UPDATE account_move SET name = 'MANUAL/1' WHERE id = $1",
+        &[&created.ids()[0]],
+    )
+    .await
+    .unwrap();
+    tx.invalidate_records(&created, Some(&["name"]))
         .await
         .unwrap();
     try_write(

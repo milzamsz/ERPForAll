@@ -5,3 +5,4 @@ release_read,Read hours released to sales,model_sale_timesheet_release,sales_tea
 billable_entries,Review approved billable hours,hr_timesheet.model_hr_timesheet_entry,sales_team.group_sale_salesman,r,"[('billable','=',True),('state','=','approved'),('project_id.hourly_contract_ids','any',[('rate_line_id','access','read')])]"
 billable_all,All approved billable hours,hr_timesheet.model_hr_timesheet_entry,sales_team.group_sale_salesman_all_leads,r,"[('billable','=',True),('state','=','approved')]"
 history_delivery_read,Inspect historical service deliveries,model_sale_timesheet_history_delivery,hr.group_hr_manager,r,"[('project_id','access','read'),('sale_line_id','access','read')]"
+contract_projects,Projects with a customer for hourly contracts,project.model_project_project,sales_team.group_sale_manager,r,"[('partner_id','!=',False)]"

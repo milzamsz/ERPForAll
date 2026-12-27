@@ -263,15 +263,15 @@ impl PublicUpdate {
         vals_list: Vec<RawVals>,
         sup: Super,
     ) -> Result<Records> {
+        let trusted = this.env().su();
+        let restoring = trusted && this.env().context().get(RESTORING) == Some(Value::Bool(true));
         if vals_list.iter().any(|v| {
-            v.contains("source_key")
+            let restored = v.contains("source_key")
                 || v.contains("literal_links")
-                || v.contains("public_author")
                 || v.contains("original_author_id")
-                || v.get("kind") == Some(&Cell::Str("correspondence".into()))
-        }) && !(this.env().su()
-            && this.env().context().get(RESTORING) == Some(Value::Bool(true)))
-        {
+                || v.get("kind") == Some(&Cell::Str("correspondence".into()));
+            (restored && !restoring) || (v.contains("public_author") && !trusted)
+        }) {
             return Err(Error::validation(
                 "Restore original public text through its ticket.",
             ));

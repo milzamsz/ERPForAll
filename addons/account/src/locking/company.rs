@@ -91,25 +91,17 @@ async fn prepare(tx: &mut Transaction, company: i64, patch: &LockPatch) -> Resul
                         "hard_lock_date cannot be set in the future.",
                     ));
                 }
-                let draft_count: i64 = tx
-                    .query(
-                        "SELECT count(*)::int8 \
-                         FROM account_move m \
-                         JOIN res_company target ON target.id = $1 \
-                         JOIN res_company mc ON mc.id = m.company_id \
-                         WHERE (mc.id = target.id OR mc.parent_path LIKE target.parent_path || '%') \
-                           AND m.state = 'draft' AND m.date <= $2",
-                        &[&company, &date],
-                    )
-                    .await?
-                    .first()
-                    .ok_or_else(|| Error::invariant("Missing draft count row for hard lock check."))?
-                    .try_get(0)
-                    .map_err(db)?;
-                if draft_count > 0 {
+                let (drafts, bank_lines) = super::closing::open_items(tx, company, date).await?;
+                if drafts > 0 {
                     return Err(Error::user(format!(
-                        "Cannot activate hard lock on {date}: {draft_count} draft journal \
+                        "Cannot activate hard lock on {date}: {drafts} draft journal \
                          entry(ies) exist on or before that date. Post or cancel them first."
+                    )));
+                }
+                if bank_lines > 0 {
+                    return Err(Error::user(format!(
+                        "Cannot activate hard lock on {date}: {bank_lines} bank transaction(s) \
+                         on or before that date are not reconciled. Reconcile them first."
                     )));
                 }
             }
@@ -154,7 +146,7 @@ async fn finish(tx: &mut Transaction, company: i64, changes: &[Change]) -> Resul
 /// A savepoint makes even a caught validation error leave policy/evidence unchanged.
 /// # Errors
 /// `Access` outside company/manager scope; `Validation` for invalid/future dates or hard lowering;
-/// `UserError` for a hard lock date that covers draft entries; audit/database/synchronization errors.
+/// `UserError` for a hard lock date that covers draft entries or unreconciled bank transactions; audit/database/synchronization errors.
 pub async fn change_lock_dates(
     tx: &mut Transaction,
     company: i64,
@@ -238,6 +230,8 @@ impl AccountLockPolicy {
         crate::fpos::reject_fence_value(&vals)?;
         let configuration =
             crate::company::validation::prepare_write(this.as_records(), tx, &vals).await?;
+        crate::tax::company::check_price_include(this.as_records(), tx, &vals).await?;
+        crate::company::validation::check_currency(this.as_records(), tx, &vals).await?;
         let calendar_changed = vals.contains("tz");
         let role_changed = crate::company::valuation::ROLE_FIELDS
             .iter()

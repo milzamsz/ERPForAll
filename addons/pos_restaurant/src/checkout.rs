@@ -9,7 +9,7 @@ use erp_sdk::{
     serde_json::{Value as Json, json},
 };
 
-fn returned(value: Value) -> Result<Json> {
+pub(super) fn returned(value: Value) -> Result<Json> {
     if let Value::Json(v) = value {
         Ok((*v).clone())
     } else {
@@ -27,6 +27,7 @@ async fn cart(tx: &mut Transaction, c: &Records, options: &Json, submit: bool) -
         "invoice",
         "code",
         "expected_total",
+        "expected_cash_rounding",
     ];
     let mut payload = options
         .as_object()

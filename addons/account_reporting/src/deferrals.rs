@@ -99,7 +99,9 @@ async fn reversed(cx: &mut ReportCx<'_>, kind: &str, visible: &Domain) -> Result
         opposite_balance
     };
     let source = Domain::field("origin_line_id")?;
-    Ok(source.any(opposite_balance) | (source.eq(false) & opposite_account))
+    // The items of its dimensions carry the balance of such a bill line, so it has no sign itself.
+    let split = Domain::field("bill_commercial_only")?.eq(true);
+    Ok(source.any(opposite_balance) | ((source.eq(false) | source.any(split)) & opposite_account))
 }
 
 async fn subtotal(

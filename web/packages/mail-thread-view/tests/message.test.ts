@@ -100,6 +100,30 @@ test("a history line shows a text stored once as its raw value, and an emptied m
   expect([part(1, "old"), part(1, "new")]).toEqual(["Urgent", "None"]);
 });
 
+test("the sender sees below the message what became of each email", () => {
+  const rig = new Rig();
+  rig.records(ann);
+  const delivery = JSON.stringify([
+    { recipient: "ada@example.test", state: "accepted", reason: null },
+    { recipient: "bo@example.test", state: "failed", reason: "SMTP 550: mailbox unavailable." },
+    { recipient: "cy@example.test", state: "pending", reason: null },
+    { recipient: "di@example.test", state: "pending", reason: "SMTP 450: mailbox is temporarily unavailable." },
+    { recipient: "ed@example.test", state: "uncertain", reason: "SMTP relay did not confirm message acceptance." },
+  ]);
+  rig.load([message(1), message(2, { message_type: "email_outgoing", delivery })]);
+  const thread = rig.thread({ order: "asc" });
+  flushSync();
+  const lines = [...article(thread, 2).querySelectorAll<HTMLElement>(".erp-mail-delivery li")];
+  expect(lines.map((line) => [line.dataset["state"], line.textContent])).toEqual([
+    ["accepted", "Email sent to ada@example.test"],
+    ["failed", "Email to bo@example.test was not delivered: SMTP 550: mailbox unavailable."],
+    ["pending", "Email to cy@example.test is waiting to be sent"],
+    ["pending", "Email to di@example.test will be tried again: SMTP 450: mailbox is temporarily unavailable."],
+    ["uncertain", "Email to ed@example.test may not have arrived: SMTP relay did not confirm message acceptance."],
+  ]);
+  expect(article(thread, 1).querySelector(".erp-mail-delivery")).toBeNull();
+});
+
 test("a renderer that throws is replaced by a visible line and reported, and no renderer at all is a visible failure", () => {
   const rig = new Rig();
   rig.records(ann);

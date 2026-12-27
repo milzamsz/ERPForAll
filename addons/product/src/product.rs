@@ -60,7 +60,8 @@ pub struct ProductProduct {
     )]
     pub price_extra: Decimal,
 
-    /// Catalog sales price: template list_price + price_extra, writable for manual override.
+    /// Catalog sales price: template list_price + price_extra. Written on the only variant of a
+    /// product it changes the product's price.
     #[field(
         float,
         digits = "Product Price",
@@ -68,7 +69,8 @@ pub struct ProductProduct {
         inverse = "_set_lst_price",
         store = true,
         readonly = false,
-        string = "Sales Price"
+        string = "Sales Price",
+        help = "The product's sales price plus the extra prices of the attribute values. With several variants it is set on the product: the sales price for all of them, and the extra price of an attribute value for the variants that have it."
     )]
     pub lst_price: Decimal,
 
@@ -119,11 +121,13 @@ pub struct ProductProduct {
     #[field(char, compute = "_compute_partner_reference")]
     pub partner_ref: Option<Arc<str>>,
 
-    /// Template attribute values forming this variant combination.
+    /// Template attribute values forming this variant combination. An archived variant keeps
+    /// the values that were taken off the product.
     #[field(
         many2many,
         comodel = "product.template.attribute.value",
         relation = "product_variant_combination",
+        context = [("active_test", false)],
         string = "Attribute Values"
     )]
     pub product_template_attribute_value_ids: Vec<RecId>,
@@ -235,6 +239,7 @@ impl ProductProduct {
     #[compute(depends = [
         "name", "default_code", "product_tmpl_id", "product_template_attribute_value_ids",
         "product_template_attribute_value_ids.product_attribute_value_id.name",
+        "product_template_attribute_value_ids.active",
         "product_tmpl_id.seller_ids.product_name", "product_tmpl_id.seller_ids.product_code",
         "product_tmpl_id.seller_ids.partner_id", "product_tmpl_id.seller_ids.company_id",
         "product_tmpl_id.seller_ids.product_id", "product_tmpl_id.seller_ids.sequence",
@@ -424,23 +429,39 @@ impl ProductProduct {
         Ok(())
     }
 
-    /// Inverse lst_price writes back to template list_price for single variant.
+    /// A price typed on the only active variant goes to the product, less the extra price. With
+    /// several variants the price of one follows from the product and its attribute values, so
+    /// another price is refused: the next change of the product's price would drop it.
     #[method]
     async fn _set_lst_price(this: &RecordSet<ProductProduct>, tx: &mut Transaction) -> Result<()> {
         let tmpl_model = this.env().records("product.template")?;
         let prices = this.mapped(tx, ProductProduct::LST_PRICE).await?;
+        let extras = this.mapped(tx, ProductProduct::PRICE_EXTRA).await?;
         let tmpl_ids = this.mapped(tx, ProductProduct::PRODUCT_TMPL_ID).await?;
 
-        for (tmpl_opt, lst_price) in tmpl_ids.into_iter().zip(prices) {
-            if let Some(tmpl_id) = tmpl_opt {
-                let domain = Domain::condition("product_tmpl_id", Operator::Eq, tmpl_id.get())?;
-                let variants = this.search(tx, &domain).await?;
-                if variants.len() == 1 {
-                    let tmpl = tmpl_model.browse_ids([tmpl_id]);
-                    let mut vals = RawVals::new();
-                    vals.insert("list_price".into(), Cell::Decimal(lst_price));
-                    tmpl.write(tx, vals).await?;
-                }
+        for (((id, tmpl_opt), lst_price), extra) in
+            this.ids().into_iter().zip(tmpl_ids).zip(prices).zip(extras)
+        {
+            let Some(tmpl_id) = tmpl_opt else { continue };
+            let tmpl = tmpl_model.browse_ids([tmpl_id]);
+            let others = Domain::condition("product_tmpl_id", Operator::Eq, tmpl_id.get())?
+                & Domain::condition("active", Operator::Eq, true)?
+                & Domain::condition("id", Operator::Ne, id)?;
+            if this.search_count(tx, &others, Some(1)).await? == 0 {
+                tmpl.write(
+                    tx,
+                    RawVals::new().set_cell("list_price", Cell::Decimal(lst_price - extra)),
+                )
+                .await?;
+                continue;
+            }
+            let Cell::Decimal(list_price) = tmpl.cell(tx, "list_price").await? else {
+                return Err(Error::programming("A product needs a sales price."));
+            };
+            if lst_price != list_price + extra {
+                return Err(Error::user(
+                    "This product has several variants, so the sales price of one variant cannot be typed. Change the sales price on the product, or the extra price of the attribute value under Extra Prices.",
+                ));
             }
         }
         Ok(())
@@ -594,7 +615,10 @@ impl ProductProduct {
     }
 
     /// Compute price_extra as sum of PTAV extra prices.
-    #[compute(depends = ["product_template_attribute_value_ids"])]
+    #[compute(depends = [
+        "product_template_attribute_value_ids",
+        "product_template_attribute_value_ids.price_extra"
+    ])]
     async fn _compute_price_extra(
         this: &RecordSet<ProductProduct>,
         tx: &mut Transaction,
@@ -922,7 +946,8 @@ type ShownValue = (ValueOrder, Arc<str>);
 /// The attribute part of each variant's name: the names of the variant's
 /// attribute values joined with ", ", ordered by attribute (sequence, id) then value (sequence,
 /// id). A value is left out when its attribute creates no variants or when its line on the
-/// template holds a single value, since every variant shares it. One entry per record, in the
+/// template holds a single value, since every variant shares it. A value that was taken off the
+/// product always shows, on the archived variants that have it. One entry per record, in the
 /// order of the set; an empty string for a variant with nothing to show.
 async fn combination_names(
     this: &RecordSet<ProductProduct>,
@@ -956,6 +981,10 @@ async fn combination_names(
             tx,
             ProductTemplateAttributeValue::PRODUCT_ATTRIBUTE_VALUE_ID,
         )
+        .await?;
+
+    let offered = ptavs
+        .mapped(tx, ProductTemplateAttributeValue::ACTIVE)
         .await?;
 
     let line_ids: Vec<i64> = lines
@@ -1029,7 +1058,8 @@ async fn combination_names(
 
     // ptav id -> sort key and name, only for the values that belong in the name
     let mut shown: HashMap<RecId, ShownValue> = HashMap::new();
-    for ((ptav, line), value) in ptav_ids.iter().zip(lines).zip(raw_values) {
+    for (((ptav, line), value), offered) in ptav_ids.iter().zip(lines).zip(raw_values).zip(offered)
+    {
         let (Some(line), Some(value)) = (line, value) else {
             return Err(Error::programming(format!(
                 "product.template.attribute.value {ptav} lacks its line or value"
@@ -1037,7 +1067,7 @@ async fn combination_names(
         };
         let (attr, several) = line_info[&line.get()];
         let (creates_variants, attr_sequence) = attributes[&attr];
-        if !creates_variants || !several {
+        if !creates_variants || (offered && !several) {
             continue;
         }
         let (name, value_sequence) = values[&value.get()].clone();

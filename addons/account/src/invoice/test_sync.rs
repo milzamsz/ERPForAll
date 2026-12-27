@@ -83,9 +83,6 @@ fn the_due_date_follows_the_invoice_date_until_set_later() {
     let day = |d: &str| Date::parse_odoo(d).unwrap();
     let mut invoice = Invoice {
         issued_tax: None,
-        tax_date: None,
-        own_tax_rate: false,
-        tax_rate_note: None,
         id: 1,
         move_type: "out_invoice".into(),
         price_only_credit: false,
@@ -95,8 +92,12 @@ fn the_due_date_follows_the_invoice_date_until_set_later() {
         term: None,
         journal: 1,
         partner: None,
+        ledger_partner: None,
         reversal_account: None,
         invoice_date: Some(day("2026-11-16")),
+        tax_date: None,
+        own_tax_rate: false,
+        tax_rate_note: None,
         due: None,
         date: Some(day("2026-11-10")),
         stored: Totals::default(),

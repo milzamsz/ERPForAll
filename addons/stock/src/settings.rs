@@ -144,7 +144,7 @@ fn declarations() -> Result<Vec<SettingDecl>> {
     let declarations = vec![
         picking_policy()?,
         company(SettingDecl::boolean(REPLENISH_ON_ORDER, "Replenish on order (MTO)", Company, false)?,
-            "Warehouse", 15, "Activates the Replenish on Order (MTO) route so confirmed demand automatically procures upstream transfers.")?,
+            "Warehouse", 15, "Activates the Replenish on Order (MTO) route for stock moves that trigger another rule. Sales orders ship from stock: an order for a product on this route cannot be confirmed.")?,
         company(SettingDecl::integer("stock.horizon_days", "Replenishment horizon (days)", Company, 365, (1, 3650))?,
             "Planning", 20, "Default: 365 days. Allowed: 1 to 3650 days. Bounds incoming and outgoing moves included in replenishment forecasts.")?,
         company(SettingDecl::selection(MONTH, "Annual count month", Company, "12", &[
@@ -155,11 +155,11 @@ fn declarations() -> Result<Vec<SettingDecl>> {
         company(SettingDecl::integer(DAY, "Annual count day", Company, 31, (1, 31))?,
             "Counting", 31, "Default: 31. Day of the month for annual physical inventory count scheduling; February ends at 28.")?,
         company(SettingDecl::boolean("stock.stock_move_email_validation", "Delivery email", Company, false)?,
-            "Shipping", 40, "Requires the Delivery notifications addon. Log an automatic email confirmation when an outgoing delivery is validated.")?,
+            "Shipping", 40, "Requires the Delivery notifications addon. Writes the text for the customer to Delivery Notifications when an outgoing delivery is validated. No email is sent.")?,
         company(SettingDecl::boolean("stock.stock_text_confirmation", "Delivery text message", Company, false)?,
-            "Shipping", 41, "Requires the Delivery notifications addon. Log an automatic SMS confirmation when an outgoing delivery is validated.")?,
+            "Shipping", 41, "Requires the Delivery notifications addon. Writes the text for the customer to Delivery Notifications when an outgoing delivery is validated. No text message is sent.")?,
         company(SettingDecl::selection("stock.stock_confirmation_type", "Delivery text channel", Company, "sms", &[("sms", "SMS")])?,
-            "Shipping", 42, "Channel used for delivery text confirmations (SMS).")?,
+            "Shipping", 42, "Channel named in the delivery notification log (SMS).")?,
         SettingDecl::string("stock.barcode_separator", "Combined barcode separator", Global, ",", 16)?
             .validator(separator)?.block("Barcode")?.sequence(50)
             .help("Default: comma. Allowed: 1 to 16 UTF-8 bytes without control characters. Shared by all companies to split combined barcode scans.")?

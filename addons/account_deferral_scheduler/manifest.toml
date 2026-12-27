@@ -1,7 +1,7 @@
 name = "Deferral Scheduler"
 summary = "Posts the due recognition periods of recurring and deferred schedules automatically"
 description = "An hourly job posts the due periods of running schedules in the companies that turn it on. It runs as the Deferral Scheduler user this addon ships, with ordinary accounting rights. A refused period keeps its reason on the schedule; without this addon every period is posted by hand."
-version = "1.0.0"
+version = "1.1.0"
 license = "MIT OR Apache-2.0"
 author = "ERPForAll"
 category = "Accounting"

@@ -93,23 +93,25 @@ const LINE_RESERVATIONS: &str = "SELECT l.company_id, l.product_id, l.location_i
 /// after a line change: done and cancelled moves and drafts without a
 /// quantity keep theirs; a covered demand is `assigned`, a partly covered one
 /// `partially_available`; an uncovered make-to-order move without origins, or one with an open
-/// origin that has a demand, is `waiting`; otherwise `confirmed`. Only changed rows are written,
-/// so the counter triggers see only real transitions.
-const RECOMPUTE_STATES: &str = "UPDATE stock_move m SET state = s.state FROM ( \
+/// origin that has a demand, is `waiting`, unless its warehouse step already has goods to work
+/// with; otherwise `confirmed`. Only changed rows are written, so the counter triggers see only
+/// real transitions.
+const RECOMPUTE_STATES: &str = concat!(
+    "UPDATE stock_move m SET state = s.state FROM ( \
      SELECT m.id, CASE \
        WHEN m.quantity >= m.product_uom_qty THEN 'assigned' \
        WHEN m.quantity > 0 THEN 'partially_available' \
        WHEN (m.procure_method = 'make_to_order' AND NOT EXISTS ( \
                SELECT 1 FROM stock_move_move_rel r WHERE r.move_dest_id = m.id)) \
-         OR EXISTS ( \
-               SELECT 1 FROM stock_move_move_rel r JOIN stock_move o ON o.id = r.move_orig_id \
-               WHERE r.move_dest_id = m.id AND o.product_uom_qty > 0 \
-                 AND o.state NOT IN ('done', 'cancel')) THEN 'waiting' \
+         OR ",
+    crate::trade_steps::awaits_goods!(),
+    " THEN 'waiting' \
        ELSE 'confirmed' END AS state \
      FROM stock_move m \
      WHERE m.id = ANY($1) AND m.state NOT IN ('done', 'cancel') \
        AND NOT (m.state = 'draft' AND m.quantity = 0)) s \
-     WHERE m.id = s.id AND m.state <> s.state";
+     WHERE m.id = s.id AND m.state <> s.state"
+);
 
 /// One move as the line statements read it.
 struct MoveRow {
@@ -193,7 +195,12 @@ fn validate_lot_defaults(env: &Env) -> Result<()> {
     Ok(())
 }
 
-async fn guard_lines(tx: &mut Transaction, lines: &[i64], allow_staged: bool) -> Result<()> {
+/// Refuse done lines, and the lines of a scanned handling unit unless `allow_staged`.
+pub(crate) async fn guard_lines(
+    tx: &mut Transaction,
+    lines: &[i64],
+    allow_staged: bool,
+) -> Result<()> {
     let rows = tx.query(LINE_GUARDS, &[&lines]).await?;
     let counts = rows
         .first()
@@ -302,6 +309,99 @@ pub(crate) async fn write_completion_field(
     result?;
     // The quant engine reads these dimensions in SQL immediately after completion placement.
     tx.flush().await
+}
+
+/// The open lines that would have the unique key of another open line of their move once the lines
+/// `$1` get the places `$2`, as their source when `$3`, else as their destination: the line they
+/// join (one that is not moved, else the oldest) and what it holds with them.
+const MEETING_LINES: &str = "SELECT keeper, id, total FROM ( \
+       SELECT l.id, first_value(l.id) OVER (met ORDER BY t.id IS NOT NULL, l.id) AS keeper, \
+         sum(l.quantity) OVER met AS total \
+       FROM stock_move_line l \
+       LEFT JOIN unnest($1::int8[], $2::int8[]) AS t(id, place) ON t.id = l.id \
+       WHERE l.move_id IN (SELECT move_id FROM stock_move_line WHERE id = ANY($1)) \
+         AND l.membership = 'open' AND l.done_at IS NULL \
+       WINDOW met AS (PARTITION BY l.move_id, l.product_id, \
+         CASE WHEN $3 THEN COALESCE(t.place, l.location_id) ELSE l.location_id END, \
+         CASE WHEN $3 THEN l.location_dest_id ELSE COALESCE(t.place, l.location_dest_id) END, \
+         l.lot_id, l.lot_name, l.package_id, l.result_package_id, l.owner_id, l.uom_id, l.picked)) x \
+     WHERE id <> keeper ORDER BY keeper, id";
+
+/// Before the lines of `grouped` get their new place in `field` (the source or the destination):
+/// goods of one move that meet there share one line, because two open lines of a move never have
+/// the same key. The lines that join another one are deleted, taken out of `grouped` and returned.
+/// The move and its reservations are settled unless the caller defers that.
+///
+/// shortcut: a line that takes a place another line of its move leaves in the same call is still
+/// refused by the unique index; order the writes when suggested lines of one move trade bins.
+///
+/// # Errors
+///
+/// The errors of the line writes; database errors.
+pub(crate) async fn join_meeting_lines(
+    records: &Records,
+    tx: &mut Transaction,
+    field: &str,
+    grouped: &mut BTreeMap<i64, Vec<i64>>,
+) -> Result<BTreeSet<i64>> {
+    let (ids, places): (Vec<i64>, Vec<i64>) = grouped
+        .iter()
+        .flat_map(|(place, ids)| ids.iter().map(|id| (*id, *place)))
+        .unzip();
+    let mut joined = BTreeSet::new();
+    if ids.is_empty() {
+        return Ok(joined);
+    }
+    tx.flush().await?;
+    let mut totals = BTreeMap::new();
+    let source = field == "location_id";
+    for row in tx.query(MEETING_LINES, &[&ids, &places, &source]).await? {
+        joined.insert(row.try_get(1).map_err(decode)?);
+        totals.insert(
+            row.try_get::<_, i64>(0).map_err(decode)?,
+            row.try_get::<_, Decimal>(2).map_err(decode)?,
+        );
+    }
+    if joined.is_empty() {
+        return Ok(joined);
+    }
+    for ids in grouped.values_mut() {
+        ids.retain(|id| !joined.contains(id));
+    }
+    let keepers: Vec<i64> = totals.keys().copied().collect();
+    let gone: Vec<i64> = joined.iter().copied().collect();
+    let deferred = tx.extension::<DeferSettle>().active;
+    let mut nets = HashMap::new();
+    if !deferred {
+        reservation_changes(tx, &keepers, Decimal::NEGATIVE_ONE, &mut nets).await?;
+        reservation_changes(tx, &gone, Decimal::NEGATIVE_ONE, &mut nets).await?;
+    }
+    let lines = records.env().records("stock.move.line")?;
+    tx.extension::<DeferSettle>().active = true;
+    let result: Result<()> = async {
+        lines.browse(gone)?.unlink(tx).await?;
+        for (line, total) in totals {
+            lines
+                .browse([line])?
+                .write(
+                    tx,
+                    RawVals::new().set_cell("quantity", Cell::Decimal(total)),
+                )
+                .await?;
+        }
+        tx.flush().await
+    }
+    .await;
+    tx.extension::<DeferSettle>().active = deferred;
+    result?;
+    if !deferred {
+        // the stock stays reserved: the nets are zero, so no balance is locked out of key order
+        reservation_changes(tx, &keepers, Decimal::ONE, &mut nets).await?;
+        let moves = line_moves(tx, &keepers).await?;
+        let roots = lock_move_roots(tx, &moves, &[]).await?;
+        settle(&lines.browse(keepers)?, tx, &moves, &roots, nets, false).await?;
+    }
+    Ok(joined)
 }
 
 /// The statement that sets each move of `$1` to the sum of its active lines converted to the move's
@@ -497,18 +597,14 @@ pub(crate) async fn create_lines(
         .check_access(tx, Operation::Read)
         .await?;
     let roots = lock_move_roots(tx, &moves, &[]).await?;
-    crate::trade_steps::guard_ready(tx, &roots).await?;
+    crate::trade_steps::guard_ready(tx, crate::trade_steps::WAITING_MOVES, &moves).await?;
     let rows = read_moves(tx, &moves).await?;
-    let use_putaway = vals_list
+    let configured = if vals_list
         .iter()
         .any(|line| !line.contains("location_dest_id"))
-        && erp_addon_base::feature_gate::group_enabled(tx, crate::features::LOCATIONS).await?;
-    let configured = if use_putaway {
+    {
         let destinations: Vec<_> = rows.values().map(|m| m.location_dest_id).collect();
-        tx.query(
-            "SELECT location_in_id FROM stock_putaway_rule WHERE active AND location_in_id=ANY($1)              UNION SELECT id FROM stock_location WHERE id=ANY($1) AND storage_category_id IS NOT NULL",
-            &[&destinations],
-        ).await?.iter().map(|r|r.try_get::<_,i64>(0)).collect::<std::result::Result<BTreeSet<_>, _>>().map_err(decode)?
+        crate::putaway::suggesting(tx, &destinations).await?
     } else {
         BTreeSet::new()
     };
@@ -568,23 +664,17 @@ pub(crate) async fn create_lines(
             Some(Cell::Decimal(q)) => *q,
             _ => Decimal::ZERO,
         };
-        let load = crate::putaway::Load::read(
+        let chosen = crate::putaway::suggest(
             tx,
             row.company_id,
             row.product_id,
+            row.location_dest_id,
             qty,
             vals.get("result_package_id").and_then(cell_id),
-            None,
+            &mut planned,
         )
-        .await?;
-        let chosen =
-            crate::putaway::resolve(tx, row.company_id, row.location_dest_id, &load, &planned)
-                .await?
-                .location;
-        planned
-            .entry((row.company_id, chosen))
-            .or_default()
-            .push(load);
+        .await?
+        .unwrap_or(row.location_dest_id);
         vals.insert("location_dest_id".into(), Cell::Id(chosen));
     }
     let created = sup.call(tx, records, (vals_list,)).await?;
@@ -712,8 +802,9 @@ pub(crate) async fn unlink_lines(
     records.check_access(tx, Operation::Unlink).await?;
     tx.flush().await?;
     let ids = records.ids();
+    let staging = tx.extension::<crate::package_transfer::StagingPackage>().0;
     let deferred = tx.extension::<DeferSettle>().active;
-    guard_lines(tx, &ids, deferred).await?;
+    guard_lines(tx, &ids, staging || deferred).await?;
     // the deferring unit (validation, cancellation) holds the locks and gives the reservations
     // back in its own single engine call
     if tx.extension::<DeferSettle>().active {

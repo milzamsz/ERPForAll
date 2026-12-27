@@ -434,8 +434,12 @@ async fn run_copy_data(
                 })?;
                 let targets =
                     Records::empty(record.env().clone(), comodel.id).browse_ids(ids.to_vec());
-                let readable_targets = targets.filtered_access(tx, Operation::Read).await?;
-                let set_cmd = Command::Set(readable_targets.rec_ids().to_vec()).to_value();
+                let linked = if field.bypass_search_access {
+                    targets
+                } else {
+                    targets.filtered_access(tx, Operation::Read).await?
+                };
+                let set_cmd = Command::Set(linked.rec_ids().to_vec()).to_value();
                 if let Some(vals) = vals_list[idx].as_mut() {
                     vals.insert(field.name.to_owned(), Value::list([set_cmd]));
                 }

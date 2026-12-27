@@ -35,6 +35,7 @@ use erp_sdk::prelude::*;
 use crate::confirm::fill_from_pickings;
 use crate::done::{check_move_create, check_move_write, check_picking_write, check_unlink};
 use crate::error::StockError;
+use crate::header_follow::{FOLLOWED, follow_header};
 use crate::move_counters::{
     COUNTED_MOVE_FIELDS, DERIVED_FIELDS, STATE_INPUT_FIELDS, cell_id, lock_move_roots,
     lock_pickings, notify_pickings, pickings_of,
@@ -239,12 +240,20 @@ impl StockMove {
             .iter()
             .filter_map(|vals| vals.get("picking_id").and_then(cell_id))
             .collect();
-        if let Some(Value::Int(id)) = records.env().context().get("default_picking_id") {
-            roots.push(id);
-        }
+        let default_root = match records.env().context().get("default_picking_id") {
+            Some(Value::Int(id)) => Some(id),
+            _ => None,
+        };
+        roots.extend(default_root);
         if !roots.is_empty() {
             lock_pickings(tx, &roots).await?;
-            crate::trade_steps::guard_new_demand(tx, &roots).await?;
+            // scrapped goods leave the transfer; they ask nothing of its other stages
+            let demanded: Vec<i64> = vals_list
+                .iter()
+                .filter(|vals| !matches!(vals.get("is_scrap"), Some(Cell::Bool(true))))
+                .filter_map(|vals| vals.get("picking_id").map_or(default_root, cell_id))
+                .collect();
+            crate::trade_steps::guard_new_demand(tx, &demanded).await?;
         }
         fill_from_pickings(records, tx, &mut vals_list).await?;
         fill_create(records, tx, &mut vals_list).await?;
@@ -550,7 +559,8 @@ impl StockPicking {
     /// The counter vector and the state are refused by name after the write access check. A
     /// shipping-policy or source-location change locks the transfers ascending, and a new source
     /// location as a create does, then re-evaluates the state in its own statement (the state
-    /// trigger); it is flushed and the state notified.
+    /// trigger); it is flushed and the state notified. The open moves follow a new location,
+    /// operation type, contact or date ([`crate::header_follow`]).
     #[method(override)]
     async fn write(
         this: &RecordSet<StockPicking>,
@@ -643,12 +653,16 @@ impl StockPicking {
             && ["scheduled_date", "priority", "picking_type_id"]
                 .iter()
                 .any(|field| vals.contains(field));
-        if reevaluate || schedule {
+        let followed = !records.is_empty() && FOLLOWED.iter().any(|f| vals.contains(f));
+        if reevaluate || schedule || followed {
             records.check_access(tx, Operation::Write).await?;
             // the transfers are locked ascending before their policy or source changes
             lock_pickings(tx, &records.ids()).await?;
             let source = vals.get("location_id").and_then(cell_id);
             lock_sources(tx, source.into_iter().collect()).await?;
+        }
+        if followed {
+            follow_header(records, tx, &vals).await?;
         }
         if vals
             .commands("move_line_ids")

@@ -92,22 +92,27 @@ fn purchase_settings_describe_module_toggles_and_states() {
                 )
             );
             assert_eq!(
-                toggle("purchase.module_stock_dropshipping"),
+                toggle("purchase.module_approvals"),
                 (
-                    "Direct supplier delivery",
+                    "Enable approvals",
                     "purchase",
-                    "Logistics",
+                    "Orders",
                     200,
-                    "stock_dropshipping",
+                    "purchase_approvals",
                     ModuleToggleState::NotInstalled
                 )
             );
+            // Orders cannot be delivered by the vendor yet, so nothing offers it.
+            assert!(!desc.items.iter().any(|item| matches!(
+                item,
+                SettingsItem::Module { addon, .. } if addon == "stock_dropshipping"
+            )));
         }
 
         // write_values on module toggles is rejected with Access error
         for key in [
             "purchase.module_three_way_match",
-            "purchase.module_stock_dropshipping",
+            "purchase.module_approvals",
         ] {
             let error = write_values(
                 &env,
@@ -134,7 +139,7 @@ fn purchase_settings_describe_module_toggles_and_states() {
             let desc = describe(&env, &mut tx, scope).await.unwrap();
             for key in [
                 "purchase.module_three_way_match",
-                "purchase.module_stock_dropshipping",
+                "purchase.module_approvals",
             ] {
                 assert!(
                     !desc.items.iter().any(|item| match item {
@@ -148,7 +153,7 @@ fn purchase_settings_describe_module_toggles_and_states() {
         tx.rollback().await.unwrap();
         drop(tx);
 
-        // 3. Install purchase_three_way_match; its state transitions to Installed while stock_dropshipping remains NotInstalled
+        // 3. Install purchase_three_way_match; its state transitions to Installed while purchase_approvals remains NotInstalled
         let env = installed.orm.env(SUPERUSER_ID, Context::new());
         let upgraded = Box::pin(system.button_immediate_install(
             &env,
@@ -176,19 +181,17 @@ fn purchase_settings_describe_module_toggles_and_states() {
             .expect("purchase.module_three_way_match");
         assert_eq!(match_item, ModuleToggleState::Installed);
 
-        let dropship_item = desc
+        let approvals_item = desc
             .items
             .iter()
             .find_map(|item| match item {
-                SettingsItem::Module { key, state, .. }
-                    if key == "purchase.module_stock_dropshipping" =>
-                {
+                SettingsItem::Module { key, state, .. } if key == "purchase.module_approvals" => {
                     Some(*state)
                 }
                 _ => None,
             })
-            .expect("purchase.module_stock_dropshipping");
-        assert_eq!(dropship_item, ModuleToggleState::NotInstalled);
+            .expect("purchase.module_approvals");
+        assert_eq!(approvals_item, ModuleToggleState::NotInstalled);
 
         tx.rollback().await.unwrap();
         drop(tx);

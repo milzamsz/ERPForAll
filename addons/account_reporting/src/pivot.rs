@@ -32,6 +32,8 @@ const MOVE_IDS: &str = "id:array_agg";
 struct Totals {
     untaxed: Decimal,
     tax: Decimal,
+    /// What taxes at a rate of their own leave at the rate of the document; part of the total alone.
+    exchange: Decimal,
     residual: Decimal,
 }
 
@@ -39,16 +41,18 @@ impl Totals {
     fn add(&mut self, other: Totals) -> Result<()> {
         self.untaxed = checked(self.untaxed, other.untaxed)?;
         self.tax = checked(self.tax, other.tax)?;
+        self.exchange = checked(self.exchange, other.exchange)?;
         self.residual = checked(self.residual, other.residual)?;
         Ok(())
     }
 
-    /// The cells in the order of [`MONETARY`]: untaxed, tax, total (untaxed plus tax) and residual.
+    /// The cells in the order of [`MONETARY`]: untaxed, tax, total (these and the exchange item)
+    /// and residual.
     fn cells(self) -> Result<[Decimal; 4]> {
         Ok([
             self.untaxed,
             self.tax,
-            checked(self.untaxed, self.tax)?,
+            checked(checked(self.untaxed, self.tax)?, self.exchange)?,
             self.residual,
         ])
     }
@@ -163,7 +167,8 @@ async fn move_signs(
 }
 
 /// Company-currency totals of every move in `moves`. Untaxed and tax are the sums of the posted
-/// product and tax journal items' balances, signed as the invoice reads. The residual is the sum
+/// product and tax journal items' balances, signed as the invoice reads; the total adds the exchange
+/// item of taxes at a rate of their own. The residual is the sum
 /// of the company residual of each posted `payment_term` item, the lines the ledger's receivable
 /// and the follow-up read as due: zero when the item is fully reconciled
 /// (`full_reconcile_id` set), else `COALESCE(open_item.amount_residual, balance)`, the rule of
@@ -187,7 +192,7 @@ async fn move_totals(
             ReadGroup::new(Domain::from_json(&json!([
                 ["move_id", "in", moves],
                 ["parent_state", "=", "posted"],
-                ["display_type", "in", ["product", "tax"]]
+                ["display_type", "in", ["product", "tax", "tax_exchange"]]
             ]))?)
             .groupby(["move_id", "display_type"])
             .aggregates(["balance:sum"]),
@@ -211,6 +216,9 @@ async fn move_totals(
             }
             GroupValue::Str(kind) if kind.as_ref() == "tax" => {
                 total.tax = checked(total.tax, signed)?;
+            }
+            GroupValue::Str(kind) if kind.as_ref() == "tax_exchange" => {
+                total.exchange = checked(total.exchange, signed)?;
             }
             other => return Err(Error::invariant(format!("a display type is {other:?}"))),
         }

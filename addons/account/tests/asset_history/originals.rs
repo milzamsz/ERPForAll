@@ -564,23 +564,33 @@ async fn opening_balance_preserves_issued_cumulative_book_value_and_disposal_wit
         a.cell(&mut tx, "opening_depreciation").await.unwrap(),
         Cell::Decimal(dec("200"))
     );
-    assert!(
-        a.write(
+    let denied = a
+        .write(
             &mut tx,
-            RawVals::new().set_cell("opening_depreciation", Cell::Decimal(dec("5")))
+            RawVals::new().set_cell("opening_depreciation", Cell::Decimal(dec("5"))),
         )
         .await
-        .is_err()
-    );
+        .unwrap_err();
     assert!(
-        assets
-            .create(
-                &mut tx,
-                vec![vals.set_cell("opening_depreciation", Cell::Decimal(dec("5")))]
-            )
-            .await
-            .is_err()
+        denied
+            .message()
+            .contains("fixed when the asset is confirmed")
     );
+    // The date constraint runs after the insert. Undo the refused draft before
+    // disposing of the asset whose issued board was adopted above.
+    let invalid = tx
+        .savepoint(async |tx| {
+            assets
+                .create(
+                    tx,
+                    vec![vals.set_cell("opening_depreciation", Cell::Decimal(dec("5")))],
+                )
+                .await
+        })
+        .await
+        .unwrap_err();
+    assert!(invalid.message().contains("first remaining date"));
+    assert!(!tx.is_poisoned());
     let rows=tx.query("SELECT depreciated_value,remaining_value FROM account_asset_depreciation_line WHERE asset_id=$1 ORDER BY sequence",&[&id]).await.unwrap();
     assert_eq!(
         rows.iter()

@@ -295,7 +295,6 @@
         <field name="partner_id"/>
         <field name="product_id"/>
         <field name="analytic_account_id"/>
-        <field name="percentage"/>
         <field name="active"/>
       </list>
     </field>
@@ -316,7 +315,6 @@
             <group>
               <field name="analytic_account_id"/>
               <field name="analytic_distribution" widget="analytic_distribution"/>
-              <field name="percentage"/>
               <field name="sequence"/>
               <field name="active"/>
               <field name="company_id"/>

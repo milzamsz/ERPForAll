@@ -318,6 +318,18 @@ column (the bootstrap inserts the superuser before any company exists, and raw S
   `assign_user_companies` helper can be explicitly rerun in a supported migration transaction to repair those
   defaults or refuse with the affected ids. It cannot reverse historical R1b grants: see the operator guide.
 
+**Colleagues by name.** Only administrators read other users; an internal user reads the own account.
+A field that names a user still offers colleagues: `web_name_search` on `res.users` gives an internal
+user the active internal users of the user's current companies, with their name and nothing else. It
+refuses other columns and conditions on anything but `id`, `active`, `share` and `company_ids`, so a
+field's `domain` may use only those four. An import looks up names with the same method, so an
+exported list with colleagues in it can be imported again. A many2one shows its target's name to
+whoever reads the record. Give a many2many to users `bypass_search_access`, as the assignees of a task
+have, so that it shows and takes colleagues too (see
+[Links to records the reader may not read](models.md#links-to-records-the-reader-may-not-read)). Code
+that needs another value of the chosen user, such as a company check, reads it with a narrow
+`sudo(true)` and gives nothing of it back.
+
 **`_allow_sudo_commands`.** `res.users` and `res.groups` set `allow_sudo_commands = false`: an
 x2many command (create, update, delete, link) from another model that targets them runs as the
 transaction's original user, even from `sudo()` or `with_user(..)`. `group.write({user_ids: [..]})`
@@ -328,7 +340,7 @@ Commands on these models run as the request's user in **both** directions: a com
 `res.users` or `res.groups` always runs as the transaction's original user, so an administrator's request
 that works `with_user(portal_user)` runs those commands as the administrator again (Odoo does the same).
 
-Not yet: `res.partner` links (`partner_id`, `partner_share`), passwords and login (planned).
+A user's contact (`partner_id`) comes with the user: see [the bootstrap identities](bootstrap-identities.md).
 
 <a id="adding-a-preference-to-my-preferences"></a>
 ### Adding a preference to My Preferences

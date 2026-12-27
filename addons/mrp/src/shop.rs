@@ -52,7 +52,7 @@ async fn change(
         return Ok(());
     }
     tx.execute("INSERT INTO mrp_operation_confirmation(workorder_id,event_key,action,changed,create_uid,write_uid,create_date,write_date)
-        VALUES($1,$2,$3,$5,$4,$4,now(),now())",&[&id,&key,&action,&r.env().uid(),&(state!=next)]).await?;
+        VALUES($1,$2,$3,$5,$4,$4,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC')",&[&id,&key,&action,&r.env().uid(),&(state!=next)]).await?;
     tx.invalidate_records(r, Some(&["confirmation_ids"]))
         .await?;
     if state == next {
@@ -83,10 +83,10 @@ async fn change(
     // compound rounding, then persist minutes that the record decimal transport can represent.
     tx.execute("UPDATE mrp_workorder SET state=$2,actual_minutes=CASE WHEN started_at IS NULL THEN actual_minutes ELSE
         round((round(actual_minutes * 60000000) + greatest(0, extract(epoch FROM ((now() AT TIME ZONE 'UTC') - started_at)) * 1000000)) / 60000000, 8) END,
-        started_at=CASE WHEN $2::varchar='running' THEN now() AT TIME ZONE 'UTC' ELSE NULL END,write_uid=$3,write_date=now() WHERE id=$1",&[&id,&next,&r.env().uid()]).await?;
+        started_at=CASE WHEN $2::varchar='running' THEN now() AT TIME ZONE 'UTC' ELSE NULL END,write_uid=$3,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1",&[&id,&next,&r.env().uid()]).await?;
     if order_state == "released" {
         tx.execute(
-            "UPDATE mrp_production SET state='progress',write_uid=$2,write_date=now() WHERE id=$1",
+            "UPDATE mrp_production SET state='progress',write_uid=$2,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1",
             &[&order.int()?, &r.env().uid()],
         )
         .await?;

@@ -3,7 +3,6 @@
 //! line, so an advance never consumes a receipt or changes inventory value.
 
 use erp_addon_account::invoice::advance;
-use erp_addon_account::invoice::payment_request::{self, PaymentRequest};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json::json;
 use erp_sdk::{Command, Context, Operation};
@@ -13,25 +12,25 @@ use crate::order::PurchaseOrder;
 
 pub(super) const POLICY: advance::Policy = advance::Policy {
     customer: false,
-    lines: "SELECT l.id, l.price_total::text,
+    lines: "SELECT l.id, l.price_total, l.price_subtotal,
                    ARRAY(SELECT r.account_tax_id::bigint FROM account_tax_purchase_order_line_rel r
                          WHERE r.purchase_order_line_id=l.id ORDER BY 1)
             FROM purchase_order_line l
             WHERE l.order_id=$1 AND l.display_type IS NULL
             ORDER BY l.id",
-    links: "SELECT order_id, bill_line_id AS item_id, NULL::bigint AS source_id,
-                   NULL::bigint AS unit_id FROM purchase_deposit_item",
-    goods: "SELECT order_id, bill_line_id AS item_id FROM purchase_direct_bill_line",
-    billed: "SELECT ARRAY(SELECT r.account_tax_id::bigint FROM account_move_line_account_tax_rel r
-                          WHERE r.account_move_line_id=i.id ORDER BY 1),
-                    (CASE WHEN m.move_type='in_refund' THEN -i.price_total
-                          ELSE i.price_total END)::text,
-                    CASE WHEN m.state='draft' THEN m.id END
-             FROM purchase_direct_bill_line k JOIN account_move_line i ON i.id=k.bill_line_id
-             JOIN account_move m ON m.id=i.move_id
-             WHERE k.order_id=$1
-             AND m.id<>$2 AND m.state IN ('draft','posted') AND i.display_type='product'
-             AND i.price_total IS NOT NULL",
+    // An advance without a name makes the whole order a single pool. A deduction without one lost
+    // its advance and cannot be posted.
+    links: "SELECT d.order_id, d.bill_line_id AS item_id,
+                   CASE WHEN NOT EXISTS (
+                       SELECT 1 FROM purchase_deposit_item o JOIN account_move b ON b.id=o.bill_id
+                       JOIN account_move_line i ON i.id=o.bill_line_id
+                       WHERE o.order_id=d.order_id AND o.source_item_id IS NULL
+                         AND b.state<>'cancel' AND b.move_type='in_invoice' AND i.price_total>0
+                         AND i.analytic_reversal_line_id IS NULL)
+                       THEN d.source_item_id END AS source_id,
+                   NULL::bigint AS unit_id FROM purchase_deposit_item d",
+    goods: "SELECT order_id, bill_line_id AS item_id, purchase_line_id AS line_id
+            FROM purchase_direct_bill_line",
 };
 
 #[model(
@@ -74,6 +73,50 @@ struct DepositItem {
         ondelete = "cascade"
     )]
     bill_line_id: Option<RecId>,
+    /// The advance this item belongs to; an advance names itself. Empty in orders from before
+    /// 1.22 whose deductions cannot be matched to one advance, and after a draft advance is deleted.
+    #[field(
+        many2one,
+        comodel = "account.move.line",
+        ondelete = "set null",
+        index = "btree_not_null"
+    )]
+    source_item_id: Option<RecId>,
+}
+
+/// Name the advance of each item from before 1.22, but only in orders where every item has exactly
+/// one candidate: the advance with the same account and taxes.
+#[erp_sdk::migration(addon = "purchase", version = "1.22", stage = post)]
+async fn name_advance_sources(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.execute(
+        "WITH items AS (
+             SELECT d.id, d.order_id, d.bill_line_id, l.account_id, m.state<>'cancel' AS active,
+                    m.move_type='in_invoice' AND l.price_total>0
+                        AND l.analytic_reversal_line_id IS NULL AS original,
+                    ARRAY(SELECT r.account_tax_id FROM account_move_line_account_tax_rel r
+                          WHERE r.account_move_line_id=l.id ORDER BY 1) AS taxes
+             FROM purchase_deposit_item d JOIN account_move_line l ON l.id=d.bill_line_id
+             JOIN account_move m ON m.id=l.move_id
+         ), originals AS (
+             SELECT order_id, account_id, taxes, MIN(bill_line_id) AS item
+             FROM items WHERE original AND active GROUP BY 1, 2, 3 HAVING COUNT(*)=1
+         ), sources AS (
+             SELECT i.id, i.order_id, i.active,
+                    CASE WHEN i.original THEN i.bill_line_id ELSE o.item END AS item
+             FROM items i LEFT JOIN originals o USING (order_id, account_id, taxes)
+         )
+         UPDATE purchase_deposit_item d SET source_item_id=s.item
+         FROM sources s
+         WHERE s.id=d.id AND s.item IS NOT NULL AND d.source_item_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM sources u
+                           WHERE u.order_id=s.order_id AND u.active AND u.item IS NULL)",
+        &[],
+    )
+    .await?;
+    Ok(())
 }
 
 #[methods(PurchaseOrder, addon = "purchase")]
@@ -92,12 +135,6 @@ impl PurchaseOrder {
                 Some(order) => POLICY.balance(tx, this.env(), order.get(), false).await?,
                 None => advance::Balance::default(),
             };
-            let requests = match id.as_real().or(id.origin()) {
-                Some(order) => payment_request::count(tx, false, order.get()).await?,
-                None => 0,
-            };
-            out.set(index, PurchaseOrder::PAYMENT_REQUEST_COUNT, requests)?;
-            out.set(index, PurchaseOrder::ADVANCE_REQUESTED, balance.requested)?;
             out.set(index, PurchaseOrder::ADVANCE_INVOICED, balance.invoiced)?;
             out.set(index, PurchaseOrder::ADVANCE_PAID, balance.paid)?;
             out.set(index, PurchaseOrder::ADVANCE_DEDUCTED, balance.deducted)?;
@@ -167,18 +204,6 @@ struct PurchaseDeposit {
         string = "Allow total advances above the order total"
     )]
     pub confirm_excess: bool,
-    /// When the advances of the company take effect.
-    #[field(
-        selection,
-        selection = [("document", "On the document"), ("payment", "On payment")],
-        related = "company_id.advance_recognition",
-        readonly = true,
-        string = "Advances Take Effect"
-    )]
-    advance_recognition: Option<Arc<str>>,
-    /// Until when the vendor asks for the payment, on a payment request.
-    #[field(date, string = "Due Date")]
-    due_date: Option<Date>,
     /// Optional, including an explicit zero to leave the whole advance open.
     #[field(boolean, default = false, string = "Change proportional deduction")]
     pub override_deduction: bool,
@@ -194,18 +219,6 @@ struct PurchaseDeposit {
 
 #[methods(PurchaseOrder, addon = "purchase")]
 impl PurchaseOrder {
-    /// Opens the payment requests of the order.
-    #[method]
-    #[rpc(effect = read)]
-    async fn action_view_payment_requests(
-        this: &RecordSet<PurchaseOrder>,
-        tx: &mut Transaction,
-    ) -> Result<Value> {
-        let order = this.as_records().ensure_one()?;
-        order.check_access(tx, Operation::Read).await?;
-        Ok(payment_request::open_requests(false, order.int()?))
-    }
-
     #[method]
     #[rpc(effect = read)]
     async fn action_register_deposit(
@@ -213,7 +226,7 @@ impl PurchaseOrder {
         tx: &mut Transaction,
     ) -> Result<Value> {
         let order = this.as_records().ensure_one()?;
-        order.check_access(tx, Operation::Write).await?;
+        crate::direct_bill::authorize_billing(tx, order).await?;
         Ok(Value::Json(Arc::new(json!({
             "type": "ir.actions.act_window",
             "name": "Register Deposit",
@@ -258,10 +271,22 @@ impl PurchaseDeposit {
         } else {
             None
         };
-        let due = wizard.get(tx, PurchaseDeposit::DUE_DATE).await?;
         let order = this.env().records("purchase.order")?.browse([order_id])?;
-        order.check_access(tx, Operation::Write).await?;
-        authorize_fields(tx, &order, &SOURCE_FIELDS).await?;
+        crate::direct_bill::authorize_billing(tx, &order).await?;
+        authorize_fields(
+            tx,
+            &order,
+            &[
+                "state",
+                "company_id",
+                "currency_id",
+                "partner_id",
+                "amount_total",
+                "name",
+                "payment_term_id",
+            ],
+        )
+        .await?;
         tx.savepoint(async |tx| {
             order.lock_for_update(tx, true).await?;
             if order.cell(tx, "state").await? != Cell::Str("purchase".into()) {
@@ -295,110 +320,33 @@ impl PurchaseDeposit {
             let inc = advance::rounding(tx, &order).await?;
             let account = POLICY.account(tx, &env, company).await?;
             let balance = POLICY.balance(tx, &env, order_id, false).await?;
-            // a request above the goods could never be deducted, so nobody can confirm one
-            let on_payment = payment_request::on_payment(tx, &env, company).await?;
             let gross = balance.request(
                 &inc,
                 advance::total(tx, &order).await?,
                 (method.as_ref() == "percentage").then_some(percentage),
                 fixed,
-                confirmed && !on_payment,
+                confirmed,
             )?;
-            if on_payment {
-                let request = POLICY
-                    .request(tx, &order, &inc, gross, DESCRIPTION, due)
-                    .await?;
-                return Ok(payment_request::open_request(request));
-            }
             let portions = POLICY
                 .deposit(tx, &env, order_id, account, &inc, gross)
                 .await?;
-            let bill = create_advance(tx, &order, company, portions, gross, None).await?;
+            let items = portions
+                .into_iter()
+                .map(|part| Command::create(part.item("Vendor advance", false)))
+                .collect::<Vec<_>>();
+            let count = items.len();
+            let bill = advance::document(tx, &order, "in_invoice", items, gross).await?;
+            POLICY.reserve(tx, &order, bill, gross).await?;
+            link(tx, company, order_id, bill, count, None).await?;
             document_action(tx, bill).await
         })
         .await
     }
 }
 
-const DESCRIPTION: &str = "Vendor advance";
-
-/// What a deposit reads of its order.
-const SOURCE_FIELDS: [&str; 7] = [
-    "state",
-    "company_id",
-    "currency_id",
-    "partner_id",
-    "amount_total",
-    "name",
-    "payment_term_id",
-];
-
-/// The draft bill of an advance of `gross`. The caller has locked the order. An advance that is
-/// `paid` on a known day takes that day.
-async fn create_advance(
-    tx: &mut Transaction,
-    order: &Records,
-    company: i64,
-    portions: Vec<advance::Portion>,
-    gross: Decimal,
-    paid: Option<Date>,
-) -> Result<i64> {
-    let items = portions
-        .into_iter()
-        .map(|part| Command::create(part.item(DESCRIPTION, false)))
-        .collect::<Vec<_>>();
-    let count = items.len();
-    let bill = advance::document(tx, order, "in_invoice", items, gross, paid).await?;
-    POLICY.reserve(tx, order, bill, gross).await?;
-    link(tx, company, order.int()?, bill, count).await?;
-    Ok(bill)
-}
-
-#[extend(PaymentRequest, addon = "purchase")]
-struct PurchasePaymentRequest {}
-
-#[methods(PaymentRequest, addon = "purchase")]
-impl PurchasePaymentRequest {
-    /// The bill of a payment to a vendor.
-    #[method(override)]
-    async fn _make_document(
-        this: &RecordSet<PaymentRequest>,
-        tx: &mut Transaction,
-        date: Date,
-        gross: Decimal,
-        sup: Super,
-    ) -> Result<i64> {
-        let request = this.as_records().ensure_one()?;
-        if request.cell(tx, "customer").await? == Cell::Bool(true) {
-            return sup.call(tx, this.as_records(), (date, gross)).await;
-        }
-        let (order, company) = payment_request::order(tx, request, "purchase.order").await?;
-        authorize_fields(tx, &order, &SOURCE_FIELDS).await?;
-        order.lock_for_update(tx, true).await?;
-        if order.cell(tx, "state").await? != Cell::Str("purchase".into()) {
-            return Err(Error::user(
-                "The purchase order of this payment request is not confirmed.",
-            ));
-        }
-        tx.execute(
-            "UPDATE purchase_order SET write_date=write_date WHERE id=$1",
-            &[&order.int()?],
-        )
-        .await?;
-        let env = order.env().clone();
-        let account = POLICY.account(tx, &env, company).await?;
-        let inc = advance::rounding(tx, &order).await?;
-        let portions = POLICY
-            .requested(tx, &env, request.int()?, account, &inc, gross)
-            .await?;
-        // the order may have changed since; the request still counts for this document
-        POLICY.check_room(tx, &order).await?;
-        create_advance(tx, &order, company, portions, gross, Some(date)).await
-    }
-}
-
-fn source(company: i64, order: i64, bill: i64, item: i64) -> RawVals {
+fn deposit_item(company: i64, order: i64, bill: i64, item: i64, source: Option<i64>) -> RawVals {
     RawVals::new()
+        .set_cell("source_item_id", source.map_or(Cell::Null, Cell::Id))
         .set_cell("company_id", Cell::Id(company))
         .set_cell("order_id", Cell::Id(order))
         .set_cell("bill_id", Cell::Id(bill))
@@ -406,13 +354,15 @@ fn source(company: i64, order: i64, bill: i64, item: i64) -> RawVals {
 }
 
 /// Goods have already been matched by direct_bill::link_items. The remainder
-/// must be exactly the newly generated product-less deposit items.
+/// must be exactly the newly generated product-less deposit items. Without `sources`
+/// they are advances, each its own source.
 pub(super) async fn link(
     tx: &mut Transaction,
     company: i64,
     order: i64,
     bill: i64,
     count: usize,
+    sources: Option<advance::Sources>,
 ) -> Result<()> {
     tx.flush().await?;
     let rows = tx
@@ -424,12 +374,22 @@ pub(super) async fn link(
             &[&bill],
         )
         .await?;
-    if rows.len() != count || count == 0 {
+    if rows.len() != count
+        || count == 0
+        || sources
+            .as_ref()
+            .is_some_and(|sources| sources.len() != count)
+    {
         return Err(Error::invariant("The vendor bill lost its deposit items."));
     }
     let links = rows
         .iter()
-        .map(|r| Ok(source(company, order, bill, r.try_get(0).map_err(decode)?)))
+        .enumerate()
+        .map(|(i, row)| {
+            let item = row.try_get(0).map_err(decode)?;
+            let source = sources.as_ref().map_or(Some(item), |sources| sources[i]);
+            Ok(deposit_item(company, order, bill, item, source))
+        })
         .collect::<Result<Vec<_>>>()?;
     save_links(tx, links, bill).await
 }
@@ -458,18 +418,20 @@ pub(super) async fn reverse(
     let mut links = Vec::new();
     for row in tx
         .query(
-            "SELECT company_id, order_id, bill_line_id FROM purchase_deposit_item WHERE bill_id=$1",
+            "SELECT company_id, order_id, bill_line_id, source_item_id
+             FROM purchase_deposit_item WHERE bill_id=$1",
             &[&original],
         )
         .await?
     {
         let item: i64 = row.try_get(2).map_err(decode)?;
         if let Some((_, target)) = pairs.iter().find(|(id, _)| *id == item) {
-            links.push(source(
+            links.push(deposit_item(
                 row.try_get(0).map_err(decode)?,
                 row.try_get(1).map_err(decode)?,
                 refund,
                 *target,
+                row.try_get(3).map_err(decode)?,
             ));
         }
     }

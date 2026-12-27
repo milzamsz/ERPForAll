@@ -2,10 +2,10 @@
 //! The checked read behind the authenticated content route `GET|HEAD /erp/content/<id>`
 //! ("Download").
 //!
-//! Internal users pass the usual parent record and field checks. For signed-in portal users,
-//! an installed parent model may authorize an individual stored attachment for the current
-//! customer. Each request checks the grant before opening the store. Missing and unreadable
-//! records both resolve to [`ContentLookup::NotFound`].
+//! Internal users pass the usual parent record and field checks. For signed-in portal users, and
+//! for employees who fail those checks, an installed parent model may authorize an individual
+//! stored attachment for the current customer. Each request checks the grant before opening the
+//! store. Missing and unreadable records both resolve to [`ContentLookup::NotFound`].
 //!
 //! [`RouteContent`] owns no transaction. The route releases its database connection before
 //! streaming bytes, and each stream holds a bounded admission permit until it is dropped.
@@ -217,27 +217,16 @@ pub async fn lookup_route(tx: &mut Transaction, id: i64) -> Result<ContentLookup
         return Ok(ContentLookup::NotFound);
     }
     let env = tx.env();
-    let portal = !env.su() && !tx.has_group(&env, "base.group_user").await?;
-    if portal {
-        let principal = env.principal();
-        if principal.kind() != PrincipalKind::User
-            || principal.actor().is_some()
-            || principal.scope().is_some()
-            || !tx.has_group(&env, "base.group_portal").await?
-        {
-            return Ok(ContentLookup::NotFound);
-        }
+    let internal = env.su() || tx.has_group(&env, "base.group_user").await?;
+    if !internal && !tx.has_group(&env, "base.group_portal").await? {
+        return Ok(ContentLookup::NotFound);
     }
     let targets = access::load_targets(tx, &[id]).await?;
     let [target] = targets.as_slice() else {
         return Ok(ContentLookup::NotFound);
     };
-    let readable = if portal {
-        portal_attachment_allowed(tx, &env, target, id).await?
-    } else {
-        access::allowed(tx, &env, &targets, Operation::Read).await? == [true]
-    };
-    if !readable {
+    let portal = !internal || access::allowed(tx, &env, &targets, Operation::Read).await? != [true];
+    if portal && !portal_attachment_allowed(tx, &env, target, id).await? {
         return Ok(ContentLookup::NotFound);
     }
     let rows = tx
@@ -286,12 +275,21 @@ pub async fn lookup_route(tx: &mut Transaction, id: i64) -> Result<ContentLookup
 
 /// A business addon explicitly opts one parent model into signed customer downloads.
 /// A private record method receives the calling principal and the exact attachment ID.
+/// It is asked only for a person in their own session.
 async fn portal_attachment_allowed(
     tx: &mut Transaction,
     env: &Env,
     target: &access::Target,
     file: i64,
 ) -> Result<bool> {
+    let principal = env.principal();
+    if env.su()
+        || principal.kind() != PrincipalKind::User
+        || principal.actor().is_some()
+        || principal.scope().is_some()
+    {
+        return Ok(false);
+    }
     let Some((model, parent)) = target.parent() else {
         return Ok(false);
     };

@@ -3,7 +3,14 @@ use erp_sdk::prelude::*;
 
 #[model(name="pos.config", description="POS Register", rec_name="name", company_access=direct(field="company_id", branch="exact", empty="deny"), constraints=[("_c0","unique(company_id,code)","Choose a unique register code within the company."),("_c1","CHECK(cash_tolerance >= 0)","Cash tolerance must be nonnegative.")])]
 pub struct PosConfig {
-    #[field(many2many, comodel = "res.users", string = "Middleware event readers")]
+    /// The accounts that read this register's events. A Retail Manager chooses them by name,
+    /// although only administrators read user accounts.
+    #[field(
+        many2many,
+        comodel = "res.users",
+        bypass_search_access,
+        string = "Middleware event readers"
+    )]
     pub event_reader_ids: Vec<RecId>,
     #[field(text, compute = "_overview_card", string = "POS overview")]
     pub overview_card: Option<Arc<str>>,
@@ -138,6 +145,13 @@ pub struct PosConfig {
     pub membership_program_id: Option<RecId>,
     #[field(monetary, currency_field = "currency_id", default = 0)]
     pub cash_tolerance: Decimal,
+    #[field(
+        many2one,
+        comodel = "account.cash.rounding",
+        ondelete = "restrict",
+        string = "Cash rounding"
+    )]
+    pub cash_rounding_id: Option<RecId>,
     #[field(boolean, default = true)]
     pub active: bool,
     #[field(many2many, comodel = "product.product")]
@@ -205,7 +219,7 @@ pub struct PosSession {
     pub starts_at: Option<DateTime>,
     #[field(datetime, required = true)]
     pub ends_at: Option<DateTime>,
-    #[field(selection, selection=[("scheduled","Scheduled"),("open","Open"),("closed","Closed")], default="scheduled", required=true)]
+    #[field(selection, selection=[("scheduled","Scheduled"),("open","Open"),("closed","Closed"),("cancelled","Cancelled")], default="scheduled", required=true)]
     pub state: Option<Arc<str>>,
     #[field(
         many2one,
@@ -216,6 +230,27 @@ pub struct PosSession {
     pub currency_id: Option<RecId>,
     #[field(monetary, currency_field = "currency_id", default = 0)]
     pub opening_cash: Decimal,
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        compute = "_expected_opening",
+        compute_sudo = false,
+        readonly = true,
+        string = "Expected in drawer",
+        help = "The last cash count of this register, or the scheduled float when it has none yet."
+    )]
+    pub expected_opening: Decimal,
+    /// Opening cash minus the expected cash. Nothing is posted for it: the money may have gone to
+    /// the bank or the safe.
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        default = 0,
+        string = "Opening difference"
+    )]
+    pub opening_difference: Decimal,
+    #[field(text, string = "Reason for opening difference")]
+    pub opening_note: Option<Arc<str>>,
     #[field(monetary, currency_field = "currency_id", default = 0)]
     pub counted_cash: Decimal,
     #[field(monetary, currency_field = "currency_id", default = 0)]
@@ -239,8 +274,34 @@ pub struct PosSession {
         readonly = true
     )]
     pub closing_journal_id: Option<RecId>,
+    /// A shift over midnight posts each business day by itself. `move_id` is the last entry.
+    #[field(
+        many2many,
+        comodel = "account.move",
+        ondelete = "restrict",
+        readonly = true,
+        string = "Entries of earlier days"
+    )]
+    pub earlier_entry_ids: Vec<RecId>,
     #[field(one2many, comodel = "pos.order", inverse_name = "session_id")]
     pub order_ids: Vec<RecId>,
+    /// The receipts behind the shift's totals and closing entry: a late one counts here and not on
+    /// the shift that sold it.
+    #[field(
+        one2many,
+        comodel = "pos.order",
+        inverse_name = "settlement_session_id",
+        string = "Receipts of this shift"
+    )]
+    pub settled_order_ids: Vec<RecId>,
+    #[field(
+        one2many,
+        comodel = "pos.order",
+        inverse_name = "session_id",
+        domain = [("state", "=", "review")],
+        string = "Late receipts in review"
+    )]
+    pub review_order_ids: Vec<RecId>,
     #[field(one2many, comodel = "pos.cash.event", inverse_name = "session_id")]
     pub cash_events: Vec<RecId>,
     #[field(integer, default = 0)]
@@ -331,6 +392,9 @@ pub struct PosOrder {
     pub discount: Decimal,
     #[field(monetary, currency_field = "currency_id", default = 0)]
     pub change: Decimal,
+    /// Signed settlement adjustment. Sales, taxes and invoice lines remain at face value.
+    #[field(monetary, currency_field = "currency_id", default = 0)]
+    pub cash_rounding: Decimal,
     #[field(many2one, comodel = "pos.order", ondelete = "restrict")]
     pub original_id: Option<RecId>,
     #[field(many2one, comodel = "stock.picking", ondelete = "restrict")]
@@ -349,6 +413,13 @@ pub struct PosOrder {
     pub refund_clearing_id: Option<RecId>,
     #[field(many2one, comodel = "pos.session", ondelete = "restrict")]
     pub settlement_session_id: Option<RecId>,
+    #[field(
+        selection,
+        selection = [("scheduled", "Scheduled"), ("open", "Open"), ("closed", "Closed"), ("cancelled", "Cancelled")],
+        related = "settlement_session_id.state",
+        string = "Settlement shift status"
+    )]
+    pub settlement_state: Option<Arc<str>>,
     #[field(one2many, comodel = "pos.order.line", inverse_name = "order_id")]
     pub line_ids: Vec<RecId>,
     #[field(one2many, comodel = "pos.payment", inverse_name = "order_id")]
@@ -439,6 +510,14 @@ pub struct PosPayment {
     pub currency_id: Option<RecId>,
     #[field(monetary, currency_field = "currency_id", default = 0)]
     pub amount: Decimal,
+    /// `amount` is what the customer handed over; this leaves out the change given back.
+    #[field(
+        monetary,
+        currency_field = "currency_id",
+        default = 0,
+        string = "Amount kept"
+    )]
+    pub net_amount: Decimal,
     #[field(many2one, comodel = "membership.voucher", ondelete = "restrict")]
     pub voucher_id: Option<RecId>,
 }

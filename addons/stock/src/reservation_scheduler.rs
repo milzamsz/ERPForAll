@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Hourly checkpoints catch the start of each company's local day and retry shortages.
+//! Hourly runs of the Inventory service account: they reserve moves at the start of each company's
+//! local day, retry shortages, and order for the replenishment rules with an automatic trigger.
 use std::time::Duration;
 
 use erp_sdk::jobs::{
@@ -13,25 +14,53 @@ use erp_sdk::{BoxFuture, PrincipalKind};
 use crate::StockMove;
 
 mod worker;
-pub(crate) use worker::{provision, sync};
+pub(crate) use worker::{cover, provision, sync};
 
-struct ReserveDue;
-const KIND: &str = "stock.reserve_due";
+/// Runs a step method until it is finished, then again an hour later.
+struct Hourly {
+    model: &'static str,
+    method: &'static str,
+}
+const RESERVE: &str = "stock.reserve_due";
+const REPLENISH: &str = "stock.replenish_due";
+const KINDS: [&str; 2] = [RESERVE, REPLENISH];
 const BATCH: usize = 100;
-const REQUIRED: [JobKindRequirement; 1] = [JobKindRequirement::new(KIND, "erp-addon-stock")];
+const REQUIRED: [JobKindRequirement; 2] = [
+    JobKindRequirement::new(RESERVE, "erp-addon-stock"),
+    JobKindRequirement::new(REPLENISH, "erp-addon-stock"),
+];
 
 erp_sdk::jobs::register_job_kind!(
     RESERVE_DUE,
-    JobKindDecl::new("stock", KIND, HandlerRef::Native(&ReserveDue))
+    JobKindDecl::new(
+        "stock",
+        RESERVE,
+        HandlerRef::Native(&Hourly {
+            model: "stock.move",
+            method: "_reserve_due"
+        })
+    )
+);
+erp_sdk::jobs::register_job_kind!(
+    REPLENISH_DUE,
+    JobKindDecl::new(
+        "stock",
+        REPLENISH,
+        HandlerRef::Native(&Hourly {
+            model: "stock.warehouse.orderpoint",
+            method: "_replenish_due"
+        })
+    )
 );
 
 // The first administrator can be created after Inventory is installed. A native recurring
-// row lets the bootstrap hook start this schedule as soon as its service account exists.
-impl JobHandler for ReserveDue {
+// row lets the bootstrap hook start these schedules as soon as their service account exists.
+impl JobHandler for Hourly {
     fn run<'a>(
         &'a self,
         ctx: &'a mut JobContext<'_>,
     ) -> BoxFuture<'a, std::result::Result<RunOutcome, JobError>> {
+        let (model, method) = (self.model, self.method);
         Box::pin(async move {
             let args = StepArgs {
                 payload: Json::Null,
@@ -41,11 +70,8 @@ impl JobHandler for ReserveDue {
             ctx.chunk(move |tx| {
                 let args = args.clone();
                 Box::pin(async move {
-                    let step: StepOutcome = tx
-                        .env()
-                        .records("stock.move")?
-                        .call(tx, "_reserve_due", (args,))
-                        .await?;
+                    let step: StepOutcome =
+                        tx.env().records(model)?.call(tx, method, (args,)).await?;
                     let checkpoint = if step.finished {
                         Json::Null
                     } else {
@@ -66,8 +92,20 @@ impl JobHandler for ReserveDue {
 
 /// Keep the stock scheduler linked in every server binary.
 pub fn job_kinds() -> &'static [JobKindRequirement] {
-    std::hint::black_box(&RESERVE_DUE);
+    std::hint::black_box((&RESERVE_DUE, &REPLENISH_DUE));
     &REQUIRED
+}
+
+/// Refuse a step to everyone but the scheduler and the system.
+pub(crate) async fn check_scheduler(tx: &mut Transaction, env: &Env) -> Result<()> {
+    if env.principal().kind() != PrincipalKind::System
+        && worker::identity(tx).await? != Some(env.uid())
+    {
+        return Err(Error::access(
+            "Only the stock reservation scheduler may run this job.",
+        ));
+    }
+    Ok(())
 }
 
 fn decode(error: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -84,13 +122,7 @@ impl StockMove {
         tx: &mut Transaction,
         args: StepArgs,
     ) -> Result<StepOutcome> {
-        if this.env().principal().kind() != PrincipalKind::System
-            && worker::identity(tx).await? != Some(this.env().uid())
-        {
-            return Err(Error::access(
-                "Only the stock reservation scheduler may run this job.",
-            ));
-        }
+        check_scheduler(tx, this.env()).await?;
         let seen = |key: &str| {
             args.progress
                 .as_ref()

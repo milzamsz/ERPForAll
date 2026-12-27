@@ -4,6 +4,10 @@
 mod common;
 #[path = "planning/reviews.rs"]
 mod reviews;
+#[path = "planning/schedule.rs"]
+mod schedule;
+#[path = "planning/supply.rs"]
+mod supply;
 use common::{ensure_admin, installed, policy_orm, run, xid};
 use erp_fields::{Cell, Date, DateTime, Value};
 use erp_orm::{RawVals, Records, SUPERUSER_ID, Transaction, UserId};

@@ -180,23 +180,54 @@ impl Card {
         vals: RawVals,
         sup: Super,
     ) -> Result<()> {
-        if !this.env().su() {
-            forbid(
-                this.env(),
-                &vals,
-                &[
-                    "balance",
-                    "cycle_year",
-                    "program_id",
-                    "name",
-                    "partner_id",
-                    "entry_ids",
-                    "voucher_ids",
-                ],
-                false,
-            )?;
+        let cards = this.as_records();
+        if this.env().su() {
+            return sup.call(tx, cards, (vals,)).await;
         }
-        sup.call(tx, this.as_records(), (vals,)).await
+        forbid(
+            this.env(),
+            &vals,
+            &["balance", "cycle_year", "entry_ids", "voucher_ids"],
+            false,
+        )?;
+        let owner = vals.contains("partner_id") || vals.contains("program_id");
+        let mut numbers = Vec::new();
+        if owner || vals.contains("name") {
+            cards.check_access(tx, Operation::Write).await?;
+            cards.lock_for_update(tx, true).await?;
+            for card in cards.with_env(elevated(this.env())).iter() {
+                let used = Domain::field("card_id")?.eq(card.int()?);
+                let entries = card.env().records("membership.entry")?;
+                // Without history a wrong number or contact is only a typing mistake.
+                if entries.search_count(tx, &used, Some(1)).await? == 0 {
+                    continue;
+                }
+                if owner {
+                    return Err(Error::validation(
+                        "This card has point history, so its contact and program stay. Archive it and issue a new card instead.",
+                    ));
+                }
+                numbers.push((card.clone(), card.cell(tx, "name").await?));
+            }
+        }
+        sup.call(tx, cards, (vals,)).await?;
+        for (card, old) in numbers {
+            let Cell::Str(number) = &old else {
+                return Err(Error::invariant("The card had no number."));
+            };
+            if card.cell(tx, "name").await? == old {
+                continue;
+            }
+            let changes = Domain::field("card_id")?.eq(card.int()?)
+                & Domain::field("kind")?.eq("card_number");
+            let entries = card.env().records("membership.entry")?;
+            let nth = entries.search_count(tx, &changes, None).await? + 1;
+            let program = card.related(tx, "program_id").await?;
+            let vals = delta(tx, &card, Decimal::ZERO).await?;
+            let reference = format!("CARD/{}/{number}/{nth}", card.int()?);
+            record(tx, &program, "card_number", &reference, vals).await?;
+        }
+        Ok(())
     }
     #[constrains("program_id", "partner_id", "type_id", "name")]
     async fn _check_identity(this: &RecordSet<Card>, tx: &mut Transaction) -> Result<()> {

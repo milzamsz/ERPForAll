@@ -509,9 +509,7 @@ impl Version {
                 "Select 2–10 PDFs and enter an output filename.",
             ));
         }
-        for id in &version_ids {
-            pdf(&source(tx, this.env(), *id).await?)?;
-        }
+        merge_sources(tx, this.env(), &version_ids).await?;
         enqueue(tx, this.env(), Task::Merge { version_ids, name }).await
     }
 

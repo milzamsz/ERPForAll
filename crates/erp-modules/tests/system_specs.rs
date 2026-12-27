@@ -2033,6 +2033,9 @@ async fn reset_after_failure_does_not_run_under_another_operation() {
     );
     // the other operation's view is untouched: `a` is still scheduled
     assert_eq!(state(&init.orm, "a").await, "to install");
+    // The lock passes to the other session before the task that waits for it has heard so.
+    let arrived = || async { HELD.lock().unwrap().is_some() };
+    assert!(eventually(std::time::Duration::from_secs(30), arrived).await);
     let held = HELD.lock().unwrap().take().unwrap();
     held.batch_execute("ROLLBACK").await.unwrap();
     drop(held);

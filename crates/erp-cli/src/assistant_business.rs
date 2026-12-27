@@ -451,6 +451,9 @@ pub(crate) struct Business<'a> {
 }
 impl Business<'_> {
     pub(crate) async fn begin(&self) -> Result<Transaction> {
+        Ok(self.begin_session().await?.tx)
+    }
+    pub(crate) async fn begin_session(&self) -> Result<erp_security::auth::SessionBegin> {
         let context = Context::from_pairs([(
             "allowed_company_ids",
             Value::list([Value::Int(self.company.get())]),
@@ -458,7 +461,6 @@ impl Business<'_> {
         self.auth
             .begin_session(self.secret, CredentialOptions::new().context(context))
             .await
-            .map(|s| s.tx)
     }
     pub(crate) async fn dispatch(
         &self,

@@ -142,7 +142,6 @@ try {
   if (!resolved.ok()) throw new Error("Resolve returned HTTP " + resolved.status() + " " + (await resolved.json()).message);
   await button(support,"Reopen").waitFor();
   await customer.reload();
-  await customer.getByRole("button",{name:new RegExp(ticket.reference)}).click();
   await customer.getByText("A replacement is on its way.",{exact:true}).waitFor();
   const rating = customer.locator(".helpdesk-portal form").filter({
     has: customer.getByRole("heading", { name: "Rate the resolution", exact: true }),
@@ -159,6 +158,8 @@ try {
   stage = "revoking the supervisor mandate";
   await rpc(admin,"helpdesk.portal.grant","unlink",{ids:[grant]});
   await supervisor.reload();
+  await supervisor.getByText("This ticket is unavailable.",{exact:true}).waitFor();
+  await button(supervisor,"Back to tickets").click();
   await supervisor.getByText("You have no support tickets.",{exact:true}).waitFor();
   console.log("Installed Helpdesk passed in four Chrome sessions: reporter, customer supervisor, support agent and administrator.");
 } catch (error) {

@@ -5,7 +5,7 @@
 //! `blob_id` is deliberately not an ORM field: it would show which records share content. The
 //! reference is the only one, guarded by a foreign key with `ON DELETE RESTRICT`, so no row
 //! removal can orphan a referenced blob whatever role runs it. `CREATE TABLE IF NOT EXISTS` never
-//! alters an existing table (no deployed database had these tables when they were added).
+//! alters an existing table: a later change needs its own idempotent statement after it.
 
 use erp_sdk::__private::{CoreTableRequirement, core_ddl};
 
@@ -25,18 +25,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS ir_blob_store_own ON ir_blob_store (store_key)
 CREATE TABLE IF NOT EXISTS ir_blob (
     id int8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32),
+    object_id uuid,
     size int8 NOT NULL CHECK (size >= 0),
     store_id int2 REFERENCES ir_blob_store (id),
     state int2 NOT NULL DEFAULT 0 CHECK (state IN (0, 1)),
     deleting_since timestamptz,
-    sweep_attempted_at timestamptz,
+    sweep_started_at timestamptz,
     detected_mimetype text CHECK (octet_length(detected_mimetype) <= 127),
     enc_kid int2,
     scan_state int2 NOT NULL DEFAULT 0,
     created_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT ir_blob_sha256_key UNIQUE (sha256),
     CONSTRAINT ir_blob_deleting_since CHECK ((state = 1) = (deleting_since IS NOT NULL))
 );
+-- Before object_id a digest had one row and one object, also after a sweep began to remove them. A
+-- program of that time would remove an object that another row uses now. All its statements that
+-- lead there name sweep_attempted_at, so the new name stops it before it reaches the store.
+DO $object$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'ir_blob'::regclass
+               AND attname = 'sweep_attempted_at' AND NOT attisdropped) THEN
+        ALTER TABLE ir_blob RENAME COLUMN sweep_attempted_at TO sweep_started_at;
+        ALTER TABLE ir_blob ADD COLUMN object_id uuid, DROP CONSTRAINT ir_blob_sha256_key;
+        -- A link that was rolled back may have left its copy, and nothing uses that address again.
+        INSERT INTO ir_blob (sha256, size, store_id, state, deleting_since, sweep_started_at)
+        SELECT DISTINCT sha256, size, store_id, 1, now(), now() FROM ir_blob_upload u
+        WHERE state <> 2 AND inline_data IS NULL AND num_nulls(sha256, size, store_id) = 0
+          AND NOT EXISTS (SELECT 1 FROM ir_blob b WHERE b.sha256 = u.sha256);
+    END IF;
+END $object$;
+CREATE UNIQUE INDEX IF NOT EXISTS ir_blob_usable ON ir_blob (sha256) WHERE sweep_started_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ir_blob_object ON ir_blob (object_id) WHERE object_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ir_blob_deleting ON ir_blob (deleting_since) WHERE state = 1;
 
 CREATE TABLE IF NOT EXISTS ir_blob_inline (

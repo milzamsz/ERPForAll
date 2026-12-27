@@ -18,6 +18,6 @@ test("campaigns can open recipient details with both read-only trace views", () 
       expect(root[0]?.getAttribute(action)).toBe("0");
     }
     expect(Array.from(root[0]!.querySelectorAll("field"), field => field.getAttribute("name")).sort())
-      .toEqual(["click_count", "clicked_at", "contact_id", "mailing_id", "open_count", "opened_at", "sent_at", "unsubscribed_at"]);
+      .toEqual(["click_count", "clicked_at", "contact_id", "delivery_error", "delivery_state", "mailing_id", "open_count", "opened_at", "sent_at", "unsubscribed_at"]);
   }
 });

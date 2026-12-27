@@ -11,6 +11,7 @@
 
 mod support;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use erp_sdk::ValueMap;
@@ -167,16 +168,23 @@ async fn a_projects_new_company_passes_to_all_its_tasks() {
     let south = company(&mut tx, "South").await;
     let project = project_of(&mut tx, "Moving", Some(north)).await;
     let other = project_of(&mut tx, "Staying", Some(north)).await;
-    let active = task(
+    let milestone = create(
         &mut tx,
-        task_vals("Active").set_cell("project_id", Cell::Id(project)),
+        "project.milestone",
+        RawVals::new()
+            .set_cell("name", text("Launch"))
+            .set_cell("project_id", Cell::Id(project)),
     )
-    .await;
-    let archived = task(
-        &mut tx,
-        task_vals("Archived").set_cell("project_id", Cell::Id(project)),
-    )
-    .await;
+    .await
+    .unwrap()
+    .ids()[0];
+    let planned = |name: &str| {
+        task_vals(name)
+            .set_cell("project_id", Cell::Id(project))
+            .set_cell("milestone_id", Cell::Id(milestone))
+    };
+    let active = task(&mut tx, planned("Active")).await;
+    let archived = task(&mut tx, planned("Archived")).await;
     try_write(
         &mut tx,
         "project.task",
@@ -199,8 +207,14 @@ async fn a_projects_new_company_passes_to_all_its_tasks() {
     )
     .await
     .unwrap();
-    for id in [active, archived] {
-        assert_eq!(task_company(&mut tx, id).await, Cell::Id(south), "{id}");
+    for (model, id) in [
+        ("project.project", project),
+        ("project.milestone", milestone),
+        ("project.task", active),
+        ("project.task", archived),
+    ] {
+        let company = cell(&mut tx, model, id, "company_id").await;
+        assert_eq!(company, Cell::Id(south), "{model} {id}");
     }
     assert_eq!(task_company(&mut tx, untouched).await, Cell::Id(north));
 
@@ -212,9 +226,18 @@ async fn a_projects_new_company_passes_to_all_its_tasks() {
     )
     .await
     .unwrap();
-    for id in [active, archived] {
-        assert_eq!(task_company(&mut tx, id).await, Cell::Null, "{id}");
+    for (model, id) in [
+        ("project.milestone", milestone),
+        ("project.task", active),
+        ("project.task", archived),
+    ] {
+        let company = cell(&mut tx, model, id, "company_id").await;
+        assert_eq!(company, Cell::Null, "{model} {id}");
     }
+    assert_eq!(
+        cell(&mut tx, "project.task", active, "milestone_id").await,
+        Cell::Id(milestone)
+    );
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
@@ -307,6 +330,77 @@ async fn the_form_proposes_the_company_of_the_project() {
             .await
             .unwrap();
         assert_eq!(defaults.get("company_id"), Some(&expected), "{project:?}");
+    }
+
+    // a line added on the Subtasks page of a task, or on the Tasks page of a milestone, starts
+    // with the project of the form; the form saves the line with the values it started with
+    for (file, list) in [
+        ("project_task_views.xml", "child_ids"),
+        ("project_milestone_views.xml", "task_ids"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("views")
+            .join(file);
+        let views = std::fs::read_to_string(path).unwrap();
+        assert!(
+            views.contains(&format!(
+                "<field name=\"{list}\" context=\"{{'default_project_id': project_id}}\"/>"
+            )),
+            "{file}: {list}"
+        );
+    }
+    for (project, expected) in [(project, Cell::Id(north)), (shared, Cell::Null)] {
+        let parent = task(
+            &mut tx,
+            task_vals("Parent").set_cell("project_id", Cell::Id(project)),
+        )
+        .await;
+        let line = tasks(&tx).with_context([
+            ("allowed_company_ids", current.clone()),
+            ("default_project_id", Value::Int(project)),
+        ]);
+        let mut values = line
+            .default_get(&mut tx, &["project_id", "company_id"])
+            .await
+            .unwrap();
+        assert_eq!(values.get("project_id"), Some(&Value::Int(project)));
+        values.insert("name".into(), Value::str("Subtask"));
+        let command = Value::list([Value::Int(0), Value::Int(0), Value::Map(Arc::new(values))]);
+        tasks(&tx)
+            .browse([parent])
+            .unwrap()
+            .web_call(
+                &mut tx,
+                "web_save",
+                &obj([
+                    ("vals", obj([("child_ids", Value::list([command]))])),
+                    ("specification", obj([])),
+                ]),
+            )
+            .await
+            .unwrap();
+        let children = tasks(&tx)
+            .browse([parent])
+            .unwrap()
+            .related(&mut tx, "child_ids")
+            .await
+            .unwrap();
+        assert_eq!(children.ids().len(), 1);
+        let child = children.ids()[0];
+        for (field, expected) in [
+            ("project_id", Cell::Id(project)),
+            ("company_id", expected),
+            (
+                "stage_id",
+                Cell::Id(stage_ids_of(&mut tx, project).await[0]),
+            ),
+        ] {
+            assert_eq!(
+                cell(&mut tx, "project.task", child, field).await,
+                expected,
+                "{field} of the subtask in project {project}"
+            );
+        }
     }
 
     // choosing a project proposes its company

@@ -110,7 +110,11 @@ async fn exercise() {
         let name = format!("original{id}");
         tx.execute("INSERT INTO ir_model_data(module,name,model,res_id) VALUES ('archive',$1,'account.move.line',$2)",&[&name,&id]).await.unwrap();
         let alias = format!("archive.{name}");
-        assert_eq!(item.get::<_, i64>(5), address);
+        assert_eq!(
+            item.get::<_, i64>(5),
+            b.customer,
+            "the firm carries the items"
+        );
         if item.get::<_, String>(1) == "payment_term" {
             installment = alias.clone();
             base = item.get(2);
@@ -119,6 +123,13 @@ async fn exercise() {
         }
         refs.push(alias);
     }
+    // a draft staged before the items moved to the firm still names the billing contact on them
+    tx.execute(
+        "UPDATE account_move_line SET partner_id=$1 WHERE move_id=$2",
+        &[&address, &mid],
+    )
+    .await
+    .unwrap();
     let args = || {
         (
             "archive.bill".to_string(),
@@ -193,6 +204,20 @@ async fn exercise() {
     .await
     .unwrap();
     assert_eq!(doc.cell(&mut tx, "state").await.unwrap(), text("draft"));
+    // a tax at a rate of its own leaves an item that no issued document has
+    let kinds = "UPDATE account_move_line SET display_type=$2::text WHERE move_id=$1 AND display_type=$3::text";
+    tx.execute(kinds, &[&mid, &"tax_exchange", &"tax"])
+        .await
+        .unwrap();
+    let refusal = doc.call::<_, ()>(&mut tx, action, args()).await;
+    let refusal = refusal.unwrap_err();
+    assert!(
+        refusal.message().contains("Rate of the document"),
+        "{refusal}"
+    );
+    tx.execute(kinds, &[&mid, &"tax", &"tax_exchange"])
+        .await
+        .unwrap();
     doc.call::<_, ()>(&mut tx, action, args()).await.unwrap();
     let audit = doc.cell(&mut tx, "issued_installments").await.unwrap();
     doc.call::<_, ()>(&mut tx, action, args()).await.unwrap();
@@ -217,12 +242,7 @@ async fn exercise() {
                          WHERE l.move_id=ANY($1::int8[])", &[&[mid,ordinary.int().unwrap()].as_slice()]).await.unwrap();
     assert_eq!(result.len(), 6);
     for row in result {
-        let expected = if row.get::<_, i64>(0) == mid {
-            b.customer
-        } else {
-            address
-        };
-        assert_eq!(row.get::<_, i64>(1), expected);
+        assert_eq!(row.get::<_, i64>(1), b.customer);
         if row.get::<_, String>(3) == "payment_term" {
             let item = env
                 .records("account.move.line")
@@ -235,7 +255,7 @@ async fn exercise() {
             );
             assert_eq!(
                 item.cell(&mut tx, "partner_id").await.unwrap(),
-                Cell::Id(expected)
+                Cell::Id(b.customer)
             );
         }
     }

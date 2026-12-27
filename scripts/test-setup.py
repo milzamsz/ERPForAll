@@ -101,6 +101,62 @@ class SetupTests(unittest.TestCase):
             self.app.change(form(action="restore", name="copy", backup=source.name), lambda _: None)
         self.assertFalse((self.app.dbs / "copy").exists())
 
+    def test_company_and_administrator_get_the_chosen_time_zone(self):
+        folder = self.app.dbs / "test"
+        (folder / "private").mkdir(parents=True)
+        (folder / "private/admin-password").write_text(secrets.token_urlsafe(16))
+        saved = {}
+
+        class Connection:
+            def __init__(self, *_, **__):
+                pass
+
+            def request(self, _method, path, data, _headers):
+                self.status, self.headers, self.body = 200, [], "{}"
+                if path == "/erp/login" and data is None:
+                    self.body = '{"csrf":"token"}'
+                elif path == "/erp":
+                    self.body = '{"logout":"token"}'
+                elif path in ("/erp/login", "/erp/session/logout"):
+                    self.status, self.headers = 303, [("Set-Cookie", "session_id=test")]
+                else:
+                    model, method = path.removeprefix("/erp/json/2/").split("/")
+                    body = json.loads(data)
+                    key = (model, body["ids"][0])
+                    if method == "write":
+                        saved[key] = body["vals"]
+                    else:
+                        self.body = json.dumps([{"id": key[1], **saved[key]}])
+
+            def getresponse(self):
+                return self
+
+            def getheaders(self):
+                return self.headers
+
+            def read(self):
+                return self.body.encode()
+
+            def close(self):
+                pass
+
+        def compose(_folder, *args):
+            return "127.0.0.1:18069" if args[0] == "port" else "1|5|2"
+
+        with (
+            patch.object(manager, "compose", side_effect=compose),
+            patch.object(manager.http.client, "HTTPConnection", Connection),
+        ):
+            manager.company_setup(folder, form(zone="Asia/Jakarta"))
+        self.assertEqual(
+            saved,
+            {
+                ("res.company", 1): {"name": "Contoh", "tz": "Asia/Jakarta"},
+                ("res.partner", 5): {"name": "Contoh"},
+                ("res.users", 2): {"tz": "Asia/Jakarta"},
+            },
+        )
+
     def test_removal_aborts_before_deleting_storage_if_configuration_is_incomplete(self):
         path = self.app.dbs / "test"
         path.mkdir()

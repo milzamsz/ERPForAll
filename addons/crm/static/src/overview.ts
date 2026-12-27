@@ -67,7 +67,7 @@ export async function overview(env: ClientActionEnvironment): Promise<ClientActi
 
   // The installed actions supply their own record views, kind defaults and base domains.
   const showLeads = () => env.run(() => openAction({
-    xmlId: "crm.lead_window", viewMode: "list", domain: companyDomain, context: {},
+    xmlId: "crm.lead_window", viewMode: "list", domain: open, context: {},
   }));
   const showOpportunities = (stage?: number) => env.run(() => openAction({
     xmlId: "crm.pipeline_window", viewMode: "list", domain: stage === undefined ? companyDomain : [...companyDomain, ["stage_id", "=", stage]], context: {},

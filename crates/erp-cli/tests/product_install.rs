@@ -1145,12 +1145,26 @@ fn every_product_view_is_served_to_a_product_manager() {
                 ));
             }
         }
-        assert!(
-            checked
-                .iter()
-                .any(|f| f == "product.template.attribute_line_ids"),
-            "the attribute lines sub-list is checked: {checked:?}"
-        );
+        for field in ["attribute_line_ids", "attribute_value_ids"] {
+            assert!(
+                checked.contains(&format!("product.template.{field}")),
+                "the {field} sub-list is checked: {checked:?}"
+            );
+        }
+        // A markup is entered as a markup, not as a negative discount.
+        let rules = strings(
+            &orm,
+            "SELECT arch_db FROM ir_ui_view WHERE model = 'product.pricelist.item'
+             AND type IN ('form', 'list')",
+        )
+        .await;
+        assert_eq!(rules.len(), 2);
+        for arch in rules {
+            for (field, kind) in [("price_discount", "discount"), ("price_markup", "markup")] {
+                let shown = format!("name=\"{field}\" invisible=\"compute_price != '{kind}'\"");
+                assert!(arch.contains(&shown), "{field} is shown for {kind}: {arch}");
+            }
+        }
         assert!(
             refused.is_empty(),
             "sub-lists without a list view:\n{}",

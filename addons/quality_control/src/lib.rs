@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use erp_addon_stock::StockPicking;
+use erp_addon_stock::automatic_transfer::is_automatic;
 use erp_sdk::sequence::draw_by_code;
 use erp_sdk::{CompanyId, ErrorKind, GroupValue, Operation, ReadGroup, ValueMap, prelude::*};
 
@@ -114,7 +115,8 @@ pub struct QualityPoint {
         many2one,
         comodel = "stock.picking.type",
         check_company = true,
-        string = "Operation Type"
+        string = "Operation Type",
+        help = "Leave it empty to inspect every type of transfer. Point of sale receipts, production postings and bundles complete their transfer at once and are not inspected."
     )]
     pub picking_type_id: Option<RecId>,
     /// Specific product covered (empty = all products on matching transfers).
@@ -465,6 +467,15 @@ impl QualityPoint {
     }
 }
 
+/// What a control point prescribes on its checks. Whoever records the result cannot change it.
+const SPECIFICATION: [&str; 5] = [
+    "point_id",
+    "test_type",
+    "norm",
+    "tolerance_min",
+    "tolerance_max",
+];
+
 #[derive(Default)]
 struct InspectionWriteGuard(Option<i64>);
 
@@ -657,6 +668,19 @@ impl QualityCheck {
                     "Completed quality checks can only be modified by an inventory manager.",
                 ));
             }
+            if SPECIFICATION.iter().any(|field| vals.contains(field))
+                && !tx
+                    .query(
+                        "SELECT 1 FROM quality_check WHERE id = ANY($1) AND point_id IS NOT NULL LIMIT 1",
+                        &[&ids],
+                    )
+                    .await?
+                    .is_empty()
+            {
+                return Err(Error::user(
+                    "The control point sets the type and tolerance of this inspection. Ask an inventory manager to change them.",
+                ));
+            }
         }
         sup.call(tx, this.as_records(), (vals,)).await
     }
@@ -722,7 +746,7 @@ impl QualityCheck {
         tx.flush().await?;
         let rows = tx
             .query(
-                "SELECT quality_state FROM quality_check WHERE id = $1 FOR UPDATE",
+                "SELECT quality_state, test_type FROM quality_check WHERE id = $1 FOR UPDATE",
                 &[&id],
             )
             .await?;
@@ -733,6 +757,11 @@ impl QualityCheck {
         if cur != "none" {
             return Err(Error::user(
                 "This quality check has already been completed.",
+            ));
+        }
+        if row.try_get::<_, String>(1).map_err(db_err)? == "measure" {
+            return Err(Error::user(
+                "Record the measurement and click Check Measurement to evaluate its tolerance.",
             ));
         }
         complete_inspection_state(&records, tx, id, "pass", uid).await
@@ -1062,23 +1091,38 @@ pub struct StockPickingQuality {
     pub quality_check_count: i32,
 }
 
+/// The transfers a person can still work on: a register sale, a production posting or a bundle
+/// creates its transfer and completes it at once, so nobody could record an inspection on it.
+fn inspected_pickings(tx: &mut Transaction, records: &Records) -> Vec<i64> {
+    let mut ids = records.ids();
+    ids.retain(|id| !is_automatic(tx, *id));
+    ids
+}
+
+/// Create the missing checks of the open transfers `ids` and return how many were created.
 async fn generate_quality_checks_for_pickings(
     env: &Env,
     tx: &mut Transaction,
     ids: &[i64],
-) -> Result<()> {
+) -> Result<usize> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     tx.flush().await?;
     let pickings = tx
         .query(
-            "SELECT id::int8, company_id::int8, picking_type_id::int8 \
-             FROM stock_picking WHERE id = ANY($1) AND state NOT IN ('done', 'cancel')",
+            "SELECT p.id::int8, p.company_id::int8, p.picking_type_id::int8 \
+             FROM stock_picking p WHERE p.id = ANY($1) AND p.state NOT IN ('done', 'cancel') \
+               AND EXISTS (SELECT 1 FROM quality_point qp \
+                     WHERE qp.active IS TRUE AND COALESCE(qp.inspection_scope, 'transfer') = 'transfer' \
+                       AND qp.company_id = p.company_id \
+                       AND (qp.picking_type_id IS NULL OR qp.picking_type_id = p.picking_type_id)) \
+             ORDER BY p.id",
             &[&ids],
         )
         .await?;
     let checks = env.sudo(true).records("quality.check")?;
+    let mut created = 0;
     for prow in pickings {
         let picking_id: i64 = prow.try_get(0).map_err(db_err)?;
         let company_id: i64 = prow.try_get(1).map_err(db_err)?;
@@ -1154,6 +1198,13 @@ async fn generate_quality_checks_for_pickings(
                 if exists > 0 {
                     continue;
                 }
+                // A second Validate at the same moment must see these checks, not add its own.
+                tx.execute(
+                    "UPDATE stock_picking SET name = name WHERE id = $1",
+                    &[&picking_id],
+                )
+                .await?;
+                created += 1;
                 let mut cvals = RawVals::new();
                 cvals.insert("title".into(), Cell::Str(title.as_str().into()));
                 cvals.insert("point_id".into(), Cell::Id(point_id));
@@ -1176,7 +1227,7 @@ async fn generate_quality_checks_for_pickings(
             }
         }
     }
-    Ok(())
+    Ok(created)
 }
 
 fn validate_disposition(state: &Cell, reason: &Cell) -> Result<()> {
@@ -1311,42 +1362,55 @@ impl StockPickingQuality {
         Ok(Value::Map(action.into()))
     }
 
-    /// Generate matching `quality.check` records whenever a transfer is confirmed.
+    /// Create the checks of every confirmed transfer: also of a backorder and of a transfer that
+    /// a rule created, which nobody confirms with the button.
     #[method(override)]
-    #[rpc(effect = write, assistant = offer)]
-    async fn action_confirm(
+    async fn _after_stock_confirmation(
         this: &RecordSet<StockPicking>,
         tx: &mut Transaction,
         sup: Super,
     ) -> Result<()> {
         sup.call(tx, this.as_records(), ()).await?;
-        let ids = this.ids();
-        generate_quality_checks_for_pickings(this.env(), tx, &ids).await
+        let ids = inspected_pickings(tx, this.as_records());
+        generate_quality_checks_for_pickings(this.env(), tx, &ids).await?;
+        Ok(())
     }
 
-    /// Block transfer validation on all validation paths (direct, draft, batch, backorder, RPC)
-    /// while any matching or linked `quality.check` is still pending (`none`).
+    /// Block transfer validation on every path (direct, draft, batch, backorder, RPC) while a
+    /// matching or linked `quality.check` is still pending (`none`). The error undoes the checks
+    /// that this call created, so the message names the button that keeps them.
     #[method(override)]
     async fn button_validate(
         this: &RecordSet<StockPicking>,
         tx: &mut Transaction,
         sup: Super,
     ) -> Result<()> {
-        let ids = this.ids();
-        generate_quality_checks_for_pickings(this.env(), tx, &ids).await?;
+        let ids = inspected_pickings(tx, this.as_records());
+        if generate_quality_checks_for_pickings(this.env(), tx, &ids).await? > 0 {
+            return Err(Error::user(
+                "A quality control point asks for an inspection of this transfer. Open the transfer and click Validate to create its Quality Checks, record their results and validate it again.",
+            ));
+        }
         ensure_no_pending_quality_checks(tx, &ids).await?;
         sup.call(tx, this.as_records(), ()).await
     }
 
-    /// Block UI transfer validation before backorder wizard when checks are still pending.
+    /// A control point can be newer than the transfer. Its checks are then created here and
+    /// shown, so that the inspector can record them; the next Validate finds their results.
     #[method(override)]
     async fn action_validate_transfer(
         this: &RecordSet<StockPicking>,
         tx: &mut Transaction,
         sup: Super,
     ) -> Result<Value> {
-        let ids = this.ids();
-        generate_quality_checks_for_pickings(this.env(), tx, &ids).await?;
+        this.as_records().check_access(tx, Operation::Write).await?;
+        let ids = inspected_pickings(tx, this.as_records());
+        if generate_quality_checks_for_pickings(this.env(), tx, &ids).await? > 0 {
+            return this
+                .as_records()
+                .call(tx, "action_view_quality_checks", ())
+                .await;
+        }
         ensure_no_pending_quality_checks(tx, &ids).await?;
         sup.call(tx, this.as_records(), ()).await
     }

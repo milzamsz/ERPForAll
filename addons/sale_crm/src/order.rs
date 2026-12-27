@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{SaleOrder, open_record};
 use erp_sdk::Operation;
@@ -41,7 +41,7 @@ impl SalesOpportunity {
             .browse_ids(links.iter().flatten().copied())
             .filtered_access(tx, Operation::Read)
             .await?;
-        let ids: std::collections::BTreeSet<_> = visible.rec_ids().iter().copied().collect();
+        let ids: BTreeSet<_> = visible.rec_ids().iter().copied().collect();
         for (i, id) in links.into_iter().enumerate() {
             out.set(
                 i,
@@ -109,7 +109,33 @@ impl SalesOpportunity {
         for row in &values {
             crate::booking::refuse_override(row, this.env().context())?;
         }
-        sup.call(tx, this.as_records(), (values,)).await
+        // The caller's own right on the deal comes first: the rules of the link would tell
+        // whose deal it is and whether it was lost.
+        let default = match this.env().context().get("default_opportunity_id") {
+            Some(Value::Int(id)) => Some(id),
+            _ => None,
+        };
+        let deals: BTreeSet<i64> = values
+            .iter()
+            .filter_map(|row| match row.get("opportunity_id") {
+                Some(Cell::Id(id)) => Some(*id),
+                Some(_) => None,
+                None => default,
+            })
+            .collect();
+        if !deals.is_empty() {
+            this.env()
+                .records("crm.lead")?
+                .browse(deals)?
+                .check_access(tx, Operation::Write)
+                .await?;
+        }
+        let orders: Records = sup.call(tx, this.as_records(), (values,)).await?;
+        let leads = orders.related(tx, "opportunity_id").await?;
+        if !leads.is_empty() {
+            leads.check_access(tx, Operation::Write).await?;
+        }
+        Ok(orders)
     }
 
     #[method(override)]
@@ -133,8 +159,20 @@ impl SalesOpportunity {
                     ));
                 }
                 let previous = order.related(tx, "opportunity_id").await?;
+                // Confirming and cancelling act on the deal without asking again, so a new link
+                // needs the caller's own right to change that deal.
+                if let Some(Cell::Id(lead)) = vals.get("opportunity_id")
+                    && previous.ids() != [*lead]
+                {
+                    previous
+                        .browse([*lead])?
+                        .check_access(tx, Operation::Write)
+                        .await?;
+                }
                 if !previous.is_empty() {
-                    fence_linked_opportunities(tx, &previous).await?;
+                    // The right to edit the quotation covers its present link, also when the
+                    // deal has moved to a colleague since.
+                    fence_linked_opportunities(tx, &previous.sudo(true)).await?;
                 }
             }
         }
@@ -153,8 +191,11 @@ impl SalesOpportunity {
         if links.is_empty() {
             return Ok(());
         }
+        // Whoever may confirm the order also records its result on the deal, which can belong to
+        // a colleague by now.
         let leads = orders
             .env()
+            .sudo(true)
             .records("crm.lead")?
             .browse(links.keys().copied())?;
         fence_linked_opportunities(tx, &leads).await?;
@@ -181,6 +222,7 @@ impl SalesOpportunity {
             }
             let leads = orders
                 .env()
+                .sudo(true)
                 .records("crm.lead")?
                 .browse(links.keys().copied())?;
             fence_linked_opportunities(tx, &leads).await?;
@@ -229,9 +271,9 @@ async fn schedule_reviews(tx: &mut Transaction, leads: &Records) -> Result<()> {
         .ok_or_else(|| Error::invariant("The cancelled booking review activity type is missing."))?
         .try_get(0)
         .map_err(decode)?;
-    // Count all linked bookings, independent of individual order visibility. Only already
-    // authorized opportunities can produce a task. Serialize multiple cancellations on the
-    // lead and keep a single pending review when a deal changes hands.
+    // Count all linked bookings, independent of individual order visibility. Only the deals of
+    // orders that the caller may cancel can produce a task. Serialize multiple cancellations on
+    // the lead and keep a single pending review when a deal changes hands.
     let due = tx.query("SELECT l.id::int8, COALESCE(l.user_id,l.won_user_id,t.user_id)::int8, a.id::int8, a.user_id::int8
             FROM crm_lead l LEFT JOIN crm_team t ON t.id=l.team_id
             LEFT JOIN LATERAL (

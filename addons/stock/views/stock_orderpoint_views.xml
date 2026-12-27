@@ -15,8 +15,6 @@
         <field name="product_max_qty"/>
         <field name="qty_to_order"/>
         <field name="route_id" groups="stock.group_adv_location" feature_group="stock.group_adv_location"/>
-        <field name="trigger"/>
-        <field name="snoozed_until"/>
         <field name="company_id"/>
       </list>
     </field>
@@ -27,8 +25,7 @@
     <field name="arch" type="xml">
       <form record_mode="record">
         <header>
-          <button name="action_replenish" type="object" string="Order Once" class="oe_highlight"/>
-          <button name="action_snooze" type="object" string="Snooze 7 Days"/>
+          <button name="action_replenish" type="object" string="Order Once" groups="stock.group_stock_manager" class="oe_highlight"/>
         </header>
         <sheet>
           <div class="oe_title"><h1><field name="name" readonly="1"/></h1></div>
@@ -38,8 +35,6 @@
               <field name="warehouse_id"/>
               <field name="location_id"/>
               <field name="route_id" groups="stock.group_adv_location" feature_group="stock.group_adv_location"/>
-              <field name="trigger"/>
-              <field name="snoozed_until"/>
               <field name="company_id"/>
               <field name="active"/>
             </group>
@@ -52,11 +47,6 @@
               <field name="qty_to_order_manual"/>
               <field name="replenishment_uom_id"/>
             </group>
-          </group>
-          <group string="Forecast Based Limits">
-            <field name="min_max_based_on"/>
-            <field name="min_max_based_on_factor"/>
-            <field name="daily_demand"/>
           </group>
         </sheet>
       </form>
@@ -71,8 +61,6 @@
         <field name="product_id"/>
         <field name="location_id"/>
         <field name="warehouse_id"/>
-        <filter name="trigger_auto" string="Auto Trigger" domain="[('trigger', '=', 'auto')]"/>
-        <filter name="trigger_manual" string="Manual Trigger" domain="[('trigger', '=', 'manual')]"/>
         <filter name="inactive" string="Archived" domain="[('active', '=', False)]"/>
         <group>
           <filter name="groupby_warehouse" string="Warehouse" context="{'group_by': 'warehouse_id'}"/>

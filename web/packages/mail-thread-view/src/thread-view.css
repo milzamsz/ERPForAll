@@ -54,6 +54,9 @@
 .erp-mail-tracking-field { font-weight: 600; }
 .erp-mail-tracking-old { text-decoration: line-through; }
 .erp-mail-tracking-arrow { display: inline-flex; align-items: center; vertical-align: middle; margin: 0 4px; color: var(--muted); }
+.erp-mail-delivery { list-style: none; margin: 4px 0 0; padding: 0; font-size: 0.85em; color: var(--muted); overflow-wrap: anywhere; }
+.erp-mail-message.is-own .erp-mail-delivery { color: var(--selected-text); }
+.erp-mail-delivery [data-state="failed"], .erp-mail-delivery [data-state="uncertain"] { color: var(--danger); }
 .erp-mail-body-failed, .erp-mail-message-error, .erp-mail-composer-error, .erp-mail-pending-error { color: var(--danger); }
 .erp-mail-message-error { margin-top: 4px; }
 

@@ -6,11 +6,17 @@
     reason = "tests"
 )]
 
+use std::num::NonZeroU64;
+
 use erp_addon_base::ResPartner;
-use erp_orm::{NameSearch, RecordSet, Records, Transaction};
-use erp_sdk::{Cell, Domain, ErrorKind, Operator, RawVals, Value};
+use erp_orm::{
+    BeginOptions, GroupSet, NameSearch, Operation, PrincipalBuilder, RecordSet, Records,
+    Resolution, Transaction, UserId,
+};
+use erp_registry::{FieldDecl, ModelDecl};
+use erp_sdk::{Cell, Command, Domain, ErrorKind, Operator, RawVals, RecId, Value};
 use erp_test_models::base_users;
-use erp_testkit::Harness;
+use erp_testkit::{DomainPolicy, Harness, Otherwise};
 
 type Partner = RecordSet<ResPartner>;
 
@@ -1056,6 +1062,91 @@ async fn contact_complete_label_output_has_an_exact_checked_bound() {
             .unwrap(),
         before
     );
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
+/// The name of a contact follows the context and its search looks at more than the name. Behind a
+/// `bypass_search_access` many2many neither tells the email address of a contact that the reader
+/// may not read.
+#[tokio::test]
+async fn a_link_to_a_closed_contact_tells_the_name_without_the_email_address() {
+    use erp_orm::ir_default::json_to_value;
+    use serde_json::json;
+
+    const GUESTS: &[FieldDecl] =
+        &[FieldDecl::many2many("partner_ids", "res.partner").bypass_search_access(true)];
+    let nobody = Domain::condition("id", Operator::Eq, 0).unwrap();
+    let h = Harness::builder([
+        &base_users::ADDON,
+        &erp_addon_base::ADDON,
+        &erp_data::model_data::ADDON,
+    ])
+    .with_decls([
+        erp_data::ir_model_data_decl(),
+        ModelDecl::new("base", "x.guest.list").fields(GUESTS),
+    ])
+    .policy(
+        DomainPolicy::builder(Otherwise::Allow)
+            .rule("res.partner", Operation::Read, nobody)
+            .build()
+            .unwrap(),
+    )
+    .build()
+    .await
+    .unwrap();
+    let mut tx = h.begin().await.unwrap();
+    let values = named("Ana").set_cell("email", Cell::Str("ana@example.com".into()));
+    let contact = create(&mut tx, values).await.ids()[0];
+    let link = Command::link(RecId::from_real(contact).unwrap());
+    let list = tx
+        .env()
+        .records("x.guest.list")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![RawVals::new().set_commands("partner_ids", [link])],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let reader = PrincipalBuilder::user(UserId::new(2).unwrap())
+        .resolution(Resolution::in_id_order(GroupSet::default(), [], NonZeroU64::MIN).unwrap())
+        .companies(vec![])
+        .build()
+        .unwrap();
+    let mut tx = h
+        .orm()
+        .begin_opts(BeginOptions::for_principal(reader))
+        .await
+        .unwrap();
+    let lists = tx.env().records("x.guest.list").unwrap();
+    let more = ["show_email", "show_address"].map(|flag| (flag, Value::Bool(true)));
+    let guests = lists.browse([list]).unwrap().with_context(more);
+    for tags in [
+        json!({"fields": {"display_name": {}}}),
+        json!({"fields": {"display_name": {}}, "context": {"show_email": true}}),
+    ] {
+        let read = json_to_value(&json!({"specification": {"partner_ids": tags}}));
+        let shown = guests.web_call(&mut tx, "web_read", &read).await.unwrap();
+        let shown = erp_fields::convert::value_to_json(&shown).unwrap();
+        assert_eq!(
+            shown[0]["partner_ids"],
+            json!([{"id": contact, "display_name": "Ana"}])
+        );
+    }
+    for (field, typed, found) in [
+        ("partner_ids.name", "ana", vec![list]),
+        ("partner_ids", "ana@example", vec![]),
+        ("partner_ids.email", "ana@", vec![]),
+    ] {
+        let domain = Domain::condition(field, Operator::ILike, typed).unwrap();
+        let lists = lists.search(&mut tx, &domain).await.unwrap();
+        assert_eq!(lists.ids(), found, "{field}");
+    }
     drop(tx);
     h.cleanup().await.unwrap();
 }

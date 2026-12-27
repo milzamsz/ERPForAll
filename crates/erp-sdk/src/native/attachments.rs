@@ -14,6 +14,12 @@ pub const PORTAL_ATTACHMENT_READ: &str = "_can_read_portal_attachment";
 #[linkme::distributed_slice]
 pub static PRIVATE_FIELDS: [(&'static str, &'static str)];
 
+/// Models that more people read than their files are meant for, such as an employee directory.
+/// Reading a file on such a record takes write access to the record. A field-bound file keeps
+/// the access of its field.
+#[linkme::distributed_slice]
+pub static PRIVATE_FILES: [&'static str];
+
 /// Content identity and detected media type after a successful write.
 #[derive(Debug, Clone)]
 pub struct StoredFile {

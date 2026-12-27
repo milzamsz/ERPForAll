@@ -399,6 +399,30 @@ async fn code_is_stored_per_root_company_and_branches_share_it() {
 }
 
 #[tokio::test]
+async fn a_branch_creates_its_own_account_with_a_code_of_the_root() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let root = company(&mut tx, "Root", None).await;
+    let branch = company(&mut tx, "Branch", Some(root)).await;
+    let rent = create(
+        &accounts(&tx, branch),
+        &mut tx,
+        account_vals("Branch rent", "expense", "600100"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids_cell(&rent, &mut tx, "company_ids").await, vec![branch]);
+    assert_eq!(
+        str_cell(&rent, &mut tx, "code").await.as_deref(),
+        Some("600100")
+    );
+    assert_eq!(
+        code_rows(&mut tx, rent.ids()[0]).await,
+        vec![(root, "600100".to_owned())]
+    );
+}
+
+#[tokio::test]
 async fn a_code_is_unique_within_a_company_tree_not_across_trees() {
     let h = harness().await;
     let mut tx = h.begin().await.unwrap();
@@ -1018,10 +1042,7 @@ async fn codes_by_company_given_while_creating_the_account() {
     .await
     .unwrap_err();
     assert!(
-        error
-            .message()
-            .contains("link records of different companies")
-            || error.kind() == ErrorKind::Access,
+        error.message().contains("only for its own companies") || error.kind() == ErrorKind::Access,
         "{error:?}"
     );
     // (d) the access answer for a caller who does not hold the company needs a non-superuser
@@ -1036,9 +1057,7 @@ async fn codes_by_company_given_while_creating_the_account() {
     .await
     .unwrap_err();
     assert!(
-        error
-            .message()
-            .contains("link records of different companies"),
+        error.message().contains("only for its own companies"),
         "{error:?}"
     );
     // the plain `code` and a row for the same root in one call: the explicit row wins

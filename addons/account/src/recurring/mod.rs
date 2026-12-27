@@ -13,11 +13,9 @@ use erp_addon_base::money::{CURRENCY_ROUNDING_MODE, RoundingTable};
 use erp_sdk::Operation;
 use erp_sdk::money::Increment;
 use erp_sdk::prelude::*;
-use erp_sdk::serde_json::Value as Json;
 
 use crate::fiscal::settings::FiscalCalendar;
-use crate::moves::post::post_generated_moves;
-use crate::moves::post::strip_default_context;
+use crate::moves::post::{mark_allocated, post_generated_moves, strip_default_context};
 
 /// Pure exact-decimal period installment allocator conserving `sum == total_amount` across
 /// `1..=total_periods` (last period absorbs rounding remainder).
@@ -99,42 +97,101 @@ struct Journal<'a> {
     amount: Decimal,
 }
 
-/// What the income or expense item of a schedule's journals carries from the invoice or bill
-/// line the schedule was made from, so the analytic view follows the deferral too.
-struct OriginAnalytic {
-    account: i64,
-    analytic_account: Option<i64>,
-    distribution: Option<Json>,
+/// What the income or expense items of a schedule's journals carry, so the analytic view follows
+/// the schedule too: the values of the items of the invoice or bill line it was made from, else
+/// those entered on the schedule.
+struct Allocation {
+    accounts: Vec<i64>,
+    parts: Vec<origin::Part>,
 }
 
-async fn origin_analytic(tx: &mut Transaction, schedule: i64) -> Result<Option<OriginAnalytic>> {
+impl Allocation {
+    /// The amount of each part in a journal of `amount` that follows `before` of the total. A part
+    /// is rounded on the running total, so the journals of a schedule together give all of it.
+    fn shares(&self, before: Decimal, amount: Decimal, inc: &Increment) -> Result<Vec<Decimal>> {
+        let total = origin::sum(&self.parts)?;
+        let upto = |part: &origin::Part, reached: Decimal| {
+            let share = part
+                .amount
+                .checked_div(total)
+                .and_then(|ratio| ratio.checked_mul(reached))
+                .ok_or_else(|| {
+                    Error::validation("A deferred amount exceeds the range of amounts.")
+                })?;
+            Ok::<_, Error>(inc.quantize(share, CURRENCY_ROUNDING_MODE)?)
+        };
+        let mut shares = vec![amount];
+        for part in self.parts.iter().skip(1) {
+            let share = upto(part, before + amount)? - upto(part, before)?;
+            shares[0] -= share;
+            shares.push(share);
+        }
+        Ok(shares)
+    }
+}
+
+async fn allocation(tx: &mut Transaction, schedule: i64) -> Result<Allocation> {
     let rows = tx
         .query(
-            "SELECT l.account_id::int8, l.analytic_account_id::int8, l.analytic_distribution \
+            "SELECT l.id::int8, l.account_id::int8, COALESCE(e.total_amount, 0), \
+                    e.analytic_account_id::int8, e.analytic_distribution, \
+                    ARRAY(SELECT a.id::int8 FROM account_account a \
+                          WHERE a.id IN (e.debit_account_id, e.credit_account_id) \
+                            AND a.internal_group IN ('income', 'expense') ORDER BY a.id) \
              FROM account_recurring_entry e \
-             JOIN account_move_line l ON l.id = e.origin_line_id WHERE e.id = $1",
+             LEFT JOIN account_move_line l ON l.id = e.origin_line_id WHERE e.id = $1",
             &[&schedule],
         )
         .await?;
-    rows.first()
-        .map(|row| {
-            Ok(OriginAnalytic {
-                account: row.try_get(0).map_err(db)?,
-                analytic_account: row.try_get(1).map_err(db)?,
-                distribution: row.try_get(2).map_err(db)?,
-            })
-        })
-        .transpose()
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::missing("Recurring schedule not found."))?;
+    let total: Decimal = row.try_get(2).map_err(db)?;
+    let line: Option<i64> = row.try_get(0).map_err(db)?;
+    if let Some(line) = line {
+        let mut parts: Vec<origin::Part> = Vec::new();
+        for part in origin::deferred_parts(tx, line, total).await? {
+            match parts.iter_mut().find(|known| {
+                known.analytic_account == part.analytic_account
+                    && known.distribution == part.distribution
+            }) {
+                Some(known) => known.amount += part.amount,
+                None => parts.push(part),
+            }
+        }
+        return Ok(Allocation {
+            accounts: vec![row.try_get(1).map_err(db)?],
+            parts,
+        });
+    }
+    Ok(Allocation {
+        accounts: row.try_get(5).map_err(db)?,
+        parts: vec![origin::Part {
+            amount: total,
+            analytic_account: row.try_get(3).map_err(db)?,
+            distribution: row.try_get(4).map_err(db)?,
+        }],
+    })
 }
 
-/// Creates and posts a two-item journal of a schedule, and returns it.
+/// Creates and posts a journal of a schedule whose earlier ones moved `before`, and returns it. It
+/// has one item on each account, and one for each part of the allocation on its accounts.
 async fn post_journal(
     tx: &mut Transaction,
     env: &Env,
     journal: Journal<'_>,
-    origin: Option<&OriginAnalytic>,
+    allocation: &Allocation,
+    before: Decimal,
 ) -> Result<i64> {
     let env = strip_default_context(env).with_company(journal.company)?;
+    let shares = if allocation.parts.len() > 1 {
+        let currency = RecId::from_real(journal.currency)
+            .ok_or_else(|| Error::invariant("Invalid schedule currency id."))?;
+        let rounding = RoundingTable::load(&env, tx, &[currency]).await?;
+        allocation.shares(before, journal.amount, rounding.get(currency)?.increment())?
+    } else {
+        vec![journal.amount]
+    };
     let mut mvals = RawVals::new();
     mvals.insert("move_type".into(), Cell::Str("entry".into()));
     mvals.insert("journal_id".into(), Cell::Id(journal.journal));
@@ -148,7 +205,7 @@ async fn post_journal(
     let unchecked_moves = crate::moves::unchecked(&env.records("account.move")?);
     let move_id = unchecked_moves.create(tx, vec![mvals]).await?.ids()[0];
 
-    let item = |account: i64, balance: Decimal| {
+    let item = |account: i64, balance: Decimal, part: Option<&origin::Part>| {
         let mut line = RawVals::new();
         line.insert("move_id".into(), Cell::Id(move_id));
         line.insert("account_id".into(), Cell::Id(account));
@@ -159,11 +216,11 @@ async fn post_journal(
         if let Some(pid) = journal.partner {
             line.insert("partner_id".into(), Cell::Id(pid));
         }
-        if let Some(origin) = origin.filter(|origin| origin.account == account) {
-            if let Some(analytic) = origin.analytic_account {
+        if let Some(part) = part {
+            if let Some(analytic) = part.analytic_account {
                 line.insert("analytic_account_id".into(), Cell::Id(analytic));
             }
-            if let Some(distribution) = &origin.distribution {
+            if let Some(distribution) = &part.distribution {
                 line.insert(
                     "analytic_distribution".into(),
                     Cell::Json(Arc::new(distribution.clone())),
@@ -172,13 +229,31 @@ async fn post_journal(
         }
         line
     };
-    let items = vec![
-        item(journal.debit, journal.amount),
-        item(journal.credit, -journal.amount),
-    ];
+    let mut items = Vec::new();
+    for (account, sign) in [
+        (journal.debit, Decimal::ONE),
+        (journal.credit, Decimal::NEGATIVE_ONE),
+    ] {
+        if !allocation.accounts.contains(&account) {
+            items.push(item(account, sign * journal.amount, None));
+            continue;
+        }
+        for (part, share) in allocation.parts.iter().zip(&shares) {
+            if !share.is_zero() {
+                items.push(item(account, sign * share, Some(part)));
+            }
+        }
+    }
     crate::moves::unchecked(&env.records("account.move.line")?)
         .create(tx, items)
         .await?;
+    if allocation
+        .parts
+        .iter()
+        .any(|part| part.analytic_account.is_some() || part.distribution.is_some())
+    {
+        mark_allocated(tx, move_id);
+    }
     post_generated_moves(tx, &env.records("account.move")?.browse([move_id])?).await?;
     Ok(move_id)
 }
@@ -263,6 +338,19 @@ pub struct AccountRecurringEntry {
         string = "Partner"
     )]
     pub partner_id: Option<RecId>,
+    /// Cost center of the income or expense item of each entry. A schedule made from an invoice or
+    /// bill line takes the values of that line instead.
+    #[field(
+        many2one,
+        comodel = "account.analytic.account",
+        check_company = true,
+        ondelete = "restrict",
+        string = "Cost Center"
+    )]
+    pub analytic_account_id: Option<RecId>,
+    /// Shares of several analytic accounts, in place of the one cost center.
+    #[field(json, string = "Analytic Distribution")]
+    pub analytic_distribution: Option<erp_sdk::serde_json::Value>,
     /// First posting date.
     #[field(date, required = true, string = "Start Date")]
     pub start_date: Option<Date>,
@@ -321,6 +409,10 @@ pub struct AccountRecurringEntry {
         string = "Issued Schedule Evidence"
     )]
     pub issued_schedule: Option<erp_sdk::serde_json::Value>,
+    /// Adopted with its original journals, so it is neither reset nor stopped. The form's buttons
+    /// read this, because a condition of a view cannot use a JSON value.
+    #[field(boolean, compute = "_compute_adopted", string = "Adopted")]
+    pub adopted: bool,
     #[field(
         one2many,
         comodel = "account.recurring.period",
@@ -398,6 +490,15 @@ pub struct AccountRecurringEntry {
 
 #[methods(AccountRecurringEntry, addon = "account")]
 impl AccountRecurringEntry {
+    #[compute(depends = ["issued_schedule"])]
+    fn _compute_adopted(batch: &mut Batch<'_, AccountRecurringEntry>) -> Result<()> {
+        for i in batch.indices() {
+            let adopted = batch.get(i, Self::ISSUED_SCHEDULE)?.is_some();
+            batch.set(i, Self::ADOPTED, adopted)?;
+        }
+        Ok(())
+    }
+
     #[method(override)]
     async fn default_get(
         this: &RecordSet<AccountRecurringEntry>,
@@ -487,13 +588,14 @@ impl AccountRecurringEntry {
                 let locked = tx
                     .query(
                         "SELECT id::int8 FROM account_recurring_entry \
-                         WHERE id = ANY($1::int8[]) AND state IN ('running', 'done') LIMIT 1",
+                         WHERE id = ANY($1::int8[]) AND state <> 'draft' LIMIT 1",
                         &[&ids],
                     )
                     .await?;
                 if !locked.is_empty() {
                     return Err(Error::user(
-                        "A running or completed schedule cannot be edited directly.",
+                        "Only a draft schedule can be edited. Stop this one and start a new \
+                         schedule with the right terms.",
                     ));
                 }
             }
@@ -511,7 +613,9 @@ impl AccountRecurringEntry {
         "credit_account_id",
         "allocation_method",
         "start_date",
-        "end_date"
+        "end_date",
+        "analytic_account_id",
+        "analytic_distribution"
     )]
     async fn _check_terms(
         this: &RecordSet<AccountRecurringEntry>,
@@ -522,13 +626,18 @@ impl AccountRecurringEntry {
             .query(
                 "SELECT COALESCE(name, '')::text, COALESCE(total_amount, 0) < 0, \
                         COALESCE(total_periods, 0) < 1 OR COALESCE(period_months, 0) < 1, \
-                        debit_account_id = credit_account_id \
+                        debit_account_id = credit_account_id, \
+                        allocation_method = 'daily' \
+                          AND (end_date IS NULL OR end_date < start_date) \
                  FROM account_recurring_entry \
                  WHERE id = ANY($1::int8[]) \
                    AND (COALESCE(total_amount, 0) < 0 OR COALESCE(total_periods, 0) < 1 \
                         OR COALESCE(period_months, 0) < 1 OR debit_account_id = credit_account_id \
                         OR (allocation_method = 'daily' \
-                            AND (end_date IS NULL OR end_date < start_date))) \
+                            AND (end_date IS NULL OR end_date < start_date)) \
+                        OR (origin_line_id IS NOT NULL \
+                            AND (analytic_account_id IS NOT NULL \
+                                 OR analytic_distribution IS NOT NULL))) \
                  ORDER BY id LIMIT 1",
                 &[&this.ids()],
             )
@@ -543,8 +652,10 @@ impl AccountRecurringEntry {
             "total periods and interval months must be at least 1"
         } else if row.try_get::<_, Option<bool>>(3).map_err(db)? == Some(true) {
             "its debit and credit accounts must differ"
-        } else {
+        } else if row.try_get::<_, Option<bool>>(4).map_err(db)? == Some(true) {
             "the daily method needs an end date on or after the start date"
+        } else {
+            "its cost center is the one of its source document"
         };
         Err(Error::validation(format!(
             "Schedule {name:?} cannot be saved: {reason}."
@@ -675,7 +786,6 @@ impl AccountRecurringEntry {
             }
             let name: String = row.try_get(15).map_err(db)?;
             let label = format!("Deferral: {name}");
-            let origin = origin_analytic(tx, rid).await?;
             let journal = Journal {
                 company,
                 currency: currency_id,
@@ -688,12 +798,16 @@ impl AccountRecurringEntry {
                 credit: row.try_get(12).map_err(db)?,
                 amount: total,
             };
-            opening = Some(post_journal(tx, rec.env(), journal, origin.as_ref()).await?);
+            let allocation = allocation(tx, rid).await?;
+            opening = Some(post_journal(tx, rec.env(), journal, &allocation, Decimal::ZERO).await?);
         }
         let first = planned
             .first()
             .ok_or_else(|| Error::invariant("A started schedule plans at least one period."))?
             .date;
+        if opening.is_none() {
+            crate::controlling::validate_schedule(tx, rec.env(), rid, first).await?;
+        }
         let uid = rec.env().uid();
         history::plan_periods(tx, rid, 1, currency_id, &kind, uid, &planned).await?;
         tx.execute(
@@ -785,8 +899,12 @@ impl AccountRecurringEntry {
         let partner_id: Option<i64> = row.try_get(9).map_err(db)?;
         let planned = tx
             .query(
-                "SELECT date, amount FROM account_recurring_period \
-                 WHERE entry_id = $1 AND sequence = $2 AND state = 'planned' AND move_id IS NULL",
+                "SELECT p.date, p.amount, \
+                        (SELECT COALESCE(SUM(b.amount), 0) FROM account_recurring_period b \
+                         WHERE b.entry_id = p.entry_id AND b.sequence < p.sequence) \
+                 FROM account_recurring_period p \
+                 WHERE p.entry_id = $1 AND p.sequence = $2 AND p.state = 'planned' \
+                   AND p.move_id IS NULL",
                 &[&rid, &next_idx],
             )
             .await?;
@@ -797,9 +915,10 @@ impl AccountRecurringEntry {
         };
         let post_date: Date = period.try_get(0).map_err(db)?;
         let amount: Decimal = period.try_get(1).map_err(db)?;
+        let before: Decimal = period.try_get(2).map_err(db)?;
 
         let label = format!("{name} ({next_idx}/{total_periods})");
-        let origin = origin_analytic(tx, rid).await?;
+        let allocation = allocation(tx, rid).await?;
         let move_id = post_journal(
             tx,
             rec.env(),
@@ -814,7 +933,8 @@ impl AccountRecurringEntry {
                 credit: credit_acc,
                 amount,
             },
-            origin.as_ref(),
+            &allocation,
+            before,
         )
         .await?;
 
@@ -876,9 +996,10 @@ impl AccountRecurringEntry {
         };
         let state: String = row.try_get(0).map_err(db)?;
         let posted: i32 = row.try_get(1).map_err(db)?;
-        if state == "done" || posted > 0 {
+        if matches!(state.as_str(), "done" | "disabled") || posted > 0 {
             return Err(Error::user(
-                "A schedule that has already posted journal entries cannot be reset to draft.",
+                "A schedule that has already posted journal entries cannot be reset to draft. \
+                 Stop it if it is still running.",
             ));
         }
         if state != "running" {
@@ -902,6 +1023,97 @@ impl AccountRecurringEntry {
         tx.invalidate_records(
             rec.as_records(),
             Some(&["state", "next_date", "issued_period_ids"]),
+        )
+        .await
+    }
+
+    /// Ends a running schedule early. A recurring entry posts nothing more. A deferral recognizes
+    /// the rest in one last period dated today, so that nothing stays on its deferral account.
+    #[method]
+    #[rpc(effect = write)]
+    pub async fn action_stop(
+        this: &RecordSet<AccountRecurringEntry>,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let rec = this.ensure_one()?;
+        rec.as_records().check_access(tx, Operation::Write).await?;
+        tx.flush().await?;
+        let rid = rec.as_records().ids()[0];
+        history::protect_schedules(tx, &[rid]).await?;
+        let rows = tx
+            .query(
+                "SELECT e.state::text, e.entry_kind::text, COALESCE(e.posted_periods, 0), \
+                        e.deferral_move_id IS NOT NULL, e.company_id::int8, \
+                        e.currency_id::int8, \
+                        GREATEST((SELECT o.date FROM account_move o WHERE o.id = e.origin_move_id), \
+                                 (SELECT MAX(p.date) FROM account_recurring_period p \
+                                  WHERE p.entry_id = e.id AND p.state = 'posted')) \
+                 FROM account_recurring_entry e WHERE e.id = $1 FOR UPDATE OF e",
+                &[&rid],
+            )
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(Error::missing("Recurring schedule not found."));
+        };
+        if row.try_get::<_, String>(0).map_err(db)? != "running" {
+            return Err(Error::user("Only a running schedule can be stopped."));
+        }
+        let kind: String = row.try_get(1).map_err(db)?;
+        let posted: i32 = row.try_get(2).map_err(db)?;
+        if posted == 0 && !row.try_get::<_, bool>(3).map_err(db)? {
+            return Err(Error::user(
+                "This schedule has posted nothing yet. Reset it to draft instead.",
+            ));
+        }
+        let left = tx
+            .query(
+                "SELECT COUNT(*), COALESCE(SUM(amount), 0), MAX(date) \
+                 FROM account_recurring_period WHERE entry_id = $1 AND state = 'planned'",
+                &[&rid],
+            )
+            .await?;
+        let left = left
+            .first()
+            .ok_or_else(|| Error::invariant("A count returns one row."))?;
+        let amount: Decimal = left.try_get(1).map_err(db)?;
+        let uid = rec.env().uid();
+        let (state, next) = if kind == "recurring" {
+            history::drop_plan(tx, &[rid]).await?;
+            ("disabled", None)
+        } else {
+            let company: i64 = row.try_get(4).map_err(db)?;
+            let today = erp_addon_base::company_calendar::business_date(tx, company).await?;
+            let date = row
+                .try_get::<_, Option<Date>>(6)
+                .map_err(db)?
+                .map_or(today, |earliest| earliest.max(today));
+            if left.try_get::<_, i64>(0).map_err(db)? == 1
+                && left.try_get::<_, Option<Date>>(2).map_err(db)? <= Some(date)
+            {
+                return Err(Error::user(
+                    "The last period of this schedule is already due. Post it to complete the \
+                     schedule.",
+                ));
+            }
+            history::drop_plan(tx, &[rid]).await?;
+            let rest = [plan::Planned { date, amount }];
+            let currency: i64 = row.try_get(5).map_err(db)?;
+            history::plan_periods(tx, rid, posted + 1, currency, &kind, uid, &rest).await?;
+            ("running", Some(date))
+        };
+        tx.execute(
+            "UPDATE account_recurring_entry SET state = $2, next_date = $3, \
+                    total_periods = CASE WHEN $3::date IS NULL THEN total_periods ELSE $4 END, \
+                    write_uid = $5, write_date = now() AT TIME ZONE 'UTC' \
+             WHERE id = $1 AND state = 'running'",
+            &[&rid, &state, &next, &(posted + 1), &uid],
+        )
+        .await?;
+        tx.invalidate_model("account.recurring.period", None)
+            .await?;
+        tx.invalidate_records(
+            rec.as_records(),
+            Some(&["state", "next_date", "total_periods", "issued_period_ids"]),
         )
         .await
     }

@@ -744,8 +744,7 @@ fn record_as(tx: &Transaction, uid: UserId, companies: &[i64], model: &str, id: 
 #[test]
 fn purchase_warnings_follow_the_callers_own_rights_and_current_notes() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();
@@ -1079,8 +1078,7 @@ fn purchase_warnings_follow_the_callers_own_rights_and_current_notes() {
 #[test]
 fn purchase_notice_length_follows_the_system_parameter() {
     run(async {
-        let db = TestDb::builder().pool_size(8).create().await.unwrap();
-        let orm = install(&db).await;
+        let (db, orm) = installed(&["purchase"]).await;
         let mut tx = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
             .await
             .unwrap();

@@ -53,7 +53,7 @@ Products can be opened from **Sales → Products → Products**, **Purchase → 
 4. Use the dedicated commercial, procurement, warehouse, and tax tabs on the product notebook:
    * **Sales**: Configure the **Invoicing Policy** (ordered vs. delivered quantities) and sales options.
    * **Purchase**: Configure vendor billing control (**Purchase Method**), vendor pricelists, and purchase notice warnings.
-   * **Inventory**: Configure **Traceability** (`No Tracking`, `By Lots`, `By Unique Serial Number`), **Expiration Date** settings (when expiry is enabled), routes (`Buy`, `Manufacture`, `Replenish on Order`), and logistics weight/volume.
+   * **Inventory**: Configure **Traceability** (`No Tracking`, `By Lots`, `By Unique Serial Number`), **Expiration Date** settings (when expiry is enabled), the **Buy** route to replenish the product with purchase orders, and logistics weight/volume.
    * **Accounting**: Set default **Customer Taxes** and **Vendor Taxes** applied automatically on orders and invoices.
 5. Use the top smart buttons (**On Hand**, **Forecasted**, **Moves**, **Reordering**) to inspect live warehouse stock directly from the product card.
 
@@ -65,7 +65,7 @@ Products can be opened from **Sales → Products → Products**, **Purchase → 
 Administrators maintain shared reference tables under **Settings → Reference Data**:
 
 * **Units of Measure**: Define categories (Units, Weight, Length, Volume, Time) and conversion ratios (for example, `Dozen = 12 Units` or `Box = 24 Units`) so purchasing in boxes automatically converts into units when received into stock.
-* **Currencies**: Activate foreign currencies, set currency symbols/rounding, and maintain dated exchange rates for multi-currency pricelists, invoices, vendor bills, and group consolidation.
+* **Currencies**: Activate foreign currencies, set currency symbols/rounding, and maintain dated exchange rates for multi-currency pricelists, invoices, vendor bills, and group consolidation. An Accounting manager can also enter the ordinary rates of the company, under **Accounting → More → Configuration → Exchange Rates**.
 * **Languages**: Activate interface and document translation languages (such as English and Indonesian) so users can switch UI language and print customer documents in the partner's preferred language.
 * **Barcode Rules**: Configure barcode nomenclature rules (including GS1) for automated parsing during warehouse scanning.
 
@@ -73,5 +73,7 @@ Administrators maintain shared reference tables under **Settings → Reference D
 ## Master Data Hygiene Best Practices
 
 * **Avoid Duplicate Partners**: Always search by name or tax ID before creating a new contact so receivable and payable balances stay consolidated under one partner ledger.
-* **Set Tracking Before First Stock Move**: Decide whether a product is tracked **By Lots** or **By Unique Serial Number** before receiving initial inventory; changing tracking after stock moves exist requires clearing or reconciling on-hand quants first.
+* **Set Tracking Before First Stock Move**: Decide whether a product is tracked **By Lots** or **By Unique Serial Number** before receiving initial inventory; stock on hand keeps the old tracking and can no longer be reserved or delivered. The form warns about it. To repair it, an Inventory Administrator counts those rows to zero in **Physical Inventory** and counts the same quantity in with **Record Stock Count**, under its lot or serial number, or without one when tracking was switched off.
+* **Choose the Main Unit Before First Stock Move**: Stock, movements, and reordering rules keep their quantities in the product's main unit, so the unit cannot change once they exist. Add the other unit under **Additional Units**, or archive the product and create a new one in the right unit.
+* **Turn On Track Inventory Before First Transfer**: The option cannot change while the product is on an open transfer or has stock on hand. The message says what to finish first.
 * **Keep Categories Aligned with Accounting**: Group products into meaningful categories (e.g., *Raw Materials*, *Finished Goods*, *Office Supplies*, *Services*) so Sales, Inventory Valuation, and P&L reporting stay clean.

@@ -5,6 +5,11 @@
     <field name="model">hr.payroll.structure</field><field name="inherit_id" ref="hr_payroll.structure_form"/>
     <field name="arch" type="xml"><xpath expr="//sheet" position="before"><header><button name="action_install_indonesia_rules" type="object" string="Install Indonesian salary rules" groups="hr_payroll.group_payroll_manager" icon="lucide:plus"/></header></xpath></field>
   </record>
+  <record id="rule_id_tax_treatment" model="ir.ui.view">
+    <field name="name">hr.salary.rule.form.indonesia</field>
+    <field name="model">hr.salary.rule</field><field name="inherit_id" ref="hr_payroll.rule_form"/>
+    <field name="arch" type="xml"><xpath expr="//field[@name='affects_net']" position="after"><field name="id_tax_treatment" invisible="kind == 'localization'"/></xpath></field>
+  </record>
   <record id="contract_id_profile" model="ir.ui.view">
     <field name="name">hr.employee.version.form.indonesia</field>
     <field name="model">hr.employee.version</field><field name="inherit_id" ref="hr.hr_employee_version_view_form"/>

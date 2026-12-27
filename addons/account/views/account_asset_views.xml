@@ -35,10 +35,10 @@
             </group>
             <group string="Default Depreciation">
               <field name="method" invisible="asset_type == 'cip'"/>
-              <field name="method_number" invisible="asset_type == 'cip'"/>
-              <field name="method_period" invisible="asset_type == 'cip'"/>
+              <field name="method_number" invisible="asset_type == 'cip' or method == 'none'"/>
+              <field name="method_period" invisible="asset_type == 'cip' or method == 'none'"/>
               <field name="method_progress_factor" invisible="asset_type == 'cip' or method != 'degressive'"/>
-              <field name="prorata_temporis" invisible="asset_type == 'cip'"/>
+              <field name="prorata_temporis" invisible="asset_type == 'cip' or method == 'none'"/>
             </group>
           </group>
           <group string="Accounting">
@@ -47,8 +47,8 @@
               <field name="account_asset_id"/>
             </group>
             <group>
-              <field name="account_depreciation_id" invisible="asset_type == 'cip'"/>
-              <field name="account_depreciation_expense_id" invisible="asset_type == 'cip'"/>
+              <field name="account_depreciation_id" invisible="asset_type == 'cip' or method == 'none'"/>
+              <field name="account_depreciation_expense_id" invisible="asset_type == 'cip' or method == 'none'"/>
               <field name="account_disposal_gain_loss_id" invisible="asset_type == 'cip'"/>
             </group>
           </group>
@@ -375,11 +375,20 @@
     <field name="arch" type="xml">
       <form string="Fixed Asset / CIP">
         <header>
-          <button name="action_compute_depreciation_board" type="object" string="Compute Depreciation" invisible="asset_type == 'cip' or state in ('close', 'disposed', 'settled')"/>
+          <button name="action_compute_depreciation_board" type="object" string="Compute Depreciation" invisible="asset_type == 'cip' or method == 'none' or state in ('close', 'disposed', 'settled')"/>
           <button name="action_validate" type="object" string="Confirm" class="btn-primary" invisible="state != 'draft'"/>
-          <button name="action_post_next_depreciation" type="object" string="Post Next Depreciation" class="btn-primary" invisible="asset_type == 'cip' or state != 'open'"/>
-          <button name="action_dispose_asset" type="object" string="Dispose / Scrap" invisible="asset_type == 'cip' or state != 'open'"/>
-          <button name="action_close" type="object" string="Close Asset" invisible="state != 'open'"/>
+          <button name="action_post_next_depreciation" type="object" string="Post Next Depreciation" class="btn-primary" invisible="asset_type == 'cip' or method == 'none' or state != 'open'"
+                  confirm="Post the next scheduled depreciation entry now, even if its date is still in the future?"/>
+          <button name="action_undo_last_depreciation" type="object" string="Undo Last Depreciation" invisible="asset_type == 'cip' or method == 'none' or state not in ('open', 'close') or value_residual == original_value"
+                  confirm="Reverse the last posted depreciation entry of this asset and schedule it again?"/>
+          <button name="action_dispose_asset" type="object" string="Dispose / Scrap" invisible="asset_type == 'cip' or state not in ('open', 'close') or original_value == 0"
+                  confirm="Remove this asset from the books? Its remaining book value is posted to the Disposal Gain/Loss Account on the Disposal Date, or today without one."/>
+          <button name="action_reopen" type="object" string="Undo Disposal" invisible="state != 'disposed'"
+                  confirm="Reverse the disposal entry and put this asset back on the books?"/>
+          <button name="action_reopen" type="object" string="Reopen Asset" invisible="state != 'close' or value_residual == 0 or value_residual == salvage_value"
+                  confirm="Continue the depreciation of this asset?"/>
+          <button name="action_close" type="object" string="Close Asset" invisible="state != 'open'"
+                  confirm="Stop the depreciation of this asset? A book value that is left stays in the ledger until you use Dispose / Scrap. Reopen Asset continues the depreciation."/>
           <field name="state" widget="statusbar" statusbar_visible="draft,cip,open,settled,close"/>
         </header>
         <sheet>
@@ -395,7 +404,8 @@
               <field name="acquisition_line_ids" readonly="1" invisible="not acquisition_line_ids"/>
               <field name="acquisition_date" readonly="state != 'draft'"/>
               <field name="original_value" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
-              <field name="opening_depreciation" readonly="1" invisible="not opening_depreciation"/>
+              <field name="opening_depreciation" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none' or (state != 'draft' and not opening_depreciation)"/>
+              <field name="first_depreciation_date" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none' or not opening_depreciation"/>
               <field name="salvage_value" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
               <field name="cip_accumulated_amount" readonly="1" invisible="asset_type != 'cip'"/>
               <field name="cip_settled_amount" readonly="1" invisible="asset_type != 'cip'"/>
@@ -406,11 +416,11 @@
             </group>
             <group string="Depreciation Method">
               <field name="method" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
-              <field name="method_number" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
-              <field name="method_period" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
+              <field name="method_number" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none'"/>
+              <field name="method_period" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none'"/>
               <field name="method_progress_factor" readonly="state != 'draft'" invisible="asset_type == 'cip' or method != 'degressive'"/>
-              <field name="prorata_temporis" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
-              <field name="disposal_date" readonly="1" invisible="state != 'disposed'"/>
+              <field name="prorata_temporis" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none'"/>
+              <field name="disposal_date" readonly="state == 'disposed'" invisible="asset_type == 'cip' or state not in ('open', 'close', 'disposed')"/>
               <field name="disposal_move_id" readonly="1" invisible="state != 'disposed'"/>
             </group>
           </group>
@@ -420,13 +430,13 @@
               <field name="account_asset_id" readonly="state != 'draft'"/>
             </group>
             <group>
-              <field name="account_depreciation_id" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
-              <field name="account_depreciation_expense_id" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
-              <field name="account_disposal_gain_loss_id" readonly="state != 'draft'" invisible="asset_type == 'cip'"/>
+              <field name="account_depreciation_id" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none'"/>
+              <field name="account_depreciation_expense_id" readonly="state != 'draft'" invisible="asset_type == 'cip' or method == 'none'"/>
+              <field name="account_disposal_gain_loss_id" readonly="state in ('disposed', 'settled')" invisible="asset_type == 'cip'"/>
             </group>
           </group>
           <notebook>
-            <page string="Depreciation Board" name="board" invisible="asset_type == 'cip'">
+            <page string="Depreciation Board" name="board" invisible="asset_type == 'cip' or method == 'none'">
               <field name="depreciation_line_ids" readonly="1"/>
             </page>
             <page string="CIP Cost Accumulation" name="cip_lines" invisible="asset_type != 'cip'">
@@ -493,14 +503,15 @@
     <field name="arch" type="xml">
       <form string="Periodic Depreciation Run">
         <header>
-          <button name="action_post_due_depreciations" type="object" string="Post Due Depreciations" class="btn-primary" invisible="state != 'draft'"/>
+          <button name="action_post_due_depreciations" type="object" string="Post Due Depreciations" class="btn-primary" invisible="state != 'draft' or entries_posted"/>
+          <button name="action_post_due_depreciations" type="object" string="Post Remaining Depreciations" class="btn-primary" invisible="state != 'draft' or not entries_posted"/>
           <field name="state" widget="statusbar" statusbar_visible="draft,posted"/>
         </header>
         <sheet>
-          <div class="oe_title"><h1><field name="name" placeholder="e.g. Nov 2026 Periodic Depreciation" readonly="state != 'draft'"/></h1></div>
+          <div class="oe_title"><h1><field name="name" placeholder="e.g. Nov 2026 Periodic Depreciation" readonly="state != 'draft' or entries_posted"/></h1></div>
           <group>
             <group>
-              <field name="cutoff_date" readonly="state != 'draft'"/>
+              <field name="cutoff_date" readonly="state != 'draft' or entries_posted"/>
               <field name="company_id" readonly="1"/>
             </group>
             <group>

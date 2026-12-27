@@ -140,6 +140,18 @@ fn completed_returns_reduce_receipts_before_billing_and_after_a_vendor_credit() 
                 .unwrap();
             if let Some(bill) = bill {
                 quantities(&mut tx, &line, [8, 10, -2]).await;
+                let owed = order.clone();
+                let refused = tx
+                    .savepoint(async move |tx| {
+                        owed.call::<(), Value>(tx, "action_bill_remaining", ())
+                            .await
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(
+                    refused.message().contains("choose Credit Note"),
+                    "{refused}"
+                );
                 let credit = open(&mut tx, &bill, "action_reverse", "account.move").await;
                 credit
                     .related(&mut tx, "invoice_line_ids")

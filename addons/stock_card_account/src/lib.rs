@@ -98,6 +98,7 @@ fn label(line: Option<i64>, event: &str) -> String {
         "standard_revaluation" => "Standard cost revaluation",
         "landed_cost" => "Landed cost",
         "conversion_cost" => "Conversion cost",
+        "production_settlement" => "Production settlement",
         "downstream_cost" => "Downstream cost",
         "period_close" => "Period-end cost",
         "period_reopen" => "Period reopening",

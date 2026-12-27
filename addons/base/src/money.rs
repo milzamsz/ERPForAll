@@ -20,6 +20,8 @@
 //!    seeded); [`RateBook::load_typed`] on any other type reports the rate as missing instead.
 //! 5. When any other currency has no rate at all, a conversion that needs it fails with a `UserError`
 //!    naming the currency, company and date.
+//! 6. A rate of a type with `validity_days` counts from its date for that many days only. After them
+//!    it is as if it did not exist, for every lookup of that type.
 //!
 //! Converting between a currency and itself needs no rate (the factor is exactly one).
 //!
@@ -57,7 +59,8 @@ const CHAIN_SQL: &str = "WITH RECURSIVE up(id, parent_id, depth) AS (\
     SELECT up.id, up.parent_id, c.currency_id FROM up JOIN res_company c ON c.id = up.id \
     ORDER BY up.depth";
 
-// One statement for all currencies; `<` or `<=` is the only difference between the two rules.
+// One statement for all currencies; `<` or `<=` is the only difference between the two rules. The
+// fallback `a` starts at the date: an expired rate must not come back as a later one.
 macro_rules! rates_sql {
     ($cmp:literal) => {
         concat!(
@@ -67,10 +70,11 @@ macro_rules! rates_sql {
              LEFT JOIN LATERAL (SELECT r.id, r.rate, r.name FROM res_currency_rate r \
                WHERE r.currency_id = c.id AND r.rate_type_id = $4::int8 AND r.name ",
             $cmp,
-            " $2::date AND (r.company_id IS NULL OR r.company_id = $3::int8) \
+            " $2::date AND ($5::int4 IS NULL OR r.name > $2::date - $5::int4) \
+               AND (r.company_id IS NULL OR r.company_id = $3::int8) \
                ORDER BY r.company_id ASC NULLS LAST, r.name DESC LIMIT 1) b ON TRUE \
              LEFT JOIN LATERAL (SELECT r.id, r.rate, r.name FROM res_currency_rate r \
-               WHERE r.currency_id = c.id AND r.rate_type_id = $4::int8 \
+               WHERE r.currency_id = c.id AND r.rate_type_id = $4::int8 AND r.name >= $2::date \
                AND (r.company_id IS NULL OR r.company_id = $3::int8) \
                ORDER BY r.company_id ASC NULLS LAST, r.name ASC LIMIT 1) a ON TRUE"
         )
@@ -78,24 +82,6 @@ macro_rules! rates_sql {
 }
 const RATES_BEFORE_SQL: &str = rates_sql!("<");
 const RATES_ON_OR_BEFORE_SQL: &str = rates_sql!("<=");
-
-// The same lookup for several days at once, without the earliest later rate.
-macro_rules! dated_rates_sql {
-    ($cmp:literal) => {
-        concat!(
-            "SELECT d.day, c.id, cur.name, b.id, b.rate, b.name \
-             FROM unnest($2::date[]) AS d(day) CROSS JOIN unnest($1::int8[]) AS c(id) \
-             JOIN res_currency cur ON cur.id = c.id \
-             LEFT JOIN LATERAL (SELECT r.id, r.rate, r.name FROM res_currency_rate r \
-               WHERE r.currency_id = c.id AND r.rate_type_id = $4::int8 AND r.name ",
-            $cmp,
-            " d.day AND (r.company_id IS NULL OR r.company_id = $3::int8) \
-               ORDER BY r.company_id ASC NULLS LAST, r.name DESC LIMIT 1) b ON TRUE"
-        )
-    };
-}
-const DATED_RATES_BEFORE_SQL: &str = dated_rates_sql!("<");
-const DATED_RATES_ON_OR_BEFORE_SQL: &str = dated_rates_sql!("<=");
 
 /// The code of currency `id` as stored; the error names both when it is not a valid code.
 fn stored_code(id: i64, name: &str) -> Result<CurrencyCode> {
@@ -379,6 +365,7 @@ pub struct RateTypeRef {
     code: String,
     rule: RateDateRule,
     later_fallback: bool,
+    validity_days: Option<i32>,
 }
 
 impl RateTypeRef {
@@ -413,8 +400,8 @@ impl RateTypeRef {
         flush_named(tx, "res.currency.rate.type").await?;
         let rows = tx
             .query(
-                "SELECT id, code, date_rule, later_fallback FROM res_currency_rate_type \
-                 WHERE code = $1",
+                "SELECT id, code, date_rule, later_fallback, validity_days \
+                 FROM res_currency_rate_type WHERE code = $1",
                 &[&code],
             )
             .await?;
@@ -431,6 +418,9 @@ impl RateTypeRef {
         let later_fallback: bool = row
             .try_get(3)
             .map_err(|e| db_error("rate_type.later_fallback", e))?;
+        let validity_days: Option<i32> = row
+            .try_get(4)
+            .map_err(|e| db_error("rate_type.validity_days", e))?;
         let rule = match rule.as_str() {
             "strictly_before" => RateDateRule::StrictlyBefore,
             "on_or_before" => RateDateRule::OnOrBefore,
@@ -445,6 +435,7 @@ impl RateTypeRef {
             code,
             rule,
             later_fallback,
+            validity_days,
         })
     }
 }
@@ -559,7 +550,16 @@ impl RateBook {
             }
         };
         let rows = tx
-            .query(sql, &[&wanted, &date, &chain.root_id(), &rate_type.id])
+            .query(
+                sql,
+                &[
+                    &wanted,
+                    &date,
+                    &chain.root_id(),
+                    &rate_type.id,
+                    &rate_type.validity_days,
+                ],
+            )
             .await?;
         let mut entries = HashMap::with_capacity(rows.len());
         for row in &rows {
@@ -599,90 +599,6 @@ impl RateBook {
             typed,
             entries,
         })
-    }
-
-    /// Reads the rates of `currencies` of the rate type `rate_type_code` for `company` on each of
-    /// `dates` in one statement, one book per date. The type's date rule applies; its later
-    /// fallback does not: a date before the first rate has no rate.
-    ///
-    /// # Errors
-    ///
-    /// As [`RateBook::load_typed`].
-    pub async fn load_dates(
-        env: &Env,
-        tx: &mut Transaction,
-        company: RecId,
-        dates: &[Date],
-        rate_type_code: &str,
-        currencies: &[RecId],
-    ) -> Result<std::collections::BTreeMap<Date, Self>> {
-        let wanted = distinct_ids(currencies)?;
-        for model in ["res.currency", "res.currency.rate"] {
-            env.records(model)?
-                .check_access(tx, Operation::Read)
-                .await?;
-        }
-        authorize_company(tx, env, company.get()).await?;
-        let chain = company_chain(tx, company.get()).await?;
-        flush_named(tx, "res.currency").await?;
-        flush_named(tx, "res.currency.rate").await?;
-        let rate_type = RateTypeRef::by_code(tx, rate_type_code).await?;
-        let sql = match rate_type.rule {
-            RateDateRule::StrictlyBefore => DATED_RATES_BEFORE_SQL,
-            RateDateRule::OnOrBefore => DATED_RATES_ON_OR_BEFORE_SQL,
-            _ => {
-                return Err(Error::programming(
-                    "unsupported rate date rule: add its statement to money::RateBook",
-                ));
-            }
-        };
-        let mut books = std::collections::BTreeMap::new();
-        if dates.is_empty() {
-            return Ok(books);
-        }
-        let days: Vec<Date> = dates
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for row in &tx
-            .query(sql, &[&wanted, &days, &chain.root_id(), &rate_type.id])
-            .await?
-        {
-            let date: Date = row.try_get(0).map_err(|e| db_error("a rate date", e))?;
-            let id: i64 = row.try_get(1).map_err(|e| db_error("res_currency.id", e))?;
-            let name: String = row
-                .try_get(2)
-                .map_err(|e| db_error("res_currency.name", e))?;
-            let rate = match read_rate(row, 3, RateOrigin::Preceding)? {
-                None if id == chain.root_currency_id() => Some(RateRef::reference()),
-                other => other,
-            };
-            let code = stored_code(id, &name)?;
-            books
-                .entry(date)
-                .or_insert_with(|| Self {
-                    company_id: chain.root_id(),
-                    date,
-                    rule: rate_type.rule,
-                    rate_type: rate_type.clone(),
-                    typed: true,
-                    entries: HashMap::new(),
-                })
-                .entries
-                .insert(id, BookEntry { code, rate });
-        }
-        if books.len() != days.len()
-            || books
-                .values()
-                .any(|book: &Self| book.entries.len() != wanted.len())
-        {
-            return Err(Error::missing(format!(
-                "Some of the currencies {wanted:?} do not exist."
-            )));
-        }
-        Ok(books)
     }
 
     /// The root company whose rates were read.
@@ -730,6 +646,22 @@ impl RateBook {
         )?)
     }
 
+    /// What one unit of `from` costs in `to`, with the digits `res.currency.rate.inverse_rate` has,
+    /// and the date of the rate of `from` (`None` when `from` is the reference currency).
+    ///
+    /// # Errors
+    ///
+    /// As [`RateBook::snapshot`]; `Programming` for a currency and itself.
+    pub fn unit_rate(&self, from: RecId, to: RecId) -> Result<(Decimal, Option<Date>)> {
+        let snapshot = self.snapshot(from, to)?;
+        let (source, target) = snapshot
+            .rates()
+            .ok_or_else(|| Error::programming("a currency has no rate to itself"))?;
+        let value = crate::res_currency_rate::unit_price(source.rate(), target.rate())
+            .ok_or_else(|| Error::validation("An exchange rate is out of range."))?;
+        Ok((value, source.rate_date()))
+    }
+
     fn entry(&self, id: RecId) -> Result<&BookEntry> {
         self.entries.get(&id.get()).ok_or_else(|| {
             Error::programming(format!(
@@ -741,16 +673,20 @@ impl RateBook {
 
     fn rate_of(&self, entry: &BookEntry) -> Result<RateRef> {
         entry.rate.ok_or_else(|| {
-            let of_type = if self.typed {
-                format!(" Rate type: {}.", self.rate_type.code)
+            Error::user(if self.typed {
+                format!(
+                    "No exchange rate of type {} is valid for {} on {}. An administrator can add it \
+                     under Settings > Reference Data > Currencies.",
+                    self.rate_type.code, entry.code, self.date
+                )
             } else {
-                String::new()
-            };
-            Error::user(format!(
-                "No exchange rate is defined for currency {} for company {} on {}. Add a rate \
-                 for this currency first.{of_type}",
-                entry.code, self.company_id, self.date
-            ))
+                format!(
+                    "No exchange rate is defined for currency {} for company {} on {}. Add a \
+                     rate for this currency first, under Accounting > Configuration > Exchange \
+                     Rates or Settings > Reference Data > Currencies.",
+                    entry.code, self.company_id, self.date
+                )
+            })
         })
     }
 }
@@ -819,7 +755,7 @@ pub async fn convert(
         to,
         company,
         date,
-        RateDateRule::OnOrBefore,
+        RateDateRule::StrictlyBefore,
         CURRENCY_ROUNDING_MODE,
     )
     .await?

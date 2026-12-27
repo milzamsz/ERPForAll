@@ -14,8 +14,12 @@ Use a pick-on-sale bundle when the warehouse should deliver the individual items
 
 1. In **Catalog → Products**, open the product and its **Isi Paket** tab. Add a row per component with a label, default variant and quantity per package. Use active goods variants. Each alternative must use the same inventory unit as its default.
 2. For substitutions, define a group in **Catalog → Bundle Choices**, then assign it to the component. Set the surcharge per unit of the selected alternative.
-3. Under **Bundle Pricing**, choose the bundle pricelist or the sum of the selected components. Surcharges apply on top. Pick-on-sale transactions allocate the selling price and discount across their contents so that taxes and returns use the appropriate component value. Set an explicit **Allocation Weight** for a component if its standalone price is unsuitable.
+3. Under **Bundle Pricing**, choose the bundle pricelist or the sum of the selected components. Surcharges apply on top. Pick-on-sale transactions allocate the selling price and discount across their contents so that taxes and returns use the appropriate component value. Set an explicit **Allocation Weight** for a component if its standalone price is unsuitable. When the share of a component cannot be divided evenly by its quantity, the last unit has its own invoice line with the difference, so the invoice adds up to the package price.
 4. With Inventory installed, open **Check availability** on the product and select a warehouse. The form checks the default contents. Goods without inventory tracking do not limit the warehouse quantity.
+
+When backorders split a complete package across deliveries, open **Return** on each delivery
+and return the components that it shipped. Billing counts a whole-package return once all the
+components for a set have come back. Individual component returns use their own quantities.
 
 ## Try the Jakarta examples
 

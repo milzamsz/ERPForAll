@@ -99,7 +99,8 @@ try {
   assert.equal(new URL(approver.url()).pathname, `/erp/workflows-${configurationAction}`);
   await screenshot(approver, "workflows");
   await sender.locator(".activity-menu-trigger").click();
-  await sender.getByLabel("Notifications, 1 unread", { exact: true }).click();
+  // Delivery waits for every older transaction of the cluster, also those of other tests.
+  await sender.getByLabel("Notifications, 1 unread", { exact: true }).click({ timeout: 120_000 });
   await sender.getByRole("button", { name: "Mark Delivery scheduled as read" }).click();
   await sender.locator(".activity-menu-trigger").click();
   await sender.getByLabel("Notifications, 0 unread", { exact: true }).waitFor();

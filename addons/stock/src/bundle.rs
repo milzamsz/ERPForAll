@@ -973,7 +973,9 @@ async fn post(order: &Records, tx: &mut Transaction) -> Result<()> {
         })
         .collect();
     let previous = std::mem::replace(&mut tx.extension::<AssemblyLines>().0, placements);
-    let validation = picking.call::<(), ()>(tx, "button_validate", ()).await;
+    let validation = picking
+        .call::<(), ()>(tx, "_validate_automatic_transfer", ())
+        .await;
     tx.extension::<AssemblyLines>().0 = previous;
     validation?;
     if picking.cell(tx, "state").await? != Cell::Str("done".into()) {

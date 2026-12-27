@@ -209,6 +209,39 @@ pub async fn company(tx: &mut Transaction, main: i64, name: &str) -> i64 {
         .ids()[0]
 }
 
+/// A user of `company` in one group, who signs in as `<name>@example.invalid`.
+#[allow(dead_code, reason = "not every suite needs a second user")]
+pub async fn user(tx: &mut Transaction, company: i64, group: i64, name: &str) -> i64 {
+    let partner = tx
+        .env()
+        .records("res.partner")
+        .unwrap()
+        .create(tx, vec![RawVals::new().set_cell("name", text(name))])
+        .await
+        .unwrap()
+        .int()
+        .unwrap();
+    tx.env()
+        .records("res.users")
+        .unwrap()
+        .create(
+            tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text(name))
+                    .set_cell("login", text(&format!("{name}@example.invalid")))
+                    .set_cell("partner_id", Cell::Id(partner))
+                    .set_cell("company_id", Cell::Id(company))
+                    .set_commands("company_ids", vec![Command::link(rec(company))])
+                    .set_commands("group_ids", vec![Command::link(rec(group))]),
+            ],
+        )
+        .await
+        .unwrap()
+        .int()
+        .unwrap()
+}
+
 /// Monthly periods of 2024 for `company`, committed.
 pub async fn periods(orm: &Orm, company: i64) {
     ensure_periods_with(

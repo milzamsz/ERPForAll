@@ -10,6 +10,7 @@ const {origin, cookies, ids} = JSON.parse(input);
 const output = process.env.AI_BROWSER_OUTPUT;
 if (!output) throw new Error("AI_BROWSER_OUTPUT is required");
 await mkdir(output, {recursive: true});
+const actionModifier = process.platform === "darwin" ? "Control" : "Alt"; // as in the web client
 const browser = await chromium.launch({executablePath: process.env.CHROME_BIN ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome"), headless: true});
 const failures = [], external = [], checks = [], shots = [];
 const context = await browser.newContext({viewport: {width: 1440, height: 900}});
@@ -55,9 +56,6 @@ async function clearModels() {
     await removeModel(id).click();
     await removeModel(id).waitFor({state: "detached"});
   }
-  // A removal is committed with an onchange. While it is in flight the form locks its controls and
-  // answers Back, Save and Discard with "Wait for the current operation to finish.", not with a dialog.
-  await page.waitForFunction(() => document.querySelector('select[name="allowed_models"]')?.disabled === false);
   assert.equal(await (await models()).getAttribute("aria-invalid"), "true");
 }
 try {
@@ -73,12 +71,12 @@ try {
   assert.equal(catalogRequests, 1);
   await selectedModels(catalog);
   const saved = page.waitForResponse(response => response.url().endsWith("/ai.provider/web_save") && response.status() === 200);
-  await control.press("Alt+s"); await saved;
+  await control.press(`${actionModifier}+s`); await saved;
   await page.reload({waitUntil: "networkidle"}); control = await models();
   await selectedModels(catalog);
   checks.push("keyboard_save_catalog_selection_round_trip");
   await clearModels();
-  await control.press("Alt+j");
+  await control.press(`${actionModifier}+j`);
   await selectedModels(catalog);
   checks.push("keyboard_discard_invalid_draft");
   control = await models(); await clearModels();
@@ -88,7 +86,7 @@ try {
   await dialog.waitFor(); await dialog.getByRole("button", {name: "Cancel", exact: true}).click();
   await selectedModels([]);
   assert.equal(await (await models()).getAttribute("aria-invalid"), "true");
-  await (await models()).press("Alt+j");
+  await (await models()).press(`${actionModifier}+j`);
   await selectedModels(catalog);
   checks.push("invalid_only_navigation_guard");
   await open("budget");

@@ -429,7 +429,7 @@ async fn the_collection_job_runs_on_any_node_under_a_lease() {
              mode || ' fresh=' || (last_success_at > clock_timestamp() - make_interval(secs => $1::float8))::text \
              || ' ready=' || coalesce((observation_not_before <= clock_timestamp())::text, 'none'), ', ') \
              FROM ir_blob_owner_state), '') || E'\\nblobs: ' || coalesce((SELECT string_agg(id || ':' \
-             || state || ':' || coalesce(sweep_attempted_at::text, '-'), ', ') FROM ir_blob), '')",
+             || state || ':' || coalesce(sweep_started_at::text, '-'), ', ') FROM ir_blob), '')",
             &[&(erp_addon_base::attachments::ownership::FRESH_SECS as f64)],
         )
         .await

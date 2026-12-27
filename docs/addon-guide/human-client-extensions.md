@@ -81,6 +81,26 @@ The template compiler's own attribute/event fixture demonstrates `t-att-value`, 
 `t-on-input="this.onInput"` (`crates/erp-ui-compiler/tests/fixtures/basic.xml:27`); named methods retain
 the component receiver (`web/tests/contract.test.ts:72`).
 
+A form stays usable while the server runs onchange. The widget remains mounted after `change`, and a
+further edit is kept at once and computed after the one before it. The form is drawn again when the
+answers are in and nobody is in the middle of using it: a press, typed text that is not a change yet, an
+open list or an open dialog postpones that, and the focus and the caret are put back afterwards. Save,
+Discard and form buttons wait for every edit and every `run` job asked for before them, and for a dialog
+such a job opened; the text fields take no typing until they start. For a widget this means:
+
+- `value`, `values` and `parentValues` of `WidgetEnvironment` are live in a form. In an event handler, read
+  them when the event arrives; a constant taken while rendering can be older than what the user or the
+  server has changed since. A component's `props.value` stays the value it was mounted with.
+- Start a dialog, a search or another server read with `run`. The job waits for the edits made before the
+  click, so it reads computed values, and the form is not drawn again before the job and its dialog end.
+  Await `settled` where a job that already runs needs the same. A job that fails takes back a Save behind it.
+  A search that changes nothing is only started in the job, not awaited there, so that a Save does not wait for it.
+- The form knows a list or panel of a widget as open from its control: `aria-expanded="true"` on a
+  combobox or next to `aria-haspopup`. Close the panel before the `change` its choice makes. A window of
+  its own over the page is an open `<dialog>` or has `aria-modal="true"`.
+- A widget that keeps edits of its own until a later `change` drops them when `revision` is replaced: the
+  record was loaded, saved or discarded.
+
 For an additive control-panel component, call
 `registerControlPanelExtension("addon.extension", {model: "acceptance.note", component: MyPanel})`.
 Its compiled component receives `ControlPanelProps {title, model}` and mounts at the core control

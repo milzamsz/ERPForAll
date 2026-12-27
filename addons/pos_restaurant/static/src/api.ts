@@ -9,6 +9,7 @@ import {
   asNonEmptyString,
   asObject,
   asPositiveId,
+  decodeCatalogResponse,
   decodeRestaurantAddItemResponse,
   decodeRestaurantCheckoutResponse,
   decodeRestaurantOpenCheckResponse,
@@ -17,6 +18,7 @@ import {
   encodeRestaurantCheckoutOptions,
   encodeRestaurantItem,
   encodeRestaurantSplit,
+  type CatalogResponse,
   type RestaurantAddItemResponse,
   type RestaurantCheckoutOptions,
   type RestaurantCheckoutResponse,
@@ -26,6 +28,21 @@ import {
   type RestaurantSendCourseResponse,
   type RestaurantSplitPlan,
 } from "../../../point_of_sale/static/src/wire.js";
+
+/** The open shift as every waiter may see it, without its cash figures. */
+export interface RestaurantShift {
+  readonly id: number;
+  readonly name: string;
+  readonly cashier_id: [number, string];
+}
+
+/** A scheduled shift that can take over open checks. */
+export interface HandoverShift {
+  readonly id: number;
+  readonly name: string;
+  readonly cashier: string;
+  readonly starts_at: string;
+}
 
 export interface RestaurantFloor {
   readonly id: number;
@@ -74,6 +91,7 @@ export interface RestaurantLine {
 
 export interface RestaurantTicket {
   readonly id: number;
+  readonly check_id: [number, string];
   readonly line_id: [number, string];
   readonly station_id: [number, string];
   readonly course: number;
@@ -116,6 +134,60 @@ export class RestaurantApi {
 
   private ctx(companyId: number): Record<string, unknown> {
     return { ...this.baseContext, allowed_company_ids: [companyId] };
+  }
+
+  /** The open shift of a register. The catalog comes along unless the device already shows that shift. */
+  async diningShift(
+    configId: number,
+    companyId: number,
+    knownSessionId: number | null,
+    signal?: AbortSignal,
+  ): Promise<{ shift: RestaurantShift | null; catalog: CatalogResponse | null }> {
+    const raw = await this.rpc.call(
+      "pos.config",
+      "dining_shift_v1",
+      { ids: [configId], known_session_id: knownSessionId, context: this.ctx(companyId) },
+      { write: true, background: true, ...(signal ? { signal } : {}) },
+    );
+    const o = asObject(raw, "dining_shift_v1");
+    if (!o["session"]) return { shift: null, catalog: null };
+    const s = asObject(o["session"], "dining_shift_v1.session");
+    return {
+      shift: {
+        id: asPositiveId(s["id"], "dining_shift_v1.session.id"),
+        name: asNonEmptyString(s["name"], "dining_shift_v1.session.name"),
+        cashier_id: requiredM2o(s["cashier_id"], "dining_shift_v1.session.cashier_id"),
+      },
+      catalog: o["catalog"] ? decodeCatalogResponse(o["catalog"]) : null,
+    };
+  }
+
+  async listHandoverShifts(sessionId: number, companyId: number): Promise<HandoverShift[]> {
+    const raw = await this.rpc.call("pos.session", "handover_shifts_v1", { ids: [sessionId], context: this.ctx(companyId) });
+    return asArray(raw, "handover_shifts_v1", 20).map((row, i) => {
+      const r = asObject(row, `shift[${i}]`);
+      return {
+        id: asPositiveId(r["id"], `shift[${i}].id`),
+        name: asNonEmptyString(r["name"], `shift[${i}].name`),
+        cashier: asNonEmptyString(r["cashier"], `shift[${i}].cashier`),
+        starts_at: asNonEmptyString(r["starts_at"], `shift[${i}].starts_at`),
+      };
+    });
+  }
+
+  async handOverChecks(
+    sessionId: number,
+    companyId: number,
+    targetSessionId: number,
+    idempotencyKey = newRequestId(),
+  ): Promise<number> {
+    const raw = await this.rpc.call(
+      "pos.session",
+      "hand_over_checks_v1",
+      { ids: [sessionId], target_session_id: targetSessionId, context: this.ctx(companyId) },
+      { write: true, idempotencyKey },
+    );
+    return asPositiveId(raw, "hand_over_checks_v1");
   }
 
   async listFloors(configId: number, companyId: number, signal?: AbortSignal): Promise<RestaurantFloor[]> {
@@ -200,13 +272,14 @@ export class RestaurantApi {
     });
   }
 
-  async listActiveChecks(sessionId: number, companyId: number, signal?: AbortSignal): Promise<RestaurantCheck[]> {
+  /** Checks of the register, not of one shift: the kitchen goes on cooking what was handed over. */
+  async listActiveChecks(configId: number, companyId: number, signal?: AbortSignal): Promise<RestaurantCheck[]> {
     const raw = await this.rpc.call(
       "pos.restaurant.check",
       "search_read",
       {
         domain: [
-          ["session_id", "=", sessionId],
+          ["config_id", "=", configId],
           "|",
           ["state", "=", "open"],
           ["state", "=", "paid"],
@@ -308,19 +381,32 @@ export class RestaurantApi {
     if (options.states && options.states.length > 0) {
       domain.push(["state", "in", [...options.states]]);
     }
-    const raw = await this.rpc.call(
-      "pos.restaurant.ticket",
-      "search_read",
-      {
-        domain,
-        fields: ["id", "line_id", "station_id", "course", "qty", "cancelled_qty", "note", "state", "create_date"],
-        order: "id asc",
-        limit: 500,
-        context: this.ctx(companyId),
-      },
-      { background: true, ...(signal ? { signal } : {}) },
-    );
-    return asArray(raw, "pos.restaurant.ticket", 500).map((row, i) => {
+    // Keep only the latest page of served tickets on the board. Read every
+    // outstanding ticket, even when the queue changes between pages.
+    const recent = options.states?.length === 1 && options.states[0] === "served";
+    const rows: unknown[] = [];
+    let after = 0;
+    for (;;) {
+      const raw = await this.rpc.call(
+        "pos.restaurant.ticket",
+        "search_read",
+        {
+          domain: after ? [...domain, ["id", ">", after]] : domain,
+          fields: ["id", "check_id", "line_id", "station_id", "course", "qty", "cancelled_qty", "note", "state", "create_date"],
+          order: recent ? "id desc" : "id asc",
+          limit: 500,
+          context: this.ctx(companyId),
+        },
+        { background: true, ...(signal ? { signal } : {}) },
+      );
+      const page = asArray(raw, "pos.restaurant.ticket", 500);
+      rows.push(...page);
+      if (recent || page.length < 500) break;
+      const last = asPositiveId(asObject(page[499], "ticket")["id"], "ticket.id");
+      if (last <= after) throw new Error("Kitchen ticket page did not advance.");
+      after = last;
+    }
+    return rows.map((row, i) => {
       const r = asObject(row, `ticket[${i}]`);
       const st = str(r["state"]);
       if (!["sent", "ready", "served", "cancelled"].includes(st)) {
@@ -328,6 +414,7 @@ export class RestaurantApi {
       }
       return {
         id: asPositiveId(r["id"], `ticket[${i}].id`),
+        check_id: requiredM2o(r["check_id"], `ticket[${i}].check_id`),
         line_id: requiredM2o(r["line_id"], `ticket[${i}].line_id`),
         station_id: requiredM2o(r["station_id"], `ticket[${i}].station_id`),
         course: asPositiveId(r["course"], `ticket[${i}].course`),
@@ -443,6 +530,26 @@ export class RestaurantApi {
       { write: true, idempotencyKey },
     );
     return asPositiveId(raw, "update_ticket_v1");
+  }
+
+  async serveAll(checkId: number, companyId: number, expectedRevision: number): Promise<number> {
+    const raw = await this.rpc.call(
+      "pos.restaurant.check",
+      "serve_all_v1",
+      { ids: [checkId], expected_revision: expectedRevision, context: this.ctx(companyId) },
+      { write: true, idempotencyKey: newRequestId() },
+    );
+    return asPositiveId(raw, "serve_all_v1");
+  }
+
+  async setGuests(checkId: number, companyId: number, expectedRevision: number, guests: number): Promise<number> {
+    const raw = await this.rpc.call(
+      "pos.restaurant.check",
+      "set_guests_v1",
+      { ids: [checkId], expected_revision: expectedRevision, guests, context: this.ctx(companyId) },
+      { write: true, idempotencyKey: newRequestId() },
+    );
+    return asPositiveId(raw, "set_guests_v1");
   }
 
   async moveTable(

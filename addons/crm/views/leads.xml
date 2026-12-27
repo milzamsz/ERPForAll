@@ -31,7 +31,7 @@
       <list string="Lead Queue">
         <field name="name" width="[180px]"/><field name="company_name"/><field name="contact_name"/>
         <field name="source"/><field name="score"/><field name="team_id"/><field name="user_id" widget="many2one_avatar"/>
-        <field name="next_activity_date"/>
+        <field name="next_activity_date"/><field name="state" widget="badge" options="{'tone_muted':['lost']}"/>
         <field name="source_id" optional="hide"/><field name="medium_id" optional="hide"/><field name="campaign_id" optional="hide"/>
       </list>
     </field>
@@ -61,6 +61,8 @@
               <field name="team_id"/><field name="user_id" widget="many2one_avatar" readonly="1" force_save="1"/>
               <field name="salesperson_member_id" groups="sales_team.group_sale_salesman_all_leads"
                      domain="[('active','=',True),('crm_team_id','=',team_id)]" options="{'no_create': True, 'no_open': True}" invisible="not team_id or state != 'open'"/>
+              <field name="salesperson_member_id" string="Correct Salesperson" groups="sales_team.group_sale_manager"
+                     domain="[('active','=',True),('crm_team_id','=',team_id)]" options="{'no_create': True, 'no_open': True}" invisible="not team_id or state != 'won'"/>
             </group>
             <group string="Deal outlook">
               <field name="pipeline_id"/><field name="stage_id" domain="[('pipeline_id', '=', pipeline_id)]"/>
@@ -107,6 +109,9 @@
       <search>
         <field name="name"/><field name="partner_id"/><field name="team_id"/><field name="user_id"/><field name="source"/>
         <field name="source_id"/><field name="medium_id"/><field name="campaign_id"/>
+        <filter name="open" string="Open" domain="[('state','=','open')]"/>
+        <filter name="lost" string="Lost" domain="[('state','=','lost')]"/>
+        <separator/>
         <filter name="mine" string="My Pipeline" domain="[('user_id','=',uid)]"/>
         <filter name="unassigned" string="Unassigned" domain="[('user_id','=',False)]"/>
         <separator/>
@@ -135,7 +140,7 @@
     <field name="priority" eval="40"/>
     <field name="model">crm.lead</field>
     <field name="arch" type="xml">
-      <pivot string="Open Leads" display_quantity="1">
+      <pivot string="Leads" display_quantity="1">
         <field name="team_id" type="row"/>
         <field name="source_id" type="col"/>
       </pivot>
@@ -146,7 +151,7 @@
     <field name="priority" eval="40"/>
     <field name="model">crm.lead</field>
     <field name="arch" type="xml">
-      <graph string="Open Leads" type="bar">
+      <graph string="Leads" type="bar">
         <field name="team_id"/>
         <field name="source_id"/>
       </graph>
@@ -155,7 +160,7 @@
   <record id="lead_window" model="ir.actions.act_window">
     <field name="name">Leads</field><field name="res_model">crm.lead</field><field name="view_mode">list,form,activity,pivot,graph</field>
     <field name="view_id" ref="lead_queue_list"/><field name="search_view_id" ref="lead_search"/>
-    <field name="domain">[('kind','=','lead'),('state','=','open')]</field><field name="context">{'default_kind':'lead'}</field>
+    <field name="domain">[('kind','=','lead')]</field><field name="context">{'default_kind':'lead','search_default_open':1}</field>
   </record>
   <record id="lead_window_list" model="ir.actions.act_window.view">
     <field name="act_window_id" ref="lead_window"/>

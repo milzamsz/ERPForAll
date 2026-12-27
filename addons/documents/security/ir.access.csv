@@ -8,15 +8,17 @@ folder_manager,Manage shared folders,model_documents_folder,documents.group_docu
 folder_system_private,Administer private folders,model_documents_folder,base.group_system,crud,"[('private', '=', True)]"
 folder_confidential_manager,Manage confidential folders,model_documents_folder,base.group_system,crud,"[('confidential', '=', True)]"
 document_user,Work with documents,model_documents_document,documents.group_documents_user,cru,
+document_manager_delete,Delete documents for good,model_documents_document,documents.group_documents_manager,d,
 document_folder_scope,Documents of accessible folders,model_documents_document,,crud,"[('folder_id', 'access', 'read')]"
-document_private_write,Write inside permitted folders,model_documents_document,,cu,"['|', ('folder_id.private', '=', False), ('folder_id', 'access', 'write')]"
+document_private_write,Write inside permitted folders,model_documents_document,,cud,"['|', ('folder_id.private', '=', False), ('folder_id', 'access', 'write')]"
 version_user,Read and append versions,model_documents_version,documents.group_documents_user,cru,
+version_manager_delete,Delete versions with their document,model_documents_version,documents.group_documents_manager,d,
 version_document_scope,Versions of accessible documents,model_documents_version,,crud,"[('document_id', 'access', 'read')]"
 version_document_write,Write versions of writable documents,model_documents_version,,cu,"[('document_id', 'access', 'write')]"
 version_sealed_scope,Editable version staging,model_documents_version,,u,"[('sealed', '=', False)]"
 tag_user,Read document tags,model_documents_tag,documents.group_documents_user,r,
 tag_manager,Manage document tags,model_documents_tag,documents.group_documents_manager,crud,
-request_user,Assigned intake,model_documents_request,documents.group_documents_user,ru,"['|', ('assignee_id', '=', user.id), ('create_uid', '=', user.id)]"
+request_user,Own and assigned intake,model_documents_request,documents.group_documents_user,cru,"['|', ('assignee_id', '=', user.id), ('create_uid', '=', user.id)]"
 request_manager,Manage intake requests,model_documents_request,documents.group_documents_manager,cru,
 request_folder_scope,Requests for accessible folders,model_documents_request,,crud,"[('folder_id', 'access', 'read')]"
 extraction_user,Read and process version text,model_documents_extraction,documents.group_documents_user,cru,

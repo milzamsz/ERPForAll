@@ -33,13 +33,19 @@ next run. **Run Manually** runs it as soon as a worker is free. It runs as its *
 administrator who created it.
 
 Only that user can change a scheduled action; another administrator is refused for now (running as someone
-else needs an audited elevation that is not available yet). Its script is still editable by any administrator
-under **Server Actions**, where every scheduled action has its own entry. The demo scheduled action was loaded
-by the system, so that is where its script is changed.
+else needs an audited elevation that is not available yet). When that user is archived, the action no longer
+runs: **Notice** in the list and the form says so, and the filter **User Archived** finds such actions. Another
+administrator takes one over by choosing themselves as *Scheduler User*, and it runs again as them. Its script is
+still editable by any administrator under **Server Actions**, where every scheduled action has its own entry. The
+demo scheduled action was loaded by the system, so that is where its script is changed.
 
 Scheduled actions run on the background job queue, so at least one server needs the job runner
 (`jobs_run_in_app = true`, see [Deployment](deployment.md#dedicating-a-server-job-runner)). After five failures
-spread over a week or more, a scheduled action switches itself off.
+spread over a week or more, a scheduled action switches itself off. With Discuss installed, every administrator
+gets a notification when an action keeps failing and when it was switched off.
+
+The next run is calculated in the time zone of the scheduler user, or of that user's company when the user has
+none. A monthly action for the 1st at 00:30 therefore runs on the 1st of every month.
 
 A scheduled action has no selected records: `record` is `nil` and `records` is empty. The script searches for
 what it works on.

@@ -4,17 +4,19 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use erp_addon_base::approval_request::{Admission, Call, admit};
 use erp_addon_base::attachments::{StageRequest, Uploader};
-use erp_addon_documents::{append_file, create_file, public};
+use erp_addon_documents::{VersionReceipt, append_file, create_file, public};
 use erp_modules::{AddonIndex, InitOptions, ModuleName, ModuleSystem};
 use erp_orm::{Command, Context, GenerationAttachment, Orm, Records, SUPERUSER_ID};
 use erp_sdk::BoxFuture;
 use erp_sdk::blob::{AttachmentLimits, AttachmentRuntime, MemoryStore};
 use erp_sdk::documents_worker::{Operation as WorkerOperation, Output, Processor, Service};
 use erp_sdk::prelude::*;
+use erp_sdk::rpc::Effect;
 use erp_sdk::{Load, Operation};
 use erp_security::{resolver::Resolver, source::PolicySource};
-use erp_testkit::TemplateDb;
+use erp_testkit::{TemplateDb, TestDb};
 
 struct ExampleOcr;
 
@@ -168,8 +170,7 @@ fn registry_links_documents_and_approval_methods() {
     .unwrap();
 }
 
-#[test]
-fn installation_and_version_permissions() {
+fn run<F: Future<Output = ()>>(scenario: impl FnOnce() -> F + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -185,11 +186,18 @@ fn installation_and_version_permissions() {
         .unwrap();
 }
 
-async fn scenario() {
-    let snapshot = tempfile::tempdir().unwrap();
-    let root = &snapshot.path().canonicalize().unwrap();
-    snapshot_addons(root);
-    let db = TemplateDb::clone_or_init(
+#[test]
+fn installation_and_version_permissions() {
+    run(scenario);
+}
+
+#[test]
+fn an_upgrade_repairs_what_the_first_version_stored() {
+    run(upgrade);
+}
+
+async fn installed(root: &Path) -> TestDb {
+    TemplateDb::clone_or_init(
         "erp-suite-documents:documents-approvals:v2",
         |pool| async move {
             let system = system(pool, root);
@@ -213,7 +221,653 @@ async fn scenario() {
         },
     )
     .await
+    .unwrap()
+}
+
+/// The people and folders of the scenario, after its files were stored.
+struct Office {
+    orm: Orm,
+    company: i64,
+    team: i64,
+    confidential: i64,
+    rule: i64,
+    tag: i64,
+    /// Documents manager without access to confidential folders.
+    alice: i64,
+    /// Documents user.
+    bob: i64,
+    /// Documents manager with access to confidential folders.
+    officer: i64,
+}
+
+impl Office {
+    async fn begin(&self, user: i64) -> Transaction {
+        self.orm
+            .begin(erp_orm::UserId::new(user).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn upload(&self, user: i64, folder: i64, name: &str, body: &[u8]) -> VersionReceipt {
+        let upload = staged(&self.orm, user, name, body).await;
+        let mut tx = self.begin(user).await;
+        let env = tx.env();
+        let receipt = create_file(&mut tx, &env, folder, name, &upload)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        receipt
+    }
+}
+
+/// Why a new record, or a change of `id`, is refused. The savepoint undoes the attempt, as the end
+/// of a failed call does.
+async fn refused(tx: &mut Transaction, model: &str, id: Option<i64>, vals: RawVals) -> String {
+    let records = tx.env().records(model).unwrap();
+    tx.savepoint(async |tx| match id {
+        Some(id) => records.browse([id])?.write(tx, vals).await,
+        None => records.create(tx, vec![vals]).await.map(drop),
+    })
+    .await
+    .unwrap_err()
+    .to_string()
+}
+
+async fn count(tx: &mut Transaction, sql: &str, id: i64) -> i64 {
+    tx.flush().await.unwrap();
+    tx.query(sql, &[&id]).await.unwrap()[0].get(0)
+}
+
+fn active(on: bool) -> RawVals {
+    RawVals::new().set_cell("active", Cell::Bool(on))
+}
+
+/// A rule that is off does nothing, and a rule that would refuse uploads cannot be saved.
+async fn upload_rules(office: &Office) {
+    let notes = staged(&office.orm, office.alice, "notes.txt", b"rule is off").await;
+    // The workspace reads archived records too.
+    let context = Context::from_pairs([("active_test", Value::Bool(false))]);
+    let user = erp_orm::UserId::new(office.alice).unwrap();
+    let mut tx = office.orm.begin_with(user, context).await.unwrap();
+    browse(&tx, "documents.rule", office.rule)
+        .write(&mut tx, active(false))
+        .await
+        .unwrap();
+    let env = tx.env();
+    let receipt = create_file(&mut tx, &env, office.team, "notes.txt", &notes)
+        .await
+        .unwrap();
+    let stored = browse(&tx, "documents.document", receipt.document_id)
+        .read_with(&mut tx, &["folder_id", "tag_ids"], Load::Raw)
+        .await
+        .unwrap();
+    assert_eq!(stored[0].get("folder_id"), Some(&Value::Int(office.team)));
+    assert_eq!(stored[0].get("tag_ids"), Some(&Value::list([])));
+    let events = "SELECT count(*) FROM documents_rule_event WHERE version_id=$1";
+    assert_eq!(count(&mut tx, events, receipt.version_id).await, 0);
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    let prices = staged(&office.orm, office.officer, "prices.txt", b"sorted by rule").await;
+    let mut tx = office.begin(office.officer).await;
+    let own = make(
+        &mut tx,
+        "documents.folder",
+        named("Own").set_cell("private", Cell::Bool(true)),
+    )
+    .await;
+    let sorted = make(&mut tx, "documents.folder", named("Sorted")).await;
+    let moving = |destination| {
+        named("Sort files")
+            .set_cell("folder_id", Cell::Id(office.team))
+            .set_cell("destination_id", Cell::Id(destination))
+    };
+    for destination in [office.confidential, own] {
+        let error = refused(&mut tx, "documents.rule", None, moving(destination)).await;
+        assert!(error.contains("Choose another destination"), "{error}");
+    }
+    let rule = make(&mut tx, "documents.rule", moving(sorted)).await;
+    let change = RawVals::new().set_cell("destination_id", Cell::Id(office.confidential));
+    let error = refused(&mut tx, "documents.rule", Some(rule), change).await;
+    assert!(error.contains("Choose another destination"), "{error}");
+    let error = refused(&mut tx, "documents.folder", Some(sorted), active(false)).await;
+    assert!(error.contains("rule Sort files still moves"), "{error}");
+    let env = tx.env();
+    let receipt = create_file(&mut tx, &env, office.team, "prices.txt", &prices)
+        .await
+        .unwrap();
+    assert_eq!(
+        browse(&tx, "documents.document", receipt.document_id)
+            .cell(&mut tx, "folder_id")
+            .await
+            .unwrap(),
+        Cell::Id(sorted)
+    );
+    for (model, id) in [("documents.rule", rule), ("documents.folder", sorted)] {
+        browse(&tx, model, id)
+            .write(&mut tx, active(false))
+            .await
+            .unwrap();
+    }
+    let error = refused(&mut tx, "documents.rule", Some(rule), active(true)).await;
+    assert!(error.contains("Choose another destination"), "{error}");
+    let tagging = named("Tag own files")
+        .set_cell("folder_id", Cell::Id(own))
+        .set_cell("tag_id", Cell::Id(office.tag));
+    make(&mut tx, "documents.rule", tagging).await;
+    tx.rollback().await.unwrap();
+}
+
+/// A file in the wrong shared folder moves to a confidential one, and nothing moves back.
+async fn misfiled_document(office: &Office) {
+    let file = office
+        .upload(office.officer, office.team, "salaries.txt", b"45 salaries")
+        .await;
+    let filed = |folder| RawVals::new().set_cell("folder_id", Cell::Id(folder));
+    let mut reader = office.begin(office.bob).await;
+    assert_eq!(
+        erp_sdk::attachments::read(&mut reader, file.file.id, 1024)
+            .await
+            .unwrap(),
+        b"45 salaries"
+    );
+    let document = Some(file.document_id);
+    let hide = filed(office.confidential);
+    refused(&mut reader, "documents.document", document, hide).await;
+    reader.rollback().await.unwrap();
+    drop(reader);
+
+    let mut tx = office.begin(office.officer).await;
+    browse(&tx, "documents.document", file.document_id)
+        .write(&mut tx, filed(office.confidential))
+        .await
+        .unwrap();
+    let error = refused(&mut tx, "documents.document", document, filed(office.team)).await;
+    assert!(error.contains("a confidential file stays"), "{error}");
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut reader = office.begin(office.bob).await;
+    no_read(&mut reader, "documents.document", file.document_id).await;
+    no_read(&mut reader, "documents.version", file.version_id).await;
+    assert!(
+        erp_sdk::attachments::read(&mut reader, file.file.id, 1024)
+            .await
+            .is_err()
+    );
+    reader.rollback().await.unwrap();
+}
+
+async fn kept(tx: &mut Transaction, document: i64) -> String {
+    let document = browse(tx, "documents.document", document);
+    tx.savepoint(async |tx| document.unlink(tx).await)
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+/// A manager deletes a file with everything that hangs on it. Evidence stays, and copies go first.
+async fn deleted_document(office: &Office) {
+    let first = staged(&office.orm, office.alice, "wrong.txt", b"first").await;
+    let second = staged(&office.orm, office.alice, "wrong.txt", b"second").await;
+    let released = office
+        .upload(office.alice, office.team, "released.txt", b"released")
+        .await;
+    let reviewed = office
+        .upload(office.alice, office.team, "reviewed.txt", b"reviewed")
+        .await;
+
+    let mut tx = office.begin(office.alice).await;
+    let env = tx.env();
+    let request = named("Send the file").set_cell("folder_id", Cell::Id(office.team));
+    let request = make(&mut tx, "documents.request", request).await;
+    let submitted = browse(&tx, "documents.request", request);
+    submitted
+        .call::<_, Value>(&mut tx, "erp_submit", ("wrong.txt".to_owned(), first))
+        .await
+        .unwrap();
+    let Cell::Id(wrong) = submitted.cell(&mut tx, "document_id").await.unwrap() else {
+        panic!("the request keeps its file");
+    };
+    let document = browse(&tx, "documents.document", wrong);
+    let Cell::Id(version) = document.cell(&mut tx, "current_version_id").await.unwrap() else {
+        panic!("the file has a version");
+    };
+    let latest = append_file(&mut tx, &env, wrong, "wrong.txt", &second, Some(version))
+        .await
+        .unwrap();
+    let old = browse(&tx, "documents.version", version);
+    old.call::<_, Value>(&mut tx, "erp_restore_version", (latest.version_id,))
+        .await
+        .unwrap();
+    old.call::<_, String>(&mut tx, "erp_share_public", (600_i64,))
+        .await
+        .unwrap();
+    document
+        .call::<_, bool>(&mut tx, "erp_favorite", (true,))
+        .await
+        .unwrap();
+    let copy: i64 = document
+        .call(
+            &mut tx,
+            "_archive_derived_attachment",
+            ("copy.txt".to_owned(), latest.file.id, latest.version_id),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut reader = office.begin(office.bob).await;
+    kept(&mut reader, wrong).await;
+    reader.rollback().await.unwrap();
+    drop(reader);
+
+    let mut tx = office.begin(office.alice).await;
+    let error = kept(&mut tx, wrong).await;
+    assert!(error.contains("The file copy.txt was made"), "{error}");
+    let versions = "SELECT count(*) FROM documents_version WHERE document_id=$1";
+    assert_eq!(count(&mut tx, versions, wrong).await, 3);
+    for document in [copy, wrong] {
+        browse(&tx, "documents.document", document)
+            .unlink(&mut tx)
+            .await
+            .unwrap();
+    }
+    for (rows, id) in [
+        (versions, wrong),
+        ("SELECT count(*) FROM documents_document WHERE id=$1", wrong),
+        (
+            "SELECT count(*) FROM documents_favorite WHERE document_id=$1",
+            wrong,
+        ),
+        (
+            "SELECT count(*) FROM documents_public_grant WHERE version_id=$1",
+            version,
+        ),
+        (
+            "SELECT count(*) FROM ir_attachment WHERE id=$1",
+            latest.file.id,
+        ),
+        (
+            "SELECT count(document_id) FROM documents_request WHERE id=$1 AND state='received'",
+            request,
+        ),
+    ] {
+        assert_eq!(count(&mut tx, rows, id).await, 0, "{rows}");
+    }
+
+    browse(&tx, "documents.version", released.version_id)
+        .call::<_, bool>(&mut tx, "erp_release_document", ())
+        .await
+        .unwrap();
+    let error = kept(&mut tx, released.document_id).await;
+    assert!(error.contains("released version"), "{error}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    // Bob presses Release, which waits for a review. No file goes before that review ends.
+    let mut tx = office.begin(office.bob).await;
+    let release = Call {
+        model: "documents.version",
+        method: "erp_release_document",
+        effect: Effect::Write,
+        key: Some("release-reviewed"),
+        payload: Some(&[1; 32]),
+        binding: Some(&[2; 32]),
+    };
+    let admission = admit(&mut tx, release).await.unwrap();
+    assert!(matches!(admission, Admission::Defer(_)), "{admission:?}");
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut tx = office.begin(office.alice).await;
+    let review: i64 = tx
+        .query(
+            "SELECT id FROM ir_approval_request WHERE requester_id=$1 AND state='pending'",
+            &[&office.bob],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    for (approve, state) in [(true, "approved"), (false, "denied")] {
+        let error = kept(&mut tx, reviewed.document_id).await;
+        assert!(error.contains("release is under review"), "{error}");
+        let decision = (review, approve, None::<String>, None::<i64>);
+        let reviews = tx.env().records("ir.approval.request").unwrap();
+        let decided: Value = reviews.call(&mut tx, "erp_decide", decision).await.unwrap();
+        let Value::Json(decided) = decided else {
+            panic!("a decision returns its receipt");
+        };
+        assert_eq!(decided["state"], state);
+        if approve {
+            // The approved release is still to be carried out.
+            let error = kept(&mut tx, reviewed.document_id).await;
+            assert!(error.contains("release is under review"), "{error}");
+            tx.rollback().await.unwrap();
+        }
+    }
+    browse(&tx, "documents.document", reviewed.document_id)
+        .unlink(&mut tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    drop(tx);
+
+    // Reading a private folder is not enough, also for a manager.
+    let mut tx = office.begin(office.bob).await;
+    let private = named("Shared by a user").set_cell("private", Cell::Bool(true));
+    let private = make(&mut tx, "documents.folder", private).await;
+    browse(&tx, "documents.folder", private)
+        .call::<_, bool>(&mut tx, "erp_share_reader", ("doc-owner".to_owned(), true))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let own = office
+        .upload(office.bob, private, "own.txt", b"own file")
+        .await;
+    let mut tx = office.begin(office.alice).await;
+    let document = browse(&tx, "documents.document", own.document_id);
+    for (right, allowed) in [(Operation::Read, true), (Operation::Unlink, false)] {
+        assert_eq!(document.has_access(&mut tx, right).await.unwrap(), allowed);
+    }
+    tx.rollback().await.unwrap();
+}
+
+/// Whoever may change a file or manages a request ends the links that others issued.
+async fn revoked_links(office: &Office) {
+    let file = office
+        .upload(office.alice, office.team, "prices.txt", b"price list")
+        .await;
+    let mut tx = office.begin(office.alice).await;
+    let request = named("Send the price list").set_cell("folder_id", Cell::Id(office.team));
+    let request = make(&mut tx, "documents.request", request).await;
+    browse(&tx, "documents.request", request)
+        .call::<_, bool>(&mut tx, "erp_assign_user", ("doc-reader".to_owned(),))
+        .await
+        .unwrap();
+    tx.execute("SET LOCAL TIME ZONE 'Asia/Jakarta'", &[])
+        .await
+        .unwrap();
+    let mut tokens = Vec::new();
+    for (model, id) in [
+        ("documents.version", file.version_id),
+        ("documents.request", request),
+    ] {
+        let link = browse(&tx, model, id)
+            .call::<_, String>(&mut tx, "erp_share_public", (600_i64,))
+            .await
+            .unwrap();
+        tokens.push(link.split_once('#').unwrap().1.to_owned());
+    }
+    // Audit timestamps have no zone. Link expiry is an instant.
+    let grants = tx
+        .query(
+            "SELECT create_date = (now() AT TIME ZONE 'UTC'), write_date = create_date,
+                expires_at > clock_timestamp() FROM documents_public_grant
+          WHERE version_id=$1 OR request_id=$2",
+            &[&file.version_id, &request],
+        )
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 2);
+    for grant in grants {
+        assert!(grant.get::<_, bool>(0) && grant.get::<_, bool>(1) && grant.get::<_, bool>(2));
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    // The assignee neither created the request nor manages requests, so that link stays.
+    for (user, model, id, revoked) in [
+        (office.bob, "documents.version", file.version_id, true),
+        (office.bob, "documents.version", file.version_id, false),
+        (office.bob, "documents.request", request, false),
+        (office.officer, "documents.request", request, true),
+    ] {
+        let target = usize::from(model == "documents.request");
+        let purpose = [public::Purpose::Download, public::Purpose::Upload][target];
+        let mut tx = office.begin(user).await;
+        assert_eq!(
+            browse(&tx, model, id)
+                .call::<_, bool>(&mut tx, "erp_revoke_public", ())
+                .await
+                .unwrap(),
+            revoked,
+            "{model}"
+        );
+        let open = public::resolve(&mut tx, &tokens[target], purpose)
+            .await
+            .unwrap();
+        assert_eq!(open.is_some(), model == "documents.request" && !revoked);
+        tx.commit().await.unwrap();
+    }
+}
+
+/// A merge across folders is refused when it is asked for, not later in the background.
+async fn merged_files(office: &Office) {
+    const PDF: &[u8] = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n";
+    let mut tx = office.begin(office.alice).await;
+    let warehouse = make(&mut tx, "documents.folder", named("Warehouse")).await;
+    tx.commit().await.unwrap();
+    drop(tx);
+    let mut files = Vec::new();
+    for folder in [office.team, office.team, warehouse] {
+        let file = office.upload(office.alice, folder, "page.pdf", PDF).await;
+        files.push(file.version_id);
+    }
+    let mut tx = office.begin(office.alice).await;
+    let versions = tx.env().records("documents.version").unwrap();
+    let queued = "SELECT count(*) FROM erp_job WHERE kind='documents.process' AND $1::int8>0";
+    let before = count(&mut tx, queued, 1).await;
+    let merge = |other: usize| (vec![files[0], files[other]], "All pages.pdf".to_owned());
+    let error = versions
+        .call::<_, Value>(&mut tx, "erp_pdf_merge", merge(2))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("same folder"), "{error}");
+    assert_eq!(count(&mut tx, queued, 1).await, before);
+    versions
+        .call::<_, Value>(&mut tx, "erp_pdf_merge", merge(1))
+        .await
+        .unwrap();
+    assert_eq!(count(&mut tx, queued, 1).await, before + 1);
+    tx.rollback().await.unwrap();
+}
+
+/// The deadline of a request ends with the day of its company, wherever the database runs.
+async fn request_deadline(office: &Office) {
+    let late = staged(&office.orm, office.alice, "offer.txt", b"offer").await;
+    let mut tx = office.begin(office.alice).await;
+    let hour = "SELECT extract(hour FROM now() AT TIME ZONE 'UTC')::int8 + $1";
+    // One of these two companies is always on another day than UTC. In the first the deadline was
+    // yesterday, in the second it is today.
+    let (zone, days, open) = if count(&mut tx, hour, 0).await >= 10 {
+        ("Pacific/Kiritimati", 1, false)
+    } else {
+        ("Pacific/Pago_Pago", 0, true)
+    };
+    let request = named("Offer").set_cell("folder_id", Cell::Id(office.team));
+    let request = make(&mut tx, "documents.request", request).await;
+    tx.flush().await.unwrap();
+    tx.execute(
+        "UPDATE res_company SET tz=$2 WHERE id=$1",
+        &[&office.company, &zone],
+    )
+    .await
     .unwrap();
+    tx.execute(
+        "UPDATE documents_request SET deadline=(now() AT TIME ZONE $2::text)::date - $3::int
+         WHERE id=$1",
+        &[&request, &zone, &days],
+    )
+    .await
+    .unwrap();
+    let submitted = browse(&tx, "documents.request", request)
+        .call::<_, Value>(&mut tx, "erp_submit", ("offer.txt".to_owned(), late))
+        .await;
+    match submitted {
+        Ok(_) => assert!(open, "{zone}: the deadline was yesterday"),
+        Err(error) => assert!(
+            !open && error.to_string().contains("deadline has passed"),
+            "{zone}: {error}"
+        ),
+    }
+    tx.rollback().await.unwrap();
+}
+
+/// The private folders of one user do not take names away from another.
+async fn folder_names(office: &Office) {
+    let mut tx = office.begin(office.bob).await;
+    let private = || named("Private").set_cell("private", Cell::Bool(true));
+    make(&mut tx, "documents.folder", private()).await;
+    let error = refused(&mut tx, "documents.folder", None, private()).await;
+    assert!(error.contains("name already exists here"), "{error}");
+    tx.rollback().await.unwrap();
+    drop(tx);
+    let mut tx = office.begin(office.alice).await;
+    let error = refused(&mut tx, "documents.folder", None, named("Team")).await;
+    assert!(error.contains("name already exists here"), "{error}");
+    // Alice cannot see the confidential folder, so its name is free for a shared one.
+    make(&mut tx, "documents.folder", named("Confidential")).await;
+    tx.rollback().await.unwrap();
+}
+
+/// A Documents user asks a colleague or an outsider for a file without help from a manager.
+async fn request_of_a_user(office: &Office) {
+    let mut tx = office.begin(office.alice).await;
+    let request = |folder| named("Tax card").set_cell("folder_id", Cell::Id(folder));
+    let other = make(&mut tx, "documents.request", request(office.team)).await;
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let mut tx = office.begin(office.bob).await;
+    no_read(&mut tx, "documents.request", other).await;
+    refused(
+        &mut tx,
+        "documents.request",
+        None,
+        request(office.confidential),
+    )
+    .await;
+    let own = make(&mut tx, "documents.request", request(office.team)).await;
+    let own = browse(&tx, "documents.request", own);
+    assert!(
+        own.call::<_, bool>(&mut tx, "erp_assign_user", ("doc-owner".to_owned(),))
+            .await
+            .unwrap()
+    );
+    own.call::<_, String>(&mut tx, "erp_share_public", (600_i64,))
+        .await
+        .unwrap();
+    for step in ["erp_revoke_public", "action_cancel"] {
+        assert!(
+            own.call::<_, bool>(&mut tx, step, ()).await.unwrap(),
+            "{step}"
+        );
+    }
+    assert_eq!(
+        own.cell(&mut tx, "state").await.unwrap(),
+        Cell::Str("cancelled".into())
+    );
+    tx.rollback().await.unwrap();
+}
+
+/// Upgrade a database that holds what version 1.0 could store.
+async fn upgrade() {
+    let snapshot = tempfile::tempdir().unwrap();
+    let root = &snapshot.path().canonicalize().unwrap();
+    snapshot_addons(root);
+    let db = installed(root).await;
+    let system = system(db.pool().clone(), root);
+    let orm = Box::pin(system.load()).await.unwrap().orm;
+    let mut admin = erp_testkit::begin_audited_fixture(&orm, SUPERUSER_ID)
+        .await
+        .unwrap();
+    let company: i64 = admin
+        .query("SELECT id FROM res_company ORDER BY id LIMIT 1", &[])
+        .await
+        .unwrap()[0]
+        .get(0);
+    let folder = |name| named(name).set_cell("company_id", Cell::Id(company));
+    let inbox = make(&mut admin, "documents.folder", folder("Inbox")).await;
+    let sorted = make(&mut admin, "documents.folder", folder("Sorted")).await;
+    let payroll = folder("Payroll").set_cell("confidential", Cell::Bool(true));
+    let payroll = make(&mut admin, "documents.folder", payroll).await;
+    let mut rules = Vec::new();
+    for name in ["Sort files", "Hide files"] {
+        let vals = folder(name)
+            .set_cell("folder_id", Cell::Id(inbox))
+            .set_cell("destination_id", Cell::Id(sorted));
+        rules.push(make(&mut admin, "documents.rule", vals).await);
+    }
+    admin.commit().await.unwrap();
+    drop(admin);
+    let client = db.client().await.unwrap();
+    client
+        .execute(
+            "UPDATE documents_rule SET destination_id=$1 WHERE id=$2",
+            &[&payroll, &rules[1]],
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "ALTER TABLE documents_request DROP CONSTRAINT documents_request_document_id_fkey;
+             ALTER TABLE documents_request ADD CONSTRAINT documents_request_document_id_fkey
+                 FOREIGN KEY (document_id) REFERENCES documents_document(id) ON DELETE RESTRICT;
+             ALTER TABLE documents_folder ADD CONSTRAINT documents_folder_sibling_name
+                 UNIQUE NULLS NOT DISTINCT (company_id, parent_id, name);
+             DROP INDEX documents_folder_name_in_scope;
+             UPDATE ir_module_module SET latest_version='1.0.0' WHERE name='documents'",
+        )
+        .await
+        .unwrap();
+
+    let module = [ModuleName::new("documents").unwrap()];
+    let outcome =
+        Box::pin(system.button_immediate_upgrade(&system.system_env(Context::new()), &module))
+            .await
+            .unwrap();
+    assert!(outcome.post_commit.is_clean(), "{:?}", outcome.post_commit);
+    let kept: Vec<bool> = client
+        .query("SELECT active FROM documents_rule ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        kept,
+        [true, false],
+        "only the unusable rule is switched off"
+    );
+    let link = client
+        .query_one(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+             WHERE conname='documents_request_document_id_fkey'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let link: String = link.get(0);
+    assert!(link.contains("ON DELETE SET NULL"), "{link}");
+    let names = client
+        .query(
+            "SELECT indexrelid::regclass::text FROM pg_index
+             WHERE indrelid='documents_folder'::regclass AND indisunique AND NOT indisprimary",
+            &[],
+        )
+        .await
+        .unwrap();
+    let names: Vec<String> = names.iter().map(|row| row.get(0)).collect();
+    assert_eq!(names, ["documents_folder_name_in_scope"]);
+}
+
+async fn scenario() {
+    let snapshot = tempfile::tempdir().unwrap();
+    let root = &snapshot.path().canonicalize().unwrap();
+    snapshot_addons(root);
+    let db = installed(root).await;
     let system = system(db.pool().clone(), root);
     let installed = Box::pin(system.load()).await.unwrap().orm;
     let mut admin = erp_testkit::begin_audited_fixture(&installed, SUPERUSER_ID)
@@ -256,6 +910,19 @@ async fn scenario() {
     .await;
     let alice = make(&mut admin, "res.users", user("doc-owner", company, manager)).await;
     let bob = make(&mut admin, "res.users", user("doc-reader", company, group)).await;
+    let confidential_group = admin
+        .query(
+            "SELECT res_id FROM ir_model_data WHERE module='documents' AND name='group_documents_confidential'",
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get::<_, i64>(0);
+    let officer = user("doc-officer", company, manager).set_commands(
+        "group_ids",
+        [manager, confidential_group].map(|group| Command::Link(RecId::from_real(group).unwrap())),
+    );
+    let officer = make(&mut admin, "res.users", officer).await;
     let carol = make(
         &mut admin,
         "res.users",
@@ -288,7 +955,7 @@ async fn scenario() {
         named("Text Intake").set_cell("company_id", Cell::Id(company)),
     )
     .await;
-    make(
+    let rule = make(
         &mut admin,
         "documents.rule",
         named("Tag Text")
@@ -747,4 +1414,25 @@ async fn scenario() {
             .is_err()
     );
     revoked.rollback().await.unwrap();
+    drop(revoked);
+
+    let office = Office {
+        orm,
+        company,
+        team,
+        confidential,
+        rule,
+        tag,
+        alice,
+        bob,
+        officer,
+    };
+    upload_rules(&office).await;
+    misfiled_document(&office).await;
+    deleted_document(&office).await;
+    revoked_links(&office).await;
+    merged_files(&office).await;
+    request_deadline(&office).await;
+    folder_names(&office).await;
+    request_of_a_user(&office).await;
 }

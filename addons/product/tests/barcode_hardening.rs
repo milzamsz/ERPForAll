@@ -869,7 +869,7 @@ async fn attribute_line_archiving_the_replaced_variant_leaves_the_barcode_on_it(
     let replaced = variant(&mut tx, &tmpl).await.rec_ids()[0].get();
     // a reference the variant cannot be deleted under, so the generator archives it; the
     // table goes with the test transaction, which is never committed
-    tx.batch("CREATE TABLE keep_replaced (product_id bigint REFERENCES product_product (id))")
+    tx.batch("CREATE TABLE keep_replaced (product_id bigint REFERENCES product_product (id) ON DELETE RESTRICT)")
         .await
         .unwrap();
     tx.execute("INSERT INTO keep_replaced VALUES ($1)", &[&replaced])

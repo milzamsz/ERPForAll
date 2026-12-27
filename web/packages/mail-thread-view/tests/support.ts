@@ -43,6 +43,7 @@ export const SCHEMA = JSON.stringify({
         parent_id: field("many2one", { target: "mail.message" }),
         is_internal: field("bool"),
         tracking: field("string"),
+        delivery: field("string"),
         attachments: field("x2many", { target: "ir.attachment" }),
         reactions: field("x2many", { target: "mail.message.reaction" }),
         starred: field("bool"),

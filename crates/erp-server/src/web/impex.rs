@@ -56,6 +56,8 @@ pub struct ExchangeUpload {
     pub format: String,
     pub sheet: Option<String>,
     pub separator: Option<char>,
+    /// The sign before the decimals of a CSV file: a comma or a point.
+    pub decimal: Option<char>,
     /// A null entry skips the file column at that position.
     pub fields: Option<Vec<Option<String>>>,
     #[serde(default)]
@@ -253,19 +255,7 @@ impl WebApp {
             }
         };
         let context = request.context()?;
-        let mut begun = auth
-            .begin_session(&secret, CredentialOptions::new().context(context))
-            .await
-            .map_err(auth_error)?;
-        let env = begun.tx.env();
-        if let Err(error) = env.companies() {
-            return Err(self.rpc_error(error).await);
-        }
-        if let Some(lang) = env.lang().filter(|code| *code != "en_US")
-            && let Err(error) = begun.tx.validate_lang_code(lang).await
-        {
-            return Err(self.rpc_error(error).await);
-        }
+        let mut begun = self.begin_in_context(auth, &secret, context).await?;
         let tx = &mut begun.tx;
         let (mut reply, commit) = match request {
             ExchangeRequest::Upload(mode, options, file) => {

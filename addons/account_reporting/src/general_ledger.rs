@@ -132,14 +132,15 @@ fn base(options: &Options) -> Result<Domain> {
             "General Ledger requires one company and one date range without comparisons.",
         ));
     }
+    let ledger = super::financial_options::ledger_domain(options)?;
     condition(json!([
         ["company_id", "=", options.companies[0]],
         ["parent_state", "=", "posted"],
         ["bill_commercial_only", "!=", true],
         ["account_id", "!=", false],
-        ["journal_id.journal_group_id", "=", false],
         ["date", "<=", day(options.period.to)]
     ]))
+    .map(|scope| scope & ledger)
 }
 
 fn period(options: &Options) -> Result<Domain> {
@@ -271,6 +272,10 @@ async fn epoch(cx: &mut ReportCx<'_>, options: &Options) -> Result<Json> {
     if let Some(start) = fiscal_start(options)? {
         source.push('|');
         source.push_str(&day(start));
+    }
+    if let Some(ledger) = options.extensions.get("ledger_id") {
+        source.push_str("|ledger=");
+        source.push_str(&ledger.to_string());
     }
     let digest = Sha256::digest(source.as_bytes());
     let mut encoded = String::with_capacity(digest.len() * 2);

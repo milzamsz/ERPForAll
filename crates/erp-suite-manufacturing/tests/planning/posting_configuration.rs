@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Posting book and rule changes through the same ORM commands as the two forms.
+#[path = "billed_receipts.rs"]
+mod billed_receipts;
 #[path = "interim_sales.rs"]
 mod interim_sales;
+#[path = "production_cost.rs"]
+mod production_cost;
 use super::*;
 use erp_fields::Decimal;
 use erp_orm::Context;
@@ -28,6 +32,7 @@ async fn account(tx: &mut Transaction, company: i64, code: &str, kind: &str) -> 
     .unwrap()
 }
 
+#[derive(Clone, Copy)]
 struct Config {
     company: i64,
     book: i64,
@@ -37,12 +42,17 @@ struct Config {
 
 impl Config {
     async fn setup(tx: &mut Transaction) -> Self {
+        Self::starting(tx, -5).await
+    }
+
+    /// The book starts this many days from the company's date.
+    async fn starting(tx: &mut Transaction, days: i32) -> Self {
         let company = xid(tx, "base", "main_company").await;
         ensure_admin(tx, company).await;
         let today = erp_addon_base::company_calendar::business_date(tx, company)
             .await
             .unwrap();
-        book(tx, company, Date::from_days(today.days() - 5), "average").await;
+        book(tx, company, Date::from_days(today.days() + days), "average").await;
         let book = tx
             .query(
                 "SELECT id FROM stock_posting_book WHERE company_id=$1 AND published AND purpose='primary'",
@@ -332,7 +342,17 @@ fn dated_changes_preserve_prior_accounts_and_immutable_history_under_real_permis
 }
 
 impl Config {
-    async fn purchase(&self, tx: &mut Transaction) -> (Records, Records) {
+    async fn purchase(&self, tx: &mut Transaction, details: RawVals) -> (Records, Records) {
+        self.buy(tx, 8, 15, details).await
+    }
+
+    async fn buy(
+        &self,
+        tx: &mut Transaction,
+        quantity: i64,
+        price: i64,
+        details: RawVals,
+    ) -> (Records, Records) {
         let supplier = create(
             tx,
             "res.partner",
@@ -342,7 +362,7 @@ impl Config {
         let order = create(
             tx,
             "purchase.order",
-            RawVals::new()
+            details
                 .set_cell("company_id", Cell::Id(self.company))
                 .set_cell("partner_id", Cell::Id(supplier.int().unwrap()))
                 .set_commands(
@@ -350,8 +370,8 @@ impl Config {
                     [Command::Create(
                         RawVals::new()
                             .set_cell("product_id", Cell::Id(self.item))
-                            .set_cell("product_qty", Cell::Decimal(8.into()))
-                            .set_cell("price_unit", Cell::Decimal(15.into())),
+                            .set_cell("product_qty", Cell::Decimal(quantity.into()))
+                            .set_cell("price_unit", Cell::Decimal(price.into())),
                     )],
                 ),
         )
@@ -374,6 +394,18 @@ impl Config {
     }
 
     async fn transfer(&self, tx: &mut Transaction, operation: Cell, src: i64, dst: i64) -> Records {
+        let doc = self.prepare_transfer(tx, operation, src, dst).await;
+        doc.call::<_, ()>(tx, "button_validate", ()).await.unwrap();
+        doc
+    }
+
+    async fn prepare_transfer(
+        &self,
+        tx: &mut Transaction,
+        operation: Cell,
+        src: i64,
+        dst: i64,
+    ) -> Records {
         let doc = create(
             tx,
             "stock.picking",
@@ -393,7 +425,6 @@ impl Config {
         )
         .await;
         doc.call::<_, ()>(tx, "action_assign", ()).await.unwrap();
-        doc.call::<_, ()>(tx, "button_validate", ()).await.unwrap();
         doc
     }
 
@@ -423,14 +454,53 @@ impl Config {
     }
 }
 
+async fn session(orm: &erp_orm::Orm, user: i64, company: i64) -> Transaction {
+    orm.begin_with(
+        UserId::new(user).unwrap(),
+        Context::new().with_company_id(company),
+    )
+    .await
+    .unwrap()
+}
+
 async fn stock_fixture() -> (erp_testkit::TestDb, Config, Transaction) {
+    let (db, f, orm, [operator, _]) = stock_users().await;
+    let tx = session(&orm, operator, f.company).await;
+    (db, f, tx)
+}
+
+/// One stock item, a user who does the daily work and an accounting manager who approves it.
+async fn stock_users() -> (erp_testkit::TestDb, Config, erp_orm::Orm, [i64; 2]) {
     let (db, initial) = installed(&["valuation", "purchase_stock"], false).await;
     let mut tx = erp_testkit::begin_audited_fixture(&initial, SUPERUSER_ID)
         .await
         .unwrap();
     let f = Config::setup(&mut tx).await;
+    let (orm, users) = commit_users(&db, &initial, tx, f.company).await;
+    (db, f, orm, users)
+}
+
+/// Commit the fixture and go on as a user of the warehouse.
+async fn operate(
+    db: &erp_testkit::TestDb,
+    initial: &erp_orm::Orm,
+    tx: Transaction,
+    company: i64,
+) -> Transaction {
+    let (orm, [operator, _]) = commit_users(db, initial, tx, company).await;
+    session(&orm, operator, company).await
+}
+
+async fn commit_users(
+    db: &erp_testkit::TestDb,
+    initial: &erp_orm::Orm,
+    mut tx: Transaction,
+    company: i64,
+) -> (erp_orm::Orm, [i64; 2]) {
     let system = xid(&mut tx, "base", "group_system").await;
-    let operator = staff(&mut tx, f.company, system, "inventory-operator").await;
+    let operator = staff(&mut tx, company, system, "inventory-operator").await;
+    let managers = xid(&mut tx, "account", "group_account_manager").await;
+    let reviewer = staff(&mut tx, company, managers, "inventory-reviewer").await;
     let internal = xid(&mut tx, "base", "group_user").await;
     let locations = xid(&mut tx, "stock", "group_stock_multi_locations").await;
     tx.env()
@@ -449,15 +519,54 @@ async fn stock_fixture() -> (erp_testkit::TestDb, Config, Transaction) {
         .unwrap();
     tx.commit().await.unwrap();
     drop(tx);
-    let orm = policy_orm(&db, &initial).await;
-    let tx = orm
-        .begin_with(
-            UserId::new(operator).unwrap(),
-            Context::new().with_company_id(f.company),
-        )
-        .await
-        .unwrap();
-    (db, f, tx)
+    (policy_orm(db, initial).await, [operator, reviewer])
+}
+
+#[test]
+fn a_count_after_selling_out_uses_the_last_issue_cost() {
+    run(|| async {
+        let (_db, f, mut tx) = stock_fixture().await;
+        let inventory = f.purpose(&mut tx, "Found on count").await;
+        let (_, receipt) = f.buy(&mut tx, 1, 25, RawVals::new()).await;
+        let stock = receipt.related(&mut tx, "location_dest_id").await.unwrap();
+        let warehouse = stock.related(&mut tx, "warehouse_id").await.unwrap();
+        let out = warehouse.cell(&mut tx, "out_type_id").await.unwrap();
+        let incoming = receipt.cell(&mut tx, "picking_type_id").await.unwrap();
+        let customer = xid(&mut tx, "stock", "stock_location_customers").await;
+        let gain = f
+            .prepare_transfer(&mut tx, incoming, inventory, stock.int().unwrap())
+            .await;
+        let refused = tx
+            .savepoint(async |tx| gain.call::<_, ()>(tx, "button_validate", ()).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("Distribution sample")
+                && refused.message().contains("unit cost"),
+            "{refused}"
+        );
+        receipt
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        f.transfer(&mut tx, out, stock.int().unwrap(), customer)
+            .await;
+        gain.call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let rows = tx
+            .query(
+                "SELECT quantity,value,account_move_id IS NOT NULL FROM stock_cost_distribution
+             WHERE book_id=$1 AND product_id=$2 AND event='inventory_gain'",
+                &[&f.book, &f.item],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, Decimal>(0), Decimal::ONE);
+        assert_eq!(rows[0].get::<_, Decimal>(1), Decimal::from(25));
+        assert!(rows[0].get::<_, bool>(2));
+    });
 }
 
 #[test]
@@ -522,7 +631,7 @@ fn posting_rules_share_loss_destinations_across_transfers_scrap_returns_and_coun
             .unwrap()
             .int()
             .unwrap();
-        let (_, receipt) = f.purchase(&mut tx).await;
+        let (_, receipt) = f.purchase(&mut tx, RawVals::new()).await;
         receipt
             .call::<_, ()>(&mut tx, "button_validate", ())
             .await
@@ -617,7 +726,7 @@ fn stock_on_hand_blocks_asset_changes_but_a_later_expense_change_preserves_the_j
         let first_day = erp_addon_base::company_calendar::business_date(&mut tx, f.company)
             .await
             .unwrap();
-        let (_, receipt) = f.purchase(&mut tx).await;
+        let (_, receipt) = f.purchase(&mut tx, RawVals::new()).await;
         receipt
             .call::<_, ()>(&mut tx, "button_validate", ())
             .await
@@ -707,6 +816,166 @@ fn stock_on_hand_blocks_asset_changes_but_a_later_expense_change_preserves_the_j
 }
 
 #[test]
+fn a_change_of_account_waits_until_no_stock_is_on_hand() {
+    run(|| async {
+        let (_db, f, mut tx) = stock_fixture().await;
+        let raw_stock = account(&mut tx, f.company, "INV1141", "asset_current").await;
+        let goods_stock = account(&mut tx, f.company, "INV1143", "asset_current").await;
+        let mut groups = Vec::new();
+        for (name, asset) in [
+            ("Raw material", Some(raw_stock)),
+            ("Finished goods", Some(goods_stock)),
+            ("Spare parts", Some(raw_stock)),
+            ("Steel", None),
+        ] {
+            let mut values = RawVals::new().set_cell("name", text(name));
+            if asset.is_none() {
+                values = values.set_cell("parent_id", Cell::Id(groups[0]));
+            }
+            let group = create(&mut tx, "product.category", values)
+                .await
+                .int()
+                .unwrap();
+            if let Some(asset) = asset {
+                f.publish(
+                    &mut tx,
+                    f.rule(name)
+                        .set_cell("category_id", Cell::Id(group))
+                        .set_cell("asset_id", Cell::Id(asset)),
+                )
+                .await;
+            }
+            groups.push(group);
+        }
+        let [raw, goods, spares, steel] = groups[..] else {
+            unreachable!("Four categories were made")
+        };
+        let into = |group: i64| RawVals::new().set_cell("categ_id", Cell::Id(group));
+        let under = |group: i64| RawVals::new().set_cell("parent_id", Cell::Id(group));
+        let variant = tx
+            .env()
+            .records("product.product")
+            .unwrap()
+            .browse([f.item])
+            .unwrap();
+        let template = variant.related(&mut tx, "product_tmpl_id").await.unwrap();
+        let family = tx
+            .env()
+            .records("product.category")
+            .unwrap()
+            .browse([steel])
+            .unwrap();
+        template.write(&mut tx, into(steel)).await.unwrap();
+        let (_, receipt) = f.buy(&mut tx, 2, 15, RawVals::new()).await;
+        receipt
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+
+        // The product, its variant and the whole category stay on the account of the stock.
+        for (records, values) in [
+            (&template, into(goods)),
+            (&variant, into(goods)),
+            (&family, under(goods)),
+        ] {
+            let reason = tx
+                .savepoint(async |tx| records.write(tx, values).await)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(reason.contains("Distribution sample"), "{reason}");
+            assert!(reason.contains("another stock account"), "{reason}");
+        }
+        family.write(&mut tx, under(spares)).await.unwrap();
+        template.write(&mut tx, into(spares)).await.unwrap();
+        template.write(&mut tx, into(raw)).await.unwrap();
+
+        // A rule of the product itself has the same effect from its first day.
+        let mut rule = f
+            .rule("New account of the product")
+            .set_cell("book_id", Cell::Id(f.book))
+            .set_cell("variant_id", Cell::Id(f.item))
+            .set_cell(
+                "effective_from",
+                Cell::Date(Date::from_days(f.today.days() + 1)),
+            );
+        for (field, value) in [
+            ("asset_id", Cell::Id(goods_stock)),
+            ("method", text("fifo")),
+        ] {
+            let change = create(
+                &mut tx,
+                "stock.posting.rule",
+                rule.clone().set_cell(field, value),
+            )
+            .await;
+            let reason = tx
+                .savepoint(async |tx| change.call::<_, ()>(tx, "action_publish", ()).await)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(reason.contains("Distribution sample"), "{reason}");
+        }
+        rule = rule
+            .set_cell("asset_id", Cell::Id(raw_stock))
+            .set_cell("method", text("average"));
+        create(&mut tx, "stock.posting.rule", rule)
+            .await
+            .call::<_, ()>(&mut tx, "action_publish", ())
+            .await
+            .unwrap();
+
+        let stock = receipt.related(&mut tx, "location_dest_id").await.unwrap();
+        let out = stock
+            .related(&mut tx, "warehouse_id")
+            .await
+            .unwrap()
+            .cell(&mut tx, "out_type_id")
+            .await
+            .unwrap();
+        let customer = xid(&mut tx, "stock", "stock_location_customers").await;
+        f.transfer(&mut tx, out.clone(), stock.int().unwrap(), customer)
+            .await;
+
+        // A product that an earlier version let through says how its goods move again.
+        let (_, blocked) = f.buy(&mut tx, 1, 15, RawVals::new()).await;
+        let reason = tx
+            .savepoint(async |tx| {
+                tx.execute(
+                    "UPDATE product_template SET categ_id=$2 WHERE id=$1",
+                    &[&template.int().unwrap(), &goods],
+                )
+                .await?;
+                blocked.call::<_, ()>(tx, "button_validate", ()).await
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        for part in ["Distribution sample", "INV1141", "INV1143", "posting rule"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+
+        f.transfer(&mut tx, out, stock.int().unwrap(), customer)
+            .await;
+        template.write(&mut tx, into(goods)).await.unwrap();
+        blocked
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let pool = tx
+            .query(
+                "SELECT asset_account_id::bigint,quantity FROM stock_cost_pool WHERE book_id=$1 AND product_id=$2",
+                &[&f.book, &f.item],
+            )
+            .await
+            .unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].get::<_, i64>(0), goods_stock);
+        assert_eq!(pool[0].get::<_, Decimal>(1), Decimal::ONE);
+    });
+}
+
+#[test]
 fn receipt_rules_supply_bill_clearing_both_before_and_after_the_goods_arrive() {
     run(|| async {
         let (_db, f, mut tx) = stock_fixture().await;
@@ -750,7 +1019,7 @@ fn receipt_rules_supply_bill_clearing_both_before_and_after_the_goods_arrive() {
         .await
         .unwrap();
         for first_bill in [true, false] {
-            let (order, receipt) = f.purchase(&mut tx).await;
+            let (order, receipt) = f.purchase(&mut tx, RawVals::new()).await;
             if !first_bill {
                 receipt
                     .call::<_, ()>(&mut tx, "button_validate", ())
@@ -794,6 +1063,43 @@ fn receipt_rules_supply_bill_clearing_both_before_and_after_the_goods_arrive() {
                 assert_eq!(rows[0].get::<_, i64>(column), clearing);
             }
         }
+        // a credit typed by hand does not say which receipt it corrects
+        let supplier = create(
+            &mut tx,
+            "res.partner",
+            RawVals::new().set_cell("name", text("Returns vendor")),
+        )
+        .await;
+        for (kind, way) in [
+            ("in_invoice", "from its purchase order"),
+            ("in_refund", "open the posted bill and choose Credit Note"),
+        ] {
+            let document = create(
+                &mut tx,
+                "account.move",
+                RawVals::new()
+                    .set_cell("move_type", text(kind))
+                    .set_cell("company_id", Cell::Id(f.company))
+                    .set_cell("partner_id", Cell::Id(supplier.int().unwrap()))
+                    .set_cell("invoice_date", Cell::Date(f.today))
+                    .set_cell("date", Cell::Date(f.today))
+                    .set_commands(
+                        "invoice_line_ids",
+                        [Command::Create(
+                            RawVals::new()
+                                .set_cell("product_id", Cell::Id(f.item))
+                                .set_cell("quantity", Cell::Decimal(1.into()))
+                                .set_cell("price_unit", Cell::Decimal(15.into())),
+                        )],
+                    ),
+            )
+            .await;
+            let refused = tx
+                .savepoint(async |tx| document.call::<_, ()>(tx, "action_post", ()).await)
+                .await
+                .unwrap_err();
+            assert!(refused.message().contains(way), "{refused}");
+        }
         let replacement = account(&mut tx, f.company, "INV2202", "liability_current").await;
         let tomorrow = Date::from_days(f.today.days() + 1);
         rule.write(
@@ -820,6 +1126,161 @@ fn receipt_rules_supply_bill_clearing_both_before_and_after_the_goods_arrive() {
             .unwrap();
         assert_eq!(historical.len(), 1);
         assert_eq!(historical[0].get::<_, i64>(0), clearing);
+    });
+}
+
+#[test]
+fn stocked_goods_paid_in_advance_reach_the_price_difference_review_at_the_value_of_the_bill() {
+    run(|| async {
+        let (_db, f, mut tx) = stock_fixture().await;
+        account(&mut tx, f.company, "211000", "liability_payable").await;
+        let expense = account(&mut tx, f.company, "600000", "expense").await;
+        create(
+            &mut tx,
+            "account.journal",
+            RawVals::new()
+                .set_cell("name", text("Supplier bills"))
+                .set_cell("type", text("purchase"))
+                .set_cell("company_id", Cell::Id(f.company))
+                .set_cell("code", text("BILL"))
+                .set_cell("default_account_id", Cell::Id(expense)),
+        )
+        .await;
+        let advances = account(&mut tx, f.company, "INV1501", "asset_prepayments").await;
+        let company = tx
+            .env()
+            .records("res.company")
+            .unwrap()
+            .browse([f.company])
+            .unwrap();
+        company
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("vendor_advance_account_id", Cell::Id(advances)),
+            )
+            .await
+            .unwrap();
+        let Cell::Id(home) = company.cell(&mut tx, "currency_id").await.unwrap() else {
+            unreachable!("A company has a currency")
+        };
+        let mut foreign = xid(&mut tx, "base", "EUR").await;
+        if foreign == home {
+            foreign = xid(&mut tx, "base", "USD").await;
+        }
+        tx.env()
+            .records("res.currency")
+            .unwrap()
+            .browse([foreign])
+            .unwrap()
+            .write(&mut tx, RawVals::new().set_cell("active", Cell::Bool(true)))
+            .await
+            .unwrap();
+        // 16,000 for the advance of two days ago, 16,500 for the order, the receipt and the bill
+        let day = |offset| Cell::Date(Date::from_days(f.today.days() + offset));
+        for (currency, since, rate) in [(foreign, -9, 1), (home, -9, 16_000), (home, -1, 16_500)] {
+            create(
+                &mut tx,
+                "res.currency.rate",
+                RawVals::new()
+                    .set_cell("name", day(since))
+                    .set_cell("rate", Cell::Decimal(rate.into()))
+                    .set_cell("currency_id", Cell::Id(currency))
+                    .set_cell("company_id", Cell::Id(f.company)),
+            )
+            .await;
+        }
+        tx.env()
+            .records("product.product")
+            .unwrap()
+            .browse([f.item])
+            .unwrap()
+            .write(
+                &mut tx,
+                RawVals::new().set_cell("purchase_method", text("purchase")),
+            )
+            .await
+            .unwrap();
+        let vals = RawVals::new().set_cell("currency_id", Cell::Id(foreign));
+        let (order, receipt) = f.purchase(&mut tx, vals).await;
+        let wizard = create(
+            &mut tx,
+            "purchase.deposit",
+            RawVals::new()
+                .set_cell("order_id", Cell::Id(order.int().unwrap()))
+                .set_cell("method", text("fixed"))
+                .set_cell("fixed_amount", Cell::Decimal(30.into())),
+        )
+        .await
+        .with_env(order.env().clone());
+        let mut bills = Vec::new();
+        for (source, method, date) in [
+            (&wizard, "action_create_bill", day(-2)),
+            (&order, "action_create_vendor_bill", day(0)),
+        ] {
+            let Value::Json(action) = source.call(&mut tx, method, ()).await.unwrap() else {
+                unreachable!("Expected a vendor bill action")
+            };
+            let bill = order
+                .env()
+                .records("account.move")
+                .unwrap()
+                .browse([action["res_id"].as_i64().unwrap()])
+                .unwrap();
+            bill.write(
+                &mut tx,
+                RawVals::new()
+                    .set_cell("date", date.clone())
+                    .set_cell("invoice_date", date),
+            )
+            .await
+            .unwrap();
+            bill.call::<_, ()>(&mut tx, "action_post", ())
+                .await
+                .unwrap();
+            bills.push(bill.int().unwrap());
+        }
+        receipt
+            .call::<_, ()>(&mut tx, "button_validate", ())
+            .await
+            .unwrap();
+        let rows = tx
+            .query(
+                "SELECT c.id, c.value, l.balance, d.source_value
+                 FROM stock_cost_bill_clearing c JOIN account_move_line l ON l.id=c.bill_line_id
+                 JOIN stock_cost_distribution d ON d.purchase_line_id=c.purchase_line_id
+                  AND d.event='receipt' AND d.book_id=$2
+                 WHERE c.bill_id=$1",
+                &[&bills[1], &f.book],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        // 120 at 16,500, less 500 for each of the 30 paid in advance
+        let billed = Decimal::from(1_965_000);
+        assert_eq!(rows[0].get::<_, Decimal>(1), billed);
+        assert_eq!(rows[0].get::<_, Decimal>(2), billed);
+        let received: Decimal = rows[0].get(3);
+        assert_eq!(
+            received.round(),
+            Decimal::from(1_980_000),
+            "the order's rate"
+        );
+        tx.env()
+            .with_company(f.company)
+            .unwrap()
+            .records("stock.cost.bill.clearing")
+            .unwrap()
+            .browse([rows[0].get::<_, i64>(0)])
+            .unwrap()
+            .call::<_, Value>(&mut tx, "action_review_difference", ())
+            .await
+            .unwrap();
+        let review = tx
+            .query("SELECT amount FROM stock_cost_bill_variance", &[])
+            .await
+            .unwrap();
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].get::<_, Decimal>(0), billed - received);
     });
 }
 

@@ -158,9 +158,11 @@ fn prorate(quantities: &[Decimal], amount: Decimal, rounding: Decimal) -> Result
         remaining = remaining.checked_sub(q).ok_or_else(difference_error)?;
     }
     if !value.is_zero() {
-        return Err(Error::validation(
-            "No remaining receipt can absorb this price difference.",
-        ));
+        return Err(Error::validation(format!(
+            "All units of this purchase line went back to the vendor, so no receipt can take the \
+             difference of {value}. Post a journal entry that moves it from the receipt clearing \
+             account to the cost variance account."
+        )));
     }
     Ok(parts)
 }
@@ -222,30 +224,41 @@ impl BillClearing {
                 "Reconcile each original clearing account separately.",
             ));
         }
-        let mut date = env.context_today()?.max(bills[0].try_get(4).map_err(db)?);
-        let mut corrected = Decimal::ZERO;
-        let mut drafts = Vec::new();
-        let mut corrections = std::collections::BTreeMap::<i64, Decimal>::new();
-        for r in tx.query("SELECT a.id,a.state,v.amount,v.receipt_id::int8 FROM stock_cost_bill_variance v JOIN stock_cost_adjustment a ON a.id=v.adjustment_id WHERE v.company_id=$1 AND v.purchase_line_id=$2 AND a.state<>'superseded' ORDER BY a.id",&[&company,&po]).await?{
-            if r.try_get::<_,&str>(1).map_err(db)?=="posted"{
-                let amount: Decimal = r.try_get(2).map_err(db)?;
-                corrected=corrected.checked_add(amount).ok_or_else(difference_error)?;
-                let own = corrections.entry(r.try_get(3).map_err(db)?).or_default();
-                *own = own.checked_add(amount).ok_or_else(difference_error)?;
-            }else{drafts.push(r.try_get::<_,i64>(0).map_err(db)?);}
-        }
+        let mut date = crate::adjustment::today(tx, company)
+            .await?
+            .max(bills[0].try_get(4).map_err(db)?);
+        let mut drafts = tx
+            .query(
+                "SELECT a.id FROM stock_cost_bill_variance v
+             JOIN stock_cost_adjustment a ON a.id=v.adjustment_id
+             WHERE v.company_id=$1 AND v.purchase_line_id=$2
+               AND a.state NOT IN ('posted','superseded') ORDER BY a.id",
+                &[&company, &po],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get::<_, i64>(0).map_err(db))
+            .collect::<Result<Vec<_>>>()?;
         if !drafts.is_empty() {
             return Ok(action(drafts));
         }
-        let receipts=tx.query("SELECT d.id,d.site_id,d.quantity-coalesce(t.q,0),d.source_value-coalesce(t.v,0),d.grni_account_id,greatest(d.recognition_date,t.last) FROM stock_cost_distribution d
+        let receipts=tx.query("WITH posted AS (
+            SELECT v.receipt_id,sum(v.amount) AS amount FROM stock_cost_bill_variance v
+            JOIN stock_cost_adjustment a ON a.id=v.adjustment_id AND a.state='posted'
+            WHERE v.company_id=$1 AND v.purchase_line_id=$2 GROUP BY v.receipt_id)
+            SELECT d.id,d.site_id,d.quantity-coalesce(t.q,0),
+                   d.source_value+coalesce(p.amount,0)-coalesce(t.v,0),
+                   d.grni_account_id,greatest(d.recognition_date,t.last)
+            FROM stock_cost_distribution d
+            LEFT JOIN posted p ON p.receipt_id=d.id
             JOIN stock_posting_book b ON b.id=d.book_id AND b.purpose='primary'
             LEFT JOIN LATERAL (SELECT sum(a.quantity) q,sum(a.source_value) v,max(r.recognition_date) last FROM stock_cost_allocation a JOIN stock_cost_distribution r ON r.id=a.distribution_id AND r.event='vendor_return' WHERE a.source_id=d.id AND a.kind='return') t ON TRUE
             WHERE d.company_id=$1 AND d.purchase_line_id=$2 AND d.product_id=$3 AND d.event='receipt' ORDER BY d.id",&[&company,&po,&product]).await?;
         let mut qty = Decimal::ZERO;
         let mut received = Decimal::ZERO;
-        let mut ids = Vec::new();
+        let mut targets = Vec::new();
+        let mut to_allocate = bill_value;
         let mut quantities = Vec::new();
-        let mut returned = Vec::new();
         for r in receipts {
             if r.try_get::<_, i64>(4).map_err(db)? != account {
                 return Err(Error::validation(
@@ -257,19 +270,21 @@ impl BillClearing {
                 return Err(Error::invariant("Vendor returns exceed a receipt."));
             }
             qty = qty.checked_add(units).ok_or_else(difference_error)?;
-            received = received
-                .checked_add(r.try_get(3).map_err(db)?)
-                .ok_or_else(difference_error)?;
+            let booked: Decimal = r.try_get(3).map_err(db)?;
+            received = received.checked_add(booked).ok_or_else(difference_error)?;
             date = date.max(r.try_get(5).map_err(db)?);
-            let receipt = (
-                r.try_get::<_, i64>(0).map_err(db)?,
-                r.try_get::<_, Option<i64>>(1).map_err(db)?,
-            );
             if units > Decimal::ZERO {
-                ids.push(receipt);
+                targets.push((
+                    r.try_get::<_, i64>(0).map_err(db)?,
+                    r.try_get::<_, Option<i64>>(1).map_err(db)?,
+                    booked,
+                ));
                 quantities.push(units);
             } else {
-                returned.push(receipt);
+                // A fully returned receipt cannot take another correction.
+                to_allocate = to_allocate
+                    .checked_sub(booked)
+                    .ok_or_else(difference_error)?;
             }
         }
         if billed != qty {
@@ -283,41 +298,27 @@ impl BillClearing {
                 "The billed and received quantities still differ. Complete the receipts, bills or returns before settling the price difference.",
             ));
         }
-        let delta = bill_value
-            .checked_sub(received)
-            .and_then(|d| d.checked_sub(corrected))
-            .ok_or_else(difference_error)?;
-        if delta.is_zero() {
+        if bill_value == received {
             if !obsolete.is_empty() {
                 return Ok(named_action(
                     obsolete,
                     "Previous review superseded · purchase line is settled",
                 ));
             }
-            return Err(Error::user(
-                "The purchase line has no unsettled price difference.",
-            ));
+            let expensed_tax = tx.query("SELECT 1 FROM stock_cost_bill_clearing b JOIN account_move_line t ON t.move_id=b.bill_id AND t.display_type='tax' AND t.stock_tax_base_line_id IS NULL JOIN account_account a ON a.id=t.account_id AND a.account_type LIKE 'expense%' JOIN account_tax_repartition_line r ON r.id=t.tax_repartition_line_id JOIN account_move_line_account_tax_rel x ON x.account_move_line_id=b.bill_line_id AND x.account_tax_id=r.tax_id WHERE b.company_id=$1 AND b.purchase_line_id=$2 LIMIT 1",&[&company,&po]).await?;
+            return Err(Error::user(if expensed_tax.is_empty() {
+                "The purchase line has no unsettled price difference."
+            } else {
+                "The purchase line has no unsettled price difference. Tax that you cannot reclaim is in the \
+                 expenses. To add it to the cost of the goods, create a landed cost for the receipt and \
+                 select that expense account on the cost line."
+            }));
         }
-        // Everything went back after an earlier correction: no unit is left to carry the rest. Each
-        // receipt gives back its own corrections, so the price variance account of its site takes
-        // them, and the last one takes what the documents still differ.
-        let amounts = if ids.is_empty() && !returned.is_empty() {
-            let mut rest = delta;
-            let mut parts = Vec::with_capacity(returned.len());
-            for (receipt, _) in &returned {
-                let part = -corrections.get(receipt).copied().unwrap_or_default();
-                rest = rest.checked_sub(part).ok_or_else(difference_error)?;
-                parts.push(part);
-            }
-            if let Some(last) = parts.last_mut() {
-                *last = last.checked_add(rest).ok_or_else(difference_error)?;
-            }
-            ids = returned;
-            parts
-        } else {
-            prorate(&quantities, delta, rounding)?
-        };
-        for ((receipt, site), amount) in ids.into_iter().zip(amounts) {
+        // Split the billed value, then deduct each receipt's own accrual and posted corrections.
+        // Splitting the outstanding difference would charge an already corrected receipt again.
+        let amounts = prorate(&quantities, to_allocate, rounding)?;
+        for ((receipt, site, booked), target) in targets.into_iter().zip(amounts) {
+            let amount = target.checked_sub(booked).ok_or_else(difference_error)?;
             if amount.is_zero() {
                 continue;
             }

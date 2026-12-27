@@ -47,6 +47,7 @@
               <field name="uom_id" readonly="1"/>
               <field name="inventory_quantity" string="Counted Quantity"/>
               <field name="inventory_quantity_set"/>
+              <field name="inventory_quantity_base" readonly="1" invisible="not inventory_quantity_set"/>
               <field name="inventory_diff_quantity" readonly="1"/>
               <field name="inventory_date"/>
               <field name="user_id"/>
@@ -69,6 +70,7 @@
         <field name="package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
         <field name="owner_id" groups="stock.group_tracking_owner" feature_group="stock.group_tracking_owner"/>
         <field name="quantity" string="On Hand"/>
+        <field name="inventory_quantity_base"/>
         <field name="inventory_quantity" string="Counted"/>
         <field name="inventory_diff_quantity" string="Difference"/>
         <field name="inventory_date"/>
@@ -137,6 +139,7 @@
               <field name="lot_id" groups="stock.group_production_lot" feature_group="stock.group_production_lot"/>
               <field name="package_id" groups="stock.group_tracking_lot" feature_group="stock.group_tracking_lot"/>
               <field name="owner_id" groups="stock.group_tracking_owner" feature_group="stock.group_tracking_owner"/>
+              <field name="exact_scope" groups="stock.group_tracking_lot,stock.group_tracking_owner"/>
               <field name="company_id"/>
             </group>
           </group>

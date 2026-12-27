@@ -3,7 +3,7 @@ use crate::{decode, engine::*, models::*, planner, scoped};
 use erp_sdk::{Command, Operation, prelude::*, serde_json::json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const SUPPLY_RULES: &str = "SELECT id,product_id,sourcing,vendor_id,lead_days,lot_multiple FROM mrp_supply_rule WHERE warehouse_id=$1 AND company_id=$2";
+const SUPPLY_RULES: &str = "SELECT id,product_id,sourcing,vendor_id,lead_days,lot_multiple,safety_stock FROM mrp_supply_rule WHERE warehouse_id=$1 AND company_id=$2";
 
 const PUBLISHED_REVISIONS: &str = "SELECT id,product_id,quantity,effective_from,effective_to FROM mrp_bom WHERE company_id=$1 AND state='published'";
 
@@ -11,7 +11,8 @@ const BILL_LINES: &str = "SELECT l.id,l.bom_id,l.product_id,l.quantity,l.basis,l
         FROM mrp_bom_line l JOIN mrp_bom b ON b.id=l.bom_id
         WHERE b.company_id=$1 AND b.state='published' AND l.role IN ('component','by_product','co_product') ORDER BY l.id";
 
-const WEEKLY_FORECAST: &str = "SELECT id,product_id,period_start,quantity FROM mrp_forecast WHERE warehouse_id=$1 AND company_id=$2 AND period_start<=$4 AND period_start + 6 >= $3 AND ($5::bigint[] IS NULL OR product_id=ANY($5))";
+// The forecast of a finished week is no demand any more: what was sold has left the stock.
+const WEEKLY_FORECAST: &str = "SELECT id,product_id,period_start,quantity FROM mrp_forecast WHERE warehouse_id=$1 AND company_id=$2 AND period_start<=$4 AND period_start + 6 >= greatest($3,$6::date) AND ($5::bigint[] IS NULL OR product_id=ANY($5))";
 
 const OPENING_STOCK: &str = "SELECT q.id,q.product_id,q.quantity FROM stock_quant q JOIN stock_location l ON l.id=q.location_id WHERE q.company_id=$1 AND l.warehouse_id=$2 AND l.usage='internal' AND q.owner_id IS NULL AND q.product_id=ANY($3) AND q.quantity<>0";
 
@@ -31,11 +32,12 @@ const APPROVED_DRAFT_ORDERS: &str =
        AND EXISTS(SELECT FROM mrp_plan plan WHERE plan.id=pr.plan_id AND plan.warehouse_id=p.warehouse_id AND plan.company_id=p.company_id)";
 
 const APPROVED_QUOTATIONS: &str =
-    "SELECT l.id,l.product_id,l.product_uom_qty,promise.day,pr.id,o.id
+    "SELECT l.product_id,l.product_uom_qty,promise.day,pr.id
      FROM mrp_supply_proposal pr JOIN purchase_order o ON o.id=pr.purchase_id
      JOIN res_company c ON c.id=o.company_id JOIN purchase_order_line l ON l.order_id=o.id AND l.product_id=pr.product_id
      CROSS JOIN LATERAL (SELECT coalesce((l.date_planned AT TIME ZONE 'UTC' AT TIME ZONE c.tz)::date,pr.need_date) AS day) promise
      WHERE pr.plan_id=$1 AND o.company_id=pr.company_id AND o.state IN ('draft','sent','to approve') AND promise.day<=$2
+       AND (o.warehouse_id IS NULL OR o.warehouse_id=(SELECT warehouse_id FROM mrp_plan WHERE id=pr.plan_id))
        AND ($3::bigint[] IS NULL OR l.product_id=ANY($3))";
 
 const MISSING_WEEKS: &str = "SELECT r.product_id,w.day::date AS day FROM mrp_supply_rule r
@@ -47,15 +49,16 @@ const MISSING_WEEKS: &str = "SELECT r.product_id,w.day::date AS day FROM mrp_sup
 const INSERT_PROPOSAL: &str = "INSERT INTO mrp_supply_proposal(plan_id,company_id,product_id,need_date,start_date,quantity,sourcing,source,source_model,source_record,bom_id,vendor_id,state,create_uid,write_uid,create_date,write_date)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'proposed',$13,$13,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC') RETURNING id";
 
+// A proposal that waited beyond its start is approved with today's dates.
 const CURRENT_PROPOSAL: &str =
-    "SELECT pr.product_id,pr.need_date,pr.start_date,pr.quantity,pr.bom_id,pr.vendor_id,pr.state,
+    "SELECT pr.product_id,greatest(pr.need_date,$4::date),greatest(pr.start_date,$4::date),pr.quantity,pr.bom_id,pr.vendor_id,pr.state,
                 pr.production_id,pr.purchase_id,pr.source_model,pr.source_record,pr.source,
-                (pr.start_date::timestamp AT TIME ZONE c.tz) AT TIME ZONE 'UTC',
-                (pr.need_date::timestamp AT TIME ZONE c.tz) AT TIME ZONE 'UTC'
+                (greatest(pr.start_date,$4::date)::timestamp AT TIME ZONE c.tz) AT TIME ZONE 'UTC',
+                (greatest(pr.need_date,$4::date)::timestamp AT TIME ZONE c.tz) AT TIME ZONE 'UTC'
             FROM mrp_supply_proposal pr JOIN res_company c ON c.id=pr.company_id
             WHERE pr.id=$1 AND pr.plan_id=$2 AND pr.company_id=$3 FOR UPDATE OF pr";
 
-const LINK_SUPPLY: &str = "UPDATE mrp_supply_proposal SET state='approved',production_id=$2,purchase_id=$3,write_uid=$4,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1";
+const LINK_SUPPLY: &str = "UPDATE mrp_supply_proposal SET state='approved',production_id=$2,purchase_id=$3,need_date=$5,start_date=$6,write_uid=$4,write_date=now() AT TIME ZONE 'UTC' WHERE id=$1";
 
 pub(super) struct Scope {
     pub plan: i64,
@@ -63,6 +66,7 @@ pub(super) struct Scope {
     pub warehouse: i64,
     pub start: Date,
     pub end: Date,
+    pub today: Date,
 }
 async fn scope(env: &Env, tx: &mut Transaction, id: i64) -> Result<Scope> {
     env.records("mrp.plan")?
@@ -71,7 +75,8 @@ async fn scope(env: &Env, tx: &mut Transaction, id: i64) -> Result<Scope> {
         .await?;
     let rows = tx
         .query(
-            "UPDATE mrp_plan SET name=name WHERE id=$1 RETURNING company_id,warehouse_id,date_from,date_to",
+            "UPDATE mrp_plan p SET name=p.name FROM res_company c WHERE p.id=$1 AND c.id=p.company_id
+             RETURNING p.company_id,p.warehouse_id,p.date_from,p.date_to,(CURRENT_TIMESTAMP AT TIME ZONE coalesce(nullif(c.tz,''),'UTC'))::date",
             &[&id],
         )
         .await?;
@@ -84,6 +89,7 @@ async fn scope(env: &Env, tx: &mut Transaction, id: i64) -> Result<Scope> {
         warehouse: r.try_get(1).map_err(decode)?,
         start: r.try_get(2).map_err(decode)?,
         end: r.try_get(3).map_err(decode)?,
+        today: r.try_get(4).map_err(decode)?,
     })
 }
 
@@ -168,7 +174,15 @@ pub(super) async fn inputs(
     selected: Option<&[Product]>,
 ) -> Result<Inputs> {
     tx.flush().await?;
-    let mut x = Inputs::default();
+    let digits = env
+        .records("decimal.precision")?
+        .call(tx, "_precision_get", ("Product Unit".to_owned(),))
+        .await?;
+    let mut x = Inputs {
+        today: s.today.days(),
+        digits,
+        ..Inputs::default()
+    };
     let mut access = Visibility::new();
     // A grid read does not generate suggestions or require sourcing parameters.
     let rules = if selected.is_some() {
@@ -191,6 +205,7 @@ pub(super) async fn inputs(
             Rule {
                 lead: r.try_get(4).map_err(decode)?,
                 lot: r.try_get(5).map_err(decode)?,
+                safety: r.try_get(6).map_err(decode)?,
                 vendor,
             },
         );
@@ -258,7 +273,14 @@ pub(super) async fn inputs(
     let forecasts = tx
         .query(
             WEEKLY_FORECAST,
-            &[&s.warehouse, &s.company, &s.start, &s.end, &selected],
+            &[
+                &s.warehouse,
+                &s.company,
+                &s.start,
+                &s.end,
+                &selected,
+                &s.today,
+            ],
         )
         .await?;
     for f in &forecasts {
@@ -435,6 +457,8 @@ pub(super) async fn inputs(
             );
         }
     }
+    // Planners need no purchase rights for this: only the quantity and date of supply that came
+    // from their own proposals enter the plan.
     for r in tx
         .query(APPROVED_QUOTATIONS, &[&s.plan, &s.end, &selected])
         .await?
@@ -442,21 +466,13 @@ pub(super) async fn inputs(
         access
             .entry("mrp.supply.proposal")
             .or_default()
-            .insert(r.try_get(4).map_err(decode)?);
-        access
-            .entry("purchase.order")
-            .or_default()
-            .insert(r.try_get(5).map_err(decode)?);
-        access
-            .entry("purchase.order.line")
-            .or_default()
-            .insert(r.try_get(0).map_err(decode)?);
+            .insert(r.try_get(3).map_err(decode)?);
         x.receipts
-            .entry(r.try_get(1).map_err(decode)?)
+            .entry(r.try_get(0).map_err(decode)?)
             .or_default()
             .push((
-                r.try_get::<_, Date>(3).map_err(decode)?.days(),
-                r.try_get(2).map_err(decode)?,
+                r.try_get::<_, Date>(2).map_err(decode)?.days(),
+                r.try_get(1).map_err(decode)?,
             ));
     }
     check_visibility(env, tx, access).await?;
@@ -748,7 +764,7 @@ async fn accept_proposal(
         };
         let s = scope(this.env(), tx, plan_id).await?;
         let env = scoped(this.env(), s.company)?;
-        let rows=tx.query(CURRENT_PROPOSAL,&[&id,&s.plan,&s.company]).await?;
+        let rows=tx.query(CURRENT_PROPOSAL,&[&id,&s.plan,&s.company,&s.today]).await?;
         let r = rows.first().ok_or_else(|| {
             Error::missing("This suggestion has been recalculated. Open the latest plan.")
         })?;
@@ -807,15 +823,6 @@ async fn accept_proposal(
                     .int()?,
             )
         } else {
-            let supported=tx.query("SELECT id,reception_steps FROM stock_warehouse WHERE company_id=$1 AND active ORDER BY id LIMIT 2",&[&s.company]).await?;
-            if supported.len() != 1
-                || supported[0].try_get::<_, i64>(0).map_err(decode)? != s.warehouse
-                || supported[0].try_get::<_, &str>(1).map_err(decode)? != "one_step"
-            {
-                return Err(Error::user(
-                    "The installed purchasing flow requires one active, one-step receiving warehouse to convert this buy proposal.",
-                ));
-            }
             let vendor = vendor
                 .ok_or_else(|| Error::validation("Select a vendor on the Buy supply rule."))?;
             let unit = env
@@ -834,6 +841,7 @@ async fn accept_proposal(
             let po = RawVals::new()
                 .set_cell("partner_id", Cell::Id(vendor))
                 .set_cell("company_id", Cell::Id(s.company))
+                .set_cell("warehouse_id", Cell::Id(s.warehouse))
                 .set_cell("origin", Cell::Str(format!("MRP proposal #{id}").into()))
                 .set_commands("order_line", [Command::Create(line)]);
             (
@@ -846,8 +854,8 @@ async fn accept_proposal(
         };
         let production = (model == "mrp.production").then_some(document);
         let purchase = (model == "purchase.order").then_some(document);
-        tx.execute(LINK_SUPPLY,&[&id,&production,&purchase,&env.uid()]).await?;
-        tx.invalidate_records(this.as_records(), Some(&["production_id", "purchase_id"])).await?;
+        tx.execute(LINK_SUPPLY,&[&id,&production,&purchase,&env.uid(),&day,&start]).await?;
+        tx.invalidate_records(this.as_records(), Some(&["production_id", "purchase_id", "need_date", "start_date"])).await?;
         this.as_records().modified_external(tx, &["state"]).await?;
         crate::projection::invalidate(tx).await?;
         Ok(open_form("Approved Supply", model, document))

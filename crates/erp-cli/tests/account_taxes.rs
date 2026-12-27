@@ -408,10 +408,31 @@ async fn defaults() {
         )
         .await
         .unwrap();
-    company_record
-        .related(&mut tx, "partner_id")
+    // neither the company nor its address has a country: the message says where to set it
+    let partner = company_record.related(&mut tx, "partner_id").await.unwrap();
+    partner
+        .write(&mut tx, RawVals::new().set_cell("country_id", Cell::Null))
         .await
-        .unwrap()
+        .unwrap();
+    let nowhere = taxes.clone();
+    let error = tx
+        .savepoint(async move |tx| {
+            nowhere
+                .create(
+                    tx,
+                    vec![RawVals::new().set_cell("name", text("Country fallback"))],
+                )
+                .await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Validation, "{error}");
+    assert_eq!(
+        error.message(),
+        "Choose the country of this tax. New taxes take it from the company: set the Fiscal \
+         country in Accounting > Configuration > Settings > Configure company accounting."
+    );
+    partner
         .write(
             &mut tx,
             RawVals::new().set_cell("country_id", Cell::Id(country)),
@@ -1436,6 +1457,100 @@ async fn translations() {
     drop(tx);
     drop(orm);
     db.cleanup().await.unwrap();
+}
+
+#[test]
+fn a_copied_tax_has_its_own_name_and_the_same_distribution() {
+    big_stack(copies);
+}
+async fn copies() {
+    let (db, orm) = install().await;
+    let mut tx = orm.begin(SUPERUSER_ID).await.unwrap();
+    let (taxes, company) = fixture(&mut tx).await;
+    let account = taxes
+        .env()
+        .records("account.account")
+        .unwrap()
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("Copied VAT"))
+                    .set_cell("code", text("COPYVAT"))
+                    .set_cell("account_type", text("liability_current")),
+            ],
+        )
+        .await
+        .unwrap()
+        .ids()[0];
+    let mut lines = Vec::new();
+    for document in ["invoice", "refund"] {
+        lines.push(Command::create(line(document, "base", "100", 1)));
+        for (sequence, percent) in [(2, "60"), (3, "40")] {
+            lines.push(Command::create(
+                line(document, "tax", percent, sequence).set_cell("account_id", Cell::Id(account)),
+            ));
+        }
+    }
+    let first = taxes
+        .create(
+            &mut tx,
+            vec![
+                RawVals::new()
+                    .set_cell("name", text("PPN 11%"))
+                    .set_cell("amount", decimal("11"))
+                    .set_commands("repartition_line_ids", lines),
+            ],
+        )
+        .await
+        .unwrap();
+    let source = distribution_of(&mut tx, &first).await;
+    assert_eq!(source.len(), 6);
+
+    for name in ["PPN 11% (copy)", "PPN 11% (copy 2)"] {
+        let copy = first.copy(&mut tx, None).await.unwrap();
+        assert_eq!(copy.cell(&mut tx, "name").await.unwrap(), text(name));
+        for (field, value) in [
+            ("amount", decimal("11")),
+            ("active", Cell::Bool(true)),
+            ("root_company_id", Cell::Id(company)),
+        ] {
+            assert_eq!(copy.cell(&mut tx, field).await.unwrap(), value, "{field}");
+        }
+        assert_eq!(distribution_of(&mut tx, &copy).await, source);
+    }
+    let named = [("name".to_owned(), Value::str("PPN 12%"))]
+        .into_iter()
+        .collect();
+    let named = first.copy(&mut tx, Some(named)).await.unwrap();
+    assert_eq!(named.cell(&mut tx, "name").await.unwrap(), text("PPN 12%"));
+    assert_eq!(
+        first.cell(&mut tx, "name").await.unwrap(),
+        text("PPN 11%"),
+        "the original keeps its name"
+    );
+    tx.rollback().await.unwrap();
+    drop(tx);
+    drop(orm);
+    db.cleanup().await.unwrap();
+}
+
+/// (document, kind, percentage, account) of every distribution line, in order.
+async fn distribution_of(
+    tx: &mut Transaction,
+    tax: &Records,
+) -> Vec<(String, String, String, Option<i64>)> {
+    tx.flush().await.unwrap();
+    tx.query(
+        "SELECT document_type, repartition_type, trim_scale(factor_percent)::text, account_id
+         FROM account_tax_repartition_line WHERE tax_id=$1 ORDER BY document_type, sequence, id",
+        &[&tax.ids()[0]],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+    .collect()
 }
 
 #[test]

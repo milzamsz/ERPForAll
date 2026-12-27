@@ -86,6 +86,9 @@ pub struct IrCron {
     /// When the first of the current failures happened.
     #[field(datetime, string = "First Failure Date")]
     pub first_failure_date: Option<DateTime>,
+    /// Why an active schedule does not run.
+    #[field(char, compute = "_compute_notice")]
+    pub notice: Option<Arc<str>>,
 }
 
 /// `ir.cron.trigger`: an extra run of a cron at a given time.
@@ -167,6 +170,20 @@ async fn refuse_other_users(tx: &mut Transaction, env: &Env, ids: &[i64]) -> Res
     }
 }
 
+/// Remove the jobs of `ids` that run as an archived user: they will never run, and a job keeps its
+/// user, so the next user of the schedule gets a job of their own. Dead jobs stay as history.
+async fn drop_jobs_of_archived_users(tx: &mut Transaction, ids: &[i64]) -> Result<()> {
+    let keys: Vec<String> = ids.iter().map(|id| format!("{CRON_KIND}:{id}")).collect();
+    tx.execute(
+        "DELETE FROM erp_job j USING res_users u WHERE j.kind = $1 AND j.dedup_key = ANY($2) \
+         AND j.state NOT IN ('running', 'dead') \
+         AND u.id = j.run_as_user AND u.active IS NOT TRUE",
+        &[&CRON_KIND, &keys],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Whether the job row of `id` is running on a live lease.
 async fn is_running(tx: &mut Transaction, id: i64) -> Result<bool> {
     let key = format!("{CRON_KIND}:{id}");
@@ -222,6 +239,24 @@ pub async fn sync_job(tx: &mut Transaction, env: &Env, id: i64) -> Result<()> {
 
 #[methods(IrCron)]
 impl IrCron {
+    #[compute(depends = ["active", "user_id.active"])]
+    async fn _compute_notice(
+        this: &RecordSet<IrCron>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, IrCron>,
+    ) -> Result<()> {
+        for (i, cron) in this.iter().enumerate() {
+            let user = cron.as_records().related(tx, "user_id").await?;
+            let stopped = cron.get(tx, IrCron::ACTIVE).await?
+                && !user.is_empty()
+                && user.cell(tx, "active").await? != Cell::Bool(true);
+            let notice = "This action does not run: its Scheduler User is archived. Choose yourself \
+                          as Scheduler User to take it over.";
+            out.set(i, IrCron::NOTICE, stopped.then(|| Arc::from(notice)))?;
+        }
+        Ok(())
+    }
+
     /// Default the user and usage, refuse another user than the caller's (until), then
     /// give every new cron its job row.
     #[method(override)]
@@ -285,6 +320,7 @@ impl IrCron {
         {
             return Err(needs_enqueue_as());
         }
+        let takes_over = vals.contains("user_id");
         let schedule = [
             "nextcall",
             "active",
@@ -299,6 +335,9 @@ impl IrCron {
         if env.principal().kind() != PrincipalKind::System {
             tx.flush_model(this.as_records().spec().id).await?;
             refuse_other_users(tx, &env, &ids).await?;
+            if takes_over {
+                drop_jobs_of_archived_users(tx, &ids).await?;
+            }
         }
         if schedule {
             tx.flush_model(this.as_records().spec().id).await?;
@@ -410,11 +449,11 @@ impl IrCron {
     /// overrides it to send a message.
     #[method(sealed)]
     async fn _notify_admin(
-        _this: &RecordSet<IrCron>,
+        this: &RecordSet<IrCron>,
         _tx: &mut Transaction,
         message: String,
     ) -> Result<()> {
-        tracing::warn!(target: "erp::cron", "{message}");
+        tracing::warn!(target: "erp::cron", cron_ids = ?this.as_records().ids(), "{message}");
         Ok(())
     }
 }

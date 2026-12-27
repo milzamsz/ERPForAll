@@ -340,6 +340,7 @@ pub struct AccountCostAllocationRun {
         monetary,
         currency_field = "currency_id",
         readonly = true,
+        copy = false,
         string = "Total Allocated"
     )]
     pub total_allocated: Decimal,
@@ -377,9 +378,60 @@ impl AccountCostAllocationRun {
             values.insert("date_to".to_owned(), Value::Date(today));
         }
         if names.iter().any(|n| n == "posting_date") && !values.contains_key("posting_date") {
-            values.insert("posting_date".to_owned(), Value::Date(today));
+            let end = values.get("date_to").cloned().unwrap_or(Value::Date(today));
+            values.insert("posting_date".to_owned(), end);
         }
         Ok(values)
+    }
+
+    #[onchange("date_to")]
+    async fn _onchange_period_end(
+        this: &RecordSet<AccountCostAllocationRun>,
+        tx: &mut Transaction,
+    ) -> Result<OnchangeResult> {
+        let run = this.as_records();
+        if let end @ Cell::Date(_) = run.cell(tx, "date_to").await? {
+            run.write_base(tx, RawVals::new().set_cell("posting_date", end))
+                .await?;
+        }
+        Ok(OnchangeResult::none())
+    }
+
+    #[method(override)]
+    async fn create(
+        this: &RecordSet<AccountCostAllocationRun>,
+        tx: &mut Transaction,
+        vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        let env = this.env();
+        let executed = |vals: &RawVals| {
+            vals.get("state")
+                .is_some_and(|s| *s != Cell::Str("draft".into()))
+                || vals
+                    .get("total_allocated")
+                    .is_some_and(|total| !total.is_null() && *total != Cell::Decimal(Decimal::ZERO))
+        };
+        if !env.su()
+            && (env.context().contains("default_state")
+                || env.context().contains("default_total_allocated")
+                || vals_list.iter().any(executed))
+        {
+            return Err(Error::user(
+                "A new allocation run is a draft. Use Execute Allocation to post it.",
+            ));
+        }
+        let mut vals_list = vals_list;
+        if !env.context().contains("default_posting_date") {
+            for vals in &mut vals_list {
+                if !vals.contains("posting_date")
+                    && let Some(Cell::Date(end)) = vals.get("date_to")
+                {
+                    vals.insert("posting_date".into(), Cell::Date(*end));
+                }
+            }
+        }
+        sup.call(tx, this.as_records(), (vals_list,)).await
     }
 
     #[method(override)]
@@ -446,6 +498,15 @@ impl AccountCostAllocationRun {
     }
 }
 
+/// An assessment includes earlier steps from other centers. All rules of one sender use
+/// that same opening amount, even after its first rule has credited the sender.
+#[derive(Default)]
+struct SenderPool {
+    buckets: Vec<(Vec<i64>, Decimal)>,
+    total: Decimal,
+    used_pct: Decimal,
+}
+
 async fn execute_run(
     this: &RecordSet<AccountCostAllocationRun>,
     tx: &mut Transaction,
@@ -461,11 +522,12 @@ async fn execute_run(
         .ok_or_else(|| Error::validation("Select an allocation cycle."))?
         .get();
 
-    // Lock cycle first, then run, to serialize concurrent executions on the same cycle.
+    // A new cycle row version forces a concurrent repeatable-read snapshot to retry. A lock
+    // alone would let a second draft miss the first posting in the overlap check below.
     let cyc_rows = tx
         .query(
-            "SELECT allocation_method::text, tracing_basis::text, skf_id::int8, company_id::int8 \
-                 FROM account_cost_allocation_cycle WHERE id = $1 FOR UPDATE",
+            "UPDATE account_cost_allocation_cycle SET write_date=write_date WHERE id = $1 \
+             RETURNING allocation_method::text, tracing_basis::text, skf_id::int8, company_id::int8",
             &[&cycle_id],
         )
         .await?;
@@ -514,6 +576,11 @@ async fn execute_run(
         .try_get::<_, Option<Date>>(4)
         .map_err(db)?
         .ok_or_else(|| Error::validation("Posting Date is required."))?;
+    if posting_date < date_from || posting_date > date_to {
+        return Err(Error::validation(
+            "Choose a Posting Date within the allocation period. The sender and receivers must be posted in the period being allocated.",
+        ));
+    }
     let run_name: Arc<str> = rrow
         .try_get::<_, Option<String>>(5)
         .map_err(db)?
@@ -617,6 +684,8 @@ async fn execute_run(
 
     let clean_env = strip_default_context(run.env());
     let mut grand_total = Decimal::ZERO;
+    let mut posted = false;
+    let mut senders = std::collections::BTreeMap::<i64, SenderPool>::new();
 
     for rule_row in rules {
         let rule_id: i64 = rule_row.try_get(0).map_err(db)?;
@@ -624,28 +693,34 @@ async fn execute_run(
         let sender_id: i64 = rule_row.try_get(2).map_err(db)?;
         let sender_share_pct: Decimal = rule_row.try_get(3).map_err(db)?;
 
-        check_secondary_allowed(tx, sender_id, posting_date).await?;
-
-        // In assessment mode, include secondary lines posted earlier in this same step-down run
-        // even when `posting_date` lies outside `[date_from, date_to]`.
-        let sender_rows=tx.query(
+        let sender = senders.entry(sender_id).or_default();
+        if sender.used_pct.is_zero() {
+            check_secondary_allowed(tx, sender_id, posting_date).await?;
+            let rows = tx.query(
                 "SELECT ARRAY(SELECT d.account_id FROM account_analytic_line_dimension d WHERE d.line_id=f.id AND d.account_id<>$1 ORDER BY d.account_id) AS other_values, SUM(-f.amount)
                  FROM account_analytic_line f JOIN account_analytic_line_dimension sender ON sender.line_id=f.id AND sender.account_id=$1
-                 WHERE f.active AND f.company_id=$4 AND ((f.date BETWEEN $2 AND $3) OR ($6 AND f.allocation_run_id=$5))
-                 AND ($6 OR COALESCE(f.cost_kind,'primary')='primary') GROUP BY other_values ORDER BY other_values",
-                &[&sender_id,&date_from,&date_to,&run_company_id,&run_id,&(method!="distribution")]).await?;
-        let mut buckets = Vec::new();
-        let mut sender_pool = Decimal::ZERO;
-        for row in sender_rows {
-            let values: Vec<i64> = row.try_get(0).map_err(db)?;
-            let value: Decimal = row.try_get(1).map_err(db)?;
-            sender_pool += value;
-            buckets.push((values, value));
+                 WHERE f.active AND f.company_id=$4 AND f.date BETWEEN $2 AND $3
+                 AND ($5 OR COALESCE(f.cost_kind,'primary')='primary') GROUP BY other_values ORDER BY other_values",
+                &[&sender_id,&date_from,&date_to,&run_company_id,&(method!="distribution")]).await?;
+            for row in rows {
+                let values: Vec<i64> = row.try_get(0).map_err(db)?;
+                let value: Decimal = row.try_get(1).map_err(db)?;
+                sender.total += value;
+                sender.buckets.push((values, value));
+            }
         }
-        let allocable = share_of_pool(sender_pool, sender_share_pct)?;
-        if allocable <= Decimal::ZERO {
-            continue;
+        let previous = sender.used_pct;
+        sender.used_pct += sender_share_pct;
+        if sender.used_pct > Decimal::from(100) {
+            return Err(Error::validation(format!(
+                "Allocation rule '{rule_name}' brings the total Sender Share for this cost center above 100%.",
+            )));
         }
+        // Round cumulative shares so a 50/50 split of an odd cent cannot allocate it twice.
+        let share = |amount| -> Result<Decimal> {
+            Ok(share_of_pool(amount, sender.used_pct)? - share_of_pool(amount, previous)?)
+        };
+        let allocable = share(sender.total)?;
         let receivers = tx
             .query(
                 "SELECT receiver_center_id::int8, COALESCE(fixed_pct, 0) \
@@ -721,15 +796,26 @@ async fn execute_run(
             weights.push((recv_id, w));
         }
 
+        if basis == "fixed_pct" {
+            let total: Decimal = weights.iter().map(|(_, pct)| *pct).sum();
+            if total != Decimal::from(100) {
+                return Err(Error::validation(format!(
+                    "Receiver percentages on rule '{rule_name}' total {total}%. They must total 100%. Set Sender Share to allocate only part of the sender's costs.",
+                )));
+            }
+        }
+        if allocable.is_zero() {
+            continue;
+        }
         // Preserve every other dimension when redistributing the sender's value.
         // Credit balances inside a positive pool receive their signed share too.
         let mut buckets_left = allocable;
-        let last = buckets.len() - 1;
-        for (i, (other, pool)) in buckets.into_iter().enumerate() {
+        let last = sender.buckets.len() - 1;
+        for (i, (other, pool)) in sender.buckets.iter().enumerate() {
             let part = if i == last {
                 buckets_left
             } else {
-                share_of_pool(pool, sender_share_pct)?
+                share(*pool)?
             };
             buckets_left -= part;
             for (receiver, amount) in
@@ -745,17 +831,14 @@ async fn execute_run(
                     let mut members = other.clone();
                     members.push(account);
                     members.sort_unstable();
-                    let share = crate::dimensions::Share {
-                        accounts: members.clone(),
-                        percentage: Decimal::from(100),
-                    };
-                    crate::dimensions::validate_distribution(
+                    crate::dimensions::check_combinations(
                         tx,
                         run.env(),
                         run_company_id,
                         posting_date,
-                        &[share],
+                        &[members.as_slice()],
                         crate::dimensions::Usage::Secondary,
+                        Some(account),
                     )
                     .await?;
                     let value = RawVals::new()
@@ -776,13 +859,14 @@ async fn execute_run(
                     tx.invalidate_records(&facts, None).await?;
                 }
                 grand_total += amount;
+                posted = true;
             }
         }
     }
 
-    if grand_total.is_zero() {
+    if !posted {
         return Err(Error::user(
-            "No positive sender costs were found in the selected period to allocate.",
+            "No sender costs or credits were found in the selected period to allocate.",
         ));
     }
 

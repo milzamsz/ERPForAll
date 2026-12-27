@@ -203,6 +203,11 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
     capacityError = failure;
     render();
   }
+  async function weekOf(entry: number): Promise<number> {
+    const [row] = rows(await rpc("hr.timesheet.entry", "search_read", { domain: [["id", "=", entry]], fields: ["week_id"] }));
+    const link = row?.["week_id"];
+    return num(Array.isArray(link) ? link[0] : link);
+  }
   let saveEditor: (() => Promise<void>) | undefined;
   const entries = () => rows(week["entries"]);
   function formArea(title: string, saveLabel: string, save: () => Promise<void>) {
@@ -288,13 +293,16 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
         return;
       }
       const n = Number(duration.value);
+      let corrected = 0;
       if (correct) {
-        await write(model, "correct_entry", {
+        const saved = num(await write(model, "correct_entry", {
           ids: [entry!["id"]],
           date: when.value,
           reason: name.value,
           minutes: n,
-        });
+        }));
+        // The correction of a colleague is in their week. My own week opens by its date.
+        if (week["owner"] !== true) corrected = await weekOf(saved);
       } else if (updating) {
         await write(model, "edit_entry", { ids: [entry!["id"]], description: name.value, minutes: n });
       } else {
@@ -309,7 +317,7 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
         });
       }
       selectedDate = correct ? when.value : "";
-      if (correct) viewedWeek = 0;
+      if (correct) viewedWeek = corrected;
       await load(selectedDate || text(week["start"]));
     }
     const { f, submit } = formArea(
@@ -355,7 +363,9 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
       state = week["state"],
       items = entries(),
       own = week["owner"] === true,
-      editable = own && state === "draft";
+      editable = own && state === "draft",
+      // An employee who left can no longer submit or correct: the reviewer does it for them.
+      behalf = week["manager"] === true && week["gone"] === true;
     const editor = el("div");
     const header = el("header", undefined, "ts-heading ts-topbar"),
       group = el("div"),
@@ -537,8 +547,8 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
       durBadge.dataset["running"] = item["running"] ? "true" : "false";
       row.append(info, durBadge);
       const ops = el("div", undefined, "ts-buttons");
-      if (editable) {
-        if (!item["running"] && !item["correction_id"])
+      if (editable || (behalf && state === "draft" && (item["running"] || item["correction_id"]))) {
+        if (editable && !item["running"] && !item["correction_id"])
           ops.append(action(t("Edit"), () => openEditor(editor, text(item["date"]), item)));
         const discardBtn = action(t("Discard entry"), async () => {
           if (!(await discard())) return;
@@ -555,7 +565,7 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
         });
         discardBtn.classList.add("ts-btn-danger");
         ops.append(discardBtn);
-      } else if (own && state === "approved" && !item["correction_id"]) {
+      } else if ((own || behalf) && state === "approved" && !item["correction_id"]) {
         ops.append(action(t("Correct time"), () => openEditor(editor, text(item["date"]), item, true)));
       }
       row.append(ops);
@@ -563,29 +573,47 @@ export async function weekly(env: ClientActionEnvironment): Promise<ClientAction
     }
     entriesCard.append(list);
     body.append(entriesCard);
-    if (week["manager"] === true && state === "submitted") {
+    const reviews = week["manager"] === true && (state !== "draft" || (behalf && items.length > 0));
+    if (reviews) {
       const reason = el("textarea");
       reason.maxLength = 2000;
       const box = el("section", undefined, "ts-editor");
-      box.append(el("h2", t("Review week")), label(t("Return reason"), reason));
-      const decide = async (d: string) => {
+      const done = { approve: t("Week approved"), return: t("Week returned for correction"), reopen: t("Week reopened") };
+      const decide = async (decision: keyof typeof done) => {
         await write("hr.timesheet.week", "decide", {
           ids: [week["week_id"]],
-          decision: d,
+          decision,
           reason: reason.value,
         });
         // The reviewer may no longer read this week once the decision is final.
         if (disposed) return;
-        const done = el("p", d === "approve" ? t("Week approved") : t("Week returned for correction"));
-        done.setAttribute("role", "status");
-        body.replaceChildren(done);
+        const message = el("p", done[decision]);
+        message.setAttribute("role", "status");
+        body.replaceChildren(message);
         const open = env.openMenuAction;
         if (open) body.append(action(t("Awaiting My Approval"), () => open("hr_timesheet.review_action"), "primary"));
       };
-      box.append(
-        action(t("Approve week"), () => decide("approve"), "primary"),
-        action(t("Return for correction"), () => decide("return")),
-      );
+      if (state === "submitted")
+        box.append(
+          el("h2", t("Review week")),
+          label(t("Return reason"), reason),
+          action(t("Approve week"), () => decide("approve"), "primary"),
+          action(t("Return for correction"), () => decide("return")),
+        );
+      else if (state === "draft")
+        box.append(
+          el("h2", t("Approve for the employee")),
+          el("p", t("The employee can no longer submit this week.")),
+          label(t("Reason"), reason),
+          action(t("Approve week"), () => decide("approve"), "primary"),
+        );
+      else
+        box.append(
+          el("h2", t("Reopen week")),
+          el("p", t("The employee can change the entries and submit the week again.")),
+          label(t("Reason"), reason),
+          action(t("Reopen week"), () => decide("reopen")),
+        );
       body.append(box);
     }
   }

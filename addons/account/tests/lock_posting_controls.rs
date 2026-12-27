@@ -306,6 +306,58 @@ async fn a_hard_locked_period_refuses_the_posting() {
     h.cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn locked_postings_keep_their_statement_classification() {
+    let h = harness().await;
+    let (company, cash, _, journal) = books(&h).await;
+    periods(&h, company).await;
+    let mut tx = begin(&h).await;
+    let used = account(&mut tx, company, "61101", "expense").await;
+    let unused = account(&mut tx, company, "61102", "expense").await;
+    let entry = draft(&mut tx, company, journal, used, cash, d(2024, 1, 20)).await;
+    entry
+        .call::<_, ()>(&mut tx, "action_post", ())
+        .await
+        .unwrap();
+    change_lock_dates(
+        &mut tx,
+        company,
+        &LockPatch::new().set(LockField::FiscalYear, Some(d(2024, 1, 31))),
+    )
+    .await
+    .unwrap();
+    let accounts = tx
+        .env()
+        .with_company(company)
+        .unwrap()
+        .records("account.account")
+        .unwrap();
+    let classify = |kind| RawVals::new().set_cell("account_type", text(kind));
+    let expense = accounts.browse([used]).unwrap();
+    let err = expense
+        .write(&mut tx, classify("asset_current"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("Cannot change the account type"),
+        "{err}"
+    );
+    assert_eq!(
+        expense.cell(&mut tx, "account_type").await.unwrap(),
+        text("expense")
+    );
+    expense.write(&mut tx, classify("expense")).await.unwrap();
+    accounts
+        .browse([unused])
+        .unwrap()
+        .write(&mut tx, classify("asset_current"))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    drop(tx);
+    h.cleanup().await.unwrap();
+}
+
 /// A posting on or before the hard lock date is refused and leaves the whole batch a draft. The day
 /// after the lock posts on its own date.
 #[tokio::test]
@@ -550,6 +602,65 @@ async fn depreciation_under_a_hard_lock(period: bool) {
         text("open"),
         "two installments remain"
     );
+
+    // the entry is only taken back from its asset, on its own day or in the first open month
+    for method in ["refund", "cancel"] {
+        let wizard = tx
+            .env()
+            .with_company(company)
+            .unwrap()
+            .records("account.move.reversal")
+            .unwrap()
+            .create(
+                &mut tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("move_id", Cell::Id(move_id))
+                        .set_cell("date", Cell::Date(d(2024, 2, 29)))
+                        .set_cell("refund_method", text(method)),
+                ],
+            )
+            .await
+            .unwrap();
+        let error = tx
+            .savepoint(async |tx| wizard.call::<_, Value>(tx, "reverse_moves", ()).await)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("Undo Last Depreciation"),
+            "{error}"
+        );
+    }
+    let mut expected = d(2024, 2, 29);
+    if !period {
+        change_lock_dates(
+            &mut tx,
+            company,
+            &LockPatch::new().set(LockField::Hard, Some(expected)),
+        )
+        .await
+        .unwrap();
+        expected = d(2024, 3, 31);
+    }
+    asset
+        .call::<(), ()>(&mut tx, "action_undo_last_depreciation", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        cell_decimal(asset.cell(&mut tx, "value_residual").await.unwrap()),
+        dec("1200")
+    );
+    let reversal: Date = tx
+        .query(
+            "SELECT DISTINCT r.date FROM account_move_line r \
+             JOIN account_move_line o ON o.id = r.analytic_reversal_line_id \
+             WHERE o.move_id = $1 AND r.parent_state = 'posted'",
+            &[&move_id],
+        )
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(reversal, expected);
     tx.rollback().await.unwrap();
     drop(tx);
     h.cleanup().await.unwrap();

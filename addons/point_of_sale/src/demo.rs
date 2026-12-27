@@ -342,6 +342,19 @@ async fn seed_member_sale(
     shift
         .call::<_, ()>(tx, "close_v1", (cash.to_string(), String::new()))
         .await?;
+    // The next shift opens with the cash that this one leaves in the drawer.
+    sessions
+        .search(
+            tx,
+            &(Domain::field("config_id")?.eq(register.int()?)
+                & Domain::field("state")?.eq("scheduled")),
+        )
+        .await?
+        .write(
+            tx,
+            RawVals::new().set_cell("opening_cash", Cell::Decimal(cash)),
+        )
+        .await?;
     let company = register.related(tx, "company_id").await?.int()?;
     let clear = env
         .records("membership.settlement")?

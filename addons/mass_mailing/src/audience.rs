@@ -97,7 +97,8 @@ impl MailingList {
         sup.call(tx, this.as_records(), (vals,)).await
     }
     /// A website backend forwards the visitor's explicit opt-in using its signed callback binding.
-    /// Replaying a request or submitting a withdrawn address never restores consent.
+    /// It also counts for an address that is on the list but was never asked. Replaying a request or
+    /// submitting a withdrawn address never restores consent.
     #[method]
     #[rpc(effect=write)]
     async fn subscribe(
@@ -128,8 +129,9 @@ impl MailingList {
         }
         let uid = this.env().uid();
         tx.execute("INSERT INTO mailing_contact(list_id,name,email,consent,subscribed_at,create_uid,write_uid,create_date,write_date)
-          SELECT $1,$2,$3,true,now(),$4,$4,now(),now() WHERE NOT EXISTS(SELECT 1 FROM mailing_blacklist WHERE company_id=$5 AND email=$3)
-          ON CONFLICT(list_id,email) DO NOTHING",&[&list.int()?,&name.trim(),&address,&uid,&company]).await?;
+          SELECT $1,$2,$3::text,true,now() AT TIME ZONE 'UTC',$4,$4,now() AT TIME ZONE 'UTC',now() AT TIME ZONE 'UTC' WHERE NOT EXISTS(SELECT 1 FROM mailing_blacklist WHERE company_id=$5 AND email=$3::text)
+          ON CONFLICT(list_id,email) DO UPDATE SET consent=true,subscribed_at=now() AT TIME ZONE 'UTC',write_uid=$4,write_date=now() AT TIME ZONE 'UTC'
+          WHERE mailing_contact.consent IS NOT TRUE AND mailing_contact.unsubscribed_at IS NULL",&[&list.int()?,&name.trim(),&address,&uid,&company]).await?;
         Ok(())
     }
 }
@@ -181,8 +183,37 @@ impl Contact {
                 "Create a new subscription to change the address or mailing list.",
             ));
         }
+        let rows = this.as_records();
+        let before = vals.clone();
         consent_dates(&mut vals)?;
-        sup.call(tx, this.as_records(), (vals,)).await
+        if let Some(Cell::Bool(consent)) = before.get("consent") {
+            // A decision that is already recorded keeps its date.
+            let date = if *consent {
+                "subscribed_at"
+            } else {
+                "unsubscribed_at"
+            };
+            let stored = rows.cells(tx, "consent").await?;
+            let dates = rows.cells(tx, date).await?;
+            let (same, changed): (Vec<_>, Vec<_>) = rows
+                .ids()
+                .into_iter()
+                .zip(stored.iter().zip(&dates))
+                .partition(|(_, (value, date))| {
+                    **value == Cell::Bool(*consent) && **date != Cell::Null
+                });
+            if changed.is_empty() {
+                vals = before;
+            } else if !same.is_empty() {
+                for part in [same, changed] {
+                    rows.browse(part.into_iter().map(|(id, _)| id))?
+                        .write(tx, before.clone())
+                        .await?;
+                }
+                return Ok(());
+            }
+        }
+        sup.call(tx, rows, (vals,)).await
     }
     #[method(override)]
     async fn upsert(

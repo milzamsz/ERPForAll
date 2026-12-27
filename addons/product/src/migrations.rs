@@ -249,3 +249,38 @@ pub async fn migrate_supplier_delay(tx: &mut Transaction, _from: &SemverVersion)
     }
     Ok(())
 }
+
+/// Give a product its variant when it has attribute lines but none of them creates variants: it
+/// was saved without any, so nothing could be bought or sold. At the end, because creating a
+/// product needs the columns that other addons add.
+///
+/// # Errors
+/// Database errors propagate; the enclosing module-upgrade transaction rolls back.
+#[erp_sdk::migration(addon = "product", version = "1.13", stage = end)]
+pub async fn create_missing_variants(tx: &mut Transaction, _from: &SemverVersion) -> Result<()> {
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT t.id FROM product_template t
+              WHERE t.active
+                AND EXISTS (SELECT 1 FROM product_template_attribute_line l
+                             WHERE l.product_tmpl_id = t.id AND l.active)
+                AND NOT EXISTS (SELECT 1 FROM product_template_attribute_line l
+                                  JOIN product_attribute a ON a.id = l.attribute_id
+                                 WHERE l.product_tmpl_id = t.id AND l.active
+                                   AND a.create_variant <> 'no_variant')
+                AND NOT EXISTS (SELECT 1 FROM product_product p WHERE p.product_tmpl_id = t.id)
+              ORDER BY t.id",
+            &[],
+        )
+        .await?;
+    let env = tx.env();
+    let changes = crate::variant_generator::Changes::default();
+    for row in rows {
+        let template: i64 = row
+            .try_get(0)
+            .map_err(|e| Error::db("Missing variant migration identity.").with_source(e))?;
+        crate::variant_generator::sync_template_variants(tx, &env, template, &changes).await?;
+    }
+    Ok(())
+}

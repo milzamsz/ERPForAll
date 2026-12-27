@@ -34,7 +34,8 @@ pub(super) async fn check_package(
     require_feature(env, tx, "stock.group_tracking_lot").await?;
     require_read(env, tx, "stock.package", id).await?;
     let rows = tx.query(
-        "SELECT 1 FROM stock_quant WHERE package_id=$1 AND company_id<>$2 AND (quantity<>0 OR reserved_quantity<>0) LIMIT 1",
+        "SELECT 1 FROM stock_package WHERE id=$1 AND company_id<>$2 UNION ALL
+         SELECT 1 FROM stock_quant WHERE package_id=$1 AND company_id<>$2 AND (quantity<>0 OR reserved_quantity<>0) LIMIT 1",
         &[&id, &company],
     ).await?;
     if !rows.is_empty() {
@@ -57,11 +58,16 @@ pub(super) async fn check_owner(
     Ok(())
 }
 
-pub(super) async fn package_for_ref(tx: &mut Transaction, reference: &str) -> Result<Option<i64>> {
+pub(super) async fn package_for_ref(
+    tx: &mut Transaction,
+    company: i64,
+    reference: &str,
+) -> Result<Option<i64>> {
     let rows = tx
         .query(
-            "SELECT id FROM stock_package WHERE name=$1 ORDER BY id LIMIT 2",
-            &[&reference],
+            "SELECT id FROM stock_package WHERE name=$1 AND (company_id IS NULL OR company_id=$2)
+              ORDER BY id LIMIT 2",
+            &[&reference, &company],
         )
         .await?;
     match rows.as_slice() {

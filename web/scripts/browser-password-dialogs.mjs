@@ -1,7 +1,7 @@
 /*! SPDX-License-Identifier: MIT OR Apache-2.0 */
 // Compiled client and installed base on the native HTTP fixture. No intercepted requests.
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
 
@@ -22,7 +22,7 @@ let step = "start the fixture browser";
 const operations = new Set(["run_check", "change_password_button", "change_password", "preference_change_password", "action_change_password_wizard"]);
 const statuses = [];
 try {
-  const context = await browser.newContext();
+  const context = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
   await context.addCookies(cookies.split("; ").map(cookie => {
     const cut = cookie.indexOf("=");
     return { name: cookie.slice(0, cut), value: cookie.slice(cut + 1), url: origin };
@@ -45,6 +45,20 @@ try {
     return reply.status();
   };
   const endpoint = "/res.users.identitycheck/run_check";
+  const signIn = async (on, login, secret) => {
+    await on.goto(`${origin}/erp/login`);
+    await on.locator("#login-name").fill(login);
+    await on.locator("#login-password").fill(secret);
+    await Promise.all([
+      on.waitForURL(url => url.pathname !== "/erp/login"),
+      on.locator("[data-login-submit]").click(),
+    ]);
+  };
+  const signInFresh = async (login, secret) => {
+    const other = await browser.newContext();
+    await signIn(await other.newPage(), login, secret);
+    await other.close();
+  };
   const checks = [];
   page.on("request", request => {
     if (!request.url().endsWith(endpoint)) return;
@@ -75,19 +89,58 @@ try {
   await reset.getByText("Reset Target (password-target)", { exact: true }).waitFor();
   const replacement = reset.locator("input[type=password]");
   assert.equal(await replacement.count(), 1);
+  assert.ok(await replacement.evaluate(field => field === document.activeElement));
   await captureEmpty(reset, "password-reset.png");
+  step = "generate a password and take its list";
+  await reset.getByRole("button", { name: "Generate passwords" }).click();
+  const generated = await reset.locator("input").inputValue();
+  assert.match(generated, /^(?:[a-hjkmnp-z2-9]{4}-){4}[a-hjkmnp-z2-9]{4}$/);
+  const list = `username,password\npassword-target,${generated}\n`;
+  const [file] = await Promise.all([page.waitForEvent("download"), reset.getByRole("button", { name: "Download list" }).click()]);
+  assert.equal(file.suggestedFilename(), "passwords.csv");
+  assert.equal(await readFile(await file.path(), "utf8"), list);
+  await reset.getByRole("button", { name: "Copy list" }).click();
+  await reset.getByText("List copied.").waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), list);
+  step = "reset with the generated password and sign in with it";
+  assert.equal(await submit("/change.password.wizard/change_password_button", () => reset.getByRole("button", { name: "Reset passwords" }).click()), 200);
+  await reset.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(secret => [document.documentElement.outerHTML, location.href, JSON.stringify([history.state, { ...localStorage }, { ...sessionStorage }])]
+    .some(text => text.includes(secret)), generated), false);
+  await signInFresh("password-target", generated);
+  step = "create a second account without a password";
+  const extra = await page.evaluate(async () => {
+    const reply = await fetch("/erp/json/2/res.users/create", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ vals_list: [{ name: "Contoh Kedua", login: "kedua@example.com" }] }) });
+    return (await reply.json())[0];
+  });
+  step = "select two users in the Users list and open Actions";
+  await page.goto(`${origin}/erp/action-${action}?view_type=list`);
+  for (const id of [target, extra]) await page.getByRole("checkbox", { name: `Select record ${id}`, exact: true }).check();
+  // The icon menu beside the page title is named Actions too.
+  await page.locator(".bound-actions-toggle-btn").click();
+  const entry = page.getByRole("menuitem", { name: "Reset passwords", exact: true });
+  await entry.waitFor();
+  if (output) await page.screenshot({ path: path.join(output, officeBlue ? "office-password-list.png" : "password-list.png") });
+  step = "reset both selected users with generated passwords";
+  assert.equal(await submit("/res.users/action_change_password_wizard", () => entry.click()), 200);
+  await reset.getByRole("button", { name: "Generate passwords" }).click();
+  const secretOf = name => reset.getByRole("group", { name, exact: true }).locator("input").inputValue();
+  const both = [["password-target", await secretOf("Reset Target (password-target)")], ["kedua@example.com", await secretOf("Contoh Kedua (kedua@example.com)")]];
+  assert.notEqual(both[0][1], both[1][1]);
+  assert.equal(await submit("/change.password.wizard/change_password_button", () => reset.getByRole("button", { name: "Reset passwords" }).click()), 200);
+  await reset.waitFor({ state: "hidden" });
+  step = "sign in as both reset users";
+  for (const [login, secret] of both) await signInFresh(login, secret);
+  step = "reset again with a typed password";
+  await page.goto(route);
+  await page.getByRole("button", { name: "Change password", exact: true }).click();
   await replacement.fill(newTarget);
   assert.equal(await submit("/change.password.wizard/change_password_button", () => reset.getByRole("button", { name: "Reset passwords" }).click()), 200);
   await reset.waitFor({ state: "hidden" });
   step = "open the actor's password change in a fresh session";
   await context.clearCookies();
-  await page.goto(`${origin}/erp/login`);
-  await page.locator("#login-name").fill("fixture-admin");
-  await page.locator("#login-password").fill(actor);
-  await Promise.all([
-    page.waitForURL(url => url.pathname !== "/erp/login"),
-    page.locator("[data-login-submit]").click(),
-  ]);
+  await signIn(page, "fixture-admin", actor);
   await page.goto(route);
   await page.getByRole("button", {name: "Change password", exact: true}).waitFor();
   step = "toggle the user profile menu";

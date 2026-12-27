@@ -3,7 +3,7 @@
 //! of the Accounting settings page. A branch uses its root company's values, as the reference
 //! delegates the fiscal year end to the root.
 
-use erp_addon_base::ir_config_setting::read_values;
+use erp_addon_base::ir_config_setting::{IrConfigSetting, read_values};
 use erp_sdk::prelude::*;
 use erp_sdk::serde_json;
 use erp_sdk::settings::{ScopeKind, SettingDecl, SettingGroupDecl};
@@ -119,6 +119,35 @@ fn groups() -> Result<Vec<SettingGroupDecl>> {
     )?])
 }
 erp_sdk::setting_groups!(groups);
+
+#[extend(IrConfigSetting, addon = "account")]
+struct FiscalYearEndChange {}
+
+#[methods(IrConfigSetting, addon = "account")]
+impl FiscalYearEndChange {
+    /// A new fiscal year end renumbers the fiscal periods that exist: with their old years and
+    /// numbers they would take the places of months still to be created. A branch follows its root
+    /// company, so its own values change nothing.
+    #[method(override)]
+    async fn _apply_value_changes(
+        this: &RecordSet<IrConfigSetting>,
+        tx: &mut Transaction,
+        company: Option<i64>,
+        changes: erp_sdk::ValueMap,
+        sup: Super,
+    ) -> Result<()> {
+        if let Some(company) = company
+            && (changes.contains_key(LAST_DAY_SETTING) || changes.contains_key(LAST_MONTH_SETTING))
+        {
+            let (root, tree) = super::ensure::company_tree(tx, company).await?;
+            if root == company {
+                let year_end = FiscalCalendar::read(tx, root).await?.year_end();
+                super::status::renumber(tx, root, &tree, year_end).await?;
+            }
+        }
+        sup.call(tx, this.as_records(), (company, changes)).await
+    }
+}
 
 /// The fiscal calendar of a company tree, read from its root company.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

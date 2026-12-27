@@ -5,7 +5,9 @@ erp_sdk::addon!(
     depends = ["base", "hr_timesheet", "sale"]
 );
 mod history_delivery;
-use erp_sdk::{Command, Context, Operation, SearchOptions, prelude::*, serde_json::json};
+mod release;
+use erp_sdk::{ErrorKind, Operation, prelude::*, serde_json::json};
+use std::collections::{BTreeMap, BTreeSet};
 
 erp_sdk::model_ref!(Entry = "hr.timesheet.entry");
 erp_sdk::model_ref!(SaleLine = "sale.order.line");
@@ -27,6 +29,32 @@ pub struct Contract {
         string = "Contract hourly rate"
     )]
     pub rate_line_id: Option<RecId>,
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_hours",
+        compute_sudo = false,
+        string = "Sold hours"
+    )]
+    pub sold_hours: Decimal,
+    /// Hours of every entry billed at this rate, less the released corrections.
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_hours",
+        compute_sudo = false,
+        string = "Released hours"
+    )]
+    pub released_hours: Decimal,
+    /// Negative when more hours were released than sold.
+    #[field(
+        float,
+        digits = "Product Unit",
+        compute = "_hours",
+        compute_sudo = false,
+        string = "Remaining hours"
+    )]
+    pub remaining_hours: Decimal,
 }
 #[extend(Project, addon = "sale_timesheet")]
 pub struct ProjectContracts {
@@ -63,6 +91,7 @@ pub struct Release {
         comodel = "sale.order.line",
         required,
         ondelete = "restrict",
+        index = true,
         string = "Original contract rate"
     )]
     pub rate_line_id: Option<RecId>,
@@ -78,15 +107,26 @@ pub struct BillableTime {
         groups = "sales_team.group_sale_salesman"
     )]
     pub release_ids: Vec<RecId>,
+    /// The order that bills these hours, for a list where the release itself is only a count.
+    #[field(
+        many2one,
+        comodel = "sale.order",
+        compute = "_released_order",
+        compute_sudo = false,
+        groups = "sales_team.group_sale_salesman",
+        string = "Released to"
+    )]
+    pub released_order_id: Option<RecId>,
 }
 
+/// Check that the line sells hours to the project's customer. `project` comes with the rights to
+/// read it: a seller who releases hours may have none of their own.
 async fn hourly_rate(
     tx: &mut Transaction,
     project: &Records,
     line: &Records,
     c: i64,
 ) -> Result<Records> {
-    project.check_access(tx, Operation::Read).await?;
     line.check_access(tx, Operation::Read).await?;
     let order = line.related(tx, "order_id").await?;
     order.check_access(tx, Operation::Read).await?;
@@ -138,183 +178,151 @@ impl Contract {
     async fn _hourly_contract(this: &RecordSet<Contract>, tx: &mut Transaction) -> Result<()> {
         for contract in this.as_records().iter() {
             let p = contract.related(tx, "project_id").await?;
+            p.check_access(tx, Operation::Read).await?;
             let l = contract.related(tx, "rate_line_id").await?;
             let c = contract.related(tx, "company_id").await?.int()?;
             hourly_rate(tx, &p, &l, c).await?;
         }
         Ok(())
     }
+
+    #[compute(depends = ["rate_line_id"])]
+    async fn _hours(
+        this: &RecordSet<Contract>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Contract>,
+    ) -> Result<()> {
+        tx.flush().await?;
+        for (index, contract) in this.as_records().iter().enumerate() {
+            let line = contract.related(tx, "rate_line_id").await?;
+            let (mut sold, mut released) = (Decimal::ZERO, Decimal::ZERO);
+            if let Some(id) = line.ids().first() {
+                let Cell::Decimal(ordered) = line.cell(tx, "product_uom_qty").await? else {
+                    return Err(Error::invariant("The contract line has no quantity."));
+                };
+                sold = ordered;
+                released = tx
+                    .query(
+                        "SELECT COALESCE(SUM(l.qty_delivered),0)::numeric
+                         FROM sale_timesheet_release r JOIN sale_order_line l ON l.id=r.sale_line_id
+                         WHERE r.rate_line_id=$1",
+                        &[id],
+                    )
+                    .await?[0]
+                    .try_get(0)
+                    .map_err(|_| Error::db("Reading released hours failed."))?;
+            }
+            out.set(index, Contract::SOLD_HOURS, sold)?;
+            out.set(index, Contract::RELEASED_HOURS, released)?;
+            out.set(index, Contract::REMAINING_HOURS, sold - released)?;
+        }
+        Ok(())
+    }
 }
-fn open_order(id: i64) -> Value {
-    Value::Json(Arc::new(
-        json!({"type":"ir.actions.act_window","res_model":"sale.order","name":"Sales order","views":[[false,"form"]],"res_id":id,"target":"current"}),
+fn open_orders(orders: &BTreeSet<i64>) -> Value {
+    Value::Json(Arc::new(match orders.first() {
+        Some(id) if orders.len() == 1 => {
+            json!({"type":"ir.actions.act_window","res_model":"sale.order","name":"Sales order","views":[[false,"form"]],"res_id":id,"target":"current"})
+        }
+        _ => {
+            json!({"type":"ir.actions.act_window","res_model":"sale.order","name":"Sales orders","views":[[false,"list"],[false,"form"]],"domain":[["id","in",orders]],"target":"current"})
+        }
+    }))
+}
+
+async fn seller(tx: &mut Transaction, env: &Env) -> Result<()> {
+    if tx.has_group(env, SALES).await? {
+        return Ok(());
+    }
+    Err(Error::access(
+        "Sales access is required to release billable hours.",
     ))
 }
 
 #[methods(Entry, addon = "sale_timesheet")]
 impl BillableTime {
+    #[compute(depends = ["release_ids"], depends_context = ["uid", "allowed_company_ids"])]
+    async fn _released_order(
+        this: &RecordSet<Entry>,
+        tx: &mut Transaction,
+        out: &mut Assign<'_, Entry>,
+    ) -> Result<()> {
+        let releases = this
+            .env()
+            .records("sale.timesheet.release")?
+            .search(tx, &Domain::field("entry_id")?.in_(this.ids()))
+            .await?;
+        let mut orders = BTreeMap::new();
+        for release in releases.iter() {
+            let line = release.related(tx, "sale_line_id").await?;
+            let order = line.related(tx, "order_id").await?;
+            orders.insert(
+                release.related(tx, "entry_id").await?.int()?,
+                order.rec_ids().first().copied(),
+            );
+        }
+        for (index, id) in this.as_records().rec_ids().iter().enumerate() {
+            let order = orders.get(&id.get()).copied().flatten();
+            out.set(index, BillableTime::RELEASED_ORDER_ID, order)?;
+        }
+        Ok(())
+    }
+
+    /// Release the selected entries, each original before its corrections, all or none.
     #[method]
     #[rpc(effect=write)]
     async fn action_release_hours(this: &RecordSet<Entry>, tx: &mut Transaction) -> Result<Value> {
         tx.savepoint(async |tx| {
-            let source = this.ensure_one()?.as_records();
-            let env = source.env();
-            if !tx.has_group(env, SALES).await? {
-                return Err(Error::access(
-                    "Sales access is required to release billable hours.",
-                ));
+            let entries = this.as_records();
+            seller(tx, entries.env()).await?;
+            let corrected = entries.cells(tx, "correction_id").await?;
+            let queue: BTreeSet<(bool, i64)> = corrected
+                .iter()
+                .map(|original| *original != Cell::Null)
+                .zip(entries.ids())
+                .collect();
+            // shortcut: one request bills the selection, a queued job when months of hours need more.
+            if queue.is_empty() || queue.len() > 256 {
+                return Err(Error::user("Select 1 to 256 time entries to release."));
             }
-            source.check_access(tx, Operation::Read).await?;
-            let c = source.related(tx, "company_id").await?.int()?;
-            if tx.companies(env).await?.first().map(|id| id.get()) != Some(c) {
-                return Err(Error::access("Select the time entry company."));
+            let mut orders = BTreeSet::new();
+            for (_, id) in &queue {
+                let entry = entries.browse([*id])?;
+                match release::release(tx, &entry).await {
+                    Ok(order) => orders.insert(order),
+                    // Other kinds of errors are for the retry of the whole request.
+                    Err(error)
+                        if queue.len() > 1
+                            && matches!(
+                                error.kind(),
+                                ErrorKind::UserError | ErrorKind::Validation | ErrorKind::Access
+                            ) =>
+                    {
+                        let name = match entry.cell(tx, "name").await? {
+                            Cell::Str(name) => name,
+                            _ => "Time entry".into(),
+                        };
+                        return Err(Error::new(
+                            error.kind(),
+                            format!("{name} (TS-{id}): {}", error.message()),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
             }
-            source.lock_for_update(tx, true).await?;
-            if source.cell(tx, "state").await? != Cell::Str("approved".into())
-                || source.cell(tx, "billable").await? != Cell::Bool(true)
-            {
-                return Err(Error::user("Release only approved billable time."));
-            }
-            let releases = env.records("sale.timesheet.release")?;
-            let existing = releases
-                .search_with(
-                    tx,
-                    &Domain::field("entry_id")?.eq(source.int()?),
-                    &SearchOptions::new().limit(1),
-                )
-                .await?;
-            if !existing.is_empty() {
-                return Ok(open_order(
-                    existing
-                        .related(tx, "sale_line_id")
-                        .await?
-                        .related(tx, "order_id")
-                        .await?
-                        .int()?,
-                ));
-            }
-            let original = source.related(tx, "correction_id").await?;
-            let project = source.related(tx, "project_id").await?;
-            let (contract, terms) = if original.is_empty() {
-                let policy = env
-                    .records("sale.timesheet.contract")?
-                    .search_with(
-                        tx,
-                        &Domain::from_json(&json!([
-                            ["project_id", "=", project.int()?],
-                            ["company_id", "=", c]
-                        ]))?,
-                        &SearchOptions::new().limit(1),
-                    )
-                    .await?;
-                if policy.is_empty() {
-                    return Err(Error::user(
-                        "Configure an hourly billing contract for this project.",
-                    ));
-                }
-                policy.lock_for_update(tx, true).await?;
-                let rate = policy.related(tx, "rate_line_id").await?;
-                (rate.clone(), rate)
-            } else {
-                let previous = releases
-                    .search_with(
-                        tx,
-                        &Domain::field("entry_id")?.eq(original.int()?),
-                        &SearchOptions::new().limit(1),
-                    )
-                    .await?;
-                if previous.is_empty() {
-                    return Err(Error::user(
-                        "Release the original time entry before its correction.",
-                    ));
-                }
-                (
-                    previous.related(tx, "rate_line_id").await?,
-                    previous.related(tx, "sale_line_id").await?,
-                )
-            };
-            let order = terms.related(tx, "order_id").await?;
-            order.check_access(tx, Operation::Write).await?;
-            order.lock_for_update(tx, true).await?;
-            project.check_access(tx, Operation::Read).await?;
-            project.lock_for_update(tx, true).await?;
-            terms.check_access(tx, Operation::Read).await?;
-            terms.lock_for_update(tx, true).await?;
-            let checked_order = hourly_rate(tx, &project, &terms, c).await?;
-            if checked_order.ids() != order.ids() {
-                return Err(Error::user(
-                    "The contract line changed orders. Refresh and retry.",
-                ));
-            }
-            if order.cell(tx, "invoicing_closed").await? == Cell::Bool(true) {
-                return Err(Error::user("Reopen invoicing on the sales order first."));
-            }
-            let Cell::Int(minutes) = source.cell(tx, "minutes").await? else {
-                return Err(Error::invariant("Missing approved duration."));
-            };
-            let Cell::Str(name) = source.cell(tx, "name").await? else {
-                return Err(Error::invariant("Missing approved activity."));
-            };
-            let mut vals = RawVals::new()
-                .set_cell("order_id", Cell::Id(order.int()?))
-                .set_cell(
-                    "name",
-                    Cell::Str(format!("{name} · TS-{}", source.int()?).into()),
-                )
-                .set_cell("product_uom_qty", Cell::Decimal(Decimal::ZERO))
-                .set_cell(
-                    "qty_delivered",
-                    Cell::Decimal(Decimal::from(minutes) / Decimal::from(60)),
-                );
-            for f in [
-                "product_id",
-                "product_uom_id",
-                "price_unit",
-                "discount",
-                "analytic_account_id",
-                "analytic_distribution",
-            ] {
-                vals = vals.set_cell(f, terms.cell(tx, f).await?);
-            }
-            if original.is_empty() {
-                let distribution = source.cell(tx, "analytic_distribution").await?;
-                if matches!(distribution, Cell::Json(_)) {
-                    vals = vals
-                        .set_cell("analytic_account_id", Cell::Null)
-                        .set_cell("analytic_distribution", distribution);
-                }
-            }
-            vals = vals.set_commands(
-                "tax_ids",
-                [Command::set(
-                    terms
-                        .related(tx, "tax_ids")
-                        .await?
-                        .rec_ids()
-                        .iter()
-                        .copied(),
-                )],
-            );
-            let clean = env.with_context_replaced(Context::new()).with_company(c)?;
-            let line = clean
-                .records("sale.order.line")?
-                .create(tx, vec![vals])
-                .await?;
-            // The caller created the commercial document under ordinary Sales rights. Only the immutable association is privileged.
-            clean
-                .sudo(true)
-                .records("sale.timesheet.release")?
-                .create(
-                    tx,
-                    vec![
-                        RawVals::new()
-                            .set_cell("entry_id", Cell::Id(source.int()?))
-                            .set_cell("sale_line_id", Cell::Id(line.int()?))
-                            .set_cell("rate_line_id", Cell::Id(contract.int()?)),
-                    ],
-                )
-                .await?;
-            Ok(open_order(order.int()?))
+            Ok(open_orders(&orders))
+        })
+        .await
+    }
+
+    /// Take released hours back while they are not invoiced.
+    #[method]
+    #[rpc(effect=write)]
+    async fn action_withdraw_hours(this: &RecordSet<Entry>, tx: &mut Transaction) -> Result<()> {
+        tx.savepoint(async |tx| {
+            let entry = this.ensure_one()?.as_records();
+            seller(tx, entry.env()).await?;
+            release::withdraw(tx, entry).await
         })
         .await
     }

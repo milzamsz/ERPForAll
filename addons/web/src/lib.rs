@@ -90,6 +90,7 @@ pub mod import_batch;
 mod kanban_settings;
 mod metadata;
 pub use metadata::{VIEW_LAYOUTS, ViewLayoutExtension, installed_view};
+mod personal_dashboard;
 pub mod pivot_export;
 pub mod portal;
 pub mod restricted_card;

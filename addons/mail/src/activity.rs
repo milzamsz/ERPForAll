@@ -297,6 +297,8 @@ async fn check_documents(
     Ok(())
 }
 
+/// Make the assignees follow the records the caller may post on. An assignee can hand on an activity
+/// of a record they cannot reach, which does not open the record's thread to the next one.
 async fn subscribe_assignees(
     tx: &mut Transaction,
     env: &Env,
@@ -330,9 +332,11 @@ async fn subscribe_assignees(
         }
     }
     for ((model, partner), res_ids) in per {
-        env.records(&model)?
+        let docs = env.records(&model)?.browse(res_ids)?;
+        let operation: Operation = docs.call(tx, "_mail_post_access", ()).await?;
+        docs.filtered_access(tx, operation)
+            .await?
             .sudo(true)
-            .browse(res_ids)?
             .call::<_, ()>(tx, "follow", (vec![partner], None::<Vec<i64>>))
             .await?;
     }
@@ -689,8 +693,8 @@ impl MailActivity {
 
     /// Write activities: an activity stays on its record (`res_model` and `res_id` cannot be
     /// written), archiving stamps `date_done` with today's UTC date and unarchiving clears it, a
-    /// new assignee follows the record, and acting on an activity assigned to someone else needs
-    /// write access to its record.
+    /// new assignee follows the record if the caller may post on it, and acting on an activity
+    /// assigned to someone else needs write access to its record.
     ///
     /// # Errors
     /// `Validation` for `res_model`, `res_id` or a text over the limit; `Access` without the

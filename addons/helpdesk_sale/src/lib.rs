@@ -75,6 +75,7 @@ fn public_status(state: &str) -> Option<&'static str> {
     match state {
         "sent" => Some("Quotation sent"),
         "sale" => Some("Order confirmed"),
+        "cancel" => Some("Order cancelled"),
         _ => None,
     }
 }
@@ -127,5 +128,6 @@ mod tests {
         assert_eq!(public_status("draft"), None);
         assert_eq!(public_status("sent"), Some("Quotation sent"));
         assert_eq!(public_status("sale"), Some("Order confirmed"));
+        assert_eq!(public_status("cancel"), Some("Order cancelled"));
     }
 }

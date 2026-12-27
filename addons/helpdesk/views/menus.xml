@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 <erp>
-  <menuitem id="menu_helpdesk" name="Helpdesk" groups="helpdesk.group_helpdesk_agent" sequence="56" web_icon="base,static/description/icons/helpdesk.svg">
-    <menuitem id="menu_tickets" name="Tickets" action="action_tickets" sequence="0"/>
-    <menuitem id="menu_board" name="Board" action="action_board" sequence="10"/>
+  <menuitem id="menu_helpdesk" name="Helpdesk" groups="base.group_user" sequence="56" web_icon="base,static/description/icons/helpdesk.svg">
+    <menuitem id="menu_tickets" name="Tickets" action="action_tickets" groups="helpdesk.group_helpdesk_agent" sequence="0"/>
+    <menuitem id="menu_board" name="Board" action="action_board" groups="helpdesk.group_helpdesk_agent" sequence="10"/>
     <menuitem id="menu_reporting" name="Reporting" groups="helpdesk.group_helpdesk_manager" sequence="60">
       <menuitem id="menu_backlog" name="Backlog" action="action_backlog" sequence="10"/>
       <menuitem id="menu_response" name="First response" action="action_response" sequence="20"/>

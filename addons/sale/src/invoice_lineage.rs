@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use erp_addon_account::invoice::advance::AdvanceItems;
 use erp_addon_account::moves::{AccountMove, AccountMoveLine, INVOICED_UNITS_SQL};
+use erp_addon_account::tax::{AccountTax, used_by};
 use erp_sdk::BigInt;
 use erp_sdk::prelude::*;
 use erp_sdk::{FieldOp, Operation};
@@ -48,7 +50,7 @@ struct SalesInvoiceItem {
         inverse = "_inverse_sale_bundle_slot",
         compute_sudo = false,
         copy = false,
-        groups = "sales_team.group_sale_salesman",
+        groups = "sales_team.group_sale_salesman,account.group_account_user",
         string = "Sales package slot"
     )]
     sale_bundle_slot: Option<BigInt>,
@@ -61,7 +63,7 @@ struct SalesInvoiceItem {
         inverse = "_inverse_sale_line",
         compute_sudo = false,
         copy = false,
-        groups = "sales_team.group_sale_salesman",
+        groups = "sales_team.group_sale_salesman,account.group_account_user",
         string = "Sales Order Line"
     )]
     sale_line_id: Option<RecId>,
@@ -70,17 +72,53 @@ struct SalesInvoiceItem {
 #[extend(AccountMove, addon = "sale")]
 struct SalesInvoiceHeader {}
 
+#[extend(AccountTax, addon = "sale")]
+struct OrderTax {}
+
+#[methods(AccountTax, addon = "sale")]
+impl OrderTax {
+    /// The tax of an order line is in use before anything is invoiced.
+    #[method(override)]
+    async fn _is_used(
+        this: &RecordSet<AccountTax>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<Vec<bool>> {
+        let taxes = this.as_records();
+        let used: Vec<bool> = sup.call(tx, taxes, ()).await?;
+        let ordered = used_by(
+            taxes,
+            tx,
+            "EXISTS (SELECT 1 FROM account_tax_sale_order_line_rel r WHERE r.account_tax_id=t.id)",
+        )
+        .await?;
+        Ok(used.into_iter().zip(ordered).map(|(a, b)| a || b).collect())
+    }
+}
+
 const INCOMPATIBLE: &str = "A sales invoice line must match the confirmed order's billing partner, company and currency. Product items require the same product and unit. Sections and notes require the same layout type.";
 
 fn decode(err: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::db("Reading the sales invoice association failed.").with_source(err)
 }
 
-async fn authorize_sources(tx: &mut Transaction, records: &Records) -> Result<()> {
+async fn authorize_sources(tx: &mut Transaction, records: &Records, initial: bool) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
-    records.check_access(tx, Operation::Write).await?;
+    // Accounting may attach a new item to a readable, confirmed sales line.
+    // Moving or dropping an existing association still requires Sales write access.
+    let op = if initial
+        && (records.env().su()
+            || tx
+                .has_group(records.env(), "account.group_account_user")
+                .await?)
+    {
+        Operation::Read
+    } else {
+        Operation::Write
+    };
+    records.check_access(tx, op).await?;
     readable_fields(
         tx,
         records,
@@ -312,27 +350,22 @@ impl SalesInvoiceItem {
         // Check the persisted component allocation after accounting's write, inside
         // the same savepoint. A deferred price recomputation must not leave an
         // incompatible draft behind, even when posting has not happened yet.
-        let advance = vals.contains("advance_move_id");
-        if advance
-            || [
-                "price_unit",
-                "quantity",
-                "discount",
-                "tax_ids",
-                "product_id",
-                "product_uom_id",
-            ]
-            .iter()
-            .any(|field| vals.contains(field))
+        if [
+            "price_unit",
+            "quantity",
+            "discount",
+            "tax_ids",
+            "product_id",
+            "product_uom_id",
+        ]
+        .iter()
+        .any(|field| vals.contains(field))
         {
             let ids = this.ids();
             return tx
                 .savepoint(async |tx| {
                     sup.call(tx, this.as_records(), (vals,)).await?;
                     tx.flush().await?;
-                    if advance {
-                        crate::downpayment::follow_advance(tx, this.as_records()).await?;
-                    }
                     check_links(tx, ids, "l.id").await
                 })
                 .await;
@@ -391,6 +424,21 @@ impl SalesInvoiceHeader {
     }
 
     #[method(override)]
+    async fn _order_advance_items(
+        this: &RecordSet<AccountMove>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<AdvanceItems> {
+        let mut items: AdvanceItems = sup.call(tx, this.as_records(), ()).await?;
+        items.extend(
+            crate::downpayment::POLICY
+                .items(tx, this.as_records())
+                .await?,
+        );
+        Ok(items)
+    }
+
+    #[method(override)]
     async fn unlink(this: &RecordSet<AccountMove>, tx: &mut Transaction, sup: Super) -> Result<()> {
         this.check_access(tx, Operation::Unlink).await?;
         tx.savepoint(async |tx| {
@@ -434,6 +482,7 @@ impl SalesInvoiceHeader {
                 }
             }
         }
+        check_links(tx, moves.ids(), "m.id").await?;
         validate_package_posting(tx, &moves.ids()).await?;
         sup.call(tx, moves, ()).await
     }
@@ -602,11 +651,19 @@ impl SaleOrder {
         this: &RecordSet<SaleOrder>,
         tx: &mut Transaction,
     ) -> Result<()> {
+        // The writable computed address can still be dirty when the constraint runs.
+        // The SQL comparison must see the proposed address, not the previous customer.
+        let orders = this.as_records();
+        let address = orders
+            .spec()
+            .field_id("partner_invoice_id")
+            .ok_or_else(|| Error::programming("Sales invoicing requires an invoice address."))?;
+        tx.flush_fields(orders.model_id(), &[address]).await?;
         check_links(tx, this.ids(), "o.id").await
     }
 }
 
-pub(super) async fn assign_sources(
+async fn assign_sources(
     tx: &mut Transaction,
     items: &Records,
     desired: Vec<(Option<RecId>, Option<BigInt>)>,
@@ -635,7 +692,7 @@ pub(super) async fn assign_sources(
         );
     }
     let sales = items.env().records("sale.order.line")?.browse_ids(affected);
-    authorize_sources(tx, &sales).await?;
+    authorize_sources(tx, &sales, previous.is_empty()).await?;
     sales.lock_for_update(tx, false).await?;
     let target_orders = items
         .env()
@@ -656,6 +713,7 @@ pub(super) async fn assign_sources(
     // Only the validated association is elevated. Invoice and sales operations retain
     // the requesting principal and neither document can be created through this model.
     let links = items.env().sudo(true).records("sale.invoice.item")?;
+    let mut allocated = BTreeSet::new();
     for (invoice, (target, slot)) in items.ids().into_iter().zip(desired) {
         let target = target.and_then(RecId::as_real).map(|r| r.get());
         let old = previous.get(&invoice).copied();
@@ -675,9 +733,9 @@ pub(super) async fn assign_sources(
                 .set_cell("invoice_item_id", Cell::Id(invoice))
                 .set_cell("sale_line_id", Cell::Id(sale));
             if let Some(slot) = slot {
-                let source = sales.browse([sale])?;
                 let item = items.browse([invoice])?;
-                let (price, qty) = accepted_installment(tx, &source, &item, slot.get()).await?;
+                let (price, qty) = accepted_installment(tx, &item).await?;
+                allocated.insert((sale, slot.get()));
                 vals = vals
                     .set_cell("bundle_slot", Cell::BigInt(slot))
                     .set_cell("bundle_price", Cell::Decimal(price))
@@ -685,6 +743,9 @@ pub(super) async fn assign_sources(
             }
             links.create(tx, vec![vals]).await?;
         }
+    }
+    for (sale, slot) in allocated {
+        check_allocation(tx, &sales.browse([sale])?, slot).await?;
     }
     invalidate_order_count(tx, items).await?;
     check_links(tx, items.ids(), "l.id").await
@@ -717,7 +778,6 @@ async fn validate_package_posting(tx: &mut Transaction, moves: &[i64]) -> Result
         &[&ids],
     )
     .await?;
-    check_links(tx, moves.to_vec(), "m.id").await?;
     let violations = tx.query(
         "WITH exposure AS (
             SELECT s.id, s.product_uom_qty AS ordered, COALESCE((part->>'qty')::numeric,1) AS per,
@@ -750,15 +810,23 @@ async fn validate_package_posting(tx: &mut Transaction, moves: &[i64]) -> Result
     Ok(())
 }
 
-/// Validate the proposed charge before the link exists. Accounting cannot change the quantity,
-/// price, taxes or discount of the generated installment after the source has been attached.
-/// Actual reversals copy the accepted values from the original source link.
-async fn accepted_installment(
-    tx: &mut Transaction,
-    source: &Records,
-    item: &Records,
-    slot: i64,
-) -> Result<(Decimal, Decimal)> {
+/// The proposed charge of one component line. Accounting cannot change the quantity, price, taxes
+/// or discount of the generated installment after the source has been attached. Actual reversals
+/// copy the accepted values from the original source link.
+async fn accepted_installment(tx: &mut Transaction, item: &Records) -> Result<(Decimal, Decimal)> {
+    let num = crate::amounts::number;
+    let qty = num(&item.cell(tx, "quantity").await?, "invoice quantity")?;
+    let price = num(&item.cell(tx, "price_unit").await?, "invoice unit price")?;
+    let discount = num(&item.cell(tx, "discount").await?, "invoice discount")?;
+    if qty.is_zero() || !discount.is_zero() {
+        return Err(Error::validation(INCOMPATIBLE));
+    }
+    Ok((price, qty))
+}
+
+/// Everything billed for a component must be its share of the package price for that quantity.
+/// One quantity can take two lines, so the lines are compared together, once they are linked.
+async fn check_allocation(tx: &mut Transaction, source: &Records, slot: i64) -> Result<()> {
     let Some(data) = crate::bundle::snapshot(&source.cell(tx, "bundle_snapshot").await?)? else {
         return Err(Error::validation(INCOMPATIBLE));
     };
@@ -772,53 +840,51 @@ async fn accepted_installment(
     let price = num(&source.cell(tx, "price_unit").await?, "price")?;
     let discount = num(&source.cell(tx, "discount").await?, "discount")?;
     let ordered = num(&source.cell(tx, "product_uom_qty").await?, "quantity")?;
-    let original =
-        crate::bundle::unit_prices(&data, price, discount, ordered, data.rounding)?[index];
+    let share = crate::bundle::unit_prices(&data, price, discount, ordered, data.rounding)?[index];
+    tx.flush().await?;
     let (billed, amount) = component_balances(tx, source.int()?, data.rounding)
         .await?
         .remove(&slot)
         .unwrap_or_default();
-    let qty = num(&item.cell(tx, "quantity").await?, "invoice quantity")?;
-    let item_price = num(&item.cell(tx, "price_unit").await?, "invoice unit price")?;
-    let item_discount = num(&item.cell(tx, "discount").await?, "invoice discount")?;
-    let refund = item
-        .related(tx, "move_id")
-        .await?
-        .cell(tx, "move_type")
-        .await?
-        == Cell::Str("out_refund".into());
-    if qty.is_zero() || !item_discount.is_zero() {
-        return Err(Error::validation(INCOMPATIBLE));
-    }
-    let expected = crate::bundle::installment_price(
-        original,
-        billed,
-        amount,
-        if refund { -qty } else { qty },
-        data.rounding,
-    )?;
-    if item_price != expected {
+    let missing =
+        crate::bundle::installment_amount(share, billed, amount, Decimal::ZERO, data.rounding)?;
+    if !missing.is_zero() {
         return Err(Error::validation(
             "Use the allocated package component price from the sales order.",
         ));
     }
-    Ok((item_price, qty))
+    Ok(())
 }
 
 async fn check_links(tx: &mut Transaction, ids: Vec<i64>, owner: &'static str) -> Result<()> {
     // The changed owner is already authorized. Read only an incompatibility bit. Billing never receives the identity of another order.
+    // A cancelled invoice or a fully reversed charge records the old address.
+    // Never carry the exemption over to a new invoice, a relink or posting.
+    let outstanding = if matches!(owner, "o.id" | "s.id") {
+        "AND (m.state='draft' OR (m.state='posted' AND l.display_type='product' AND EXISTS (
+            SELECT 1 FROM sale_invoice_item past
+              JOIN account_move_line item ON item.id=past.invoice_item_id
+              JOIN account_move doc ON doc.id=item.move_id
+             WHERE past.sale_line_id=s.id AND doc.state='posted' AND doc.partner_id=m.partner_id
+               AND COALESCE(item.analytic_reversal_line_id,item.id)=COALESCE(l.analytic_reversal_line_id,l.id)
+            HAVING SUM(CASE doc.move_type WHEN 'out_refund' THEN -item.quantity ELSE item.quantity END)<>0
+                OR SUM(CASE doc.move_type WHEN 'out_refund' THEN -item.price_subtotal ELSE item.price_subtotal END)<>0
+                OR SUM(CASE doc.move_type WHEN 'out_refund' THEN -item.price_total ELSE item.price_total END)<>0
+        )))"
+    } else {
+        ""
+    };
     let query = format!("SELECT 1 FROM account_move_line l
         JOIN account_move m ON m.id = l.move_id
         JOIN sale_invoice_item link ON link.invoice_item_id=l.id JOIN sale_order_line s ON s.id=link.sale_line_id JOIN sale_order o ON o.id = s.order_id
         LEFT JOIN LATERAL jsonb_array_elements(s.bundle_snapshot->'parts') part ON (part->>'slot')::bigint=link.bundle_slot
         WHERE {owner} = ANY($1) AND (m.move_type NOT IN ('out_invoice','out_refund')
-        OR m.partner_id IS DISTINCT FROM o.partner_invoice_id
+        OR (m.partner_id IS DISTINCT FROM o.partner_invoice_id {outstanding})
         OR m.company_id IS DISTINCT FROM o.company_id OR m.currency_id IS DISTINCT FROM o.currency_id
         OR CASE WHEN s.display_type IS NOT NULL THEN
                 s.display_type NOT IN ('line_section','line_subsection','line_note')
                 OR l.display_type IS DISTINCT FROM s.display_type OR link.bundle_slot IS NOT NULL
             ELSE l.display_type IS DISTINCT FROM 'product'
-                OR (NOT COALESCE(s.is_downpayment, false) AND s.product_id IS NULL)
                 OR CASE WHEN s.bundle_snapshot->>'mode'='pick' THEN part IS NULL OR link.bundle_quantity IS DISTINCT FROM l.quantity OR link.bundle_price IS DISTINCT FROM l.price_unit OR COALESCE(l.discount,0)<>0
                     OR (part->>'product')::bigint IS DISTINCT FROM l.product_id OR (part->>'unit')::bigint IS DISTINCT FROM l.product_uom_id
                     OR ARRAY(SELECT (v #>> '{{}}')::bigint FROM jsonb_array_elements(part->'taxes') v ORDER BY 1)
@@ -960,6 +1026,39 @@ async fn reconcile_invoiced_quantities(
                 .await?;
             tx.flush().await?;
         }
+    }
+    Ok(())
+}
+
+/// Discount lines are billed with the goods since 1.24: confirmed orders kept them back as
+/// undelivered, or asked to bill them before any goods. A line that stays the same tells its order
+/// nothing, so the status of the order is named too. An `end` step: the new columns of the line
+/// exist only once every addon that adds to its table was updated.
+#[erp_sdk::migration(addon = "sale", version = "1.24", stage = end)]
+async fn bill_discounts_with_goods(
+    tx: &mut Transaction,
+    _from: &erp_sdk::migrations::SemverVersion,
+) -> Result<()> {
+    tx.flush().await?;
+    let rows = tx
+        .query(
+            "SELECT l.id::int8 FROM sale_order_line l JOIN sale_order o ON o.id=l.order_id
+             WHERE o.state='sale' AND l.display_type IS NULL AND l.product_id IS NULL
+               AND l.price_unit < 0 AND NOT COALESCE(l.is_downpayment, false) ORDER BY l.id",
+            &[],
+        )
+        .await?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| row.try_get(0).map_err(decode))
+        .collect::<Result<_>>()?;
+    let lines = tx.env().records("sale.order.line")?;
+    for batch in ids.chunks(512) {
+        lines
+            .browse(batch.iter().copied())?
+            .modified_external(tx, &["price_unit", "invoice_status"])
+            .await?;
+        tx.flush().await?;
     }
     Ok(())
 }

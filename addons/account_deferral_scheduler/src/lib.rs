@@ -86,7 +86,8 @@ fn reason_is_the_jobs() -> Error {
 /// What the job leaves on a schedule it could not post.
 #[extend(AccountRecurringEntry, addon = "account_deferral_scheduler")]
 pub struct ScheduledPosting {
-    /// Why the hourly job could not post this schedule's due period; cleared when a period posts.
+    /// Why the hourly job could not post this schedule's due period; cleared when a period posts
+    /// and when the schedule is stopped or reset.
     #[field(
         text,
         readonly = true,
@@ -135,10 +136,31 @@ impl ScheduledPosting {
         set_reason(tx, this.as_records(), None).await
     }
 
-    /// One bounded pass over the due periods of the companies that post them automatically,
+    /// The reason was about the plan that the reset removes.
+    #[method(override)]
+    async fn action_reset_draft(
+        this: &RecordSet<AccountRecurringEntry>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let (): () = sup.call(tx, this.as_records(), ()).await?;
+        set_reason(tx, this.as_records(), None).await
+    }
+
+    #[method(override)]
+    async fn action_stop(
+        this: &RecordSet<AccountRecurringEntry>,
+        tx: &mut Transaction,
+        sup: Super,
+    ) -> Result<()> {
+        let (): () = sup.call(tx, this.as_records(), ()).await?;
+        set_reason(tx, this.as_records(), None).await
+    }
+
+    /// One bounded pass over the due periods of the active companies that post them automatically,
     /// each company by its own business date. A schedule whose period is refused keeps the
     /// reason (`post_error`) and does not hold the others back; the next hourly run tries it
-    /// again.
+    /// again. So do the schedules of a company that the scheduler's user may not act in.
     #[method]
     async fn _post_due(
         this: &RecordSet<AccountRecurringEntry>,
@@ -162,27 +184,33 @@ impl ScheduledPosting {
         // names is then entered as the caller, which refuses one that is not the caller's.
         let companies = tx
             .query(
-                "SELECT id::int8 FROM res_company \
-                 WHERE deferral_auto_post AND id >= $1 ORDER BY id",
+                "SELECT id::int8, name::text FROM res_company \
+                 WHERE deferral_auto_post AND active AND id >= $1 ORDER BY id",
                 &[&from_company],
             )
             .await?;
         'companies: for row in &companies {
             let company: i64 = row.try_get(0).map_err(db)?;
             let env = this.env().with_company(company)?;
-            let today = erp_addon_base::company_calendar::business_days(tx, &env, &[company])
-                .await
-                .map_err(|error| match error.kind() {
-                    ErrorKind::Access => Error::access(format!(
-                        "The deferral scheduler cannot act in company {company}, which posts \
-                         its due periods automatically: {}",
-                        error.message()
-                    )),
-                    _ => error,
-                })?
-                .get(&company)
-                .map(|day| day.date)
-                .ok_or_else(|| Error::missing(format!("Company {company} is unavailable.")))?;
+            let (today, refusal) =
+                match erp_addon_base::company_calendar::business_days(tx, &env, &[company]).await {
+                    Ok(days) => {
+                        let day = days.get(&company).ok_or_else(|| {
+                            Error::missing(format!("Company {company} is unavailable."))
+                        })?;
+                        (Some(day.date), None)
+                    }
+                    Err(error) if error.kind() == ErrorKind::Access => {
+                        let name: String = row.try_get(1).map_err(db)?;
+                        let reason = format!(
+                            "The Deferral Scheduler user cannot act in company {name:?}. Add the \
+                             company to that user, or turn Post Due Periods Automatically off and \
+                             post the periods by hand."
+                        );
+                        (None, Some(reason))
+                    }
+                    Err(error) => return Err(error),
+                };
             let after = if company == from_company {
                 from_schedule
             } else {
@@ -192,7 +220,8 @@ impl ScheduledPosting {
             let due = tx
                 .query(
                     "SELECT id::int8 FROM account_recurring_entry e \
-                     WHERE e.company_id = $1 AND e.state = 'running' AND e.next_date <= $2 \
+                     WHERE e.company_id = $1 AND e.state = 'running' \
+                       AND e.next_date <= COALESCE($2::date, CURRENT_DATE) \
                        AND e.id > $3 \
                      ORDER BY e.id LIMIT $4 FOR NO KEY UPDATE OF e SKIP LOCKED",
                     &[&company, &today, &after, &budget],
@@ -209,13 +238,17 @@ impl ScheduledPosting {
                     }
                     budget -= 1;
                     done += 1;
-                    let attempt = tx
-                        .savepoint(async |tx| {
-                            schedule
-                                .call::<_, ()>(tx, "action_post_next_entry", ())
-                                .await
-                        })
-                        .await;
+                    let attempt = match &refusal {
+                        Some(reason) => Err(Error::access(reason.clone())),
+                        None => {
+                            tx.savepoint(async |tx| {
+                                schedule
+                                    .call::<_, ()>(tx, "action_post_next_entry", ())
+                                    .await
+                            })
+                            .await
+                        }
+                    };
                     if let Err(error) = attempt {
                         if !is_posting_refusal(&error) {
                             return Err(error);

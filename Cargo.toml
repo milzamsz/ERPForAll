@@ -95,6 +95,7 @@ members = [
     "addons/account_approvals",
     "addons/documents_business",
     "addons/documents_hr",
+    "addons/documents_mail",
     "addons/documents_sign",
     "addons/web_grid",
     "addons/mrp",
@@ -272,6 +273,7 @@ erp-addon-purchase-hr = { path = "addons/purchase_hr" }
 erp-addon-account-approvals = { path = "addons/account_approvals" }
 erp-addon-documents-business = { path = "addons/documents_business" }
 erp-addon-documents-hr = { path = "addons/documents_hr" }
+erp-addon-documents-mail = { path = "addons/documents_mail" }
 erp-addon-documents-sign = { path = "addons/documents_sign" }
 # Fixture addon crates (tests only)
 erp-addon-test_ext_a = { path = "crates/erp-test-models/addons/test_ext_a" }

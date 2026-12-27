@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use erp_domain::{Domain, Operator};
 use erp_fields::{Error, Value, ValueMap};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     ArgError, ArgShape, BindError, Effect, FromRpc, IntoRpc, ParamSpec, Receiver, RpcArgs, RpcDecl,
@@ -1068,7 +1069,10 @@ fn bind_action_unarchive<'a>(
 
 // ---- web ----------------------------------------------------------------------------------------
 
-const WEB_READ_PARAMS: &[ParamSpec] = &[param!("specification", Spec)];
+const WEB_READ_PARAMS: &[ParamSpec] = &[
+    param!("specification", Spec),
+    param!("with_revision", Option<bool>),
+];
 core_rpc!(
     WEB_READ,
     "web",
@@ -1086,7 +1090,12 @@ fn bind_web_read<'a>(
 ) -> BoxFuture<'a, Result<Value, BindError>> {
     Box::pin(async move {
         let spec: Spec = args.take("specification")?;
-        Ok(records.web_read(tx, spec).await?.into_rpc()?)
+        let revision = args.take::<Option<bool>>("with_revision")?.unwrap_or(false);
+        if revision {
+            check_form_read(tx, &records).await?;
+        }
+        let rows = records.web_read(tx, spec).await?;
+        Ok(form_result(records.model_name(), rows, revision)?.into_rpc()?)
     })
 }
 
@@ -1181,6 +1190,8 @@ const WEB_SAVE_PARAMS: &[ParamSpec] = &[
     param!("specification", Spec),
     param!("next_id", Option<i64>),
     param!("expected", Option<ValueMap>),
+    param!("with_revision", Option<bool>),
+    param!("expected_revision", Option<String>),
 ];
 core_rpc!(
     WEB_SAVE,
@@ -1201,6 +1212,25 @@ fn bind_web_save<'a>(
         let vals: ValueMap = args.take("vals")?;
         let specification: Spec = args.take("specification")?;
         let next_id: Option<i64> = args.take("next_id")?;
+        let revision = args.take::<Option<bool>>("with_revision")?.unwrap_or(false);
+        let expected = args.take::<Option<String>>("expected_revision")?;
+        if revision && records.is_empty() && expected.is_none() {
+            // A newly created record has no previous projection to compare.
+            records.check_access(tx, Operation::Read).await?;
+        } else if revision || expected.is_some() {
+            check_form_read(tx, &records).await?;
+            if let Some(expected) = expected {
+                records.check_access(tx, Operation::Write).await?;
+                records.lock_for_update(tx, true).await?;
+                let current = records.web_read(tx, specification.clone()).await?;
+                if form_revision(records.model_name(), &current)? != expected {
+                    return Err(Error::lock(
+                        "The form changed since it was loaded. Reload it before saving.",
+                    )
+                    .into());
+                }
+            }
+        }
         if let Some(expected) = args.take::<Option<ValueMap>>("expected")? {
             check_numeric_precondition(tx, &records, &vals, &expected).await?;
         }
@@ -1209,8 +1239,100 @@ fn bind_web_save<'a>(
             specification,
             next_id,
         };
-        Ok(records.web_save(tx, call).await?.into_rpc()?)
+        let rows = records.web_save(tx, call).await?;
+        Ok(form_result(records.model_name(), rows, revision)?.into_rpc()?)
     })
+}
+
+async fn check_form_read(tx: &mut Transaction, records: &Records) -> Result<(), Error> {
+    if records.len() != 1 {
+        return Err(Error::validation(
+            "A form revision requires one existing record.",
+        ));
+    }
+    records.check_access(tx, Operation::Read).await
+}
+
+/// Hash just the caller-readable projection, including nested lines in display order.
+/// Row handles and maps are equivalent. Sort their keys so the order in which a
+/// client serializes its specification cannot cause a false edit conflict.
+fn form_revision(model: &str, rows: &[Value]) -> Result<String, Error> {
+    fn feed(hash: &mut Sha256, value: &Value) -> Result<(), Error> {
+        if let Some(row) = value.dict() {
+            let mut fields = row.iter().collect::<Result<Vec<_>, _>>()?;
+            fields.sort_unstable_by_key(|(name, _)| *name);
+            hash.update(b"{");
+            for (name, field) in fields {
+                hash.update((name.len() as u64).to_be_bytes());
+                hash.update(name.as_bytes());
+                feed(hash, &field)?;
+            }
+            hash.update(b"}");
+        } else {
+            match value {
+                Value::Rows(lines) => {
+                    hash.update(b"[");
+                    for line in lines.iter()? {
+                        feed(hash, &Value::Row(line))?;
+                    }
+                    hash.update(b"]");
+                }
+                Value::List(items) => {
+                    hash.update(b"[");
+                    for item in items.iter() {
+                        feed(hash, item)?;
+                    }
+                    hash.update(b"]");
+                }
+                Value::Bytes(bytes) => {
+                    hash.update(b"B");
+                    hash.update((bytes.len() as u64).to_be_bytes());
+                    hash.update(bytes.as_ref());
+                }
+                _ => {
+                    let mut scalar = erp_fields::convert::value_to_json(value)?;
+                    scalar.sort_all_objects();
+                    let bytes = serde_json::to_vec(&scalar)
+                        .map_err(|_| Error::invariant("Cannot encode a form value."))?;
+                    hash.update(b"V");
+                    hash.update((bytes.len() as u64).to_be_bytes());
+                    hash.update(bytes);
+                }
+            }
+        }
+        Ok(())
+    }
+    let [row] = rows else {
+        return Err(Error::missing("The form record no longer exists."));
+    };
+    let mut hash = Sha256::new_with_prefix(b"web-form-v1\0");
+    hash.update(model.as_bytes());
+    feed(&mut hash, row)?;
+    Ok(crate::node::Digest::from_bytes(hash.finalize().into()).to_string())
+}
+
+fn form_result(model: &str, mut rows: Vec<Value>, revision: bool) -> Result<Vec<Value>, Error> {
+    if revision {
+        let token = form_revision(model, &rows)?;
+        let row = rows[0]
+            .dict()
+            .ok_or_else(|| Error::invariant("Expected a form row."))?;
+        let mut fields = ValueMap::with_capacity(row.len() + 1);
+        for entry in row.iter() {
+            let (name, value) = entry?;
+            fields.insert(name.to_owned(), value);
+        }
+        if fields
+            .insert("__revision".to_owned(), Value::from(token))
+            .is_some()
+        {
+            return Err(Error::validation(
+                "The form contains a reserved __revision field.",
+            ));
+        }
+        rows[0] = Value::Map(Arc::new(fields));
+    }
+    Ok(rows)
 }
 
 /// A period grid edits an existing measure conditionally. Check the previous typed

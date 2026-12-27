@@ -41,6 +41,10 @@ pub struct Category {
         string = "Recoverable input tax account"
     )]
     pub tax_account_id: Option<RecId>,
+    /// The receipt supplies the amount. The purchase tax identifies it on the tax report.
+    #[field(many2one, comodel = "account.tax", ondelete = "restrict", check_company = true,
+        domain = [("type_tax_use", "=", "purchase")], string = "Purchase tax for reporting")]
+    pub purchase_tax_id: Option<RecId>,
     #[field(
         many2one,
         comodel = "account.account",
@@ -80,6 +84,14 @@ pub struct Expense {
     pub may_submit: bool,
     #[field(boolean, compute = "_review_roles", string = "May review")]
     pub may_review: bool,
+    #[field(
+        text,
+        compute = "_duplicate_warning",
+        compute_sudo = false,
+        readonly,
+        string = "Possible duplicate"
+    )]
+    pub duplicate_warning: Option<Arc<str>>,
     #[field(
         monetary,
         currency_field = "company_currency_id",

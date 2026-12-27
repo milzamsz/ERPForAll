@@ -3,6 +3,7 @@
 //! invoice or vendor credit note takes the company's bank account, a vendor bill or customer credit
 //! note the partner's; another owner's account is refused, a new vendor brings its account, an
 //! archived account cannot be confirmed, and a used account keeps its owner and cannot be deleted.
+//! A payment that sends money (`account.payment.partner_bank_id`) follows the partner's side.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -582,9 +583,20 @@ async fn proposed_bank(
     values: Vec<(&str, Value)>,
     field: &str,
 ) -> Value {
+    proposed_on(tx, "account.move", company, values, field).await
+}
+
+/// [`proposed_bank`] on the form of `model`.
+async fn proposed_on(
+    tx: &mut Transaction,
+    model: &str,
+    company: i64,
+    values: Vec<(&str, Value)>,
+    field: &str,
+) -> Value {
     let env = tx.env().with_company(company).unwrap();
     let result = env
-        .records("account.move")
+        .records(model)
         .unwrap()
         .web_call(
             tx,
@@ -592,13 +604,7 @@ async fn proposed_bank(
             &obj(vec![
                 ("values", obj(values)),
                 ("field_names", Value::list([Value::str(field)])),
-                (
-                    "fields_spec",
-                    obj(vec![
-                        ("partner_bank_id", obj(vec![])),
-                        ("bank_partner_id", obj(vec![])),
-                    ]),
-                ),
+                ("fields_spec", obj(vec![("partner_bank_id", obj(vec![]))])),
             ]),
         )
         .await
@@ -660,8 +666,8 @@ async fn a_used_bank_account_cannot_move_to_another_owner() {
         .expect_err("a used bank account moving to a stranger");
     assert_refused(
         &error,
-        "Bank account MOVING-1 is the recipient bank account of invoices or bills of its current \
-         owner, so it cannot move to another partner. Archive it and create a new bank account \
+        "Bank account MOVING-1 is the recipient bank account of invoices, bills or payments of its \
+         current owner, so it cannot move to another partner. Archive it and create a new bank account \
          for the other partner.",
     );
     assert_eq!(error.fields(), ["partner_id"], "{error}");
@@ -705,6 +711,112 @@ async fn a_used_bank_account_cannot_be_deleted() {
         "{error}"
     );
     assert!(message.contains("partner_bank_id"), "{error}");
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_payment_is_sent_to_a_bank_account_of_its_partner() {
+    let h = harness().await;
+    let mut tx = h.begin().await.unwrap();
+    let b = books(&mut tx, "Paying").await;
+    let bank_journal = journal(&mut tx, b.company, "BNK", "bank", None).await;
+    let vendor = partner(&mut tx, "Paying vendor").await;
+    let clerk = contact(&mut tx, b.company, "Paying vendor clerk", vendor).await;
+    let stranger = partner(&mut tx, "Paying stranger").await;
+    let vendor_bank = bank(&mut tx, bank_vals(vendor, "PAYING-1")).await;
+    let stranger_bank = bank(&mut tx, bank_vals(stranger, "STRANGER-1")).await;
+    let payments = tx
+        .env()
+        .with_company(b.company)
+        .unwrap()
+        .records("account.payment")
+        .unwrap();
+    let pay = async |tx: &mut Transaction, direction: &str, bank: i64| {
+        let vals = RawVals::new()
+            .set_cell("journal_id", Cell::Id(bank_journal))
+            .set_cell("date", Cell::Date(Date::parse_odoo("2026-11-16").unwrap()))
+            .set_cell("payment_type", text(direction))
+            .set_cell("partner_type", text("supplier"))
+            .set_cell("partner_id", Cell::Id(clerk))
+            .set_cell("amount", Cell::Decimal(d("100")))
+            .set_cell("partner_bank_id", Cell::Id(bank));
+        let model = payments.clone();
+        tx.savepoint(async move |tx| {
+            let created = model.create(tx, vec![vals]).await?;
+            tx.flush().await?;
+            Ok(created)
+        })
+        .await
+    };
+    assert_refused(
+        &pay(&mut tx, "outbound", stranger_bank).await.unwrap_err(),
+        "Bank account STRANGER-1 does not belong to the customer or vendor of the payment.",
+    );
+    assert_refused(
+        &pay(&mut tx, "inbound", vendor_bank).await.unwrap_err(),
+        "Only a payment that sends money has a recipient bank account.",
+    );
+    // the account of the vendor also serves a payment to one of its contacts
+    let sent = pay(&mut tx, "outbound", vendor_bank).await.unwrap();
+    assert_eq!(recipient(&mut tx, &sent).await, Some(vendor_bank));
+    let error = tx
+        .savepoint(async |tx| {
+            sent.write(
+                tx,
+                RawVals::new().set_cell("partner_id", Cell::Id(stranger)),
+            )
+            .await?;
+            tx.flush().await
+        })
+        .await
+        .unwrap_err();
+    assert_refused(&error, "Bank account PAYING-1 does not belong");
+    // the account keeps its owner while a payment names it
+    let account = banks(&tx).browse([vendor_bank]).unwrap();
+    let error = tx
+        .savepoint(async move |tx| {
+            account
+                .write(
+                    tx,
+                    RawVals::new().set_cell("partner_id", Cell::Id(stranger)),
+                )
+                .await?;
+            tx.flush().await
+        })
+        .await
+        .unwrap_err();
+    assert_refused(
+        &error,
+        "Bank account PAYING-1 is the recipient bank account of invoices, bills or payments",
+    );
+
+    // on the form the account follows the partner and the direction
+    for (partner, direction, held, field, proposed) in [
+        (clerk, "outbound", None, "partner_id", Some(vendor_bank)),
+        (
+            stranger,
+            "outbound",
+            Some(vendor_bank),
+            "partner_id",
+            Some(stranger_bank),
+        ),
+        (clerk, "inbound", Some(vendor_bank), "payment_type", None),
+    ] {
+        let id = |id: Option<i64>| id.map_or(Value::False, Value::Int);
+        let values = vec![
+            ("company_id", Value::Int(b.company)),
+            ("journal_id", Value::Int(bank_journal)),
+            ("payment_type", Value::str(direction)),
+            ("partner_id", Value::Int(partner)),
+            ("partner_bank_id", id(held)),
+        ];
+        assert_eq!(
+            proposed_on(&mut tx, "account.payment", b.company, values, field).await,
+            id(proposed),
+            "{direction}"
+        );
+    }
     tx.rollback().await.unwrap();
     h.cleanup().await.unwrap();
 }
@@ -1047,7 +1159,7 @@ async fn a_company_bank_used_on_a_customer_invoice_cannot_move_to_another_owner(
         .expect_err("a used company bank account moving to a stranger");
     assert_refused(
         &error,
-        "Bank account COMPANY-MOVING is the recipient bank account of invoices or bills of its \
+        "Bank account COMPANY-MOVING is the recipient bank account of invoices, bills or payments of its \
          current owner, so it cannot move to another partner. Archive it and create a new bank \
          account for the other partner.",
     );

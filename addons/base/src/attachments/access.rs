@@ -5,7 +5,7 @@
 //! The rules, in our words:
 //! - a record-bound attachment is allowed when the caller may read (or, for write, create and
 //!   unlink, write) the record it is attached to; the parent's own rules decide, archived
-//!   parents included;
+//!   parents included. A model in [`PRIVATE_FILES`] asks for write to read its files too;
 //! - a field-bound one (`res_field`) also needs access to that field of the parent, except for
 //!   the system group; a field the model does not have denies;
 //! - a standalone one (no `res_id`) is allowed to the system group and to its creator;
@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use erp_sdk::attachments::PRIVATE_FILES;
 use erp_sdk::prelude::*;
 use erp_sdk::{Env, FieldOp, Operation, Transaction};
 
@@ -63,6 +64,15 @@ pub(crate) fn denied(op: Operation, ids: &[i64], uid: i64) -> Error {
     ))
 }
 
+/// What reading the files of `model` needs on the record they are attached to.
+pub(crate) fn read_operation(model: &str, field_bound: bool) -> Operation {
+    if !field_bound && PRIVATE_FILES.contains(&model) {
+        Operation::Write
+    } else {
+        Operation::Read
+    }
+}
+
 fn operation_name(op: Operation) -> &'static str {
     match op {
         Operation::Read => "read",
@@ -74,7 +84,8 @@ fn operation_name(op: Operation) -> &'static str {
 
 /// Which targets the caller may `op`, in order.
 ///
-/// `op` selects the parent check: reading needs read on the parent, every other operation write.
+/// `op` selects the parent check: reading needs read on the parent, except for a model that keeps
+/// its files private, and every other operation needs write.
 pub(crate) async fn allowed(
     tx: &mut Transaction,
     env: &Env,
@@ -85,10 +96,9 @@ pub(crate) async fn allowed(
         return Ok(vec![true; targets.len()]);
     }
     let uid = env.uid();
-    let parent_op = if op == Operation::Read {
-        Operation::Read
-    } else {
-        Operation::Write
+    let edits_parent = |target: &Target, model: &str| {
+        op != Operation::Read
+            || read_operation(model, target.res_field.is_some()) == Operation::Write
     };
     let field_op = if op == Operation::Read {
         FieldOp::Read
@@ -99,7 +109,7 @@ pub(crate) async fn allowed(
     // another user, a field-bound one): a plain create on a record never asks
     let mut is_system: Option<bool> = None;
     let mut ok = vec![true; targets.len()];
-    let mut by_model: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    let mut by_model: BTreeMap<(&str, bool), BTreeSet<i64>> = BTreeMap::new();
     for (index, target) in targets.iter().enumerate() {
         let needs_group =
             (target.parent().is_none() && target.create_uid != uid) || target.res_field.is_some();
@@ -129,38 +139,42 @@ pub(crate) async fn allowed(
             }
         }
         if let Some((model, id)) = target.parent() {
-            by_model.entry(model).or_default().insert(id);
+            let edits = edits_parent(target, model);
+            by_model.entry((model, edits)).or_default().insert(id);
         }
     }
-    let mut permitted: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
-    for (model, ids) in &by_model {
+    let mut permitted: BTreeMap<(&str, bool), BTreeSet<i64>> = BTreeMap::new();
+    for (&(model, edits), ids) in &by_model {
         let known = env
             .registry()
             .model(model)
             .is_some_and(|m| !m.is_abstract());
-        if DENIED_PARENT_MODELS.contains(model) || !known {
-            permitted.insert(model, BTreeSet::new());
+        if DENIED_PARENT_MODELS.contains(&model) || !known {
+            permitted.insert((model, edits), BTreeSet::new());
             continue;
         }
         // a user may write the attachments of their own user record, whatever the user rules say
-        if *model == "res.users"
-            && parent_op == Operation::Write
-            && ids.len() == 1
-            && ids.contains(&uid)
-        {
-            permitted.insert(model, ids.clone());
+        if model == "res.users" && edits && ids.len() == 1 && ids.contains(&uid) {
+            permitted.insert((model, edits), ids.clone());
             continue;
         }
         let records = env.records(model)?.browse(ids.iter().copied())?;
+        let parent_op = if edits {
+            Operation::Write
+        } else {
+            Operation::Read
+        };
         let allowed_records = records.filtered_access(tx, parent_op).await?;
-        permitted.insert(model, allowed_records.ids().into_iter().collect());
+        permitted.insert((model, edits), allowed_records.ids().into_iter().collect());
     }
     for (index, target) in targets.iter().enumerate() {
         if !ok[index] {
             continue;
         }
         if let Some((model, id)) = target.parent()
-            && !permitted.get(model).is_some_and(|set| set.contains(&id))
+            && !permitted
+                .get(&(model, edits_parent(target, model)))
+                .is_some_and(|set| set.contains(&id))
         {
             ok[index] = false;
         }
