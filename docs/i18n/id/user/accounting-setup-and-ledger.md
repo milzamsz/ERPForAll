@@ -8,7 +8,7 @@ kind: "task"
 module: "account"
 version: "next"
 lang: "id"
-source_hash: "354b4532c9b9dbb00c33b037c4ab3201232a33040a858ad27efaf9e5a05055b9"
+source_hash: "b7337866e80cd212a43cfb07b1222f63ddbdf6f3d2574717caaf8fbca55c9f1a"
 models: []
 rpc: []
 spec_ids: []
@@ -84,6 +84,21 @@ Pilih pelanggan atau pemasok sebelum menambahkan produk. Saat mengusulkan pajak 
 Sebelum mengunci tahun buku, manajer akuntansi dapat memindahkan laba dengan menandai entri jurnal **Miscellaneous** tanpa pajak sebagai **Closing Entry**. Gunakan tanggal akhir tahun buku dan jurnal resmi. Imbangi seluruh saldo tahun berjalan pada setiap akun pendapatan atau beban yang dipilih dengan laba ditahan. Posting jurnal penutup satu per satu. **Profit and Loss** dan **Executive Summary** tetap menampilkan hasil operasi. **Balance Sheet** menampilkan pemindahan ke ekuitas. Pembalikan jurnal penutup mempertahankan klasifikasi yang sama dan harus mengimbangi setiap baris asal secara tepat.
 
 Entri lama mempertahankan klasifikasinya setelah pembaruan sistem. Sebelum membandingkan beberapa tahun, tinjau pemindahan terdahulu dan filter laporan yang disesuaikan. Neraca tetap memisahkan laba yang belum dialokasikan menurut tahun buku meski belum ada pemindahan.
+
+<a id="currency-revaluation"></a>
+## Revaluasi Kurs Akhir Periode
+
+Saldo terbuka dalam mata uang asing dicatat pada kurs saat dibukukan. Revaluasi kurs menyajikannya kembali pada kurs penutupan akhir periode, lalu membalik jurnalnya pada hari terbuka pertama sesudahnya.
+
+Sebelum menjalankannya pertama kali, buka **Settings → Users & Companies → Companies → Accounting**. Isi **Exchange difference journal**, akun **Unrealised exchange gain** dan **loss**, serta akun **Revaluation** untuk piutang, utang, dan bank.
+
+1. Di **Settings → Reference Data → Currencies**, masukkan kurs penutupan dengan jenis kurs **Closing**, bertanggal pada atau sebelum akhir periode.
+2. Buka **Accounting → More → Accounting → Currency Revaluations**, klik **New**, lalu pilih akhir periode.
+3. Klik **Compute Balances**. Daftar menampilkan saldo valas, nilai buku, kurs penutupan, dan selisih setiap saldo. Belum ada jurnal yang diposting.
+4. Tinjau setiap **Unmatched Payment**. Pembayaran ini mungkin uang muka, yang tidak direvaluasi, sehingga tidak ikut dihitung. Aktifkan **Revalue** hanya jika pembayaran itu melunasi barang atau jasa yang sudah diserahkan.
+5. Klik **Post**. Jurnal bertanggal akhir periode dan pembaliknya bertanggal hari terbuka pertama sesudahnya.
+
+Run bertanda **Out of Date** tidak lagi cocok dengan pembukuan, misalnya setelah ada pembayaran bertanggal mundur. Klik **Cancel Revaluation**, lalu posting run baru. Akun lain, seperti pinjaman valas, ikut serta jika Anda mengisi **Revaluation Account** pada akun tersebut.
 
 <a id="manual-journal-entries"></a>
 ## Memposting dan Membalik Entri Jurnal Manual

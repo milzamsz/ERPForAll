@@ -482,6 +482,14 @@ pub(crate) fn mark_allocated(tx: &mut Transaction, id: i64) {
     tx.mark_scoped_id::<AllocatedEntry>(id);
 }
 
+/// The entry of a currency revaluation that is being cancelled. Its reversal of the next period
+/// stands, and cancelling reverses it on its own date too.
+struct CancelledRevaluation;
+
+pub(crate) fn mark_cancelled_revaluation(tx: &mut Transaction, id: i64) {
+    tx.mark_scoped_id::<CancelledRevaluation>(id);
+}
+
 /// [`post_moves`] for generated entries: a hard lock re-dates them.
 pub(crate) async fn post_generated_moves(tx: &mut Transaction, moves: &Records) -> Result<()> {
     mark_generated(tx, moves);
@@ -1362,7 +1370,9 @@ async fn consequences(
                                 JOIN account_move c ON c.id=r.move_id \
                                 WHERE o.move_id=m.id AND c.state IN ('posted','draft') \
                                   AND (m.move_type='entry' OR (o.display_type='product' AND r.display_type='product'))), \
-                        m.state='posted' AND m.payment_state='blocked', m.undone_asset_id IS NOT NULL \
+                        m.state='posted' AND m.payment_state='blocked', m.undone_asset_id IS NOT NULL, \
+                        EXISTS (SELECT 1 FROM account_currency_revaluation rv \
+                                WHERE m.id IN (rv.move_id, rv.reversal_move_id, rv.cancel_move_id, rv.cancel_reversal_move_id)) \
                  FROM account_move m LEFT JOIN account_payment p ON p.id = m.origin_payment_id \
                  WHERE m.id = ANY($1::int8[]) \
                  ORDER BY m.id"
@@ -1392,6 +1402,9 @@ async fn consequences(
         }
         if row.try_get::<_, bool>(13).map_err(db)? {
             reasons.push("it records an asset operation that was undone".to_owned());
+        }
+        if row.try_get::<_, bool>(14).map_err(db)? {
+            reasons.push("it belongs to a currency revaluation".to_owned());
         }
         if has_recognition {
             reasons.push("it belongs to a recognition schedule".to_owned());
@@ -1900,6 +1913,23 @@ pub(super) async fn reverse_with_method(
     };
     let (): () = moves.call(tx, "_check_subledger_change", (true,)).await?;
     let source_id = moves.ensure_one()?.int()?;
+    if !tx
+        .query(
+            // while a run is being cancelled its reversals are not linked yet
+            "SELECT 1 FROM account_currency_revaluation \
+             WHERE (state = 'posted' OR cancel_move_id IS NOT NULL) \
+               AND (move_id = $1 OR reversal_move_id = $1 \
+                    OR cancel_move_id = $1 OR cancel_reversal_move_id = $1) LIMIT 1",
+            &[&source_id],
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(Error::user(
+            "This entry belongs to a currency revaluation. Cancel a posted revaluation to reverse \
+             its entries.",
+        ));
+    }
     let env = moves.env().clone();
     let reason_owned = reason
         .map(str::trim)
@@ -1945,7 +1975,10 @@ pub(super) async fn reverse_with_method(
             "in_refund" => "in_invoice",
             _ => "entry",
         };
-        if rev_type == "entry" && matches!(reversal, Reversal::Manual(_)) {
+        if rev_type == "entry"
+            && matches!(reversal, Reversal::Manual(_))
+            && !tx.scoped_ids::<CancelledRevaluation>().contains(&source_id)
+        {
             super::reversal::refuse_second(tx, source_id).await?;
         }
         let correction = method == "price";
@@ -2395,7 +2428,7 @@ async fn repeated_numbers(tx: &mut Transaction, headers: &[Header]) -> Result<BT
 }
 
 /// The names of the accounts a refusal lists, in one read.
-async fn account_names(
+pub(crate) async fn account_names(
     tx: &mut Transaction,
     env: &Env,
     ids: &BTreeSet<i64>,
@@ -2658,6 +2691,68 @@ async fn accounting_dates(
         verdict.into_result()?;
     }
     Ok(dates)
+}
+
+/// The last day of the fiscal period `period`.
+async fn period_end(tx: &mut Transaction, period: i64) -> Result<Date> {
+    tx.query(
+        "SELECT date_to FROM account_fiscal_period WHERE id = $1",
+        &[&period],
+    )
+    .await?
+    .first()
+    .ok_or_else(|| Error::missing("The fiscal period no longer exists."))?
+    .try_get(0)
+    .map_err(db)
+}
+
+/// The first day from `date` on that takes an entry of a general journal of `company`.
+///
+/// # Errors
+///
+/// The refusal of a date that no later one can replace, such as one beyond the fiscal horizon.
+pub(crate) async fn first_open_date(
+    tx: &mut Transaction,
+    env: &Env,
+    company: i64,
+    mut date: Date,
+) -> Result<Date> {
+    loop {
+        let check = [LockCheck::new(
+            company,
+            date,
+            JournalClass::Other,
+            TaxImpact::None,
+        )?];
+        ensure_periods_for(tx, env, &check).await?;
+        let verdict = check_lock_dates(tx, &check)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invariant("A lock check returned no verdict."))?;
+        let through = match verdict {
+            LockVerdict::Allowed => return Ok(date),
+            LockVerdict::Refused(LockRefusal::Dates { ref violations, .. }) => {
+                violations.iter().map(|v| v.through()).max()
+            }
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::HardLock {
+                period_id,
+                ..
+            })) => Some(period_end(tx, period_id).await?),
+            LockVerdict::Refused(LockRefusal::Period(PeriodVerdict::FiscalLock {
+                date_to,
+                ..
+            })) => Some(date_to),
+            LockVerdict::Refused(_) => None,
+        };
+        match through {
+            Some(through) if through >= date => date = next_day(through),
+            _ => {
+                verdict.into_result()?;
+                return Err(Error::invariant("A lock date refuses a later day."));
+            }
+        }
+    }
 }
 
 /// Posting creates the fiscal periods it needs (a system step, R2): the first entry of
