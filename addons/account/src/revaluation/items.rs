@@ -101,8 +101,8 @@ pub(super) struct Valued {
     pub rate: Decimal,
     /// The day of the rate that was used, the older one when two rates were needed.
     pub rate_date: Option<Date>,
-    /// The newer day, so that a change of either of two rates is seen.
-    pub newer_rate_date: Option<Date>,
+    /// Days and unrounded values of the rates used, so that any change of either is seen.
+    pub rate_source: String,
 }
 
 /// Refuses a caller whom a record rule keeps from some of the items: the run would show them, or
@@ -185,7 +185,17 @@ pub(super) async fn read(
             .map(|(from, to)| [from.rate_date(), to.rate_date()])
             .unwrap_or_default();
         let rate_date = days.into_iter().flatten().min();
-        let newer_rate_date = days.into_iter().flatten().max();
+        let rate_source = snapshot
+            .rates()
+            .map(|(from, to)| {
+                [from, to]
+                    .map(|rate| {
+                        let day = rate.rate_date().map(|day| day.to_string());
+                        format!("{}@{}", rate.rate().normalize(), day.unwrap_or_default())
+                    })
+                    .join("/")
+            })
+            .unwrap_or_default();
         // the type's own settings can allow a later rate; a period end never takes one
         if days.into_iter().flatten().any(|day| day > date) {
             return Err(Error::user(format!(
@@ -207,7 +217,7 @@ pub(super) async fn read(
                 closing: closing.normalize(),
                 rate: rate.normalize(),
                 rate_date,
-                newer_rate_date,
+                rate_source,
             },
         );
     }

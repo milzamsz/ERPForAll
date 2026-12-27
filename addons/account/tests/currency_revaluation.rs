@@ -931,6 +931,34 @@ async fn a_closing_rate_of_a_later_day_outdates_the_preview() {
     h.cleanup().await.unwrap();
 }
 
+/// A correction below the six places that are shown still outdates the preview.
+#[tokio::test]
+async fn a_small_correction_of_the_closing_rate_outdates_the_preview() {
+    let h = harness().await;
+    let mut tx = begin(&h).await;
+    let b = books(&mut tx).await;
+    rate(&mut tx, &b, year_end(), "16500").await;
+    let trade = (b.company, b.receivable);
+    item(&mut tx, &b, trade, ymd(2023, 12, 5), "100", "16000").await;
+    let run = draft(&mut tx, b.company, year_end()).await;
+    act(&mut tx, &run, "action_compute").await.unwrap();
+    tx.flush().await.unwrap();
+    let changed = tx
+        .execute(
+            "UPDATE res_currency_rate SET rate = rate * 1.0000000001 WHERE name = $1",
+            &[&year_end()],
+        )
+        .await
+        .unwrap();
+    assert!(changed > 0);
+    tx.invalidate_model("res.currency.rate", None)
+        .await
+        .unwrap();
+    assert!(act(&mut tx, &run, "action_post").await.is_err());
+    tx.rollback().await.unwrap();
+    h.cleanup().await.unwrap();
+}
+
 /// Money returned to a customer or by a vendor is a payment too, on the other side.
 #[tokio::test]
 async fn an_unmatched_refund_payment_is_left_out() {
